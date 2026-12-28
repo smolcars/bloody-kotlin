@@ -1,0 +1,772 @@
+/// Makes the symbols of Java's classes from what their class files and sources say.
+namespace check
+
+/// A class whose symbol is being filled in.
+struct JavaLoad {
+    table: check.ClassTablePtr
+    symbol: types.ClassSymPtr
+    library: library.Library
+    /// The class as it was written, and as the settings make kotlinc read it.
+    written: library.JavaClass
+    class: library.JavaClass
+    /// Whether annotations make types. Only tests run without that.
+    makes_types: bool
+    /// Whether it's from the program's own Java sources. Then the symbol also has the members that Kotlin can't use, apart.
+    is_source: bool
+    /// Whether Kotlin code can be in its package, which sees the package-private members: not in the JDK's.
+    shares_package: bool = false
+    /// Whether its members are in jSpecify's null-marked code.
+    is_marked: bool = false
+    /// The defaults of JSR-305's qualifiers around its members.
+    scopes: library.Scopes = library.Scopes {}
+    /// The collection of Kotlin's that it purely implements, or nil.
+    pure: types.ClassSymPtr = types.ClassSymPtr {}
+    /// The classes that it inherits from, the nearest first, once a method needs them.
+    supers: Vec<SuperClass> = []
+    knows_supers: bool = false
+}
+
+/// A class that another one inherits from, with what is only read when a method overrides one of it.
+@derive(Copy)
+struct SuperClass { class: library.JavaClass, scopes: Option<library.Scopes> = .None, is_marked: Option<bool> = .None }
+
+/// Fills in a class's supertypes and the members that Kotlin code can use.
+pub fn ClassTablePtr.load(t: check.ClassTablePtr, symbol: types.ClassSymPtr) needs { rt.Go } {
+    let name = symbol.Name()
+    let found: Option<arena.Ref<library.JavaClass>> = if t.cp().is_nil() { .None } else { t.cp().class(name.raw()) }
+    let .Some(found) = found else {
+        let builtin = t.builtinOnly(name)
+        if builtin.is_nil() { symbol.set_Missing(true) } else { t.loadBuiltin(symbol, builtin) }
+        return
+    }
+    let written = found.get()
+    let settings = t.tableShared().nullness()
+    let l = JavaLoad {
+        table: t, symbol: symbol, library: t.library(), written: written, class: written.under(settings),
+        makes_types: t.tableShared().javaTypes(), is_source: t.cp().IsSource(name),
+    }
+    l.read_facts()
+    if l.class.access & jvm.ANNOTATION != 0 { l.read_annotation_class() }
+    symbol.set_MethodAnnotations(t)
+    if t.tableShared().kotlin() && l.load_kotlin() { return }
+    l.read_modifiers()
+    l.read_supertypes()
+    symbol.set_Methods(rt.Map.make<rt.Str, rt.Slice<types.FunSymPtr>>(0))
+    symbol.set_Statics(rt.Map.make<rt.Str, rt.Slice<types.FunSymPtr>>(0))
+    symbol.set_Fields(rt.Map.make<rt.Str, types.VarSymPtr>(0))
+    if l.is_source { symbol.set_JavaHidden(types.JavaHiddenPtr.new_(types.JavaHidden {})) }
+    if l.makes_types {
+        l.scopes = l.library.scopes(l.class)
+        let own = symbol.TypeParams().sub(0, symbol.TypeParams().len() - symbol.OuterParams())
+        l.read_bounds_for_warnings(own, l.class.bounds)
+        for i in 0..own.len().to_u64() {
+            let parameter = own.at(i.to_i64())
+            if i < l.class.bounds.len() && parameter.Bounds().len() > 0 {
+                parameter.set_WarnBoundMut(mutability_for_warnings(parameter.Bounds().at(0), l.class.bounds.at(i).view()))
+            }
+        }
+    }
+    let has_jdk_types = has_jdk_members(name)
+    for i in 0..l.class.methods.len() { l.read_method(i, has_jdk_types) }
+    if t.tableShared().kotlin() { inheritPure(symbol, l.pure) }
+    mapCollectionMembers(symbol, !l.pure.is_nil(), l.makes_types)
+    purelyImplement(symbol, l.pure)
+    kotlinParamNames(symbol)
+    builtinParamNames(symbol)
+    if name.is("java/lang/Number") { add_conversions(symbol) }
+    // An enum has entries, even if it's none.
+    if l.class.has(library.ENUM) && symbol.Entries().is_nil() { symbol.set_Entries(rt.Slice.make<rt.Str>(0, 0)) }
+    for i in 0..l.class.fields.len() { l.read_field(l.class.fields.at(i)) }
+}
+
+/// What it says about itself, whether it's Java's or Kotlin's.
+priv fn JavaLoad.read_facts(l: JavaLoad) needs { rt.Go } {
+    let (t, symbol, class) = (l.table, l.symbol, l.class)
+    let methods = rt.Map.make<rt.Str, u16>(class.methods.len().to_i64())
+    for m in class.methods.view() { methods.set(m.name.text().concat(m.descriptor.text()), m.access) }
+    symbol.set_JVMMethods(methods)
+    symbol.set_StabilityInferred(if class.stability is .Some(n) { n.to_i64() } else { -1 })
+    symbol.set_Deprecated(deprecation_symbol(class.versions.at(t.tableShared().api().raw(), class.metadata_version()).0))
+    symbol.set_OptInLevel(class.annotation.opt_in_level.text())
+    symbol.set_SubclassOptIn(texts(class.subclass_opt_in))
+    symbol.set_JavaSealed(class.sealed)
+    if class.sealed && !class.permitted.is_empty() {
+        // A `when` over it needs no `else` if it covers these, as in kotlinc.
+        for name in class.permitted.view() {
+            let permitted = t.class(name.text())
+            if !permitted.is_nil() { symbol.set_Subclasses(symbol.Subclasses().push(permitted)) }
+        }
+        symbol.set_Sealed(symbol.Subclasses().len() > 0)
+    }
+    symbol.set_RecordComponents(texts(class.record_components))
+    symbol.set_MustUseReturnValues(is_must_use(class))
+    symbol.set_ValueBased(class.visible.has(b"Ljdk/internal/ValueBased;") || class.invisible.has(b"Ljdk/internal/ValueBased;"))
+    symbol.set_AnnotationValues(annotation_records(l.written.annotations))
+    for list in [l.written.invisible, l.written.visible] {
+        for annotation in list.view() {
+            if annotation.len() < 2 || annotation.view()[0] != 'L' { continue }
+            let known = t.class(annotation.part(1, annotation.len() - 1).text())
+            if !known.is_nil() { symbol.set_Annotations(symbol.Annotations().push(known)) }
+        }
+    }
+    if !class.serializer.is_empty() { symbol.set_SerialWith(t.class(class.serializer.text())) }
+}
+
+/// Whether the results of its methods have to be used.
+fn is_must_use(c: library.JavaClass) -> bool needs { rt.Go } {
+    c.visible.view().any({ a => mustUseAnnotation(a.text()) }) || c.invisible.view().any({ a => mustUseAnnotation(a.text()) })
+}
+
+priv fn JavaLoad.read_annotation_class(l: JavaLoad) needs { rt.Go } {
+    let (symbol, says) = (l.symbol, l.class.annotation)
+    let retention = types.RetentionOf(says.retention.text())
+    symbol.set_Retention(if retention == types.NoRetention { types.RetentionBinary } else { retention })
+    if !says.container.is_empty() { symbol.set_Container(l.table.class(says.container.text())) }
+    symbol.set_Repeatable(!symbol.Container().is_nil() || symbol.Annotations().any_match({ a => a.Name().is("kotlin/annotation/Repeatable") }))
+    let is_kotlin = l.class.kotlin is .Some(_)
+    let says_java = !says.java_targets.is_empty()
+    let java = types.JavaTargets(texts(says.java_targets))
+    let known = true
+    let targets = match says.kotlin_targets {
+        // One of Java with Kotlin's @Target too applies where one of both allows it. Without its own, that's to the
+        // declarations of Java, which a property isn't.
+        .Some(names) => {
+            let kotlin = types.KotlinTargets(texts(names))
+            if is_kotlin { kotlin } else { kotlin | if says_java { java } else { javaDeclTargets } }
+        }
+        .None => if is_kotlin { types.DefaultTargets } else {
+            // Kotlin can apply one with TYPE_USE to the type of a declaration, so where it's written isn't checked.
+            known = says_java && java & types.TargetType == 0
+            java
+        }
+    }
+    // kotlinc reads it as Kotlin's, which also applies to a property without a field: `val x get() = 1`.
+    if symbol.Name().is("java/lang/Deprecated") { targets |= types.TargetProperty }
+    symbol.set_Targets(targets)
+    symbol.set_TargetsKnown(known)
+    symbol.set_RecordComponent(!says_java || says.java_targets.has(b"RECORD_COMPONENT"))
+    symbol.set_TargetsRead(known || says.kotlin_targets is .Some(_) || is_kotlin || says_java)
+}
+
+/// Fills in the rest of a class of Kotlin's, and says whether it is one.
+/// shortcut: it takes its class file's old record, until `loadKotlin` reads `library.JavaClass`.
+priv fn JavaLoad.load_kotlin(l: JavaLoad) -> bool needs { rt.Go } {
+    let (t, symbol) = (l.table, l.symbol)
+    let data = (l.class.kotlin ?? { return false }).get()
+    if data.kind != 1 { return false }
+    let (decoded, was_decoded) = (parallel.Cache { h: TableShared_decoded.embedded(t.tableShared().h) }).LoadAndDelete(bridge.text(symbol.Name()))
+    let class = if was_decoded {
+        kmeta.ClassPtr { h: gen.expect(decoded, typeid.T_kmeta_ClassPtr).d.to_u32() }
+    } else {
+        kmeta.class_of(data) ?? { return false }
+    }
+    let (info, error) = t.cp().Load(symbol.Name())
+    if !error.is_nil() { return false }
+    symbol.set_FromKotlin(true)
+    symbol.set_PreRelease(data.flags & 2 != 0)
+    t.loadKotlin(symbol, info, class)
+    true
+}
+
+priv fn JavaLoad.read_modifiers(mut l: JavaLoad) needs { rt.Go } {
+    let (t, symbol, class) = (l.table, l.symbol, l.class)
+    let name = symbol.Name()
+    symbol.set_Interface(class.has(library.INTERFACE))
+    symbol.set_Abstract(class.has(library.INTERFACE | library.ABSTRACT))
+    symbol.set_Final(class.has(library.FINAL))
+    symbol.set_Private(!class.has(library.PUBLIC))
+    symbol.set_PackagePrivate(symbol.Private() && !(class.outer is .Some(outer) && outer.has(library.PRIVATE)))
+    symbol.set_ProtectedNested(class.outer is .Some(outer) && outer.has(library.PROTECTED))
+    if (symbol.ProtectedNested() || symbol.Private() && !symbol.PackagePrivate()) && symbol.Outer().is_nil() {
+        if std.bytes.rfind_byte(name.raw(), '$') is .Some(end) && end > 0 { symbol.set_JavaOuter(t.class(name.sub(0, end.to_i64()))) }
+    }
+    l.shares_package = symbol.PackagePrivate() || !library.is_in_jdk(name.raw()) || l.is_source || t.cp().Friend(name)
+}
+
+priv fn JavaLoad.read_supertypes(mut l: JavaLoad) needs { rt.Go } {
+    let (t, symbol, class) = (l.table, l.symbol, l.class)
+    if !class.super.is_empty() { symbol.set_Super(l.supertype(class.super)) }
+    for name in class.interfaces.view() {
+        let interface = l.supertype(name)
+        if !interface.is_nil() { symbol.set_Interfaces(symbol.Interfaces().push(interface)) }
+    }
+    // A nested class that isn't static is an inner class, as in Kotlin: its constructors take the outer instance first, which
+    // `outer.Inner()` passes, and it sees the type parameters of the classes around it, after its own.
+    let around: rt.Slice<types.TypeParamSymPtr> = rt.Slice<types.TypeParamSymPtr> {}
+    if class.outer_instance() is .Some(name) {
+        let outer = t.class(name.text())
+        if !outer.is_nil() && !ensured(outer).Interface() {
+            symbol.set_Inner(true)
+            symbol.set_Outer(outer)
+            around = outer.TypeParams()
+        }
+    }
+    if l.is_source && symbol.Outer().is_nil() && class.outer is .Some(outer) && !outer.class.is_empty() {
+        symbol.set_SourceOuter(t.class(outer.class.text()))
+    }
+    l.is_marked = l.makes_types && l.library.settings.reads_defaults() && l.library.is_marked(class)
+    if !class.signature.is_empty() || around.len() > 0 { t.read_class_signature(symbol, class, around, l.is_marked) }
+    l.pure = t.pureInterface(symbol, class.purely_implements)
+    if !l.pure.is_nil() && t.tableShared().kotlin() { addPureSuper(symbol, l.pure) }
+}
+
+/// The symbol of a supertype. The class remembers one that doesn't exist.
+priv fn JavaLoad.supertype(l: JavaLoad, name: arena.Bytes) -> types.ClassSymPtr needs { rt.Go } {
+    let known = l.table.class(name.text())
+    if known.is_nil() {
+        let missing = l.table.javaMissingClass(name.text())
+        if !missing.is_nil() { l.symbol.set_MissingJavaSupers(l.symbol.MissingJavaSupers().push(missing)) }
+    }
+    known
+}
+
+/// Sets the bounds that type parameters have for warnings. In code that is null-marked for them, a bound isn't null unless
+/// its annotations say something else or it's another type parameter.
+priv fn JavaLoad.read_bounds_for_warnings(l: JavaLoad, parameters: rt.Slice<types.TypeParamSymPtr>, bounds: arena.Row<library.Names>) needs { rt.Go } {
+    if parameters.len() == 0 || !l.library.is_as_argument([], l.scopes, .Parameter) { return }
+    for i in 0..parameters.len().to_u64() {
+        let parameter = parameters.at(i.to_i64())
+        let annotations = if i < bounds.len() { bounds.at(i) } else { library.Names.of([]) }
+        let is_type_parameter = parameter.Bounds().len() > 0 && parameter.Bounds().at(0).K == types.TypeParam
+        let says = library.bound_for_warnings(annotations.view(), is_type_parameter)
+        if says != .Unsaid { parameter.set_WarnBound(for_warnings(says)) }
+    }
+}
+
+priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) needs { rt.Go } {
+    let (t, symbol, class) = (l.table, l.symbol, l.class)
+    let m = class.methods.at(number)
+    let d = m.details()
+    let name = m.name.text()
+    if class.access & jvm.ANNOTATION != 0 {
+        if d.default is .Some(value) {
+            if symbol.AnnotationDefaults().is_nil() { symbol.set_AnnotationDefaults(rt.Map.make<rt.Str, classfile.ElementValuePtr>(0)) }
+            symbol.AnnotationDefaults().set(name, classfile.ElementValuePtr.new_(element_value(value)))
+        }
+        if !m.has(library.SYNTHETIC | library.STATIC) && std.bytes.starts_with(m.descriptor.view(), b"()") {
+            symbol.set_AnnotationOrder(symbol.AnnotationOrder().push(name))
+        }
+    }
+    if m.has(library.SYNTHETIC | library.BRIDGE) { return }
+    // Protected members are for subclasses, which can be Kotlin's.
+    let is_package_private = l.shares_package && m.is_package_private()
+    let is_hidden = !m.has(library.PUBLIC | library.PROTECTED) && !is_package_private
+    if is_hidden && m.is_constructor() && m.has(library.PRIVATE) { symbol.set_PrivateCtors(true) }
+    if is_hidden && !l.is_source { return }
+    let f = types.FunSymPtr.new_(types.FunSym {
+        Name: name, Owner: symbol, Desc: m.descriptor.text(), Static: m.has(library.STATIC), Operator: true, Resolved: true,
+        Protected: m.has(library.PROTECTED), PackagePrivate: is_package_private, Final: m.has(library.FINAL) || symbol.Final(),
+        Private: is_hidden && m.has(library.PRIVATE),
+    })
+    let is_marked = l.makes_types && match m.marked {
+        .None => l.is_marked
+        .Some(mark) => mark == .NullMarked && l.library.settings.reads_defaults()
+    }
+    let is_supported = l.read_method_types(f, m, d, is_marked)
+    if d.parameter_names.len().to_i64() > 0 && d.parameter_names.len().to_i64() <= f.Params().len() {
+        // Those of a source are for the last parameters: the constructor of an inner class takes the outer instance first.
+        let names = rt.Slice.make<rt.Str>(f.Params().len(), f.Params().len())
+        let _ = rt.Slice.copy_from<rt.Str>(names.from(f.Params().len() - d.parameter_names.len().to_i64()), texts(d.parameter_names))
+        f.set_JavaNames(names)
+    }
+    if l.makes_types {
+        l.enhance(f, m, d, is_marked)
+        l.merge_overridden(f, m)
+        if !l.scopes.is_empty() || !m.annotations.is_empty() || d.parameters.len() > 0 || d.type_nulls.len() > 0 {
+            l.read_warnings(f, m, d)
+            if f.WarnRet() != types.WarnNone || f.Params().any_match({ p => p.WarnNull() != types.WarnNone }) { l.agree_with_overridden(f, m) }
+        }
+    } else if m.has(library.ABSTRACT) {
+        keep_not_null_parameters(f, d)
+    }
+    if is_supported {
+        if has_jdk_types { enhanceJDK(symbol.Name(), f) }
+        javaSuspend(f)
+    }
+    if m.has(library.VARARGS) && f.Params().len() > 0 {
+        let last = f.Params().at(f.Params().len() - 1)
+        last.set_Vararg(true)
+        last.set_Type(types.VarargArray(last.Type()))
+    }
+    f.set_Unsupported(!is_supported)
+    f.set_Abstract(m.has(library.ABSTRACT))
+    f.set_Polymorphic(m.has(library.VARARGS) && m.has(library.NATIVE) && std.bytes.starts_with(m.descriptor.view(), b"([Ljava/lang/Object;)")
+        && (symbol.Name().is("java/lang/invoke/MethodHandle") || symbol.Name().is("java/lang/invoke/VarHandle")))
+    let (deprecation, hidden) = d.versions.at(t.tableShared().api().raw(), class.metadata_version())
+    f.set_Annotations(texts(l.written.methods.at(number).annotations))
+    f.set_Deprecated(deprecation_symbol(deprecation))
+    f.set_ReturnValue(t.javaReturnValue(symbol, f, f.Annotations()))
+    // Kotlin's @Deprecated with the level HIDDEN hides a method of Java from calls.
+    f.set_Hidden(hidden)
+    hideJDK(symbol.Name(), f)
+    if name.is("toString") && f.Params().len() == 0 && (symbol.Name().is("java/lang/Object") || library.has_kotlin_class(symbol.Name().raw())) {
+        // Kotlin has types of its own for these classes, whose toString is that of Any: a String and no String!.
+        f.set_Ret(types.StringType)
+    }
+    l.add_method(f, m, is_hidden)
+}
+
+/// Gives a method its parameters and its result, and says whether Kotlin can have all their types.
+priv fn JavaLoad.read_method_types(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails, is_marked: bool) -> bool needs { rt.Go } {
+    let (t, symbol) = (l.table, l.symbol)
+    let is_supported = match jvm.Signature.of(m.descriptor.view()) {
+        .Some(s) => t.read_descriptor(f, s, m.has(library.VARARGS), !l.is_source)
+        .None => false
+    }
+    if is_supported && m.is_constructor() && symbol.Inner() && f.Params().len() > 0 && f.Params().at(0).Type().NonNull().C == symbol.Outer() {
+        // The outer instance, which the signature doesn't have. Kotlin passes it in front: `outer.Inner(x)`.
+        f.set_Params(f.Params().from(1))
+    }
+    if !m.signature.is_empty() { is_supported = t.read_method_signature(f, m, d, symbol, is_marked) }
+    for i in 0..f.Params().len() {
+        let parameter = f.Params().at(i)
+        parameter.set_Type(javaArray(parameter.Type()))
+    }
+    // Its generic signature doesn't make up for a `T...` that is no array.
+    is_supported && (!m.has(library.VARARGS) || ends_in_array(m.descriptor.view()))
+}
+
+/// Without annotations that make types, a parameter of an abstract method still is `T & Any` if it's a type parameter's and
+/// not null: the lambda for a `Predicate<T>` with `test(@NonNull T)` takes an Item for a T that is `Item?`.
+priv fn keep_not_null_parameters(f: types.FunSymPtr, d: library.MemberDetails) needs { rt.Go } {
+    let count = f.Params().len().to_u64()
+    for i in 0..count {
+        let parameter = f.Params().at(i.to_i64())
+        if !parameter.Type_P() || !parameter.Type().IsParam() { continue }
+        let typ = with_nullity(parameter.Type(), library.nullity_of(d.parameter(i, count).annotations()))
+        if typ.P || typ.N { continue }
+        typ.D = true
+        parameter.set_Type(typ)
+    }
+}
+
+/// The annotations that make a type, and whether they force it to stay a platform type.
+priv fn JavaLoad.annotations_of(l: JavaLoad, declared: library.DeclaredType, typ: types.Type, is_array: bool, warnings: [arena.Bytes], scopes: library.Scopes) -> (Vec<arena.Bytes>, bool) needs { rt.Go } {
+    let all = declared.for_type(is_array, { a => l.table.is_type_annotation(a) })
+    if typ.P { l.library.with_strict(declared, move all, warnings, scopes, typ.IsParam()) } else { (move all, false) }
+}
+
+/// Gives the result and the parameters of a method the types that annotations make them: its own, the ones on types and
+/// JSR-305's with the level strict. They're also not null in null-marked code.
+priv fn JavaLoad.enhance(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails, is_marked: bool) needs { rt.Go } {
+    let scopes = l.library.within(l.scopes, m.annotations)
+    if !m.is_constructor() { l.enhance_result(f, m.result(d), is_marked, scopes) }
+    let count = f.Params().len().to_u64()
+    let is_marked = is_marked && !m.is_equals()
+    for i in 0..count {
+        let parameter = f.Params().at(i.to_i64())
+        let declared = d.parameter(i, count)
+        // A default on the parameter is one for its type, as in K2.
+        let inner = l.library.within(declared.within(l.library, scopes), d.parameter_annotations(i, count))
+        if m.has(library.VARARGS) && i + 1 == count {
+            l.enhance_vararg(parameter, declared, is_marked, inner)
+            continue
+        }
+        let typ = parameter.Type()
+        let arrays = array_depth(typ)
+        let (annotations, stays) = l.annotations_of(declared, typ, arrays > 0, declared.for_warnings(arrays > 0), inner)
+        parameter.set_Merged(typ.P && (stays || declared.nonnull == .Unknown))
+        let says = library.nullity_of(annotations)
+        let use = l.library.type_use(declared, arrays, false, is_marked, inner, { a => l.table.is_type_annotation(a) })
+        let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
+        parameter.set_Type(made)
+        // A java.lang.Long that isn't null is a Long, which the method still takes boxed.
+        if typ.P && made.IsPrimitive() { f.set_BoxedParams(f.BoxedParams().push(i.to_i64())) }
+    }
+}
+
+priv fn JavaLoad.enhance_result(l: JavaLoad, f: types.FunSymPtr, declared: library.DeclaredType, is_marked: bool, scopes: library.Scopes) needs { rt.Go } {
+    let typ = f.Ret()
+    let arrays = array_depth(typ)
+    let inner = declared.within(l.library, scopes)
+    let warnings = declared.for_warnings(arrays > 0)
+    if arrays > 0 { warnings = [a for a in warnings if !l.table.is_redeclared_for_types(a.view())] }
+    let (annotations, stays) = l.annotations_of(declared, typ, arrays > 0, warnings, inner)
+    // `@Nonnull(when = UNKNOWN)` keeps a platform type, which takes nothing from the methods that this one overrides.
+    f.set_MergedRet(typ.P && (stays || declared.nonnull == .Unknown))
+    f.set_WarnRetMut(mutability_for_warnings(typ, annotations))
+    let says = library.nullity_of(annotations)
+    let use = l.library.type_use(declared, arrays, false, is_marked, inner, { a => l.table.is_type_annotation(a) })
+    let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
+    f.set_Ret(made)
+    f.set_MarkedRet(is_marked && says == .Unsaid)
+    f.set_NotNullRet((says == .NotNull || f.MarkedRet()) && javaCollection(made) && made.P)
+}
+
+/// The type of a parameter `T...` is still that of an element here. An annotation on the parameter is the array's, except for
+/// one for types, which javac writes on the elements.
+priv fn JavaLoad.enhance_vararg(l: JavaLoad, parameter: types.VarSymPtr, declared: library.DeclaredType, is_marked: bool, scopes: library.Scopes) needs { rt.Go } {
+    let typ = parameter.Type()
+    let arrays = array_depth(typ)
+    let use = l.library.type_use(declared, arrays + 1, true, is_marked, scopes, { a => l.table.is_type_annotation(a) })
+    let element = with_type_use(typ, use)
+    if !element.IsPrimitive() || typ.IsPrimitive() { parameter.set_Type(element) }
+    let (annotations, _) = l.annotations_of(declared, types.VarargArray(typ), true, declared.for_warnings(arrays > 0), scopes)
+    let says = library.nullity_of(annotations)
+    parameter.set_ArrayNotNull(says == .NotNull || says == .Unsaid && is_marked)
+}
+
+/// Reads the classes that the class inherits from, as far as they exist.
+priv fn JavaLoad.read_supers(mut l: JavaLoad) needs { rt.Go } {
+    if l.knows_supers { return }
+    l.knows_supers = true
+    let queue: Vec<arena.Bytes> = [l.class.super]
+    for name in l.class.interfaces.view() { queue.push(name) }
+    let at = 0u64
+    while at < queue.len() && at < 64 {
+        let name = queue[at]
+        at += 1
+        if name.is_empty() || queue[..at - 1].any({ other => other.same(name) }) { continue }
+        let class = l.library.class(name.view()) ?? { continue }
+        queue.push(class.super)
+        for name in class.interfaces.view() { queue.push(name) }
+        l.supers.push(SuperClass { class: class })
+    }
+}
+
+/// The defaults of JSR-305's qualifiers around a method of a class that it inherits from.
+priv fn JavaLoad.scopes_of(mut l: JavaLoad, super: u64, m: library.JavaMember) -> library.Scopes needs { rt.Go } {
+    let known = l.supers[super]
+    let around = known.scopes ?? l.library.scopes(known.class)
+    l.supers[super].scopes = .Some(around)
+    l.library.within(around, m.annotations)
+}
+
+/// Whether a method of a class that it inherits from is in jSpecify's null-marked code.
+priv fn JavaLoad.marks(mut l: JavaLoad, super: u64, m: library.JavaMember) -> bool needs { rt.Go } {
+    if !l.library.settings.reads_defaults() { return false }
+    if m.marked is .Some(mark) { return mark == .NullMarked }
+    let known = l.supers[super]
+    let is_marked = known.is_marked ?? l.library.is_marked(known.class)
+    l.supers[super].is_marked = .Some(is_marked)
+    is_marked
+}
+
+/// Whether a method can override others. The constructors, static methods and private ones don't.
+priv fn overrides(m: library.JavaMember) -> bool needs { rt.Go } { !m.has(library.STATIC | library.PRIVATE) && !m.is_constructor() }
+
+priv fn can_be_overridden(m: library.JavaMember) -> bool { !m.has(library.SYNTHETIC | library.BRIDGE | library.STATIC | library.PRIVATE) }
+
+/// Whether an annotation or null-marked code made a type of a method's other than Java's.
+priv fn is_definite(typ: types.Type) -> bool needs { rt.Go } { !typ.P && !typ.IsPrimitive() && typ.K != types.Invalid && typ.K != types.Unit }
+
+/// Merges what can be null in a method with what can be in the ones that it overrides, as K2 does. A parameter that one of
+/// them annotates otherwise is a platform type, and so is a nullable result where one of them returns one that isn't null.
+/// Such a type takes nothing else from them.
+priv fn JavaLoad.merge_overridden(mut l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember) needs { rt.Go } {
+    if !overrides(m) { return }
+    let merges_result = is_definite(f.Ret()) && f.Ret_N()
+    if !merges_result && !f.Params().any_match({ p => is_definite(p.Type()) }) { return }
+    l.read_supers()
+    let has_defaults = !l.library.settings.jsr305.is_default()
+    let count = f.Params().len().to_u64()
+    for i in 0..l.supers.len() {
+        let methods = l.supers[i].class.methods
+        for other in methods.view() {
+            if !other.name.same(m.name) || !other.descriptor.same(m.descriptor) || !can_be_overridden(other) { continue }
+            // In null-marked code a type without annotations isn't null. But for a generic method its descriptor doesn't say
+            // which types are uses of type parameters.
+            let is_marked = other.signature.is_empty() && !m.is_equals() && l.marks(i, other)
+            let scopes = if has_defaults { l.scopes_of(i, other) } else { library.Scopes {} }
+            let d = other.details()
+            if merges_result && l.overridden_nullity(other.result(d), f.Ret(), scopes, is_marked) == .NotNull {
+                f.set_Ret(platform(f.Ret()))
+                f.set_MergedRet(true)
+                f.set_NotNullRet(false)
+                merges_result = false
+            }
+            for j in 0..count {
+                let parameter = f.Params().at(j.to_i64())
+                if !is_definite(parameter.Type()) { continue }
+                let says = l.overridden_nullity(d.parameter(j, count), parameter.Type(), scopes, is_marked)
+                if says == .NotNull && parameter.Type_N() || says == .Nullable && !parameter.Type_N() {
+                    parameter.set_Type(platform(parameter.Type()))
+                    parameter.set_Merged(true)
+                }
+            }
+        }
+    }
+}
+
+/// What the annotations of an overridden method make a type of it, and null-marked code around it.
+priv fn JavaLoad.overridden_nullity(l: JavaLoad, declared: library.DeclaredType, typ: types.Type, scopes: library.Scopes, is_marked: bool) -> library.Nullity needs { rt.Go } {
+    let (annotations, _) = l.library.with_strict(declared, declared.annotations(), declared.for_warnings(array_depth(typ) > 0), scopes, typ.IsParam())
+    let says = library.nullity_of(annotations)
+    if says == .Unsaid && is_marked { .NotNull } else { says }
+}
+
+/// Sets what warnings go by for the types of a method: what the annotations say that kotlinc only warns by.
+priv fn JavaLoad.read_warnings(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails) needs { rt.Go } {
+    let t = l.table
+    // The bounds of its type parameters go by the defaults around the method, not by its own, as in K2.
+    l.read_bounds_for_warnings(f.TypeParams(), d.bounds)
+    let scopes = l.library.within(l.scopes, m.annotations)
+    let signature = jvm.Signature.of(m.signature.view())
+    if f.Ret_P() && !m.is_constructor() {
+        let typ = f.Ret()
+        let declared = m.result(d)
+        let inner = declared.within(l.library, scopes)
+        let warnings = declared.for_warnings(array_depth(typ) > 0)
+        let says = l.library.nullity_for_warnings(warnings, inner, .Result, typ.IsParam())
+        f.set_WarnRet(for_warnings(says))
+        f.set_WarnRetArg(says == .Unsaid && typ.K == types.TypeParam && l.library.is_as_argument(warnings, inner, .Result))
+        let part: Option<arena.Id<jvm.SignatureType>> = if signature is .Some(s) { s.result } else { .None }
+        f.set_WarnRetType(t.type_for_warnings(typ, says, declared, inner, signature, part))
+    }
+    let count = f.Params().len().to_u64()
+    for i in 0..count {
+        let parameter = f.Params().at(i.to_i64())
+        let typ = parameter.Type()
+        let declared = d.parameter(i, count)
+        parameter.set_WarnArgMuts(argument_mutabilities(declared, typ))
+        if !typ.P || m.has(library.VARARGS) && i + 1 == count { continue }
+        let inner = l.library.within(declared.within(l.library, scopes), d.parameter_annotations(i, count))
+        let warnings = declared.for_warnings(array_depth(typ) > 0)
+        let says = l.library.nullity_for_warnings(warnings, inner, .Parameter, typ.IsParam())
+        parameter.set_WarnNull(for_warnings(says))
+        parameter.set_WarnArg(says == .Unsaid && typ.K == types.TypeParam && l.library.is_as_argument(warnings, inner, .Parameter))
+        let part: Option<arena.Id<jvm.SignatureType>> = if signature is .Some(s) && s.parts.len() == count { .Some(s.parts[i]) } else { .None }
+        parameter.set_WarnElems(t.type_for_warnings(typ, says, declared, inner, signature, part))
+    }
+}
+
+/// What the annotations on the type arguments of a parameter make these for warnings: read-only or mutable. Nil if none does.
+priv fn argument_mutabilities(declared: library.DeclaredType, typ: types.Type) -> rt.Slice<i8> needs { rt.Go } {
+    if typ.K != types.Class || typ.A.is_nil() { return rt.Slice<i8> {} }
+    let arguments = typ.A.List()
+    let all = [mutability_for_warnings(arguments.at(i).T, declared.on_argument(i.to_u64())) for i in 0..arguments.len()]
+    if all.any({ m => m != types.WarnMutNone }) { rt.slice_of<i8>(all) } else { rt.Slice<i8> {} }
+}
+
+/// Keeps what warnings go by only where the methods that a method overrides say the same, because kotlinc merges them.
+/// Where they differ, or one is the JDK's, it isn't certain what comes out.
+priv fn JavaLoad.agree_with_overridden(mut l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember) needs { rt.Go } {
+    if !overrides(m) { return }
+    l.read_supers()
+    let count = parameter_count_of(m)
+    for i in 0..l.supers.len() {
+        let class = l.supers[i].class
+        for other in class.methods.view() {
+            if !other.name.same(m.name) || !can_be_overridden(other) || parameter_count_of(other) != count { continue }
+            if library.is_in_jdk(class.name.view()) {
+                f.set_WarnRet(types.WarnNone)
+                for j in 0..f.Params().len() { f.Params().at(j).set_WarnNull(types.WarnNone) }
+                return
+            }
+            let scopes = l.scopes_of(i, other)
+            let d = other.details()
+            if f.WarnRet() != types.WarnNone && l.disagrees(other.result(d), f.Ret(), f.WarnRet(), scopes, .Result) { f.set_WarnRet(types.WarnNone) }
+            for j in 0..f.Params().len() {
+                let parameter = f.Params().at(j)
+                if parameter.WarnNull() == types.WarnNone { continue }
+                if l.disagrees(d.parameter(j.to_u64(), count), parameter.Type(), parameter.WarnNull(), scopes, .Parameter) {
+                    parameter.set_WarnNull(types.WarnNone)
+                }
+            }
+        }
+    }
+}
+
+priv fn parameter_count_of(m: library.JavaMember) -> u64 needs { rt.Go } {
+    if jvm.Signature.of(m.descriptor.view()) is .Some(s) { s.parts.len() } else { 0 }
+}
+
+/// Whether a type of an overridden method says something else for warnings. One without annotations and defaults says nothing.
+priv fn JavaLoad.disagrees(l: JavaLoad, declared: library.DeclaredType, typ: types.Type, known: i8, scopes: library.Scopes, use: library.Use) -> bool needs { rt.Go } {
+    let warnings = declared.for_warnings(array_depth(typ) > 0)
+    if scopes.is_empty() && !warnings.any({ a => l.library.is_about_null(a.view()) }) { return false }
+    for_warnings(l.library.nullity_for_warnings(warnings, scopes, use, typ.IsParam())) != known
+}
+
+priv fn JavaLoad.add_method(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, is_hidden: bool) needs { rt.Go } {
+    let symbol = l.symbol
+    let name = f.Name()
+    if name.is("<clinit>") { return }
+    if m.is_constructor() { f.set_Ret(types.ClassType(symbol)) }
+    if is_hidden {
+        let first = b"(Ljava/lang/String;I"
+        let is_enum_constructor = m.is_constructor() && l.class.has(library.ENUM) && std.bytes.starts_with(m.descriptor.view(), first)
+        if is_enum_constructor && f.Params().len() >= 2 && !std.bytes.starts_with(m.signature.view(), first) {
+            // The name and the number of the entry, which the source doesn't have.
+            f.set_Params(f.Params().from(2))
+        }
+        symbol.JavaHidden().set_Methods(symbol.JavaHidden().Methods().push(f))
+    } else if m.is_constructor() {
+        // Those of an abstract class are for its subclasses.
+        symbol.set_Ctors(symbol.Ctors().push(f))
+        let names = throwable_parameters(symbol.Name(), f.Desc())
+        if names.len() == f.Params().len() { for i in 0..names.len() { f.Params().at(i).set_Name(names.at(i)) } }
+    } else {
+        let members = if f.Static() { symbol.Statics() } else { symbol.Methods() }
+        members.set(name, members.get(name).push(f))
+    }
+}
+
+/// Kotlin's Number converts with `toInt()` and others, which are `intValue()` and others in Java. All of these are abstract,
+/// though Java's `byteValue()` and `shortValue()` aren't: a subclass implements them and has Java's as bridges.
+priv fn add_conversions(symbol: types.ClassSymPtr) needs { rt.Go } {
+    for (kotlin, java) in library.NUMBER_CONVERSIONS {
+        let (kotlin, java) = (rt.Str.of(kotlin), rt.Str.of(java))
+        let methods = symbol.Methods().get(java)
+        for i in 0..methods.len() {
+            let conversion = types.FunSymPtr.new_(methods.at(i).get_())
+            conversion.set_Name(kotlin)
+            conversion.set_JVMName(java)
+            conversion.set_Abstract(true)
+            symbol.Methods().set(kotlin, symbol.Methods().get(kotlin).push(conversion))
+        }
+    }
+    // Java has no toChar(). kotlinc compiles its calls as `toInt().toChar()`.
+    let name = rt.text("toChar")
+    let deprecation = types.DeprecationPtr.new_(types.Deprecation {
+        Message: rt.text("Direct conversion to Char is deprecated. Use toInt().toChar() or Char constructor instead.\nIf you override toChar() function in your Number inheritor, it's recommended to gradually deprecate the overriding function and then remove it."),
+        Level: rt.text("ERROR"),
+    })
+    let to_char = types.FunSymPtr.new_(types.FunSym {
+        Name: name, Owner: symbol, Ret: types.CharType, Builtin: types.ToChar, Desc: rt.text("()C"), Resolved: true, Deprecated: deprecation,
+    })
+    symbol.Methods().set(name, symbol.Methods().get(name).push(to_char))
+}
+
+priv fn JavaLoad.read_field(l: JavaLoad, field: library.JavaMember) needs { rt.Go } {
+    let is_package_private = l.shares_package && field.is_package_private()
+    let is_visible = field.has(library.PUBLIC | library.PROTECTED) || is_package_private
+    let is_static = field.has(library.STATIC)
+    if is_visible && is_static {
+        l.read_static_field(field, is_package_private)
+    } else if field.has(library.SYNTHETIC) {
+        return
+    } else if is_visible {
+        l.read_instance_field(field, is_package_private)
+    } else if l.is_source && (is_static || !field.has(library.PROTECTED)) {
+        l.read_hidden_field(field)
+    }
+}
+
+/// The type of a field, if Kotlin can have it. One that isn't static can name the type parameters of its class.
+priv fn JavaLoad.field_type(l: JavaLoad, field: library.JavaMember) -> Option<types.Type> needs { rt.Go } {
+    let (typ, is_supported) = l.table.fieldType(field.descriptor.text())
+    if !is_supported { return .None }
+    if field.signature.is_empty() { return .Some(typ) }
+    let known = if field.has(library.STATIC) { rt.Slice<types.TypeParamSymPtr> {} } else { l.symbol.TypeParams() }
+    let (generic, is_readable) = l.table.read_field_signature(field.signature.view(), known, l.is_marked)
+    .Some(if is_readable { generic } else { typ })
+}
+
+/// The type that the annotations of a field make its type, and whether it's a collection that they make not null, which still
+/// is a platform type.
+priv fn JavaLoad.enhanced_field(l: JavaLoad, field: library.JavaMember, d: library.MemberDetails, typ: types.Type) -> (types.Type, bool) needs { rt.Go } {
+    if !l.makes_types { return (typ, false) }
+    let declared = field.field(d)
+    let scopes = declared.within(l.library, l.scopes)
+    let arrays = array_depth(typ)
+    // JSR-305 says nothing about an entry of an enum.
+    let is_entry = field.has(library.ENUM)
+    let annotations = if is_entry {
+        declared.for_type(arrays > 0, { a => l.table.is_type_annotation(a) })
+    } else {
+        l.annotations_of(declared, typ, arrays > 0, declared.for_warnings(arrays > 0), scopes).0
+    }
+    let says = library.nullity_of(annotations)
+    let use = l.library.type_use(declared, arrays, false, l.is_marked, scopes, { a => l.table.is_type_annotation(a) })
+    let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
+    // A java.lang.Long that isn't null stays a platform type, because the field has the box.
+    if made.IsPrimitive() { return (typ, false) }
+    let is_not_null = says == .NotNull || l.is_marked && says == .Unsaid
+    (made, is_not_null && javaCollection(made) && made.P)
+}
+
+/// Sets what warnings go by for a field with this type of Java's.
+priv fn JavaLoad.read_field_warnings(l: JavaLoad, variable: types.VarSymPtr, field: library.JavaMember, d: library.MemberDetails, typ: types.Type) needs { rt.Go } {
+    if !l.makes_types { return }
+    let declared = field.field(d)
+    variable.set_WarnMut(mutability_for_warnings(typ, declared.annotations()))
+    if field.has(library.ENUM) { return }
+    let scopes = declared.within(l.library, l.scopes)
+    let says = l.library.nullity_for_warnings(declared.for_warnings(array_depth(typ) > 0), scopes, .Field, typ.IsParam())
+    variable.set_WarnNull(for_warnings(says))
+    if l.scopes.is_empty() || !typ.P { return }
+    let signature = jvm.Signature.of(field.signature.view())
+    let part: Option<arena.Id<jvm.SignatureType>> = if signature is .Some(s) { s.only_type() } else { .None }
+    variable.set_WarnElems(l.table.type_for_warnings(typ, says, declared, scopes, signature, part))
+}
+
+/// A platform type, except for a type parameter whose bound isn't null.
+priv fn instance_field_type(typ: types.Type) -> types.Type needs { rt.Go } {
+    if typ.IsParam() && typ.Param().JavaNotNull() && !typ.N { typ } else { typ.Platform() }
+}
+
+/// An instance field is a property for Kotlin, as `modCount` of AbstractList is in its subclasses.
+priv fn JavaLoad.read_instance_field(l: JavaLoad, field: library.JavaMember, is_package_private: bool) needs { rt.Go } {
+    let typ = l.field_type(field) ?? { return }
+    let name = field.name.text()
+    if l.symbol.JavaFields().is_nil() { l.symbol.set_JavaFields(rt.Map.make<rt.Str, types.VarSymPtr>(0)) }
+    let known = l.symbol.JavaFields().get(name)
+    if !known.is_nil() {
+        known.set_Ambiguous(true)
+        return
+    }
+    let d = field.details()
+    let (made, is_not_null) = l.enhanced_field(field, d, instance_field_type(typ))
+    let variable = types.VarSymPtr.new_(types.VarSym {
+        Name: name, Type: made, NotNullColl: is_not_null, Kind: types.Prop, Owner: l.symbol, Resolved: true, Final: true, JvmField: true,
+        Mutable: !field.has(library.FINAL), Protected: field.has(library.PROTECTED), PackagePrivate: is_package_private,
+        Deprecated: deprecation_symbol(l.versions(d).0),
+    })
+    l.read_field_warnings(variable, field, d, typ)
+    l.symbol.JavaFields().set(name, variable)
+}
+
+/// A field of a source that Kotlin can't use.
+priv fn JavaLoad.read_hidden_field(l: JavaLoad, field: library.JavaMember) needs { rt.Go } {
+    let typ = l.field_type(field) ?? { return }
+    let d = field.details()
+    let variable = types.VarSymPtr.new_(types.VarSym {
+        Name: field.name.text(), Type: l.enhanced_field(field, d, instance_field_type(typ)).0,
+        Kind: if field.has(library.STATIC) { types.Static } else { types.Prop }, Owner: l.symbol, Resolved: true, Final: true, JvmField: true,
+        Mutable: !field.has(library.FINAL), Constant: field_value(field, d.constant), PackagePrivate: field.is_package_private(),
+    })
+    l.symbol.JavaHidden().set_Fields(l.symbol.JavaHidden().Fields().push(variable))
+}
+
+priv fn JavaLoad.versions(l: JavaLoad, d: library.MemberDetails) -> (Option<library.Deprecation>, bool) needs { rt.Go } {
+    d.versions.at(l.table.tableShared().api().raw(), l.class.metadata_version())
+}
+
+priv fn JavaLoad.read_static_field(l: JavaLoad, field: library.JavaMember, is_package_private: bool) needs { rt.Go } {
+    let symbol = l.symbol
+    let name = field.name.text()
+    let d = field.details()
+    let (deprecation, hidden) = l.versions(d)
+    if l.is_source && (hidden || deprecation is .Some(known) && known.level == .Hidden) {
+        // Kotlin's @Deprecated with the level HIDDEN: `J.field` is unresolved.
+        if symbol.HiddenStaticFields().is_nil() { symbol.set_HiddenStaticFields(rt.Map.make<rt.Str, bool>(0)) }
+        symbol.HiddenStaticFields().set(name, true)
+        return
+    }
+    let known = symbol.Fields().get(name)
+    if !known.is_nil() && known.Kind() == types.Static && known.Owner() == symbol {
+        known.set_Ambiguous(true)
+        return
+    }
+    if l.field_type(field) is .Some(typ) {
+        let (made, is_not_null) = l.enhanced_field(field, d, typ)
+        let value = field_value(field, d.constant)
+        // An entry of an enum isn't null, and neither is a constant string. Another field that is final stays as it is.
+        if (value.t == typeid.T_string || field.has(library.ENUM)) && made.P { made = made.NonNull() }
+        let variable = types.VarSymPtr.new_(types.VarSym {
+            Name: name, Type: made, NotNullColl: is_not_null, Kind: types.Static, Owner: symbol, Resolved: true, Constant: value,
+            Mutable: !field.has(library.FINAL), PackagePrivate: is_package_private, Protected: field.has(library.PROTECTED),
+            MaybeConst: !d.kotlin_reads.is_empty(), ConstReads: texts(d.kotlin_reads), Deprecated: deprecation_symbol(deprecation),
+        })
+        l.read_field_warnings(variable, field, d, typ)
+        symbol.Fields().set(name, variable)
+    }
+    if field.has(library.ENUM) { symbol.set_Entries(symbol.Entries().push(name)) }
+}
+
+@overflow(wrap)
+pub fn ClassTablePtr.method_annotations(t: check.ClassTablePtr, cls: types.ClassSymPtr, name: rt.Str, desc: rt.Str) -> (classfile.MethodAnnotationsPtr, rt.Iface) needs { rt.Go } {
+    let found = try { classfile.method_annotations(t.cp().bytes(cls.Name())?, name, desc)? } catch { e => return (classfile.MethodAnnotationsPtr {}, e.value()) }
+    (found, rt.Iface {})
+}

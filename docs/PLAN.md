@@ -47,28 +47,9 @@ this order:
      and functional interfaces are done; the compiler doesn't use them yet.
      Then delete the old rules.
 3. [x] **One parser.** `psi` and `lower` replaced the old parser in `syntax`,
-   which couldn't parse some valid code and accepted some invalid code. The
-   switch was approved on these conditions:
-   - The valid code that only the new parser refuses compiles.
-   - No class file changes, exit codes change only for code that kotlinc
-     refuses, and every changed message agrees with kotlinc.
-   - Modules of 31, 301 and 1,000 files don't take longer or clearly more
-     memory.
-   - All nine apps build with the same results.
-   - Both reviewers approve it and all checks are green.
-
-   The steps:
-   - [x] The checker reads annotation arguments as expressions, not as tokens.
-   - [x] Both parsers build those expressions directly, without the tokens.
-   - [x] The tests make their trees with the new parser. Those about invalid
-     code compare the errors users get, and say where kotlinc 2.5.0 reports
-     others.
-   - [x] Switch, and delete the old parser, the fallback to the new one and
-     the setting that chose between them.
-4. [ ] **Mechanical cleanup.** Remove trace calls, string tables, numbered
-   callbacks and generated accessors, one kind per commit. The class files
-   stay the same byte for byte. [What is left](#mechanical-leftovers) has an
-   order of its own.
+   which couldn't parse some valid code and accepted some invalid code.
+4. [ ] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
+   reflection and deferred calls are gone. The setters of single fields are left.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
 6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
    instead. Channels, timers, stack frames, deferred calls and recovery are gone
@@ -79,27 +60,15 @@ release wait until it is done.
 
 ### Until no Go is left
 
-Go is gone when `rt/` holds nothing that imitates Go, no code uses `rt.Iface`,
-and no record is read and written field by field at offsets (`rt.Field`).
-Reads take the whole record now, `p.get().Name`, and only writes still go to an
-offset. `rt.Map`, `rt.Slice`, `rt.Str`, `rt.Func`, `compiler/gen` and
-`compiler/typeid` are gone.
+Go is gone when `rt/` holds nothing that imitates it and no record is written
+field by field at offsets (`rt.Field`). Reads take the whole record,
+`p.get().Name`. [`proof go-left`](../tools/proof/go_left.blood) counts what is
+left in each package, most of it field offsets. CI fails when a package gets
+more, unless others lose as many.
 
-The name `rt.Go` is gone too, but not what it stood for: nearly every function
-still needs the shared memory of the arena, and says so with
-`needs { arena.Memory }`. That ends only where code works on values instead of
-places in memory. Several people work on it at the same time, so
-each part has one owner:
-
-| Part | Lines | Order |
-| --- | ---: | --- |
-| Runtime: `rt`, `parallel`, the server | 12,500 | Now. Its first step also removes 20,000 lines of bookkeeping from the other packages. |
-| Library packages: the small ones, `classfile`, `classpath`, `javasrc`, `types`, `driver`, `cmd` | 53,000 | Now, from the leaves up |
-| Test tools: `bench/inference`, `harness`, `classfile_test` | 5,000 | Done |
-| Syntax tree: `syntax`, `psi`, `lower` | 28,000 | After the switch to one parser |
-| Checks of declarations in `check` | 47,000 | After the open fixes |
-| Inference and calls in `check` | most of the rest | After the switch of literals and branches |
-| Code generation: `inline`, `codegen` | 55,000 | Now, in five parts. The [Kotlin metadata](../compiler/codegen/metadata.blood) of classes is done. |
+Nearly every function still needs the shared memory of the arena and says so
+with `needs { arena.Memory }`. That ends only where code works on values instead
+of places in memory.
 
 Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
@@ -114,68 +83,7 @@ a variable first where it is hot, or inline the function.
 CI runs on Linux only. The native code for files and processes needs one run on
 macOS and one on Windows before the end.
 
-At the end the test tools in `tools/` move from Python to Blood.
-
-The code that `gen` and `typeid` held has these owners. A part is done
-when its callers are written without the Go runtime:
-
-| Part | Owner | State |
-| --- | --- | --- |
-| Tables, and the results of calls | Tables and type numbers | done |
-| Constant values: [computed ones](../compiler/constants/value.blood), and [those of class files and symbols](../compiler/classfile/constant.blood), which become one enum with the Go-style heap gone | Code generation, Tables and type numbers | done |
-| Keys of maps that can hold several types | Tables and type numbers | done |
-| Walks over syntax trees by reflection, and what described each type for them | Tables and type numbers | done |
-| Callbacks (`rt.Func`) of the checks, inference, `types`, `classpath`, `classfile`, `codegen`, `parallel`, threads and tests | Tables and type numbers | done |
-| Callbacks in tests of the driver, which small programs replace | Driver | done |
-| Streams and formatted text | Library packages | done |
-| Files and errors | Library packages | open, only in the translated tests of `classpath` and `javasrc`, and in the file helpers of tests in `host` |
-| [Variables of the process](../compiler/process/variables.blood) | Tables and type numbers | done |
-| Type numbers | Tables and type numbers | done |
-
-[`proof go-left`](../tools/proof/go_left.blood) counts the uses of the Go runtime in each
-package. CI fails when a package gets more of them, unless others lose as many.
-
-### Mechanical leftovers
-
-1. [x] Name the `anon` structs after what they hold.
-2. [x] Call the function directly where an interface table has one case or one
-   caller. The few that are left are no clearer without the table.
-3. [ ] Make the structs that hold callbacks enums, as
-   [Place](../compiler/codegen/lvalue.blood) is.
-   - [x] `Lvalue`
-   - [x] `Operand`
-   - [x] `ConcatItem`
-   - [x] `Placement`
-   - [x] `TryCtx`, with a named struct because it had one callback
-   - [x] `ResumeCall` and `StateMachine`
-   - [x] Callbacks that are only passed on. They are Blood closures now. A local
-     function that called itself through a slot is a plain function that takes
-     what it uses.
-   - [x] The callbacks that a struct or a slot keeps, as [Fixup](../compiler/check/fixup.blood) of a constraint system,
-     [Swap](../compiler/codegen/swap.blood) of an inlined copy and [Work](../compiler/parallel/work.blood) of a thread
-4. [x] Native nodes: a tree holds `syntax.Node` values, not `rt.Iface` with a type number.
-   - [x] `node(x).Type()`, `.Pos()` and `.set_Type(t)` match on the kind of node, in
-     [expression.blood](../compiler/syntax/expression.blood). `m_Type`, `m_Pos` and `m_SetType` are gone.
-   - [x] `syntax.Node`, a type for nodes, in the trees, the tables and all packages: the kind of the record and where it is, 8 bytes.
-     Tables that also know symbols go by where the record or the symbol is.
-   - [x] Copy and walk trees by the kind of node, without reflection. [parts.blood](../compiler/syntax/parts.blood) lists
-     what each kind of record holds.
-   - [x] The functions of `compiler/syntax`, in native Blood. The writes of single fields in
-     [types.blood](../compiler/syntax/types.blood) follow package by package.
-5. [x] Turn the package variables into Blood constants. That removes the
-   startup data. The heap's layout depends on it.
-   - [x] The name tables of the checker and the other packages
-   - [x] Error values. Nothing compares errors any more: a [Failure](../compiler/failures/failure.blood) has a kind for what callers ask.
-   - [x] Small objects and lists: annotation sites, number tables, system messages, the names a `@Suppress` may give
-   - [x] The constants of `types.Type`, such as `types.IntType`
-   - [x] The lists of types that can be compared and hashed
-   - [x] Reflection over trees, and the type table
-6. [ ] Remove the type numbers that then have no use. They are gone. What is left is `rt.Iface`, an error or none,
-   in translated tests of `classpath` and `javasrc` and in the file helpers of tests in `host`. No code of the compiler uses it.
-
-7. [x] Deferred calls, together with panics. A panic ends the process, or in
-   code generation the compile, without running what was deferred. Nothing
-   recovers from one.
+The test tools are moving from Python to [Blood](INDEPENDENCE.md#tools-in-blood).
 
 **Phase 5 · Kotlin compatibility.** Compare language behavior, diagnostics
 and plugin support directly with JetBrains. Define new acceptance cases
@@ -267,116 +175,20 @@ Known limits outside both phases:
 - The compiler has never run on Windows.
 - Large modules take a lot of memory: DuckDuckGo's app module, 1,656 files,
   takes 9.3 GB.
-- The code still uses the translated [memory model](RUNTIME.md), and the
-  tests a few numbered callbacks. Blood 0.0.25 can't store a function
-  that reads this heap: a stored `fn(...)` can't use `rt.Go` from around it
-  or open `std.Unsafe` or `rt.C` itself, and a C export can't be one. An enum
-  with a case for each callback can, as in
-  [Reread](../compiler/check/compound_assignments.blood). It takes the same 8 bytes, and
-  the checker knows what each case captured. It is aligned to 4 bytes though,
-  not 8, so check the offsets when one replaces a callback inside a struct.
+- Most of the code keeps its data in one [heap](RUNTIME.md#heap) that is never freed.
 - Smaller limits are marked `shortcut:` in the source.
 
-### The checks of declarations
+### The checker
 
-`compiler/check` without its tests has 193,000 lines besides the warnings, which
-are done. 47,000 of them check declarations. They are rewritten by hand in this
-order, from the parts that only read to those that others build on. Rows 11 and
-14 take several pull requests, the others one each. The output stays the same
-first. Wrong positions and texts of a part follow in a small pull request.
+The rules live in [compiler/checks](../compiler/checks), which works on plain
+values and can't reach the shared heap. `check` walks the program, describes it
+to the rules and reports what they return. All checks of declarations, of control
+flow and of names and references are rewritten that way. What is left in `check`
+belongs to the inference, step 2 above: functions that only the old one uses go
+with it.
 
-The rules themselves go to [compiler/checks](../compiler/checks), which works on
-plain values and can't reach the shared heap. `check` keeps a thin edge: it walks
-the declarations, describes each one to the rules and reports what they return.
-
-| Row | Files | Lines | Done |
-| --- | --- | --- | --- |
-| 1 | `exposed`, `explicitapi`, `exposeboxedsealed` | 1,105 | yes |
-| 2 | `modifiers`, `javaredecl` | 788 | yes |
-| 3 | `expectequals`, `expectignore`, `expectdefaults`, `expectannot` | 2,125 | yes |
-| 4 | `jvmclash`, `jvmsig`, `versionoverload` | 2,008 | yes |
-| 5 | `overloads` | 1,222 | yes |
-| 6 | `classrules`, `operatorof`, `initorder`, `repeatable`, `annottarget`, `annotambig` | 1,479 | yes |
-| 7 | `inherited`, `inheritedprop`, `strict_equals`, `delegationself`, `delegationgeneric` | 2,590 | yes |
-| 8 | `inlinechecks`, `inlinevisible`, `inline` | 2,611 | yes |
-| 9 | `variance`, `bounds`, `typeparams` | 1,615 | yes |
-| 10 | `visibility`, which every part uses | 1,530 | yes |
-| 11 | `annotation`, `annotations`, `annotresolve`, `annottypeargs`, `typeannot`, `jvmannot` and smaller ones | 5,721 | yes |
-| 12 | `expect`, `expectmatch` | 2,308 | yes. `jsig` is gone: `javasignature` replaces it |
-| 13 | `imports`, `starimports`, `platformclass` | 1,345 | yes |
-| 14 | `ctor`, `defaults`, `assign`, `companion`, `backingfield`, `richerrors`, `optin`, `declare`, `members`, `class`, `delegation`, `tailrec`, `declinfer`, `value` | 19,438 | in part: `ctor`, overriding, `defaults`, `assign`, `class`, `declare`, `members`, `declinfer`, `companion`, `backingfield`, `richerrors`, `tailrec`, `optin`, `value`, `delegation` |
-
-### The checks that follow control flow
-
-Another 58,300 lines of `check` follow control flow, compute constants and handle
-classes and names inside expressions. They are rewritten the same way, with one
-or more pull requests for each row.
-
-| Row | Files | Lines | Done |
-| --- | --- | --- | --- |
-| 1 | `constexpr` | 1,338 | yes |
-| 2 | `contracts`, `contract_calls` | 2,376 | yes |
-| 3 | `arrays`, `arrayfuns`, `arrayliteral`, `destructuring`, `returnvalue`, `const` | 1,754 | yes |
-| 4 | `inner`, `alias` | 2,862 | yes |
-| 5 | `object`, `anon` | 1,945 | yes |
-| 6 | `companions`, `delegated`, `localfun`, `propfun`, `typeref`, `scope` | 3,092 | yes |
-| 7 | `suppress`, `suppressible`, `inlinefun`, `suspend` | 4,048 | yes |
-| 8 | `flow`, `narrowing`, `funcnarrow`, `always_jumps` | 4,959 | yes |
-| 9 | `when`, `exceptions`, `equality` | 2,583 | yes |
-| 10 | `stmt` | 4,007 | yes |
-| 11 | `context`, `dsl`, `subtype` | 3,749 | yes |
-| 12 | `receiver` | 2,796 | yes |
-| 13 | `expr`, `memberexpr` | 3,288 | yes |
-| 14 | `typecheck`: checks for a type, casts, smart casts | 1,585 | yes |
-| 15 | `operator`, `binary`: operators, ranges, elvis, compound assignments | 2,945 | yes |
-| 16 | In `lambda`: calls of function values, returns with a label | 1,082 | yes |
-| 17 | In `lambda`: what the last statement gives | 996 | yes |
-| 18 | In `lambda`: the lambda itself, its parameters, anonymous functions and references | 1,213 | yes |
-| 19 | In `lambda`: the check of the inputs, the body and the result type | 785 | yes |
-| 20 | In `lambda`: captures and function types | 252 | yes |
-| 21 | In `call`: calls without type parameters | 1,042 | yes |
-| 23 | In `lambda`: when the lambdas of a call are checked, with which types, and what their results say | 1,175 | yes |
-| 24 | In `lambda`: the inference of builders from the bodies of their lambdas | 1,511 | yes |
-| 22 | In `call`: the most specific candidate | 1,444 | yes |
-| 23 | In `call`: written arguments, unresolved references and the functions of a name | 1,087 | yes |
-| 24 | In `call`: arguments and receivers that don't fit, suspend conversions | 921 | yes |
-| 25 | `layer`, `unitelvis` | 141 | yes |
-| 26 | `branches`, `branchlambda` | 531 | yes |
-| 27 | `collectionliteral`: collection literals | 2,047 | yes |
-| 28 | `ela`: overloads by what lambdas return | 856 | yes |
-| 29 | In `call`: captured and projected type arguments, the constraint of an argument | 644 | yes |
-| 30 | In `call`: the choice of the function and the constraints of its arguments | 1,960 | yes, nothing is left in `call` and `lambda` |
-
-The other 87,700 lines resolve calls, types and expressions or belong to
-plugins. Calls and types are part of the new inference, step 2 above. The plugins
-move into packages of their own.
-
-### Names, references and the order of checking
-
-These are beside the inference. Functions that only the old inference uses wait
-for the new one, but for builder inference (`pcla`, `builder_systems`,
-`builder_receivers`), which is native.
-
-| Row | Files | Done |
-| --- | --- | --- |
-| 1 | `csr`, `refshape`, `refgiveway`, `plugin` | yes |
-| 2 | `toplevel`, `typedqual`, with the rest of `imports` and `starimports` | yes |
-| 3 | `warn_staticlhs`, `warn_lhsargs` | yes |
-| 4 | `intersect` | yes, but for what the inference uses |
-| 5 | `delegatewant`, `resolvemisc` | yes |
-| 6 | `argmap`, `errorrecv`, `samecapt` | yes |
-| 7 | `pipeline`, `bodies`, `api`; `readiness` goes with the old inference | yes |
-| 8 | `branches` | yes, but for what the inference uses |
-| 9 | the arguments and parameters in `call` | yes. The choice between overloads goes with the old inference |
-| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for three functions on constraints, which the inference uses |
-| 10 | `actualalias`, `explicitctx`, `warn_inferredbounds`, `unsupported_feature`, `assignable`, `litarith`, `warn_emptyinter`, `invoketower` | yes, but for `retypeArith` and `invokeTakes`, which the inference uses |
-| 11 | `java`, which held the calls of constructors, the search for extensions and the choice between a constructor and a function | yes |
-| 12 | `universe`, `renamed`, `duplicates`, `sincekotlinhidden`, `serializablelambda`, `dynamic`, `localfield`, `outerref`, `missingop`, `refhint`, `flexexact`, `starbounds`, `disjoint`, `atomics` | yes |
-| 12 | the written type arguments and their bounds in `call` | yes |
-| 13 | `postponed`: the order of lambdas, their expected function types and calls in branches | yes |
-| 22 | `warn_paramname` | yes |
-| 25 | in `call`: which candidates take the arguments, and the mismatches that all share | yes |
-| 26 | in `lambda`: lambdas and function values for functional interfaces as parameters | yes |
+Still open is one definition of "overrides", which some checks of inheritance need.
+The [known gaps](#known-gaps) name what goes wrong without it.
 
 ## Known gaps
 
@@ -679,11 +491,11 @@ that returns one. None has a fix planned yet.
   also has a `context(s: String) val x`. `class C : B, A` compiles.
 - Members that only differ in their context parameters or in the type arguments
   of their parameters, which some checks of inheritance compare by name or by
-  erased type (row 14: one definition of "overrides"):
+  erased type (they need one definition of "overrides"):
   - `context(xs: List<String>) fun f()` and one with `List<Int>` that an
     interface below adds. Only the second is found.
 - With `-jvm-default=disable`, the body of an interface's property also counts for
-  a library's interface that has nothing to do with it (row 14).
+  a library's interface that has nothing to do with it, for want of the same definition.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
 - `import kotlin.arrayOf as a`, and the same for the other functions that make

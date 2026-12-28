@@ -32,7 +32,7 @@ remain in history.
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |
-| Memory and host operations | [rt](../rt) implements handles, threads, strings, maps and slices. |
+| Memory and host operations | [rt](../rt) implements handles, threads, and the texts, tables and rows of the arena. |
 | Tests | Native tests live in `*_tests.blood` beside the code. [Programs](../tests/cases) are judged by JetBrains' compiler. [kotlin_suites.py](../tools/kotlin_suites.py) runs Kotlin's own test data, which [kotlin_tests.py](../tools/kotlin_tests.py) reads. |
 
 The [builder](../tools/build_blood.py) syncs the workspace into a locked
@@ -44,15 +44,11 @@ The checks reject a stale executable. Rebuild it after a compiler edit.
 
 An internal compiler error names the file that the compiler worked on. With
 `KC_PANIC` set, one in the code generator also lists the functions it happened
-in. Their names come from the executable's symbols, so the build keeps those. Callback
-numbers restart for each signature, so the same number means different functions
-in different dispatchers. Removing one leaves a gap. To find code without callers, run
-`blood show --callers`.
-A function can allocate or call other code while holding references, so
-preserve its stack roots and deferred cleanup. The [runtime notes](RUNTIME.md)
-explain the memory model. The app checks use a new compiler process for
-each compile; conformance checks use `-serve`. Test the long-running server
-separately with the [server checks](RUNTIME.md#server-checks).
+in. Their names come from the executable's symbols, so the build keeps those. To
+find code without callers, run `blood show --callers`. The
+[runtime notes](RUNTIME.md) explain the memory model. The app checks use a new
+compiler process for each compile; conformance checks use `-serve`. Test the
+long-running server separately with the [server checks](RUNTIME.md#server-checks).
 
 For a new Kotlin bug, reduce it to a small program and add it to
 [tests/cases](../tests/cases) before the fix. `python3 tools/compare_cases.py NAME`
@@ -63,9 +59,7 @@ hold several small cases, as for the errors of a plugin. The
 [runner](../tools/compare_cases.py) describes the format. A library is built and used with every mix of the two
 compilers. For behavior of the command itself, write a failing test in
 `tools/test_*.py` that runs the built executable in a temporary directory.
-Run it again after the fix. Keep new cases outside `tests/fixtures`. The
-driver discovers those files automatically and the comparison requires
-the exact frozen inventory.
+Run it again after the fix.
 
 ## Verification
 
@@ -85,8 +79,8 @@ except the JDK to `inputs` in the work folder, checks each file against its
 and the variables below. Then put `$KOTLIN_HOME/bin` first on `PATH`. A
 second run takes a second.
 
-The driver tests need these classpaths. Paths in each list use the host
-path separator. The tests also look in the private home's Gradle cache.
+The comparisons with kotlinc need these class paths for programs that use a
+plugin. Paths in each list use the host path separator.
 
 | Variable | JARs |
 | --- | --- |

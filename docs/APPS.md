@@ -22,7 +22,7 @@ in the private work folder.
    SDK and build tools requested by each pinned app. SDK downloads by the
    Android plugin are disabled.
 3. The runner uses `cache/gradle` as its Gradle home. Run
-   `python3 tools/apps/check_reference.py` before building any app. It
+   `proof check-gradle --reference` before building any app. It
    resolves the [compiler, plugins and their libraries](../tools/apps/reference-jars.gradle)
    from Maven Central in a separate Gradle project, then runs the check below.
    The reference hook checks the [JAR hashes](../tools/apps/reference.sha256)
@@ -59,20 +59,19 @@ node node_modules/react-native-turbo-lnd/fetch-lnd.js --targets=android
 
 ```sh
 python3 -m unittest discover -s tools/apps
-python3 tools/apps/check_reference.py
-python3 tools/apps/check_reference.py --candidate blood
-python3 tools/apps/check_ksp.py blood
-python3 tools/apps/check_redacted.py blood
+proof check-gradle
 python3 tools/apps/run.py noah reference
 python3 tools/apps/run.py noah blood
 ```
 
-The integration check uses the pinned Mihon Gradle wrapper with a tiny
-Kotlin/JVM project, the older 2.3.0 Gradle plugin and two repeated compiler
-flags. It requires 2.5.0 for both compilations and a passing JUnit test.
-With a candidate installed, `--candidate blood` repeats the test on that
-compiler, then forces fallback on both tasks. The audit must reject the
-successful Gradle build.
+`proof check-gradle` builds [small projects](../tools/apps/projects) with a
+pinned Gradle 9.3.1. The first one has an older Kotlin Gradle plugin and two
+repeated compiler flags. JetBrains' 2.5.0 has to compile both of its modules and
+its JUnit test has to pass, then the same with our compiler. After that it
+makes builds that Gradle finds good but the audit must reject: with the classes
+of an earlier build, without one of the compile tasks, with a test task that
+nobody asked for and with Gradle's own compiler. The other projects check what
+the hook does with KSP and the Redacted plugin.
 
 Home Assistant and StreetComplete were [tried once](BASELINES.md#held-out-apps).
 Leave them out of subsequent runs.

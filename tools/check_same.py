@@ -186,6 +186,14 @@ def failures(s):
         s.check(f"with {jobs} workers the errors are {output!r}", code == 1 and output.splitlines() == errors)
         for file, data in want[2].items():
             s.check(f"with {jobs} workers {file} is different", not file.endswith(".class") or written.get(file) == data)
+    # A method that is too large, of an inline function: its file fails with the lock, too, and the others don't wait for it.
+    calls = "".join(f'    println(f(x) + "{n}abc" + x + {n + 70_000})\n' for n in range(4500))
+    large, *small = s.write({
+        "Large.kt": f'inline fun large(x: Int, f: (Int) -> String) {{\n    println(object {{ override fun toString() = "o" }})\n{calls}}}\n',
+        **{f"Small{n}.kt": f'inline fun small{n}(crossinline f: () -> Int) = object {{ override fun toString() = "s" + f() }}\n'
+                           f"fun use{n}() {{ println(small{n} {{ {n} }}) }}\n" for n in range(12)}})
+    code, output, _ = s.alone(["-cp", s.library, "-j", "4", large, *small], s.folder())
+    s.check(f"a method that is too large gives {output[:200]!r}", code == 1 and output.count("\n") == 1 and "LargeKt.large: method too large" in output)
 
 
 def served(s):

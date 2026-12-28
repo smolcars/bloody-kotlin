@@ -1,0 +1,388 @@
+/// `try`, and the smart casts in its blocks and after it
+namespace check
+
+/// A `try` while it's checked
+priv struct CheckedTry {
+    x: syntax.TryPtr
+    /// The type expected of its value, if that is used
+    want: types.Type
+    is_value: bool
+    is_dependent: bool
+    /// What the blocks are joined with, not the type of a hint, which completes them
+    join_want: types.Type
+    /// The branches' open calls, or nil: without a sink, the body and the catch blocks are inferred together, as the branches of an `if`:
+    /// `try { list } catch (e: E) { emptyList() }`.
+    pending: rt.Ptr<rt.Slice<check.PendingBranch>>
+    /// The body and the catch blocks that are checked, and their types
+    bodies: rt.Slice<syntax.BlockPtr> = rt.Slice<syntax.BlockPtr> {}
+    block_types: rt.Slice<types.Type> = rt.Slice<types.Type> {}
+    /// Where they end
+    ends: rt.Slice<check.BranchExitPtr> = rt.Slice<check.BranchExitPtr> {}
+    finally_end: check.BranchExitPtr = check.BranchExitPtr {}
+}
+
+/// The type of `try { } catch (e: E) { } finally { }`: if its value is used, the join of the types of the body and the catch blocks. That of the finally block is discarded.
+pub fn CheckerPtr.tryExpr(c: check.CheckerPtr, x: syntax.TryPtr, want: types.Type, valueUsed: bool) -> types.Type needs { rt.Go } {
+    let sink = c.takeBranchSink()
+    let is_dependent = c.elaArg() == x.as_node()
+    let is_direct = valueUsed && sink.is_nil()
+    let is_hinted = is_direct && c.hinted(x.as_node())
+    // K2 infers a `try` with a `catch` as a synthetic call of its blocks even where its value isn't used: the V of a `fail()` that ends one is the others' type.
+    let is_joined = is_direct || !valueUsed && x.Catches().len() > 0
+    let t = CheckedTry {
+        x: x, want: want, is_value: valueUsed, is_dependent: is_dependent, join_want: if is_hinted { types.InvalidType } else { want },
+        pending: if is_joined { rt.Ptr.new<rt.Slice<check.PendingBranch>>(rt.Slice.make<check.PendingBranch>(0, 0)) } else { rt.Ptr<rt.Slice<check.PendingBranch>> {} },
+    }
+    let variables = c.watchedVars(rt.slice_of([x.as_node()]))
+    let result = c.check_try(mut t, sink, if is_hinted { want } else { types.InvalidType })
+    c.narrow_after_try(t, variables)
+    result
+}
+
+priv fn CheckerPtr.check_try(c: check.CheckerPtr, mut t: CheckedTry, sink: check.SystemPtr, hint: types.Type) -> types.Type needs { rt.Go } {
+    let x = t.x
+    // The catch and finally blocks don't know how far the body got: its assignments drop the variables' smart casts there, and after the `try`.
+    let body_variables = c.watchedVars(rt.slice_of([x.Body().as_node()]))
+    let exits = c.loop_exits()
+    let has_finally = !x.Finally().is_nil()
+    // A `break` or a `continue` in the body or a catch block runs the finally block, which may assign variables, before it jumps.
+    if has_finally { c.set_finallies(c.finallies().push(check.FinallyCtx { loops: c.loops().len(), vars: c.watchedVars(rt.slice_of([x.Finally().as_node()])) })) }
+    let result = c.check_try_body(mut t, sink)
+    let is_compatible = true
+    if x.Catches().len() > 0 {
+        let in_body = c.tryAssigned(body_variables, rt.slice_of([x.Body()]))
+        // A call can reset the smart cast of a variable that its in-place lambda assigns. A type that is valid throughout the `try`, including all those assignments, holds on
+        // normal completion as well as in a catch block.
+        let state = t.ends.at(0).state()
+        if !state.is_nil() {
+            for i in 0..in_body.len() {
+                let narrow = in_body.at(i)
+                let key = check.FlowKey { sym: narrow.sym }
+                let (known, is_known) = state.read(key)
+                if !is_known || types.Type.same(known, narrow.sym.Type()) { state.set(key, narrow.t) }
+            }
+        }
+        for i in 0..x.Catches().len() {
+            let block = x.Catches().at(i)
+            let block_type = c.check_catch(mut t, block, body_variables, in_body)
+            if !t.is_value { continue }
+            let (joined, is_joined) = c.joinBranch(result, block_type, t.join_want, x.P())
+            if !is_joined {
+                c.refuse(block.Body().P(), checks.ExceptionProblem.BlockTypes.error(), [c.shown(result), c.shown(block_type)])
+                is_compatible = false
+                break
+            }
+            result = joined
+        }
+    }
+    if !is_compatible {
+        if has_finally { c.set_finallies(c.finallies().sub(0, c.finallies().len() - 1)) }
+        return types.InvalidType
+    }
+    if c.pclaRuns().len() > 0 && (t.is_value || c.pclaLambdaTail(x.as_node())) { c.pclaFailedBranches(x.P(), t.bodies) }
+    result = c.complete_try(t, result, hint)
+    if has_finally && !c.check_finally(mut t, exits) { return types.NothingType }
+    result
+}
+
+/// The type of the `try` whose body and catch blocks are checked: `result`, the join of their types, completed. If the value isn't used, Unit, or Nothing if all blocks jump.
+priv fn CheckerPtr.complete_try(c: check.CheckerPtr, t: CheckedTry, result: types.Type, hint: types.Type) -> types.Type needs { rt.Go } {
+    let has_pending = !t.pending.is_nil()
+    if t.is_value {
+        let pending = if has_pending { t.pending.get() } else { rt.Slice<check.PendingBranch> {} }
+        let result = c.joinDead(t.bodies, pending, result, t.join_want, t.x.P())
+        if !has_pending { return result }
+        let does_jump = check.jumped(t.pending.get(), t.block_types, t.bodies)
+        result = c.completeBranches(t.pending.get(), result, check.orHint(t.join_want, hint, result), true, does_jump)
+        let is_free = t.join_want.K == types.Invalid
+        return if is_free || c.takesInt(t.join_want) { c.ownLits(t.bodies, syntax.BlockPtr {}, result, !is_free) } else { result }
+    }
+    let do_all_jump = true
+    if has_pending {
+        let joined = types.NothingType
+        for i in 0..t.bodies.len() {
+            let body = t.bodies.at(i)
+            if t.pending.get().any_match({ p => check.jumped_f1(body, p) }) { continue }
+            let (with_body, is_joined) = c.join(joined, c.unusedValue(body))
+            if is_joined { joined = with_body }
+        }
+        let _ = c.completeBranches(t.pending.get(), joined, check.noWant, true, check.jumped(t.pending.get(), t.block_types, t.bodies))
+        c.uncheckTails(t.bodies, joined)
+        for i in 0..t.bodies.len() { do_all_jump = do_all_jump && check.inferredJump(t.block_types.at(i), t.bodies.at(i)).K == types.Nothing }
+    } else { do_all_jump = t.block_types.at(0).K == types.Nothing }
+    if do_all_jump { types.NothingType } else { types.UnitType }
+}
+
+/// Checks the body and returns its type.
+priv fn CheckerPtr.check_try_body(c: check.CheckerPtr, mut t: CheckedTry, sink: check.SystemPtr) -> types.Type needs { rt.Go } {
+    let x = t.x
+    t.ends = t.ends.push(c.watchExit())
+    c.sinkTail(x.Body(), sink)
+    c.csrArgTail(x.as_node(), false, false)
+    let literal = c.clBranch(x.Body())
+    if t.is_value && !literal.is_nil() && !t.pending.is_nil() && x.Catches().len() > 0 && t.want.K != types.Invalid && !t.want.HasVars() && !c.clResolvesBy(t.want) {
+        // A literal that ends the body, whose expected type has no operator `of` and no List below it, takes its class from the catch blocks, as K2 infers the `try` as a
+        // synthetic call of its blocks: `try { [1, 2, 3] } catch (e: Throwable) { mutableSetOf("!") }` is a MutableSet as a `MutableCollection<*>` (stdlibTypes/withTry.kt).
+        c.clTryPlan(literal, t.want, c.probe_catch_types(x))
+    }
+    let around = c.tries()
+    c.set_tries(rt.Ptr.new<check.TryAround>(check.TryAround { x: x, outer: around, lambdas: c.lambdas().len() }))
+    let result = c.check_try_block(t, x.Body())
+    c.set_tries(around)
+    t.bodies = rt.slice_of([x.Body()])
+    t.block_types = rt.slice_of([result])
+    result
+}
+
+priv fn CheckerPtr.check_try_block(c: check.CheckerPtr, t: CheckedTry, block: syntax.BlockPtr) -> types.Type needs { rt.Go } {
+    if t.pending.is_nil() { return c.block(block, t.want, t.is_value) }
+    let last = check.lastExpr(block)
+    if !t.is_value {
+        let is_nested = check.nestedBranches(block) && check.branchCalls(last) && ends_with_values(last)
+        if is_nested { c.markTailIfs(last) }
+        return c.ifBranch(block, t.want, is_nested, true, t.pending, t.is_dependent, check.SystemPtr {})
+    }
+    // K2 infers the blocks without an expected type, and only then makes the `try` of it, unless that is Any: 0 is a Long in `val x: Any = try { 1L } catch (e: E) { 0 }`.
+    // A star says nothing of their calls, though: `materialize()` of a `Promise<*>` can't be inferred.
+    let is_star = check.starArgs(t.want) && check.branchCalls(last)
+    c.ifBranch(block, check.litBranchWant(block, t.want, t.is_dependent || t.want.K == types.Any), true, true, t.pending, t.is_dependent || !is_star, check.SystemPtr {})
+}
+
+/// Checks a catch block, where the smart casts `in_body` hold of the variables that the body assigns, and returns its type.
+priv fn CheckerPtr.check_catch(c: check.CheckerPtr, mut t: CheckedTry, block: syntax.CatchPtr, body_variables: rt.Slice<types.VarSymPtr>, in_body: rt.Slice<check.Narrow>) -> types.Type needs { rt.Go } {
+    c.localAnnotations(block.Annotations(), check.catchSite())
+    let caught = c.caught_type(block)
+    block.set_Sym(types.VarSymPtr.new_(types.VarSym { Name: block.Name(), Type: caught, Kind: types.Local, Decl: block.as_node() }))
+    check.CheckerPtr.push(c)
+    c.reset(body_variables)
+    c.r#scope().set_narrows(c.r#scope().narrows().push_all(in_body))
+    // `_` declares no name.
+    if !block.Name().is("_") { let _ = c.r#scope().declare(block.Sym()) }
+    t.ends = t.ends.push(c.watchExit())
+    let literal = c.clBranch(block.Body())
+    if t.is_value && !literal.is_nil() && !t.pending.is_nil() && c.clBranch(t.x.Body()).is_nil() {
+        c.clTryPlan(literal, t.want, rt.slice_of([check.pendingType(t.pending.get(), t.x.Body(), t.block_types.at(0))]))
+    }
+    c.otherBranches(check.lastExpr(block.Body()), t.bodies, t.block_types)
+    let result = c.check_try_block(t, block.Body())
+    t.block_types = t.block_types.push(result)
+    t.bodies = t.bodies.push(block.Body())
+    check.CheckerPtr.pop(c)
+    result
+}
+
+/// The type of the parameter of a catch block, or no type after an error.
+priv fn CheckerPtr.caught_type(c: check.CheckerPtr, block: syntax.CatchPtr) -> types.Type needs { rt.Go } {
+    let t = c.resolveType(block.Type())
+    let problem: checks.ExceptionProblem = if t.IsParam() && !t.Param().is_nil() && !t.Param().Reified() { .CaughtTypeParameter }
+        else if t.K == types.Nothing && !t.N { .CaughtNothing }
+        else if t.K != types.Invalid && !c.throwable(t) { .CaughtOther }
+        else if t.N { .CaughtNullable }
+        else { return t.NonNull() }
+    c.refuse(block.Type().P(), problem.error(), [])
+    if problem is .CaughtNullable { t.NonNull() } else { types.InvalidType }
+}
+
+/// Checks the finally block. `exits` is what `loop_exits` gave before the `try`. False if it jumps: a `break` or a `continue` in the other blocks runs the finally block, so
+/// it doesn't leave the loop then.
+priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: rt.Slice<check.LoopExit>) -> bool needs { rt.Go } {
+    c.set_finallies(c.finallies().sub(0, c.finallies().len() - 1))
+    let variables = rt.Slice<types.VarSymPtr> {}
+    for i in 0..t.bodies.len() {
+        let assigned = c.watchedVars(rt.slice_of([t.bodies.at(i).as_node()]))
+        for k in 0..assigned.len() { if !has_variable(variables, assigned.at(k)) { variables = variables.push(assigned.at(k)) } }
+    }
+    let block = t.x.Finally()
+    let narrows = c.tryAssigned(variables, t.bodies)
+    check.CheckerPtr.push(c)
+    c.reset(variables)
+    c.r#scope().set_narrows(c.r#scope().narrows().push_all(narrows))
+    t.finally_end = c.watchExit()
+    // The finally block's own breaks and continues are kept apart from those of the other blocks.
+    let jumps = c.take_loop_exits(exits)
+    let result = c.block(block, check.noWant, false)
+    check.CheckerPtr.pop(c)
+    if result.K == types.Nothing { return false }
+    // They jump once the finally block has run, with its smart casts.
+    let state = t.finally_end.state()
+    if !state.is_nil() {
+        let assigned = c.watchedVars(rt.slice_of([block.as_node()]))
+        for i in 0..jumps.len() {
+            for states in [jumps.at(i).breaks, jumps.at(i).continues] {
+                for k in 0..states.len() { states.set(k, c.state_after_finally(states.at(k), state, assigned)) }
+            }
+        }
+    }
+    c.add_loop_exits(jumps)
+    true
+}
+
+priv fn has_variable(variables: rt.Slice<types.VarSymPtr>, v: types.VarSymPtr) -> bool needs { rt.Go } { variables.any_match({ other => other == v }) }
+
+/// Adds the smart casts after the `try`: those where its body and its catch blocks end, of any value, as `x as A` in one whose catch blocks jump makes `x` an A after it. The
+/// variables that the finally block assigns have those of that, and its other smart casts add to them: an `x` that is a C there is an `A & C`.
+priv fn CheckerPtr.narrow_after_try(c: check.CheckerPtr, t: CheckedTry, variables: rt.Slice<types.VarSymPtr>) needs { rt.Go } {
+    c.reset(variables)
+    let states = rt.Slice<arena.Table<check.FlowKey, types.Type>> {}
+    for i in 0..t.ends.len() {
+        let end = t.ends.at(i)
+        if does_complete(end) { states = states.push(end.state()) }
+    }
+    let assigned = if t.x.Finally().is_nil() { rt.Slice<types.VarSymPtr> {} } else { c.watchedVars(rt.slice_of([t.x.Finally().as_node()])) }
+    let does_finally_complete = does_complete(t.finally_end)
+    let after = rt.Slice<check.Narrow> {}
+    if states.len() > 0 {
+        after = c.joinFlows(states)
+        if !t.finally_end.is_nil() {
+            after = after.duplicate().remove_matching({ n => n.recv.is_nil() && has_variable(assigned, n.sym) })
+            if does_finally_complete {
+                for i in 0..assigned.len() {
+                    let v = assigned.at(i)
+                    if t.finally_end.state().find(check.FlowKey { sym: v }) is .Some(known) && !types.Type.same(known, v.Type()) { after = after.push(check.Narrow { sym: v, t: known }) }
+                }
+            }
+        }
+    }
+    // Without a state the code after is unreachable, but checked, as K2 does, with the finally block's smart casts.
+    if does_finally_complete { after = joined_narrows(after, c.finally_narrows(t.finally_end.state(), after, assigned)) }
+    c.r#scope().set_narrows(c.r#scope().narrows().push_all(after))
+}
+
+priv fn does_complete(end: check.BranchExitPtr) -> bool needs { rt.Go } { !end.is_nil() && !end.jumped() && !end.state().is_nil() }
+
+/// Whether `key` is of one of `assigned` or its property.
+priv fn is_key_of(key: check.FlowKey, assigned: rt.Slice<types.VarSymPtr>) -> bool needs { rt.Go } { has_variable(assigned, if key.recv.is_nil() { key.sym } else { key.recv }) }
+
+/// The smart casts that a finally block, which ends in `state`, adds to `after`, those after the other blocks, of the values that it doesn't assign (`assigned`). Of a value
+/// that has one in `after` too, it's the intersection of its types. They are sorted, as those of `joinFlows` are.
+priv fn CheckerPtr.finally_narrows(c: check.CheckerPtr, state: arena.Table<check.FlowKey, types.Type>, after: rt.Slice<check.Narrow>, assigned: rt.Slice<types.VarSymPtr>) -> rt.Slice<check.Narrow> needs { rt.Go } {
+    let narrows = rt.Slice<check.Narrow> {}
+    let keys = state.keys()
+    for i in 0..keys.len() {
+        let key = keys.at(i)
+        if key.sym.is_nil() || is_key_of(key, assigned) { continue }
+        let known = c.r#scope().narrowedMember(key.recv, key.sym, key.sym.Type())
+        for k in 0..after.len() { if after.at(k).recv == key.recv && after.at(k).sym == key.sym { known = after.at(k).t } }
+        let t = state.get(key)
+        if !c.subtype(known, t) { narrows = narrows.push(check.Narrow { recv: key.recv, sym: key.sym, t: c.isNarrowed(known, t) }) }
+    }
+    narrows.sort_by({ left, right => check.cmpNarrow(left, right) < 0 })
+    narrows
+}
+
+/// The flow state `state` that a `break` or a `continue` in a `try` or a catch block jumps from, with the smart casts that the finally block, which ends in `finally_state`,
+/// adds to those of the values that it doesn't assign.
+priv fn CheckerPtr.state_after_finally(c: check.CheckerPtr, state: arena.Table<check.FlowKey, types.Type>, finally_state: arena.Table<check.FlowKey, types.Type>, assigned: rt.Slice<types.VarSymPtr>) -> arena.Table<check.FlowKey, types.Type> needs { rt.Go } {
+    let narrowed = arena.Table<check.FlowKey, types.Type> {}
+    let keys = finally_state.keys()
+    for i in 0..keys.len() {
+        let key = keys.at(i)
+        if key.sym.is_nil() || is_key_of(key, assigned) { continue }
+        let (known, is_known) = state.read(key)
+        if !is_known { known = key.sym.Type() }
+        let t = finally_state.get(key)
+        if c.subtype(known, t) { continue }
+        if narrowed.is_nil() { narrowed = state.duplicate() }
+        narrowed.set(key, c.isNarrowed(known, t))
+    }
+    if narrowed.is_nil() { state } else { narrowed }
+}
+
+/// The types of the values of the catch blocks of `x`, checked ahead of its body, without their diagnostics and data flow: they are checked again in order.
+priv fn CheckerPtr.probe_catch_types(c: check.CheckerPtr, x: syntax.TryPtr) -> rt.Slice<types.Type> needs { rt.Go } {
+    let errors = c.errs().len()
+    let warnings = c.warns().len()
+    let flow = c.markFlow()
+    let found = rt.Slice<types.Type> {}
+    for i in 0..x.Catches().len() {
+        let block = x.Catches().at(i)
+        let t = c.resolveType(block.Type())
+        check.CheckerPtr.push(c)
+        if !block.Name().is("_") { let _ = c.r#scope().declare(types.VarSymPtr.new_(types.VarSym { Name: block.Name(), Type: t.NonNull(), Kind: types.Local, Decl: block.as_node() })) }
+        found = found.push(c.block(block.Body(), check.noWant, true))
+        check.CheckerPtr.pop(c)
+    }
+    c.set_errs(c.errs().sub(0, errors))
+    let dropped = c.warns().from(warnings)
+    for i in 0..dropped.len() {
+        let w = dropped.at(i)
+        c.warned().remove(check.WarnKey { p: w.Pos(), name: w.Name(), msg: w.Msg() })
+    }
+    c.set_warns(c.warns().sub(0, warnings))
+    c.resetFlow(flow)
+    found
+}
+
+// Breaks and continues of the loops around it.
+
+/// How many breaks and continues each of the loops around the code has so far
+priv fn CheckerPtr.loop_exits(c: check.CheckerPtr) -> rt.Slice<check.LoopExit> needs { rt.Go } {
+    let exits = rt.Slice<check.LoopExit> {}
+    for i in 0..c.loops().len() {
+        let around = c.loops().at(i)
+        exits = exits.push(check.LoopExit { hasBreak: around.hasBreak(), hasContinue: around.hasContinue(), breaks: around.flow_breaks().len(), continues: around.flow_continues().len() })
+    }
+    exits
+}
+
+/// Takes the breaks and continues that the loops have got since `exits`.
+priv fn CheckerPtr.take_loop_exits(c: check.CheckerPtr, exits: rt.Slice<check.LoopExit>) -> rt.Slice<check.LoopJumps> needs { rt.Go } {
+    let taken = rt.Slice<check.LoopJumps> {}
+    for i in 0..exits.len() {
+        let before = exits.at(i)
+        let around = c.loops().at(i)
+        taken = taken.push(check.LoopJumps {
+            hasBreak: around.hasBreak(), hasContinue: around.hasContinue(),
+            breaks: around.flow_breaks().from(before.breaks).duplicate(), continues: around.flow_continues().from(before.continues).duplicate(),
+        })
+        around.set_hasBreak(before.hasBreak)
+        around.set_hasContinue(before.hasContinue)
+        around.set_flow_breaks(around.flow_breaks().sub(0, before.breaks))
+        around.set_flow_continues(around.flow_continues().sub(0, before.continues))
+    }
+    taken
+}
+
+/// Adds those that `take_loop_exits` took back to the loops.
+priv fn CheckerPtr.add_loop_exits(c: check.CheckerPtr, taken: rt.Slice<check.LoopJumps>) needs { rt.Go } {
+    for i in 0..taken.len() {
+        let jumps = taken.at(i)
+        let around = c.loops().at(i)
+        around.set_hasBreak(around.hasBreak() || jumps.hasBreak)
+        around.set_hasContinue(around.hasContinue() || jumps.hasContinue)
+        around.set_flow_breaks(around.flow_breaks().push_all(jumps.breaks))
+        around.set_flow_continues(around.flow_continues().push_all(jumps.continues))
+    }
+}
+
+// Values of blocks whose value isn't used.
+
+/// Whether `e`, whose value isn't used, can be checked as a value: it, and each `if`, `when` and `try` that ends its branches, has an `else`, but for an `if` (see
+/// `markTailIfs`), and no branch is a semicolon.
+priv fn ends_with_values(e: syntax.Node) -> bool needs { rt.Go } {
+    match syntax.node(e) {
+        .If(x) => {
+            if x.Else().is_nil() { return true }
+            if check.bareEmpty(x.Then()) || check.bareEmpty(x.Else()) { return false }
+        }
+        .When(_) => { if !check.branchValue(e) { return false } }
+        _ => {}
+    }
+    let bodies = check.valueBodies(e)
+    for i in 0..bodies.len() { if !ends_with_values(check.lastExpr(bodies.at(i))) { return false } }
+    true
+}
+
+/// The type that the value of `block`, which is checked, would have if it was used: that of the branches of the `if`, `when` or `try` that ends it too.
+pub fn CheckerPtr.unusedValue(c: check.CheckerPtr, block: syntax.BlockPtr) -> types.Type needs { rt.Go } {
+    let t = check.blockValue(block)
+    let last = check.lastExpr(block)
+    if t.K != types.Unit || last.is_nil() { return t }
+    let bodies = if syntax.node(last) is .Try(_) { check.valueBodies(last) } else { check.branchBodies(last) }
+    let joined = if bodies.len() > 0 { types.NothingType } else if check.ownBranches(last) && !(syntax.node(last) is .Binary(_)) { t } else { syntax.node(last).Type() }
+    for i in 0..bodies.len() {
+        let (with_body, is_joined) = c.join(joined, c.unusedValue(bodies.at(i)))
+        if is_joined { joined = with_body }
+    }
+    if joined.K == types.Invalid || joined.HasVars() { t } else { joined }
+}

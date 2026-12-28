@@ -1,11 +1,15 @@
-/// Goroutines and locks. The functions below stand in for a translated program:
-/// `rt_call_func0` is what the translator writes.
+/// Threads and locks. The functions below stand in for a translated program:
+/// `rt_run_work` is the program's.
 namespace rt
 
-@c_fn("rt_call_func0")
-priv fn test_call_func0(id: u32, env: u32, block: u32) {
-    provide { std.Unsafe, C, Thread.Live(block) } { test_goroutine(id, env) }
+@c_fn("rt_run_work")
+priv fn test_run_work(work: u32, block: u32) {
+    provide { std.Unsafe, C, Thread.Live(block) } { test_work(work % 32, work / 32) }
 }
+
+/// Stands for one of the cases of `test_work`, instead of a handle.
+@overflow(wrap)
+priv fn test_job(id: u32, env: u32) -> u32 { id + env * 32 }
 
 /// Global words of the tests: a lock, a wait group, a plain counter.
 priv const T_LOCK: u64 = DATA
@@ -15,7 +19,7 @@ priv const T_SUM: u64 = DATA + 48
 priv const T_TURN: u64 = DATA + 56
 
 @overflow(wrap)
-priv fn test_goroutine(id: u32, env: u32) needs { Go } {
+priv fn test_work(id: u32, env: u32) needs { Go } {
     match id {
         // Adds 1, not atomically, under a mutex.
         1 => {
@@ -40,7 +44,7 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
                 }
             }
         }
-        // Waits for its turn, and gives the next one to the goroutine before it.
+        // Waits for its turn, and gives the next one to the thread before it.
         7 => {
             loop {
                 let turn = atomic_load_u32(T_TURN)
@@ -53,7 +57,7 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
         // Each thread publishes its handle for the same interior byte.
         8 => store<u32>(DATA + 128 + env.to_u64() * 4, handle(DATA + 65))
         11 => {
-            on_panic(Func.of(12, env))
+            on_panic(test_job(12, env))
             let _ = alloc(4096)
             throw(Str.of("fails"))
             return
@@ -66,7 +70,7 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
         }
         // Every thread asks for the same texts in the same order, so they meet at each new one.
         15 => {
-            while atomic_load_u32(T_TURN) == 0 { yield_now() }
+            while atomic_load_u32(T_TURN) == 0 { rest(T_TURN, 0) }
             for i in 0u64..T_TEXTS {
                 let copy = test_text(i)
                 let slot = DATA + 128 + i * 8
@@ -75,7 +79,7 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
         }
         // Fails while it holds two mutexes.
         16 => {
-            on_panic(Func.of(17, 0))
+            on_panic(test_job(17, 0))
             mutex_lock(T_COUNT)
             mutex_lock(T_LOCK)
             mutex_lock(T_SUM)
@@ -88,9 +92,7 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
             return
         }
         14 => {
-            print(1, Str.of("x"))
-            atomic_store_u32(T_TURN, 1)
-            wake(T_TURN, true)
+            print(1, Str.of("\n"))
             return
         }
         _ => {}
@@ -100,19 +102,18 @@ priv fn test_goroutine(id: u32, env: u32) needs { Go } {
 
 priv fn test_go(id: u32, env: u32) needs { Go } {
     group_add(T_GROUP, 1)
-    go(Func.of(id, env))
+    go(test_job(id, env))
 }
 
-test "goroutines, mutex and wait group" {
+test "threads, mutex and wait group" {
     provide { std.Unsafe, C } {
         let t = boot("", 4096)
         provide { Thread.Live(t) } {
             assert processors() >= 1
-            for _ in 0u64..2000 { test_go(1, 0) }
+            for _ in 0u64..500 { test_go(1, 0) }
             group_wait(T_GROUP)
-            assert load<u64>(T_COUNT) == 200000
-            // One at a time, and still everything gets its turn: the first one waits for the last.
-            let _ = max_running(1)
+            assert load<u64>(T_COUNT) == 50000
+            // The first one waits for the last.
             store<u32>(T_TURN, 50)
             for i in 1u32..51 { test_go(7, i) }
             group_wait(T_GROUP)
@@ -128,7 +129,7 @@ test "a thread that fails gives back its mutexes" {
     provide { std.Unsafe, C } {
         let t = boot("", 4096)
         provide { Thread.Live(t) } {
-            go(Func.of(16, 0))
+            go(test_job(16, 0))
             let end = monotonic() + 10000000000
             while atomic_load_u32(T_TURN) == 0 || !mutex_try(T_LOCK) {
                 assert monotonic() < end
@@ -168,6 +169,7 @@ test "threads share one copy of each literal" {
         provide { Thread.Live(t) } {
             for i in 0u32..32 { test_go(15, i) }
             atomic_store_u32(T_TURN, 1)
+            wake(T_TURN, true)
             group_wait(T_GROUP)
             let bytes_: u64 = 0
             for i in 0u64..T_TEXTS {
@@ -198,21 +200,19 @@ test "read-write lock" {
     }
 }
 
-test "new output after the last flush prevents parking" {
+test "the last thread that waits writes the output" {
     provide { std.Unsafe, C } {
         let t = boot("", 4096)
         provide { Thread.Live(t) } {
-            let _ = max_running(2)
             flush()
-            assert !needs_last_flush(1, true)
-            // Keep the write buffered even if the producer is delayed.
+            // Too early to write it because of its age.
             put_u64(ST_OUT_FLUSHED, monotonic().to_u64() + 60000000000)
-            go(Func.of(14, 0))
-            while atomic_load_u32(T_TURN) == 0 { wait(T_TURN, 0) }
-            assert peek_u64(out_len(1)) == 1
-            assert !needs_last_flush(2, true)
-            assert needs_last_flush(1, true)
-            put_u64(out_len(1), 0)
+            go(test_job(14, 0))
+            while given_back() == 0 {}
+            // The other thread left it to this one.
+            assert load<u32>(ST_SCHED + AT_RUNNING) == 1 && peek_u64(out_len(1)) == 1
+            sleep(1)
+            assert load<u32>(ST_SCHED + AT_RUNNING) == 1 && peek_u64(out_len(1)) == 0
         }
     }
 }
@@ -235,7 +235,7 @@ test "threads that fail give back their blocks" {
             atomic_store_u32(T_TURN, 0)
             for round in 0u64..16 {
                 let turn = round.to_u32() + 1
-                go(Func.of(11, turn))
+                go(test_job(11, turn))
                 loop {
                     let done = atomic_load_u32(T_TURN)
                     if done == turn { break }

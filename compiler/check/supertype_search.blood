@@ -1,0 +1,176 @@
+/// Finds a class among the supertypes of a type
+namespace check
+
+/// How many supertypes a search follows, one from another. Classes that extend each other end there.
+priv const DEEPEST_SUPERTYPE: i64 = 50
+
+/// Whether a value of this kind of type is an object of one class when it is boxed: a number, a `Char`, a `Boolean` or a `String`.
+fn is_boxed_as_class(kind: u8) -> bool needs { rt.Go } { types.IsPrimitiveKind(kind) || kind == types.String }
+
+/// Whether `t` is a subtype of the class `target`, and which type of `target` it is. An `ArrayList<String>` is a `List<String>`, and an `Int` a `Comparable<Int>`.
+pub fn CheckerPtr.asSuper(c: check.CheckerPtr, t: types.Type, target: types.ClassSymPtr) -> (types.Type, bool) needs { rt.Go } {
+    let t = t.NonNull()
+    // No later call has the same inference variables.
+    if t.HasVars() {
+        let found = c.find_supertype(t, target, 0)
+        return (found.unwrap_or(types.InvalidType), found.is_some())
+    }
+    let key = check.SuperKey { t: t, target: target }
+    let caches = c.u().cache(rt.slice_of([t, types.ClassType(target)]))
+    let kept = cmap.Shared<check.SuperKey, check.SuperResult> { h: Caches_supers.embedded(caches.h) }
+    let (known, is_known) = kept.Load(key)
+    if is_known { return (known.t, known.ok) }
+    let found = c.find_supertype(t, target, 0)
+    let result = check.SuperResult { t: found.unwrap_or(types.InvalidType), ok: found.is_some() }
+    kept.Store(key, result)
+    (result.t, result.ok)
+}
+
+priv fn CheckerPtr.find_supertype(c: check.CheckerPtr, t: types.Type, target: types.ClassSymPtr, depth: i64) -> Option<types.Type> needs { rt.Go } {
+    if depth > DEEPEST_SUPERTYPE { return .None }
+    if t.K == types.Class { return c.find_supertype_of_class(t, target, depth) }
+    if is_boxed_as_class(t.K) { return c.find_supertype_of_boxed(t, target, depth) }
+    if !t.IsParam() { return .None }
+    let bounds = t.Param().Bounds()
+    for i in 0..bounds.len() {
+        let found = c.find_supertype(bounds.at(i).NonNull(), target, depth + 1)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// Of several supertypes with the class `target`, K2 takes the closest: for `interface B : A, X<Int>`, a `B` is an `X<Int>` also if `A` is an `X<String>`. But the type arguments of a supertype of a Java class are platform types. One
+/// that the program itself writes is more precise, wherever it is: `class E : B(), A<String?>`, for a Java class `B` that implements `A<String>`, is an `A<String?>`.
+priv fn CheckerPtr.find_supertype_of_class(c: check.CheckerPtr, t: types.Type, target: types.ClassSymPtr, depth: i64) -> Option<types.Type> needs { rt.Go } {
+    if t.C == target { return .Some(t) }
+    // A function type is a `kotlin.Function` of its result, so `callsInPlace(block)` takes it as a `Function<R>`.
+    if is_plain_function(t) && is_function_interface(target) { return .Some(types.GenericType(target, rt.slice_of([types.Arg { T: t.A.Get(t.A.Len() - 1).T }]))) }
+    let closest: Option<types.Type> = .None
+    let seen = arena.Table.with_room<types.Type, bool>(1)
+    seen.set(t, true)
+    let level = rt.slice_of([t])
+    let reached = depth + 1
+    while level.len() > 0 && reached <= DEEPEST_SUPERTYPE {
+        let next = rt.Slice<types.Type> {}
+        for i in 0..level.len() {
+            let supers = c.directSupers(level.at(i))
+            for j in 0..supers.len() {
+                let s = supers.at(j)
+                if s.K == types.Class && s.C != target && !(s.C.Func() && is_function_interface(target)) {
+                    if !seen.get(s) {
+                        seen.set(s, true)
+                        next = next.push(s)
+                    }
+                    continue
+                }
+                let .Some(found) = c.find_supertype(s, target, reached) else { continue }
+                if !check.platformArgs(found) { return .Some(found) }
+                if closest.is_none() { closest = .Some(found) }
+            }
+        }
+        level = next
+        reached += 1
+    }
+    closest
+}
+
+priv fn CheckerPtr.find_supertype_of_boxed(c: check.CheckerPtr, t: types.Type, target: types.ClassSymPtr, depth: i64) -> Option<types.Type> needs { rt.Go } {
+    let boxed = c.jvmClass(t)
+    if boxed.is_nil() { return .None }
+    let .Some(found) = c.find_supertype(types.ClassType(boxed), target, depth + 1) else { return .None }
+    // `Int : Comparable<Int>` is how Kotlin declares it. The `Comparable<Integer>` of `java.lang.Integer` would be a platform type, so an `Int?` would fit the bound `Comparable<in U!>!` of a Java method's `U`.
+    if found.K != types.Class || !is_comparable(found.C) || found.A.Len() != 1 { return .Some(found) }
+    let argument = found.A.Get(0)
+    if !argument.T.P || !types.Type.same(argument.T.NonNull(), t) { return .Some(found) }
+    .Some(types.GenericType(found.C, rt.slice_of([types.Arg { V: argument.V, T: t }])))
+}
+
+priv fn is_comparable(class: types.ClassSymPtr) -> bool needs { rt.Go } { class.Name().is("kotlin/Comparable") || class.Name().is("java/lang/Comparable") }
+
+priv fn is_function_interface(class: types.ClassSymPtr) -> bool needs { rt.Go } { class.Name().is("kotlin/Function") }
+
+/// Whether `t` is a function type that is neither suspend nor composable.
+priv fn is_plain_function(t: types.Type) -> bool needs { rt.Go } { t.C.Func() && !t.A.is_nil() && !t.C.Suspend() && !t.C.Composable() }
+
+/// Whether a type argument of `t` is a platform type.
+pub fn platformArgs(t: types.Type) -> bool needs { rt.Go } { !t.A.is_nil() && t.A.List().any_match({ argument => argument.T.P }) }
+
+/// The direct supertypes of the class type `t`, with its type arguments.
+///
+/// shortcut: those of a raw type are raw, so `T` of `I` is its bound in a raw `P<T> : I<List<T>>`, not K2's raw `List`. Keep the erased arguments when a program needs to override such a member.
+pub fn CheckerPtr.directSupers(c: check.CheckerPtr, t: types.Type) -> rt.Slice<types.Type> needs { rt.Go } {
+    let class = t.C
+    class.Ensure()
+    let supers = class.Supers()
+    if supers.is_nil() {
+        // A class file without a signature names only classes.
+        if !class.Super().is_nil() { supers = supers.push(check.rawType(class.Super())) }
+        for i in 0..class.Interfaces().len() { supers = supers.push(check.rawType(class.Interfaces().at(i))) }
+    }
+    let arguments = c.classSubst(t)
+    if arguments.is_nil() { return supers }
+    let all = rt.Slice.make<types.Type>(supers.len(), supers.len())
+    for i in 0..supers.len() { all.set(i, types.Subst_Apply(arguments, supers.at(i))) }
+    all
+}
+
+/// `t` and all its supertypes as types of classes, nearest first, without `java.lang.Object`.
+pub fn CheckerPtr.supertypes(c: check.CheckerPtr, t: types.Type) -> rt.Slice<types.Type> needs { rt.Go } {
+    let all = rt.Slice<types.Type> {}
+    let start = t
+    if t.K != types.Class {
+        let boxed = if is_boxed_as_class(t.K) { c.jvmClass(t) } else { types.ClassSymPtr {} }
+        if boxed.is_nil() { return all }
+        start = types.ClassType(boxed)
+    }
+    let seen = Set.new<types.ClassSymPtr>()
+    let queue = rt.slice_of([start])
+    let next = 0i64
+    while next < queue.len() {
+        let s = queue.at(next)
+        next += 1
+        if s.C.Name().is("java/lang/Object") || !seen.insert(s.C) { continue }
+        all = all.push(s)
+        queue = queue.push_all(c.directSupers(s))
+    }
+    all
+}
+
+/// Whether `asSuper(t, target)` finds a type. It looks only at classes and makes no types, which matters where a call asks for each candidate.
+pub fn CheckerPtr.isSubclass(c: check.CheckerPtr, t: types.Type, target: types.ClassSymPtr) -> bool needs { rt.Go } { c.is_of_class(t.NonNull(), target, 0) }
+
+priv fn CheckerPtr.is_of_class(c: check.CheckerPtr, t: types.Type, target: types.ClassSymPtr, depth: i64) -> bool needs { rt.Go } {
+    if depth > DEEPEST_SUPERTYPE { return false }
+    if t.K == types.Class { return t.C == target || is_plain_function(t) && is_function_interface(target) || c.is_below_class(t.C, target, depth) }
+    if is_boxed_as_class(t.K) {
+        let boxed = c.jvmClass(t)
+        return !boxed.is_nil() && c.is_of_class(types.ClassType(boxed), target, depth + 1)
+    }
+    if !t.IsParam() { return false }
+    let bounds = t.Param().Bounds()
+    for i in 0..bounds.len() {
+        if c.is_of_class(bounds.at(i).NonNull(), target, depth + 1) { return true }
+    }
+    false
+}
+
+/// Whether `target` is among the supertypes of `class`. The answer is kept for each pair of classes.
+priv fn CheckerPtr.is_below_class(c: check.CheckerPtr, class: types.ClassSymPtr, target: types.ClassSymPtr, depth: i64) -> bool needs { rt.Go } {
+    let key = check.ClassPair { cls: class, target: target }
+    let caches = c.u().cache(rt.slice_of([types.ClassType(class), types.ClassType(target)]))
+    let kept = cmap.Shared<check.ClassPair, bool> { h: Caches_subclasses.embedded(caches.h) }
+    let (known, is_known) = kept.Load(key)
+    if is_known { return known }
+    class.Ensure()
+    let supers = class.Supers()
+    let is_below = false
+    if supers.is_nil() {
+        is_below = !class.Super().is_nil() && c.is_of_class(check.rawType(class.Super()), target, depth + 1)
+        let interfaces = class.Interfaces()
+        for i in 0..interfaces.len() { is_below = is_below || c.is_of_class(check.rawType(interfaces.at(i)), target, depth + 1) }
+    } else {
+        for i in 0..supers.len() { is_below = is_below || c.is_of_class(supers.at(i), target, depth + 1) }
+    }
+    kept.Store(key, is_below)
+    is_below
+}

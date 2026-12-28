@@ -1,0 +1,255 @@
+/// Writes the methods that a class gets for its Kotlin collection types.
+namespace codegen
+
+fn GenPtr.write_collection_methods(g: codegen.GenPtr, class: types.ClassSymPtr) needs { arena.Memory } {
+    for m in g.cache().collection_methods(class) {
+        let (name, descriptor) = name_and_descriptor(m.method)
+        let before = g.cls().NumMethods()
+        match m.role {
+            .Abstract => g.cls().AddAbstractMethod(jvm.ACC_PUBLIC | jvm.ACC_ABSTRACT, name.text(), descriptor.text())
+            .Bridge => g.collection_bridge_method(m, 81)
+            .ErasedBridge => g.collection_bridge_method(m, 4161)
+            .CallsJava => g.java_collection_call(m)
+            .TypeSafe => g.type_safe_bridge(m)
+            .Unsupported => g.unsupported_method(m)
+            .ToArray => g.to_array_method(m)
+            .Override => {}
+        }
+        // As a bridge.
+        if m.is_synthetic { g.cls().LastMethod().AddAccess(4160) }
+        if g.shared().opts_JavaParameters() && g.cls().NumMethods() == before + 1 {
+            let end = 0u64
+            while end < name.len() && name.view()[end] != '-' { end += 1 }
+            name_params(g.cls().LastMethod(), collection_names(name.view()[0..end], descriptor.view()))
+        }
+    }
+}
+
+/// The parameters of a method that codegen has begun: their descriptors and locals.
+priv struct TakenParams { descriptors: Vec<arena.Bytes>, slots: Vec<i64> }
+
+priv fn GenPtr.begin_collection_method(g: codegen.GenPtr, access: u16, m: CollectionMethod) -> TakenParams needs { arena.Memory } {
+    let (name, descriptor) = name_and_descriptor(m.method)
+    g.begin(access, name.view(), descriptor.view())
+    let _ = g.new_local(class_descriptor(g.owner().Name().raw()).view())
+    let descriptors = jvm_parameters(descriptor.view())
+    let slots = [g.new_local(d.view()) for d in descriptors]
+    TakenParams { descriptors, slots }
+}
+
+/// Gives the method the exceptions of the function that it calls, if the class itself declares it. An inherited one gives none, as in
+/// kotlinc.
+priv fn GenPtr.throw_as_target(g: codegen.GenPtr, target: arena.Bytes) needs { arena.Memory } {
+    for f in functions_of(g.owner()) {
+        if f.Owner() == g.owner() && joined([f.JVM().raw(), funDesc(f).raw()]).view_of() == target.view() { return g.cls().LastMethod().Throws(f.Throws()) }
+    }
+}
+
+/// Casts an object on the stack to a type, and unboxes it.
+priv fn GenPtr.cast_object(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } { g.castErased(types.Type.Nullable(types.AnyType), t) }
+
+/// Converts the result of a method's target and returns it. One of the two may have a value class's value unboxed.
+priv fn GenPtr.return_collection_result(g: codegen.GenPtr, m: CollectionMethod, descriptor: [u8], to: [u8]) needs { arena.Memory } {
+    if !types.Unboxed(m.result) || descriptor == to && m.role != .CallsJava {
+        g.convert_to(descriptor, to)
+    } else if m.role == .CallsJava {
+        g.cast_object(m.result)
+    } else {
+        g.boxValue(m.result)
+    }
+    g.return_as(to)
+    g.check()
+}
+
+/// Writes a bridge to a method with the same parameters.
+priv fn GenPtr.collection_bridge_method(g: codegen.GenPtr, m: CollectionMethod, access: u16) needs { arena.Memory } {
+    let taken = g.begin_collection_method(access, m)
+    g.throw_as_target(m.target)
+    let (_, descriptor) = name_and_descriptor(m.method)
+    let (target, target_descriptor) = name_and_descriptor(m.target)
+    if access & jvm.ACC_SYNTHETIC == 0 && target_descriptor.same(descriptor) {
+        // `keySet()` for `getKeys()` has the Kotlin member's signature.
+        let signature = g.cls().MethodSignature(target.text(), target_descriptor.text())
+        if signature.len() > 0 { g.cls().LastMethod().SetSignature(signature) }
+    }
+    let to = jvm_parameters(target_descriptor.view())
+    g.local(jvm.ALOAD, 0)
+    for i in 0..to.len() {
+        g.load_as(taken.descriptors[i].view(), taken.slots[i])
+        let t = m.param(i)
+        if types.Unboxed(t) && !taken.descriptors[i].same(to[i]) { g.cast_object(t) } else { g.convert_to(taken.descriptors[i].view(), to[i].view()) }
+    }
+    g.invokeVirtual(g.owner(), target.text(), target_descriptor.text())
+    let result = jvm_result(descriptor.view())
+    let target_result = jvm_result(target_descriptor.view())
+    // The `V` that is Unit.
+    if result == b"V" && target_result != b"V" { g.op(jvm.POP) }
+    g.return_collection_result(m, target_result, result)
+}
+
+/// Writes a member with the class's types that calls the superclass's with Java's.
+priv fn GenPtr.java_collection_call(g: codegen.GenPtr, m: CollectionMethod) needs { arena.Memory } {
+    let taken = g.begin_collection_method(65, m)
+    let (_, descriptor) = name_and_descriptor(m.method)
+    let (target, target_descriptor) = name_and_descriptor(m.target)
+    let to = jvm_parameters(target_descriptor.view())
+    g.local(jvm.ALOAD, 0)
+    for i in 0..to.len() {
+        g.load_as(taken.descriptors[i].view(), taken.slots[i])
+        let t = m.param(i)
+        if types.Unboxed(t) { g.boxValue(t) } else { g.convert_to(taken.descriptors[i].view(), to[i].view()) }
+    }
+    g.invokeSpecial(g.owner().Super(), target.text(), target_descriptor.text())
+    g.return_collection_result(m, jvm_result(target_descriptor.view()), jvm_result(descriptor.view()))
+}
+
+/// Returns what a type-safe bridge has for an argument of another type. `last` is its last parameter, unless it returns nothing.
+priv fn GenPtr.return_no_match(g: codegen.GenPtr, m: CollectionMethod, last: Option<(arena.Bytes, i64)>, result: [u8]) needs { arena.Memory } {
+    match m.no_match {
+        .False => g.int(0)
+        .MinusOne => g.int(-1)
+        .Null => g.op(jvm.ACONST_NULL)
+        .LastArgument => if last is .Some((descriptor, slot)) {
+            g.load_as(descriptor.view(), slot)
+            g.convert_to(descriptor.view(), result)
+        }
+    }
+    g.return_as(result)
+}
+
+/// The class whose objects a type-safe bridge takes for a parameter that the class's member has with a descriptor, or none if it
+/// takes any.
+priv fn CollectionMethod.checked_class(m: CollectionMethod, i: u64, descriptor: [u8]) -> Option<arena.Bytes> needs { arena.Memory } {
+    let held = types.HeldAs(m.param(i))
+    let boxed = if types.IsValue(held) {
+        arena.Bytes.of_text(types.BoxedDesc(held))
+    } else if descriptor.len() == 1 {
+        return .Some(arena.Bytes.of_text(boxClass(types.DescKind(descriptor[0]))))
+    } else {
+        arena.Bytes.of(descriptor)
+    }
+    if boxed.view() == b"Ljava/lang/Object;" { .None } else { .Some(arena.Bytes.of(class_in(boxed.view()))) }
+}
+
+/// Writes a final bridge that calls the class's member, unless an argument has another type than the class gives the parameter.
+priv fn GenPtr.type_safe_bridge(g: codegen.GenPtr, m: CollectionMethod) needs { arena.Memory } {
+    let taken = g.begin_collection_method(81, m)
+    g.throw_as_target(m.target)
+    let (_, descriptor) = name_and_descriptor(m.method)
+    let (target, target_descriptor) = name_and_descriptor(m.target)
+    let to = jvm_parameters(target_descriptor.view())
+    let result = jvm_result(descriptor.view())
+    let count = to.len()
+    let last: Option<(arena.Bytes, i64)> = if result == b"V" { .None } else { .Some((taken.descriptors[count - 1], taken.slots[count - 1])) }
+    for i in 0..m.checked.len() {
+        let class = m.checked_class(i, to[i].view()) ?? { continue }
+        let matches = classfile.Label.new()
+        g.local(jvm.ALOAD, taken.slots[i])
+        if m.checked.at(i) {
+            g.branch(jvm.IFNULL, matches)
+            g.local(jvm.ALOAD, taken.slots[i])
+        }
+        g.test_class(class.view())
+        g.branch(jvm.IFNE, matches)
+        g.return_no_match(m, last, result)
+        g.place(matches)
+    }
+    g.local(jvm.ALOAD, 0)
+    for i in 0..count {
+        g.load_as(taken.descriptors[i].view(), taken.slots[i])
+        let t = m.param(i)
+        if types.Unboxed(t) && (m.is_erased || i < m.checked.len()) { g.cast_object(t) } else { g.convert_to(taken.descriptors[i].view(), to[i].view()) }
+    }
+    g.invokeVirtual(g.owner(), target.text(), target_descriptor.text())
+    g.return_collection_result(m, jvm_result(target_descriptor.view()), result)
+}
+
+/// The parameters of a function that need a check for null. Those that a type-safe bridge has checked don't: for null, the function
+/// returns what the bridge would, which this writes.
+fn GenPtr.without_collection_params(g: codegen.GenPtr, f: types.FunSymPtr, params: [types.VarSymPtr]) -> Vec<types.VarSymPtr> needs { arena.Memory } {
+    if g.owner().is_nil() || f.Owner() != g.owner() || f.Static() { return params.to_vec() }
+    let method = joined([g.code().Name().raw(), g.code().Desc().raw()])
+    for m in g.cache().collection_methods(g.owner()) {
+        if m.role == .Override && m.method.view() == method.view_of() { return g.return_for_null(m, f, params) }
+    }
+    params.to_vec()
+}
+
+priv fn GenPtr.return_for_null(g: codegen.GenPtr, m: CollectionMethod, f: types.FunSymPtr, params: [types.VarSymPtr]) -> Vec<types.VarSymPtr> needs { arena.Memory } {
+    let (_, descriptor) = name_and_descriptor(m.method)
+    let descriptors = jvm_parameters(descriptor.view())
+    let own = f.Params().view()
+    let others: Vec<types.VarSymPtr> = []
+    for p in params {
+        let is_checked = false
+        for i in 0..std.num.min(m.checked.len(), own.len()) {
+            is_checked = is_checked || own[i] == p && descriptors[i].view() == b"Ljava/lang/Object;" && checked(p.Type())
+        }
+        if !is_checked {
+            others.push(p)
+            continue
+        }
+        let last_slot = 1i64
+        for d in descriptors[0..descriptors.len() - 1] { last_slot += classfile.Kind.of(d.view()).Size() }
+        let is_set = classfile.Label.new()
+        g.local(jvm.ALOAD, g.slot(p))
+        g.branch(jvm.IFNONNULL, is_set)
+        g.return_no_match(m, .Some((descriptors[descriptors.len() - 1], last_slot)), jvm_result(descriptor.view()))
+        g.place(is_set)
+    }
+    others
+}
+
+/// Writes a member of a mutable type, which throws.
+priv fn GenPtr.unsupported_method(g: codegen.GenPtr, m: CollectionMethod) needs { arena.Memory } {
+    let _ = g.begin_collection_method(1, m)
+    if !m.is_synthetic {
+        let params = m.params.view()
+        let roles = collection_roles(m.f.Name().raw(), m.f.Ret(), params)
+        let parts: Vec<SignaturePart> = []
+        for i in 0..params.len() { parts.push(SignaturePart { t: params[i].Type(), role: roles[i] }) }
+        let (_, descriptor) = name_and_descriptor(m.method)
+        sign(g.cls().LastMethod(), method_signature([], parts, SignaturePart { t: m.result }, descriptor.view(), 0, .Parameter))
+    }
+    g.create("java/lang/UnsupportedOperationException")
+    g.text("Operation is not supported for read-only collection")
+    g.call_constructor("java/lang/UnsupportedOperationException", "(Ljava/lang/String;)V")
+    g.op(jvm.ATHROW)
+    g.check()
+}
+
+/// Writes `toArray()` or `toArray(T[])`, which the standard library has a function for.
+priv fn GenPtr.to_array_method(g: codegen.GenPtr, m: CollectionMethod) needs { arena.Memory } {
+    let taken = g.begin_collection_method(1, m)
+    if taken.slots.is_empty() {
+        g.local(jvm.ALOAD, 0)
+        g.call_static("kotlin/jvm/internal/CollectionToArray", "toArray", "(Ljava/util/Collection;)[Ljava/lang/Object;")
+    } else {
+        g.cls().LastMethod().SetSignature(rt.text("<T:Ljava/lang/Object;>([TT;)[TT;"))
+        g.checkParam(taken.slots[0], types.ArrayOf(types.Type.Nullable(types.AnyType)), "array")
+        g.local(jvm.ALOAD, 0)
+        g.local(jvm.ALOAD, taken.slots[0])
+        g.call_static("kotlin/jvm/internal/CollectionToArray", "toArray", "(Ljava/util/Collection;[Ljava/lang/Object;)[Ljava/lang/Object;")
+    }
+    g.op(jvm.ARETURN)
+    g.check()
+}
+
+/// The marker interfaces of a class or interface whose own supertypes are Kotlin's collection types: `KMappedMarker` for the read-only
+/// ones, and one for each mutable one, as `KMutableList`.
+fn collection_markers(class: types.ClassSymPtr) -> Vec<arena.Bytes> needs { arena.Memory } {
+    let found: Vec<arena.Bytes> = []
+    let has_read_only = false
+    for t in class.Supers().view() {
+        if t.C.is_nil() || t.C.Java().is_nil() { continue }
+        if t.C.ReadOnly().is_nil() {
+            has_read_only = true
+            continue
+        }
+        // Without `kotlin/collections/`.
+        let name = after_last(t.C.KotlinName().raw(), '/')
+        let marker = if name == b"MutableMap.MutableEntry" { b"MutableMap$Entry".to_vec() } else { replaced(name, '.', '$') }
+        found.push(lasting(["kotlin/jvm/internal/markers/K", marker]))
+    }
+    if has_read_only { with_first(arena.Bytes.lasting("kotlin/jvm/internal/markers/KMappedMarker"), found) } else { found }
+}

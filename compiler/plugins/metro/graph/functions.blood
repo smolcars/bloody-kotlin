@@ -16,18 +16,28 @@ fn Planner.value(mut p: Planner, g: GraphId, r: Request, site: str) -> Option<st
     .Some(p.wrapped(g, r, call)?)
 }
 
-/// The values for the parameters of a function. None for one that keeps its default value.
+/// The values for the parameters of a function. None for one that keeps its default value. After a
+/// failure it only goes on if that can't take it through ever new types.
 fn Planner.values(mut p: Planner, g: GraphId, requests: [Request], site: str) -> Vec<Option<str>> fails { Stop } {
     let values: Vec<Option<str>> = []
+    let missing = p.facts.missing
     for request in requests {
         match try p.value(g, request, site) {
             .Ok(value) => values.push(value.clone())
             // What is wrong is reported.
-            .Err(_) => if request.is_optional { values.push(.None) } else { fail Stop {} }
+            .Err(_) => {
+                p.stop_growing(request)?
+                if request.is_optional && request.depth == 0 { values.push(.None) } else { p.facts.go_on(missing)? }
+            }
         }
     }
+    p.facts.need_all(missing)?
     values
 }
+
+/// Doesn't go on for the sake of missing answers after a request that came from others that grow.
+/// Each can need several new types, up to the depth that is an error.
+priv fn Planner.stop_growing(p: Planner, r: Request) fails { Stop } { if r.depth > 0 { p.facts.need_all(0)? } }
 
 /// Writes arguments. They have names if one is left out.
 fn arguments(names: [str], values: [Option<str>], is_kotlin: bool) -> str {
@@ -68,8 +78,10 @@ priv fn Planner.leads_to(p: Planner, g: GraphId, b: BindingId, end: BindingId, m
 
 /// The name of the function that returns the value of a binding. Writes it, and those that it calls.
 priv fn Planner.function(mut p: Planner, g: GraphId, id: BindingId, value_wraps: [Wraps]) -> str fails { Stop } {
+    let owner = p.bindings[id.at].owner
+    if owner != g { return p.function(owner, id, value_wraps)? }
+    if p.bindings[id.at].function is .Some(name) { return name.clone() }
     let b = p.bindings[id.at].clone()
-    if b.owner != g { return p.function(b.owner, id, value_wraps)? }
     if b.multi is .Some(multi) {
         // It needs its elements at once, even if its first caller doesn't need it at once.
         p.graphs[g.at].writing.push(id)
@@ -77,7 +89,6 @@ priv fn Planner.function(mut p: Planner, g: GraphId, id: BindingId, value_wraps:
         let _ = try p.graphs[g.at].writing.pop()
         return name?
     }
-    if b.function is .Some(name) { return name.clone() }
     let number = p.next_function(g)
     let name = p.name(g, "b", number)
     p.bindings[id.at].function = .Some(name.clone())
@@ -101,8 +112,8 @@ priv fn Planner.function(mut p: Planner, g: GraphId, id: BindingId, value_wraps:
 priv fn Planner.inputs(mut p: Planner, g: GraphId, b: Binding) -> (Vec<Option<str>>, Vec<str>) fails { Stop } {
     let values = p.values(g, b.needs, b.what)?
     let statements = match b.make {
-        .New { creation } | .Factory { creation, .. } => p.inject_members(creation.graph, creation.ty, "it", creation.shown)?
-        .MembersInjector { of, shown, graph, .. } => p.inject_members(graph, of, "instance", shown)?
+        .New { creation } | .Factory { creation, .. } => p.inject_members(creation.graph, creation.ty, "it", creation.shown, creation.depth)?
+        .MembersInjector { of, shown, graph, depth, .. } => p.inject_members(graph, of, "instance", shown, depth)?
         _ => []
     }
     (values, statements)
@@ -153,10 +164,12 @@ priv fn Call.write(c: Call, needs: [Request], values: [Option<str>]) -> str {
     if c.has_receiver && c.on != "this" { "kotlin.with(${c.on}) { $call }" } else { call }
 }
 
-/// The statements that inject the members of a type into `target`.
-fn Planner.inject_members(mut p: Planner, g: GraphId, ty: plugins.metro.TypeId, target: str, shown: str) -> Vec<str> fails { Stop } {
+/// The statements that inject the members of a type into `target`. `depth` is the one of the
+/// request for the type.
+fn Planner.inject_members(mut p: Planner, g: GraphId, ty: plugins.metro.TypeId, target: str, shown: str, depth: u64) -> Vec<str> fails { Stop } {
     let statements: Vec<str> = []
     let injections = p.facts.injections(ty)?
+    let missing = p.facts.missing
     for member in injections.members {
         let site = "${member.owner_shown}.${member.name}"
         let values: Vec<str> = []
@@ -164,7 +177,13 @@ fn Planner.inject_members(mut p: Planner, g: GraphId, ty: plugins.metro.TypeId, 
             let .Some(request) = p.request_param(param)? else { fail p.unsupported(g, "kc can't name the type ${param.shown} of ${param.name}") }
             request.name = ""
             request.is_optional = false
-            values.push(p.value(g, request, site)? ?? "")
+            request.depth = p.facts.depth_of(request, ty, depth)
+            let value = p.value(g, request, site) catch { Stop { .. } => {
+                p.stop_growing(request)?
+                p.facts.go_on(missing)?
+                .None
+            } }
+            values.push(value ?? "")
         }
         let name = quoted(member.name)
         statements.push(if !member.is_property {
@@ -175,6 +194,7 @@ fn Planner.inject_members(mut p: Planner, g: GraphId, ty: plugins.metro.TypeId, 
             "$target.$name = ${values[0]}"
         })
     }
+    p.facts.need_all(missing)?
     if injections.refused is .Some(why) { fail p.unsupported(g, why) }
     statements
 }
@@ -232,9 +252,9 @@ priv fn Wraps.around(w: Wraps, ty: str) -> str {
 
 /// The name of the function that collects a set or a map, with its values wrapped.
 priv fn Planner.multi_function(mut p: Planner, g: GraphId, id: MultiId, value_wraps: [Wraps]) -> str fails { Stop } {
-    let multi = p.multis[id.at].clone()
-    let key = "${multi.key}|multi|${wraps_key(value_wraps)}"
+    let key = "${p.multis[id.at].key}|multi|${wraps_key(value_wraps)}"
     if p.graphs[g.at].helpers.lookup(key) is .Some(known) { return known }
+    let multi = p.multis[id.at].clone()
     if multi.elements.is_empty() && !multi.is_declared { fail p.error(g, "[Metro/EmptyMultibinding] multibinding ${multi.key} has no elements and is not declared @Multibinds") }
     let name = p.name(g, "m", p.next_function(g))
     p.graphs[g.at].helpers.insert(key, name.clone())
@@ -257,12 +277,18 @@ priv fn Planner.map_function(mut p: Planner, g: GraphId, multi: Multi, value_wra
     }
     let seen: Set<str> = Set.new()
     let entries: Vec<str> = []
+    let missing = p.facts.missing
     for element in multi.elements {
         if !seen.insert(element.map_key_id.clone()) {
             fail p.error(g, "[Metro/DuplicateMapKeys] multibinding ${multi.key} has more than one entry for key ${element.map_key}")
         }
-        entries.push("kotlin.Pair<$key, $value>(${element.map_key}, ${p.element(g, element, value_wraps, value_type)?})")
+        let own = p.element(g, element, value_wraps, value_type) catch { Stop { .. } => {
+            p.facts.go_on(missing)?
+            ""
+        } }
+        entries.push("kotlin.Pair<$key, $value>(${element.map_key}, $own)")
     }
+    p.facts.need_all(missing)?
     let map = if entries.is_empty() { "kotlin.collections.emptyMap<$key, $value>()" } else { "kotlin.collections.mapOf<$key, $value>(${std.text.join(entries, ", ")})" }
     "private fun $name(): kotlin.collections.Map<$key, $value> = $map"
 }
@@ -272,10 +298,15 @@ priv fn Planner.set_function(mut p: Planner, g: GraphId, multi: Multi, name: str
     let .Some(ty) = p.facts.source(element_type) else { fail p.unsupported(g, "kc can't name ${p.facts.shown(multi.ty)}") }
     let single: Vec<str> = []
     let collections = ""
+    let missing = p.facts.missing
     for element in multi.elements {
-        let value = p.element(g, element, [], element_type)?
+        let value = p.element(g, element, [], element_type) catch { Stop { .. } => {
+            p.facts.go_on(missing)?
+            ""
+        } }
         if element.is_collection { collections.push(" + $value") } else { single.push(value) }
     }
+    p.facts.need_all(missing)?
     "private fun $name(): kotlin.collections.Set<$ty> = kotlin.collections.setOf<$ty>(${std.text.join(single, ", ")})$collections"
 }
 

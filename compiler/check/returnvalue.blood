@@ -36,10 +36,10 @@ priv struct LocalDeclarations {
 pub fn returnValueStatuses(checkers: rt.Slice<check.CheckerPtr>) needs { rt.Go } {
     if checkers.len() == 0 { return }
     let u = checkers.at(0).u()
-    u.set_rvOwners(rt.Map.make<types.ClassSymPtr, check.RvClassPtr>(0))
-    u.set_rvDone(rt.Map.make<u32, bool>(0))
-    u.set_rvExpects(rt.Map.make<types.FunSymPtr, check.ExpectPair>(0))
-    u.set_rvAnnotations(rt.Map.make<syntax.ClassDeclPtr, rt.Slice<syntax.Annotation>>(0))
+    u.set_rvOwners(arena.Table.new<types.ClassSymPtr, check.RvClassPtr>())
+    u.set_rvDone(arena.Table.new<u32, bool>())
+    u.set_rvExpects(arena.Table.new<types.FunSymPtr, check.ExpectPair>())
+    u.set_rvAnnotations(arena.Table.new<syntax.ClassDeclPtr, rt.Slice<syntax.Annotation>>())
     for i in 0..checkers.len() { checkers.at(i).note_expected_members() }
     let locals: Vec<LocalDeclarations> = []
     for i in 0..checkers.len() {
@@ -72,8 +72,8 @@ priv fn CheckerPtr.note_expected_members(c: check.CheckerPtr) needs { rt.Go } {
         let pair = pairs.at(i)
         let f = if syntax.node(pair.a) is .FunDecl(d) {
             d.Sym()
-        } else if pair.a.is_nil() && pair.sym.t == typeid.T_types_FunSymPtr {
-            types.FunSymPtr { h: pair.sym.d.to_u32() }
+        } else if pair.a.is_nil() && pair.sym is .Function(f) {
+            f
         } else {
             continue
         }
@@ -132,7 +132,7 @@ priv fn CheckerPtr.overridden_status(c: check.CheckerPtr, class: types.ClassSymP
     let first = overridden.at(0)
     let status = return_value_status(c.returnValueOf(first))
     // Common code overrides the `expect` member, not the `actual` one, also when it is compiled for the platform.
-    let (pair, is_expected) = c.u().rvExpects().get2(first)
+    let (pair, is_expected) = c.u().rvExpects().read(first)
     if !is_expected || !c.inCommon() { return .Some(status) }
     .Some(pair.ec.expectReturnValue(pair.e, pair.eclasses) ?? status)
 }
@@ -186,15 +186,13 @@ priv fn CheckerPtr.set_class_statuses(c: check.CheckerPtr, d: syntax.ClassDeclPt
     }
 }
 
-priv fn CheckerPtr.set_added_statuses(c: check.CheckerPtr, functions: rt.Map<rt.Str, rt.Slice<types.FunSymPtr>>, d: syntax.ClassDeclPtr) needs { rt.Go } {
-    let at = functions.first()
-    while at >= 0 {
-        let named = functions.value_at(at)
+priv fn CheckerPtr.set_added_statuses(c: check.CheckerPtr, functions: arena.Table<rt.Str, rt.Slice<types.FunSymPtr>>, d: syntax.ClassDeclPtr) needs { rt.Go } {
+    let walk = functions.walk()
+    while walk.next() is .Some((_, named)) {
         for i in 0..named.len() {
             let f = named.at(i)
             if f.Owner() == d.Sym() && c.is_first_status(f.h) { c.set_added_status(f, d) }
         }
-        at = functions.next(at)
     }
 }
 
@@ -317,8 +315,7 @@ priv fn CheckerPtr.mapped_return_value(c: check.CheckerPtr, f: types.FunSymPtr) 
     let .Some(name) = library.kotlin_name_of(f.Owner().Name().raw()) else { return types.ReturnUnspecified }
     // A mutable collection has its own members and those of the read-only one.
     for class in [f.Owner().KotlinName(), internal_name(rt.Str.of(name))] {
-        let k = c.u().ext().builtinClasses().get(class)
-        if k.is_nil() { continue }
+        let .Some(k) = c.u().ext().builtin(class) else { continue }
         let status = kotlin_member_status(k, f)
         if status != types.ReturnUnspecified { return status }
     }
@@ -333,16 +330,21 @@ priv fn internal_name(name: rt.Str) -> rt.Str needs { rt.Go } {
     rt.Str.join(parts.sub(0, count), rt.text("/")).concat(rt.text("/")).concat(rt.Str.join(parts.from(count), rt.text(".")))
 }
 
-/// The status of the function in `k` that `f` is, or of the property that it gets.
-priv fn kotlin_member_status(k: kmeta.ClassPtr, f: types.FunSymPtr) -> u8 needs { rt.Go } {
+/// The status of the function in `class` that `f` is, or of the property that it gets.
+priv fn kotlin_member_status(class: library.KotlinClass, f: types.FunSymPtr) -> u8 needs { rt.Go } {
     let name = if f.Name().is("charAt") { rt.text("get") } else { f.Name() }
-    let functions = k.Funcs()
-    let i = functions.find_index({ g => g.Name().eq(name) && g.Params().len() == f.Params().len() && g.Recv().is_nil() })
-    if i >= 0 { return functions.at(i).ReturnValue().to_u8() }
-    if f.Params().len() > 0 { return types.ReturnUnspecified }
-    let properties = k.Props()
-    let i = properties.find_index({ p => p.Recv().is_nil() && (p.Name().eq(f.Name()) || rt.text("get").concat(characters.upper(p.Name().sub(0, 1))).concat(p.Name().from(1)).eq(f.Name())) })
-    if i < 0 { types.ReturnUnspecified } else { properties.at(i).ReturnValue().to_u8() }
+    let count = f.Params().len()
+    for g in class.functions() {
+        if class.declared.text(g.name).view() == name.raw() && g.params.len.to_i64() == count && g.receiver is .None { return g.result_status() }
+    }
+    if count > 0 { return types.ReturnUnspecified }
+    for p in class.properties() {
+        if p.receiver is .Some(_) { continue }
+        let property = class.declared.text(p.name).text()
+        let getter = rt.text("get").concat(characters.upper(property.sub(0, 1))).concat(property.from(1))
+        if property.eq(f.Name()) || getter.eq(f.Name()) { return p.result_status() }
+    }
+    types.ReturnUnspecified
 }
 
 /// The status of an inherited property with this name.

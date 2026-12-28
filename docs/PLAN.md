@@ -409,6 +409,10 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- A `when` on a value of a sealed type in the `else` branch of another `when` on
+  the same value doesn't have to be exhaustive:
+  `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
+  throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
 - The code of JetBrains' tests `javaEnumAdditionalCases`,
   `javaConstFieldFromKotlinTopLevel` and `javaClassWithEmptyAnnotationName` passes the

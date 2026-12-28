@@ -70,7 +70,7 @@ fn write_program(repository: str, folder: str, count: u64) -> Vec<str> needs { s
 
 /// What a program prints on a JVM that verifies all classes.
 priv fn run_program(folder: str, path: str, class: str) -> str needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
-    work.run(folder, "java", ["-XX:-UsePerfData", "-XX:TieredStopAtLevel=1", "-Djava.io.tmpdir=$folder", "-Xverify:all", "-cp", path.clone(), class.clone()])?.trim()
+    work.run_within(folder, "java", ["-XX:-UsePerfData", "-XX:TieredStopAtLevel=1", "-Djava.io.tmpdir=$folder", "-Xverify:all", "-cp", path.clone(), class.clone()], MINUTE)?.trim()
 }
 
 /// Compiles something and fails if the answer isn't the expected one.
@@ -123,7 +123,7 @@ priv fn repeat(compilers: [Measured], repository: str, folder: str, count: u64, 
     for at in 0..compilers.len() {
         let took = usage(work.read(compilers[at].usage)?)?
         let warm = if rounds > WARM_UP { seconds[at][WARM_UP..].to_vec() } else { seconds[at].clone() }
-        std.sys.Stdio.write_out("${compilers[at].name}, ${count + 1} files: median ${milliseconds(median(warm))} ms, CPU ${milliseconds(took.cpu / rounds.to_f64())} ms for each compile\n")?
+        std.sys.Stdio.write_out("${compilers[at].name}, ${count + 1} files: median ${milliseconds(median(warm))} ms, CPU ${milliseconds(took.cpu / rounds.to_f64())} ms on average with the first ones, peak ${whole(took.peak)} MiB\n")?
     }
 }
 
@@ -142,7 +142,7 @@ priv fn check_libraries(compiler: str, folder: str) needs { work.System } fails 
     for version in ["1", "2"] {
         std.sys.write_text("$folder/Lib$version.kt", "package example\nconst val value = $version\n")?
         // A folder isn't kept, but each JAR takes the place of the other.
-        let _ = work.run(folder, compiler, ["-classpath", library.clone(), "-jvm-target", "17", "-d", "lib$version", "Lib$version.kt"])?
+        let _ = work.run_within(folder, compiler, ["-classpath", library.clone(), "-jvm-target", "17", "-d", "lib$version", "Lib$version.kt"], MINUTE)?
         std.sys.Fs.write("$folder/lib$version.jar", jar.pack(trees.read("$folder/lib$version")?))?
         requests.push(library_request("built$version", library, "Lib$version.kt").concat("\n\n"))
         expected.push("0 ")
@@ -161,7 +161,9 @@ priv fn check_libraries(compiler: str, folder: str) needs { work.System } fails 
     }
     // The last line has no end.
     std.sys.write_text("$folder/requests", requests.trim_end())?
-    let printed = work.run(folder, "/bin/sh", ["-c", "\"$$0\" -serve -libraries 1 < requests", compiler.clone()])?
+    let printed = work.run_within(folder, "/bin/sh", ["-c", "\"$$0\" -serve -libraries 1 < requests 2> errors || { cat errors >&2; exit 1; }", compiler.clone()], 2 * MINUTE)?
+    let errors = work.read("$folder/errors")?
+    if !errors.is_empty() { fail work.refuse("The server wrote errors:\n$errors") }
     let answers: Vec<str> = []
     for line in printed.lines() {
         let reply = std.json.decode<server.Reply>(line) catch { _ => fail work.refuse("The server's answer: $line") }
@@ -182,29 +184,30 @@ priv fn check_many(compiler: str, repository: str, folder: str) needs { work.Sys
     std.sys.write_text("$folder/Tiny.kt", "fun tiny(x: Int) = x + 1\n")?
     std.sys.write_text("$folder/Syntax.kt", "fun foo() = @\n")?
     let problem = "Syntax.kt:1:13: Expected annotation identifier after '@'\nSyntax.kt:1:14: Expecting an element\n"
-    let errors = "$repository/tests/fixtures/psi/testdata/src/errors.kt"
+    std.sys.Fs.write("$folder/Errors.kt", std.sys.Fs.read("$repository/tests/fixtures/psi/testdata/src/errors.kt")?)?
     let first = {
         let running = server.Server.new(compiler, folder)
         let reply = {
             errdefer server.Server.abort(move running)
-            running.compile(small_compile(errors))?
+            running.compile(small_compile("Errors.kt"))?
         }
         server.Server.close(move running)?
         reply
     }
     if first.code != 1 || first.out.is_empty() { fail work.refuse("Unexpected answer for a file with many errors: ${first.code}") }
-    for (what, file, count, code, out) in [
-        ("Small requests", "Tiny.kt", 256u64, 0i64, ""), ("Requests with a syntax error", "Syntax.kt", 300, 1, problem), ("Requests with many errors", errors, 512, 1, first.out),
+    for (what, name, count, code, out) in [
+        ("Small requests", "Tiny", 256u64, 0i64, ""), ("Requests with a syntax error", "Syntax", 300, 1, problem), ("Requests with many errors", "Errors", 512, 1, first.out),
     ] {
+        let file = "$name.kt"
         let measured = Measured.new(what.replace(" ", "-"), compiler, folder)?
         let running = server.Server.new(measured.script, folder)
         {
             errdefer server.Server.abort(move running)
             for _ in 0..count { expect(mut running, small_compile(file), code, out)? }
-            // After the errors the server compiles as before.
-            std.sys.write_text("$folder/After.kt", "class After${code}\n")?
-            expect(mut running, small_compile("After.kt"), 0, "")?
-            if !std.sys.Fs.exists("$folder/out/After${code}.class")? { fail work.refuse("No class file after ${what}") }
+            // The server sees that the file is another one now, and compiles it.
+            std.sys.write_text("$folder/$file", "class After$name\n")?
+            expect(mut running, small_compile(file), 0, "")?
+            if !std.sys.Fs.exists("$folder/out/After$name.class")? { fail work.refuse("No class file after $what") }
         }
         server.Server.close(move running)?
         measured.within_limit(what)?
@@ -228,7 +231,7 @@ pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock } fails { 
     let (compiler, repository) = (work.compiler(.None)?, git.root()?)
     let tmp = std.test.TempDir.new_in(std.path.join(work.folder()?, "tmp"), "server")?
     defer std.test.TempDir.close_quiet(move tmp)
-    let folder = tmp.path().clone()
+    let (folder, sha256) = (tmp.path().clone(), work.digest(compiler)?)
     let compilers = [Measured.new("candidate", compiler, folder)?].to_vec()
     if options.baseline is .Some(baseline) { compilers.push(Measured.new("baseline", std.sys.Fs.resolve(baseline)?, folder)?) }
     repeat(compilers, repository, "$folder/warm", 30, rounds, "checksum: 83958")?
@@ -236,7 +239,6 @@ pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock } fails { 
     repeat([Measured.new("large", compiler, folder)?], repository, "$folder/large", 300, 2, "checksum: 1158257")?
     check_libraries(compiler, "$folder/libraries")?
     check_many(compiler, repository, "$folder/many")?
-    // Nothing changed while it ran.
-    let _ = work.compiler(.None)?
+    if work.digest(work.compiler(.None)?)? != sha256 { fail work.refuse("The compiler was built again meanwhile") }
     0
 }

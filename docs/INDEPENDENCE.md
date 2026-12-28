@@ -24,7 +24,7 @@ remain in history.
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace, case mapping and simple folding. [Byte operations](../rt/text.blood) work on the runtime string representation. |
 | Test selection | The [runner](../compiler/harness/runner.blood) checks literal name filters separately. |
-| Input | [Scanning](../rt/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
+| Input | [Scanning](../rt/arena/scan.blood) and [UTF-8](../rt/utf8.blood) operate on borrowed bytes. |
 | Errors | [failures](../compiler/failures) owns messages, joined errors and typed lookup. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. The translated tests reach it through [files](../compiler/files). |
 | Time | [Clock values](../rt/clock) keep calendar and elapsed time separate. [Durations](../rt/duration) read and print intervals. |

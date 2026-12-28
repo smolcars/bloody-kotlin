@@ -80,8 +80,8 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `compiler/typeid` is deleted, `rt/` holds nothing that
-imitates Go, and no code uses `rt.Go`, `rt.Iface`, `rt.Str` or `rt.Slice`.
-`rt.Map`, `rt.Func` and `compiler/gen` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
+imitates Go, and no code uses `rt.Go`, `rt.Iface` or `rt.Str`. `rt.Map`,
+`rt.Slice`, `rt.Func` and `compiler/gen` are gone already. On 2026-12-28, 18,600 of 413,000 lines were in
 packages without any of these. Several people work on it at the same time, so
 each part has one owner:
 

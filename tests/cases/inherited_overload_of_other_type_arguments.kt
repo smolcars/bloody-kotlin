@@ -31,6 +31,15 @@ open class FindsTexts : Finds() { fun find(ids: List<String>): Int = ids.size }
 interface FindsAny { fun find(ids: List<Int>): Any }
 class FindsBoth : FindsTexts(), FindsAny
 
+abstract class FindsText : Finds2() { abstract override fun find(ids: List<Int>): String }
+open class Finds2 { open fun find(ids: List<Int>): Any = "any" }
+abstract class BelowText : FindsText() { fun find(ids: List<String>): Int = ids.size }
+class IsBelowText : BelowText() { override fun find(ids: List<Int>): String = "text" }
+interface FindsString { fun find(ids: List<Int>): String }
+abstract class OfInterfaces : FindsAny, FindsString { fun find(ids: List<String>): Int = ids.size }
+class IsOfInterfaces : OfInterfaces() { override fun find(ids: List<Int>): String = "interfaces" }
+fun lengths(a: BelowText, b: OfInterfaces) = "${a.find(listOf(1)).length} ${b.find(listOf(1)).length}"
+
 interface ForRaw { fun of(l: List<String>): Any }
 class BelowRaw : Raw() { override fun of(l: List<*>): String = "below" }
 
@@ -57,4 +66,5 @@ fun main() {
     println(with(Names()) { find(listOf(3)) })
     println("${OfAny().put(1)} ${OfAny().put("s")} ${OfNumber().put(1)} ${OfNumber().put(1.5)}")
     println("${OfNullable().put("text")} ${OfNullable().put(null)} ${BelowRaw().of(listOf("a")).length} ${FindsBoth().find(listOf(1)).length}")
+    println(lengths(IsBelowText(), IsOfInterfaces()))
 }

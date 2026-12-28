@@ -59,7 +59,6 @@ class A {
 
 // CASE: members
 // NAMES:
-// ONLY JETBRAINS: Main.kt:35:30: INVISIBLE_REFERENCE
 // OTHER COLUMNS: Main.kt:32:14
 interface I {
     val String.a: Int

@@ -11,6 +11,13 @@ fun onTheRight(start: E, c: Boolean): String {
     var e: E = start
     return if (e != E.X || run { e = next(e); c } && e != E.X) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
 }
+fun heldOnTheRight(start: S, end: S, c: Boolean): String {
+    var s = start
+    val moved = c && run { s = end; true }
+    if (s is A) return "a"
+    if (moved) return when (s) { is B -> "b, moved"; is C -> "c, moved" }
+    return when (s) { is B -> "b"; is C -> "c" }
+}
 fun again(start: E, c: Boolean): String {
     var e = start
     if (e == E.X) return "x"
@@ -195,6 +202,7 @@ fun inInitializer(start: E): String {
     return o.name + e.name
 }
 fun main() {
+    for (c in listOf(true, false)) println(heldOnTheRight(B(), C(), c) + heldOnTheRight(A(), B(), c) + heldOnTheRight(C(), A(), c))
     for (e in E.entries) println(inInitializer(e))
     for (s in listOf(A(), B(), C())) println(inFinally(A(), s))
     println(assignedInFinally(E.X))

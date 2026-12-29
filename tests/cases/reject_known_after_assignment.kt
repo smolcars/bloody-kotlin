@@ -694,3 +694,62 @@ fun f(first: E, c: Boolean): String {
     return if (c && (if (first == E.Z) { e = E.Y; true } else { e = E.Y; true })) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
 }
 fun main() { println(f(E.X, true)) }
+// CASE: a value that fits the smart cast, but was ruled out
+// REJECT: exhaustive
+fun f(start: Boolean?, next: Boolean): String {
+    var b: Boolean? = start
+    if (b == true) { b = next; println("set") } else return "other"
+    return when (b) { true -> "true" }
+}
+fun main() { println(f(true, false)) }
+// CASE: an entry that fits the smart cast, but was ruled out
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E?, next: E): String {
+    var e: E? = start
+    if (e == null || e == E.X) return "x" else { e = next; println("set") }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X)) }
+// CASE: a value that fits, assigned by a lambda whose call is done
+// REJECT: nullable
+fun f(start: String?): Int {
+    var s: String? = start
+    if (s != null) { run { s = "abc" }; println("set") } else return 0
+    return s.length
+}
+fun main() { println(f("a")) }
+// CASE: an object that fits, assigned by a lambda in a branch of its own
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+fun f(start: S, c: Boolean): String {
+    var s: S = start
+    if (s !is B) return "a" else { if (c) run { s = B }; println("set") }
+    return when (s) { is B -> "b" }
+}
+fun main() { println(f(B, true)) }
+// CASE: another name of a variable that a lambda in an earlier argument assigns
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+object C : S
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: S, end: S) {
+    var s = start
+    two(run { s = end; 1 }, if (s !is A) { val y = s; when (y) { is B -> "b"; is C -> "c" } } else "a")
+}
+fun main() { f(A, B) }
+// CASE: a property's property of a variable that a lambda in an earlier argument assigns
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+class In(val e: E)
+class Out(val i: In)
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: Out, end: Out) {
+    var o = start
+    two(run { o = end; 1 }, if (o.i.e != E.X) (when (o.i.e) { E.Y -> "y"; E.Z -> "z" }) else "x")
+}
+fun main() { f(Out(In(E.X)), Out(In(E.Y))) }

@@ -99,7 +99,6 @@ fun f(m: Map<Int, Int>) {
 }
 // CASE: returns in expression bodies without a return type
 // NAMES:
-// OTHER COLUMNS: Main.kt:17:1 Main.kt:18:1 Main.kt:19:1
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(s: String): String = s
 fun test1() = fun() = return 1
@@ -162,14 +161,12 @@ class A {
 inline val t = 1
 // CASE: read of a redeclared property
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:1 Main.kt:2:1
 val a: String = ""
 val a: String = ""
 fun f() = a
 // CASE: conflicting private properties
 // NAMES:
 // ONLY OURS: Main.kt:8:9: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:2:13 Main.kt:3:13
 object Foo {
     private val x = { 0 }
     private val x = ""

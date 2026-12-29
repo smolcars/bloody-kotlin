@@ -21,10 +21,9 @@ public fun g() {
 // NAMES:
 // CASE: strict
 // NAMES: -Xexplicit-api=strict
-// OTHER COLUMNS: Main.kt:4:1 Main.kt:5:20 Main.kt:6:14 Main.kt:7:5
+// OTHER COLUMNS: Main.kt:5:20
 // CASE: warning
 // NAMES: -Xexplicit-api=warning
-// OTHER COLUMNS: Main.kt:4:1 Main.kt:5:20 Main.kt:6:14 Main.kt:7:5
+// OTHER COLUMNS: Main.kt:5:20
 // CASE: return types only
 // NAMES: -XXexplicit-return-types=strict
-// OTHER COLUMNS: Main.kt:13:5 Main.kt:4:1 Main.kt:6:14 Main.kt:7:5

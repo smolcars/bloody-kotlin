@@ -1,6 +1,5 @@
 // CASE: the receiver of a companion block's extension
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:13
 class MyColor(val name: String) {
     companion {
         val MyColor.Companion.EXT: MyColor get() = MyColor("x")
@@ -111,7 +110,7 @@ class MyColor(val name: String) {
 val c: MyColor = EXT
 // CASE: safe call on a class without a companion
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:19 Main.kt:4:19
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Test
 fun ff() {
     val a = Test?.FOO
@@ -239,7 +238,6 @@ class B : A() {
 }
 // CASE: companion extensions need CompanionExtensions
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:22
 class C
 companion fun C.foo() = 1
 companion val C.bar = 1

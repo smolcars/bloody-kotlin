@@ -1,4 +1,4 @@
-// REJECT: unresolved reference
+// REJECT: cannot access class 'hidden.Missing'
 // A field whose class isn't there can't be used, also if the class has type arguments.
 val field = Fields.FIELD
 

@@ -518,10 +518,6 @@ that returns one. None has a fix planned yet.
   `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
   common code isn't checked on its own. For the same reason, platform code may
   use annotations that only common code can, such as `@ThreadLocal`.
-- `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
-  `KBase` is an alias of `Outer<String>`. Inside a class that extends
-  `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
-  read().get()` compiles and then throws a `ClassCastException`.
 - `internal inline fun use(b: () -> String) = log(b())` for a `log` that a
   `private companion object : Logger()` inherits. A call from another file fails
   with a `NoSuchMethodError`.
@@ -541,9 +537,6 @@ that returns one. None has a fix planned yet.
   extends X<T>`, and a Java class that extends one of them: the compiler never
   ends. JetBrains' compiles it. javac can't write such classes in one run. The
   same with a Java source `B` that extends a library's `C`, which extends `B`.
-- `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
-  Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
-  accepted.
 - `fun B.local() {}` in a function, called as `with("K") { local() }` without a `B`:
   "operand stack underflow" in code generation instead of an error at the call.
 
@@ -724,14 +717,6 @@ that returns one. None has a fix planned yet.
 - `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the
   `if` is accepted.
 - `J.get()!!` at the end of a branch whose value isn't used.
-- `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
-  argument, so `first()` is an `Any!` and not a `String!`.
-- `Mark`, an inner class that a Java class inherits from a Kotlin `inner class
-  KSC : KeyCursor()`: "cannot access class 'Mark'".
-- A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
-  where the source names `Inner` in a static class: ours takes it as raw.
-- A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
-  as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
 - `run { try { when { c -> 1 } } finally { } }`, a `when` without an `else` at the end
   of a `try` whose value is one.

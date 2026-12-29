@@ -232,6 +232,21 @@ actual typealias OtherArray = OtherArrayImpl
 @Arr(v = {"a", "b"}) public class SameArrayImpl {}
 // FILE: OtherArrayImpl.java
 @Arr(v = "b") public class OtherArrayImpl {}
+// CASE: NaN from different calculations
+// NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt -Xexpect-actual-classes
+// FILE: common.kt
+annotation class Of(val f: Float, val d: Double)
+expect annotation class Default(val f: Float = Float.NaN, val d: Double = Double.NaN)
+expect annotation class Divided(val f: Float = Float.NaN, val d: Double = Double.NaN)
+@Of(Float.NaN, Double.NaN) expect fun rest()
+@Of(Float.NaN, Double.NaN) expect fun divided()
+@Of(Float.NaN, 1.0) expect fun differs()
+// FILE: Main.kt
+actual annotation class Default(actual val f: Float = 1.0f % 0.0f, actual val d: Double = 1.0 % 0.0)
+actual annotation class Divided(actual val f: Float = 0.0f / 0.0f, actual val d: Double = 0.0 / 0.0)
+@Of(1.0f % 0.0f, 1.0 % 0.0) actual fun rest() {}
+@Of(0.0f / 0.0f, 0.0 / 0.0) actual fun divided() {}
+@Of(Float.NaN, 2.0) actual fun differs() {}
 // CASE: hidden actual function in common code
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

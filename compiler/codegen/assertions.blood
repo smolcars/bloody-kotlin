@@ -36,7 +36,7 @@ priv fn GenPtr.throw_created(g: codegen.GenPtr, class: arena.Bytes) needs { aren
 }
 
 /// Throws an exception with the message that the lambda `message` gives, or with `standard` if there is none.
-priv fn GenPtr.throw_lazily(g: codegen.GenPtr, class: arena.Bytes, message: syntax.Node, standard: [u8]) needs { arena.Memory } {
+priv fn GenPtr.throw_lazily(g: codegen.GenPtr, class: arena.Bytes, message: Option<syntax.Node>, standard: [u8]) needs { arena.Memory } {
     if syntax.node(message) is .Lambda(l) && g.inlines(l) {
         // As with kotlinc, an inlined message comes before the exception: it may suspend.
         g.inline_lambda(l)
@@ -47,12 +47,12 @@ priv fn GenPtr.throw_lazily(g: codegen.GenPtr, class: arena.Bytes, message: synt
         return g.throw_created(class)
     }
     g.create(class.view())
-    if message.is_nil() {
-        g.text(standard)
-    } else {
+    if message is .Some(message) {
         g.expr(message)
-        g.call_interface(type_of(message).class.get().name.view(), "invoke", "()Ljava/lang/Object;")
+        g.call_interface(type_of(message).class_symbol().get().name.view(), "invoke", "()Ljava/lang/Object;")
         g.push_text_of()
+    } else {
+        g.text(standard)
     }
     g.throw_created(class)
 }
@@ -73,7 +73,7 @@ priv fn GenPtr.throw_error(g: codegen.GenPtr, x: syntax.CallPtr, class: arena.By
     if !g.is_reachable() { return }
     if can_suspend { g.push_text_of() }
     let held = g.keep(if can_suspend { "Ljava/lang/String;" } else { "Ljava/lang/Object;" })
-    g.line((syntax.ExprBasePtr { h: x.h }).pos())
+    g.line(x.base().pos())
     g.create(class.view())
     g.local(jvm.ALOAD, held)
     g.retire(held)
@@ -102,16 +102,16 @@ priv fn comes_first(message: syntax.Node) -> bool needs { arena.Memory } {
     while !found && rest.len() > 0 {
         let next = rest.at(rest.len() - 1)
         rest = rest.sub(0, rest.len() - 1)
-        syntax.inspect(next, { n =>
+        syntax.inspect(.Some(next), { n =>
             if found { return false }
-            if syntax.node(n) is .Assign(a) && a.get().stmts.is_nil() { found = writes_own(a.get().target) }
+            if syntax.node(n) is .Assign(a) && a.get().stmts.len() == 0 { found = writes_own(a.get().target) }
             if parts_that_run(n) is .Some(parts) {
                 rest.push_all(parts)
                 return false
             }
             found = match syntax.node(n) {
                 .Jump(j) => j.get().kind == syntax.BREAK || j.get().kind == syntax.CONTINUE
-                .When(w) => !w.get().subject.is_nil()
+                .When(w) => w.get().subject.is_some()
                 .Call(c) => calls_own(.Some(c))
                 .Binary(b) => calls_own(b.get().call)
                 .Unary(u) => calls_own(u.get().call) || (u.get().op == syntax.INC || u.get().op == syntax.DEC) && writes_own(u.get().x)
@@ -135,18 +135,18 @@ priv fn parts_that_run(n: syntax.Node) -> Option<arena.Row<syntax.Node>> needs {
     match syntax.node(n) {
         .Assign(a) => .Some(assignment_parts(a))
         .If(i) => match constant_condition(i.get().cond) {
-            .Some(yes) => .Some(arena.Row.of([if yes { i.get().then.as_node() } else { syntax.BlockPtr.node_of(i.get().otherwise) }]))
+            .Some(yes) => .Some(arena.Row.of_known([if yes { .Some(i.get().then.as_node()) } else { syntax.BlockPtr.node_of(i.get().otherwise) }]))
             .None => .None
         }
         .When(w) => {
-            if !w.get().subject.is_nil() { return .None }
+            if w.get().subject.is_some() { return .None }
             let parts = arena.Row<syntax.Node> {}
             for b in w.get().branches.view() {
-                let single = b.get().conds.len() == 1 && b.get().guard.is_nil()
-                let known = if b.get().otherwise { Option<bool>.Some(true) } else if single { constant_condition(b.get().conds.at(0).x) } else { Option<bool>.None }
-                if known is .None { for c in b.get().conds.view() { parts.push(c.x) } }
+                let single = b.get().conds.len() == 1 && b.get().guard.is_none()
+                let known = if b.get().otherwise { Option<bool>.Some(true) } else if single { constant_condition(b.get().conds.at(0).value()) } else { Option<bool>.None }
+                if known is .None { for c in b.get().conds.view() { parts.push(c.value()) } }
                 if known is .Some(yes) && !yes { continue }
-                parts.push(b.get().guard)
+                if b.get().guard is .Some(guard) { parts.push(guard) }
                 parts.push(b.get().body.as_node())
                 if known is .Some(_) { break }
             }
@@ -158,11 +158,11 @@ priv fn parts_that_run(n: syntax.Node) -> Option<arena.Row<syntax.Node>> needs {
 
 /// What an assignment evaluates, except for its call of a setter.
 pub fn assignment_parts(a: syntax.AssignPtr) -> arena.Row<syntax.Node> needs { arena.Memory } {
-    if !a.get().stmts.is_nil() { return a.get().stmts }
+    if a.get().stmts.len() > 0 { return a.get().stmts }
     let read = a.get().op != syntax.ASSIGN || access_call(a.get().target).is_some()
     let target = match syntax.node(a.get().target) {
-        .Ident(_) if !read => syntax.Node {}
-        .Member(m) if !read => m.get().x
+        .Ident(_) if !read => { return arena.Row.of([a.get().value]) }
+        .Member(m) if !read => m.get().receiver()
         _ => a.get().target
     }
     arena.Row.of([target, a.get().value])
@@ -192,7 +192,7 @@ priv fn inlines_own(f: Option<types.FunSymPtr>) -> bool needs { arena.Memory } {
 /// Whether `message` only has literals, variables, properties and operators of the JVM.
 priv fn calls_nothing(message: syntax.Node) -> bool needs { arena.Memory } {
     let calls = false
-    syntax.inspect(message, { n =>
+    syntax.inspect(.Some(message), { n =>
         match syntax.node(n) {
             .Missing | .BoolLit(_) | .CharLit(_) | .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .NullLit(_) | .StringLit(_) | .Ident(_) | .This(_) | .Member(_) => ()
             .Binary(b) => { calls = calls || b.get().call.is_some() }

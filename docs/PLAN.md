@@ -222,6 +222,13 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
+  the `equals` of `x`, where JetBrains' compares by identity.
+- A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
+  also if it assigns an `E`: `f(u)` can call another `f` then, and `u.only()` is refused.
+- After `val b = a`, `var u = b` is an `E` for ours, and an `Any?` with a smart cast for
+  JetBrains'. In a loop that assigns `u`, and after `run { u = E.B }`, `f(u)` can call another
+  `f`, and `u = null` is refused.
 - A public inline function's object with a private property that holds another
   object, and a lambda that reads it and is called in place: `object { private val
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
@@ -520,11 +527,6 @@ that returns one. None has a fix planned yet.
   `equals` of `x`, where JetBrains' compares by identity.
 - `Liar() == this` for a class `Liar` in an extension of `Any?` after `this is E`, an
   enum: "operator '==' cannot be applied to Liar and E".
-- `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
-  the `equals` of `x`, where JetBrains' compares by identity.
-- A loop that assigns `var u = a`, with `a` smart cast to `E`, ends the smart cast of `u`, also if
-  it assigns an `E`: `u.only()` is refused then, and `f(u)` can call another `f`. After `val b = a;
-  var u = b; run { u = E.B }`, `u` still is an `E`, where it isn't one for JetBrains'.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

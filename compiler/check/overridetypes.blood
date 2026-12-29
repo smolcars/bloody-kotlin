@@ -149,7 +149,10 @@ fn CheckerPtr.with_overridden_types(c: CheckerPtr, f: types.FunSymPtr) -> types.
 fn CheckerPtr.result_or_null(c: CheckerPtr, f: types.FunSymPtr, class: Option<types.ClassSymPtr>) -> types.Type needs { arena.Memory } {
     let class = class ?? { return f.get().ret }
     let result = c.with_types_overridden_from(f, class).get().ret
-    if result.is_nullable && !result.is_platform { result } else { f.get().ret }
+    if result.is_nullable && !result.is_platform { return result }
+    let own = f.get().ret
+    own.args = result.args
+    own
 }
 
 /// `with_overridden_types` for `f` in `class`, its own or one that inherits it. That can have it for an interface that the method's own class doesn't know.
@@ -157,6 +160,7 @@ priv fn CheckerPtr.with_types_overridden_from(c: CheckerPtr, f: types.FunSymPtr,
     let owner = f.get().owner ?? { return f }
     if f.get().static || f.get().name.is("<init>") { return f }
     let changed = c.with_types_of_overridden(f, class)
+    if is_java_class(owner) && !f.get().ret.args.is_empty() { changed = c.with_null_in_parts(f, changed, class) }
     if !is_java_class(owner) || !changed.get().operator || c.is_java_operator(changed) { return changed }
     changed = copy_to_change(f, changed)
     changed.update { it => it.operator = false }
@@ -228,6 +232,80 @@ priv fn CheckerPtr.with_types_of_overridden(c: CheckerPtr, f: types.FunSymPtr, c
     changed
 }
 
+/// Lets the parts of the result of `f` be null that can be for the methods that it overrides: `List<String?>` for a `List<String> all()` of Kotlin's
+/// `fun all(): List<String?>`. As in K2, that takes methods that all return the same type, and that agree on the part. Those that `class` has beside `f`
+/// count only for a result that nothing says of whether it can be null.
+// shortcut: a part that can't be null stays a `String!`, until there is a type of it whose value is still checked, as JetBrains' does.
+priv fn CheckerPtr.with_null_in_parts(c: CheckerPtr, f: types.FunSymPtr, changed: types.FunSymPtr, class: types.ClassSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    let owner = f.get().owner_class()
+    let own = f.get().ret
+    let result = with_null_of(own, c.results_of_overridden(f))
+    if class != owner {
+        let returned = c.with_types_of_overridden(f, owner).get().ret
+        if returned.is_platform || returned.may_be_mutable || returned.is_array() { result = with_null_of(result, c.results_beside(class, f)) }
+    }
+    if result.args == own.args { return changed }
+    let made = copy_to_change(f, changed)
+    made.update { it => it.ret.args = result.args }
+    made
+}
+
+/// The types that the nearest methods return which `f` overrides. None if one of them returns another type. That includes one with a type parameter of the
+/// method: K2 doesn't know it as the one of `f`.
+priv fn CheckerPtr.results_of_overridden(c: CheckerPtr, f: types.FunSymPtr) -> Vec<types.Type> needs { arena.Memory } {
+    let owner = f.get().owner_class()
+    let found: Vec<types.Type> = []
+    let is_other = false
+    nearest_above(owner, owner, { above =>
+        // Java's own say nothing.
+        let methods = if !is_java_class(above) { c.overridden_in(above, f) } else if jdk_package(above.get().name) { [] } else { c.overridden_in_java(above, f) }
+        for g in methods {
+            let t = types.subst_apply(c.member_subst(owner.this(), g.get().owner), c.with_overridden_types(g).get().ret)
+            if c.same_type(t, f.get().ret) { found.push(t) } else { is_other = true }
+        }
+        !methods.is_empty()
+    })
+    if is_other { [] } else { found }
+}
+
+/// The same types that Kotlin's methods return which `class` has beside `f`.
+priv fn CheckerPtr.results_beside(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> Vec<types.Type> needs { arena.Memory } {
+    let owner = f.get().owner_class()
+    let own = types.subst_apply(c.member_subst(class.this(), .Some(owner)), f.get().ret)
+    let found: Vec<types.Type> = []
+    nearest_above(class, owner, { above =>
+        let methods = if is_java_class(above) || owner.is_subclass_of(above) { [] } else { c.overridden_in(above, f) }
+        for g in methods {
+            let t = types.subst_apply(c.override_subst(class.this(), f, g), g.get().ret)
+            if c.same_type(t, own) { found.push(t) }
+        }
+        !methods.is_empty()
+    })
+    found
+}
+
+/// `own` with the parts that can be null which are so in all of `others` that say something of them.
+priv fn with_null_of(own: types.Type, others: Vec<types.Type>) -> types.Type needs { arena.Memory } {
+    let count = own.args.len()
+    if count == 0 || others.is_empty() { return own }
+    let args: Vec<types.Arg> = []
+    for i in 0..count {
+        let arg = own.args.at(i)
+        if arg.variance != .Star {
+            let parts = [t.args.at(i).t for t in others if t.args.len() == count && t.args.at(i).variance != .Star]
+            let part = with_null_of(arg.t, parts)
+            let is_null = parts.any({ t => t.is_nullable && !t.is_platform })
+            let is_not_null = parts.any({ t => !t.is_nullable && !t.is_platform })
+            arg.t = if part.is_platform && is_null && !is_not_null { nullable_java(part) } else { part }
+        }
+        args.push(arg)
+    }
+    let made = types.make_args(arena.Row.of<types.Arg>(args))
+    let result = own
+    if made != own.args { result.args = made }
+    result
+}
+
 /// What the Java methods that one overrides say of the collection that it returns.
 priv struct OverriddenCollection {
     is_read_only: bool = false
@@ -267,13 +345,17 @@ priv fn CheckerPtr.overridden_nullity(c: CheckerPtr, f: types.FunSymPtr, class: 
 /// Adds what the nearest methods above `class` say: all that the class of `f` overrides, or those that `class` has beside it, also of an interface that
 /// the class of `f` has too: a `T` of that one is a `String!` for a `Java<String>`, but a `String` for `class`.
 priv fn CheckerPtr.add_nullity_above(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, mut result: OverriddenNullity) needs { arena.Memory } {
-    let owner = f.get().owner_class()
+    nearest_above(class, f.get().owner_class(), { above => c.add_nullity_in(above, f, class.this(), mut result) })
+}
+
+/// Calls `is_enough` for the supertypes of `class`, but for `owner` and for those that are only above ones for which it's true.
+priv fn nearest_above(class: types.ClassSymPtr, owner: types.ClassSymPtr, is_enough: (types.ClassSymPtr) -> bool) needs { arena.Memory } {
     let seen: Vec<types.ClassSymPtr> = [class]
     let next = 0u64
     while next < seen.len() {
         let above = seen[next]
         next += 1
-        if above != class && (above == owner || c.add_nullity_in(above, f, class.this(), mut result)) { continue }
+        if above != class && (above == owner || is_enough(above)) { continue }
         above.ensure()
         if above.get().super is .Some(super) && !seen.contains(super) { seen.push(super) }
         for super in above.get().interfaces.view() { if !seen.contains(super) { seen.push(super) } }
@@ -330,7 +412,6 @@ priv fn CheckerPtr.overridden_in_java(c: CheckerPtr, class: types.ClassSymPtr, f
 }
 
 /// The methods of the Kotlin class `class` that a Java method overrides.
-// shortcut: only the result itself takes the nullability that they give it, not its type arguments, until the types of Java's methods have that of each part.
 priv fn CheckerPtr.overridden_in(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> Vec<types.FunSymPtr> needs { arena.Memory } {
     let found: Vec<types.FunSymPtr> = []
     for g in class.get().methods.get(f.get().name).view() {

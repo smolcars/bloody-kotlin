@@ -493,9 +493,14 @@ that returns one. None has a fix planned yet.
   RETURN_TYPE_MISMATCH_ON_INHERITANCE.
 - `x.a().size` for an `x` of a class that inherits `String[] a()` from Java and `fun a(): Array<out String?>?`
   from a Kotlin interface.
-- `x.l()[0].length` for a Java interface that overrides `fun l(): MutableList<String?>` of a
-  Kotlin one with `List<String> l()`. The elements are `String?` for JetBrains' and `String!`
-  for ours. The same for an iterator, a map and an array.
+- `x.f(n = 1)` and `x f 1` in a class that inherits `f` from a Kotlin interface and from a Java
+  one that overrides another's. JetBrains' refuses the first if the names of the parameter
+  differ, and the second if only one of them is `infix`.
+- `C()::two` for a class `C : K(), J<String>`, where Kotlin's `K` and Java's `J<X>` both override
+  `Object two(Map<String, ? extends T> a, T b)` of a Java `interface A<T>`: ambiguous.
+- `class R : K(), J<Int>`, where `K` implements `ClosedRange<Int>` and Java's
+  `J<T> extends ClosedRange<T>` declares `boolean contains(T value)`. JetBrains' says that `R`
+  doesn't implement it.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.

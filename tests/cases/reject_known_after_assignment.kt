@@ -655,3 +655,11 @@ fun f(start: Boolean): String {
     return when (b) { false -> "false" }
 }
 fun main() { println(f(true)) }
+// CASE: a Boolean in the last argument, after a lambda in the first one
+// REJECT: exhaustive
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: Boolean, end: Boolean) {
+    var b = start
+    two(run { b = end; 1 }, if (b != true) (when (b) { false -> "false" }) else "true")
+}
+fun main() { f(true, false) }

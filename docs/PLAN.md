@@ -706,8 +706,6 @@ that returns one. None has a fix planned yet.
 
 - Type arguments of an outer class, as in `Outer<Int>.Nested`: ours reports them at the
   start of the type, and JetBrains' at the later name or at the `<`.
-- `n += 1` with a `plusAssign` that isn't an `operator`: ours is at the `+=`, and
-  JetBrains' at the start.
 - A parameter `(x: String, y)` of a lambda that is taken apart: ours is at the `(`, and
   JetBrains' at `x`.
 - The argument `*b` for a parameter that isn't `vararg`: ours is at the `*`, and

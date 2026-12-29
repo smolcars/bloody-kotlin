@@ -25,7 +25,7 @@ pub fn CheckerPtr.check_lambda1(c: check.CheckerPtr, x: syntax.LambdaPtr, w: che
     let outer = c.get().state
     c.enter_lambda(x, inputs.parameters)
     let variables = x.get().ctx.clipped()
-    if !x.get().recv.is_nil() { variables.push(x.get().recv) }
+    if x.get().recv is .Some(recv) { variables.push(recv) }
     variables.push_all(inputs.parameters)
     let loop_variables = c.begin_repeated_body(x)
     if !x.get().inline {
@@ -56,6 +56,13 @@ pub fn CheckerPtr.check_lambda1(c: check.CheckerPtr, x: syntax.LambdaPtr, w: che
     c.end_loop(loop_variables)
     c.update { it => it.state = outer }
     c.forget_assigned(x)
+    // The code after it has the values that they were aliases of. As in K2, a check there says nothing of a variable that this may assign at any time.
+    if runs_at_any_time(x) {
+        for v in loop_variables.were_aliases.view() { c.get().flow_vars.alias_vars.set(v, true) }
+    } else if c.get().flow_vars.alias_vars.len() > 0 && check.returns_to(x) {
+        // A block in it that ends with `return@label` doesn't leave the code after.
+        for v in c.assigned_in_place(arena.Row.of([syntax.BlockPtr.node_of(x.get().body)])).view() { c.end_alias(v) }
+    }
     if exit is .Some(end) { c.keep_aliases(x, end.get()) }
     c.update { it => it.flow_vars.exit_watch = outer_watch }
     let is_unit = w.ret.kind == .Unit
@@ -149,10 +156,10 @@ priv fn CheckerPtr.enter_lambda(c: check.CheckerPtr, x: syntax.LambdaPtr, parame
         for i in 0..declared.len() { if declared.at(i).get().name.eq(v.get().name) { declared.set(i, v) } }
     }
     c.entry_param_clash(x)
-    for p in x.get().anon_ctx.view() { if !p.get().name.is("_") && !p.get().sym.is_nil() && !c.get().state.r#scope.declare(p.get().sym) { c.refuse_lambda(p.get().p, .SameName, [p.get().name.to_str()]) } }
+    for p in x.get().anon_ctx.view() { if !p.get().name.is("_") && p.get().sym is .Some(sym) && !c.get().state.r#scope.declare(sym) { c.refuse_lambda(p.get().p, .SameName, [p.get().name.to_str()]) } }
     c.anon_modifiers(x.get().anon_mods)
     c.push_contexts(x.get().ctx, x.as_node())
-    if !x.get().recv.is_nil() { c.update { it => it.state.recvs = c.get().state.recvs.clipped().with(check.ImplicitRecv { sym: x.get().recv, label: x.get().label, depth: c.get().state.lambdas.len(), owner: x.as_node() }) } }
+    if x.get().recv is .Some(recv) { c.update { it => it.state.recvs = c.get().state.recvs.clipped().with(check.ImplicitRecv { sym: recv, label: x.get().label, depth: c.get().state.lambdas.len(), owner: x.as_node() }) } }
 }
 
 /// Drops the smart casts that don't hold in the body of `x` if it runs again. As in K2, a lambda that may run more than once is a loop: the variables that it assigns have no smart cast at its start, but those that it only increments, decrements or assigns with an operation do. Call `end_loop` with the result after the body.
@@ -175,13 +182,7 @@ priv fn CheckerPtr.begin_repeated_body(c: check.CheckerPtr, x: syntax.LambdaPtr)
 priv fn CheckerPtr.forget_assigned(c: check.CheckerPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
     let assigned = c.watched_vars(arena.Row.of<syntax.Node>([syntax.BlockPtr.node_of(x.get().body)]))
     if runs_at_any_time(x) {
-        let casts = c.smart_casts(assigned)
-        c.reset_unstable(assigned, casts)
-        let entries = casts.walk()
-        while entries.next() is .Some((v, t)) {
-            // It stays if every value that this lambda and the others assign is of that type.
-            if c.get().flow_vars.frame_assigns.get(check.VarFrame { v: v, frame: x }).len() > 0 && c.var_stable(v, t) { c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with(check.Narrow { sym: v, t: t })) }
-        }
+        c.keep_casts(assigned)
         return
     }
     if assigned.len() > 0 && (x.get().once || x.get().at_most_once) {
@@ -189,13 +190,30 @@ priv fn CheckerPtr.forget_assigned(c: check.CheckerPtr, x: syntax.LambdaPtr) nee
         let reached = c.reached_assigns(syntax.BlockPtr.node_of(x.get().body))
         assigned = assigned.remove_matching({ v => !reached.get(v.get().name) })
     }
-    let later = check.escaping_assigns(syntax.BlockPtr.node_of(x.get().body))
+    let later = check.escaping_assigns(x.as_node())
     if assigned.len() == 0 || later.len() == 0 {
         c.reset(assigned)
         return
     }
     let (in_place, at_any_time) = (arena.Row<types.VarSymPtr> {}, arena.Row<types.VarSymPtr> {})
     for v in assigned.view() { if later.any_match({ name => name.eq(v.get().name) }) { at_any_time.push(v) } else { in_place.push(v) } }
-    c.reset_unstable(at_any_time, c.smart_casts(at_any_time))
+    c.keep_casts(at_any_time)
     c.reset(in_place)
+}
+
+/// Keeps the smart casts of `variables`, which code that may run at any time assigned: each read decides whether one holds (see `var_stable`). Those of their properties end.
+priv fn CheckerPtr.keep_casts(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
+    let casts = c.smart_casts(variables)
+    let ended = arena.Row<types.VarSymPtr> {}
+    for v in variables.view() {
+        let t = c.get().state.r#scope.narrowed(v)
+        if types.Type.same(t, v.get().type) || c.get().flow_vars.nested_assigns.get(v).len() == 0 {
+            ended.push(v)
+            continue
+        }
+        c.add_narrow(check.Narrow { sym: v, t: t })
+        c.drop_members(v)
+        c.unalias(v)
+    }
+    c.reset_unstable(ended, casts)
 }

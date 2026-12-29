@@ -33,7 +33,7 @@ interface Q { fun q(): Int }
 fun f(x: Any, c: Boolean): Int { val b = x is P; if (c) { if (x !is Q) return 0 }; return if (b) x.p() + x.q() else 0 }
 fun main() { println(f(1, true)) }
 // CASE: null where the val is false
-// REJECT: unresolved reference: q
+// REJECT: only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type Q?
 interface Q { fun q(): Int }
 fun f(x: Any?): Int { val b = x != null; if (x !is Q?) return 0; return if (b) 0 else x.q() }
 fun main() { println(f(1)) }

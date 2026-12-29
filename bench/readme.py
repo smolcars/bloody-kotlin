@@ -1,4 +1,10 @@
-"""README's table: programs of 31 and 301 generated files, compiled by JetBrains' compiler and ours, started fresh and kept running."""
+"""README's table: programs of 31 and 301 generated files, compiled by JetBrains' compiler and ours, started fresh and kept running.
+
+    python3 bench/readme.py [COMPILER]
+
+COMPILER is our compiler, by default the one of the last commit in bench/commits as the workflow stores it. KOTLIN_HOME has to be the
+folder of kotlinc 2.5.0, and BLOODY_KOTLIN_WORK an existing folder for everything that is written, or /work/w. The rows go to
+results/readme.json there."""
 import json, os, shutil, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -6,16 +12,23 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import check_server
 
-WORK = Path("/work/w")
+WORK = Path(os.environ.get("BLOODY_KOTLIN_WORK", "/work/w"))
 KC, OUT = WORK / "kc", WORK / "results"
 HOME = os.environ["KOTLIN_HOME"]
 STDLIB, JAR = HOME + "/lib/kotlin-stdlib.jar", HOME + "/lib/kotlin-compiler.jar"
-sha = subprocess.check_output(["git", "rev-parse", "--short=12", (ROOT / "bench/commits").read_text().split()[-1]], cwd=ROOT, text=True).strip()
+if len(sys.argv) > 1:
+    COMPILER = str(Path(sys.argv[1]).resolve(strict=True))
+else:
+    sha = subprocess.check_output(["git", "rev-parse", "--short=12", (ROOT / "bench/commits").read_text().split()[-1]], cwd=ROOT, text=True).strip()
+    COMPILER = str(KC / f"kc-{sha}")
+# check_server runs the programs with these.
+(WORK / "tmp").mkdir(exist_ok=True)
+os.environ.setdefault("TMPDIR", str(WORK / "tmp"))
 OURS, THEIRS = "Blood", "JetBrains"
 # The heap limit of JetBrains' compiler. 4 GiB make it no faster.
 HEAP = "2g"
-FRESH = {OURS: [str(KC / f"kc-{sha}"), "-j", "4"], THEIRS: [HOME + "/bin/kotlinc", "-Xbackend-threads=4"]}
-KEPT = {OURS: [str(KC / f"kc-{sha}"), "-serve"], THEIRS: ["java", f"-Xmx{HEAP}", "-Dkotlin.environment.keepalive=true",
+FRESH = {OURS: [COMPILER, "-j", "4"], THEIRS: [HOME + "/bin/kotlinc", "-Xbackend-threads=4"]}
+KEPT = {OURS: [COMPILER, "-serve"], THEIRS: ["java", f"-Xmx{HEAP}", "-Dkotlin.environment.keepalive=true",
                              # By default the JVM drops compiled code again and again, and 301 files then take 68 s and not 42.
                              "-XX:ReservedCodeCacheSize=600m", "-cp", f"{WORK}/kept:{JAR}", "Kept"]}
 OPTIONS = {OURS: ["-j", "4"], THEIRS: ["-Xbackend-threads=4"]}
@@ -30,11 +43,12 @@ def fresh(command, args, folder):
     p.returncode = os.waitstatus_to_exitcode(status)
     if p.returncode:
         raise SystemExit(f"{command[0]} ended with {p.returncode}")
-    return wall, use.ru_utime + use.ru_stime, use.ru_maxrss / 1024
+    return wall, use.ru_utime + use.ru_stime, use.ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
 
 
 def main():
     OUT.mkdir(exist_ok=True)
+    print(COMPILER, flush=True)
     (WORK / "kept").mkdir(exist_ok=True)
     subprocess.run(["javac", "-cp", JAR, "-d", str(WORK / "kept"), str(ROOT / "bench/Kept.java")], check=True)
     records = []

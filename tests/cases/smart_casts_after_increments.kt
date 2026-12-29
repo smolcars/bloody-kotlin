@@ -70,7 +70,8 @@ fun nested(p: P?): Int { var q = p; if (q == null) return 0; try { try { run { q
 fun again(p: P?): Int { var q = p; if (q == null) return 0; try { run { q += 1 }; q = P(3) } catch (e: Exception) { println(q.n) }; return q.n }
 fun asserted(p: P?): Int { var q = p; if (q == null) return 0; try { run { q += 1 }; q!!; println("e") } finally { println(q.n) }; return q.n }
 fun checked(p: P?): Int { var q = p; if (q == null) return 0; try { run { q += 1 }; if (q == null) return 1 } catch (e: Exception) { println(q.n) }; return q.n }
+fun compared(p: P?): Boolean { var q = p; if (q == null) return false; val same = try { 1 == run { q += 1; 1 } } finally { println(q.n) }; println(q.n); return same }
 fun main() {
     println(last(P(1))); println(inFinally(P(1))); println(set(P(1))); println(argument(P(1))); println(branch(P(1), true)); println(branch(P(1), false))
-    println(nested(P(1))); println(again(P(1))); println(asserted(P(1))); println(checked(P(1)))
+    println(nested(P(1))); println(again(P(1))); println(asserted(P(1))); println(checked(P(1))); println(compared(P(1)))
 }

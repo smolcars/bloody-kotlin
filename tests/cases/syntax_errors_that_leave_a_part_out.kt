@@ -1,6 +1,5 @@
 // CASE: an object without its name
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:5
 class Outer {
     @Anno
     object : Any() {
@@ -18,7 +17,6 @@ class Foo<P> {
 fun use(f: Foo<Int>) { val a: String = f.a; val b: String = f.b }
 // CASE: context parameters written as variables declare those
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:9 Main.kt:3:9
 context(val a: String)
 val b: Int get() = 1
 context(val a: String)
@@ -72,7 +70,6 @@ fun use(i: I.A, b: B<Int>): String = b
 // NAMES:
 // ONLY OURS: Main.kt:8:5: TYPE_ARGUMENTS_FOR_OUTER_CLASS_WHEN_NESTED_REFERENCED
 // ONLY JETBRAINS: Main.kt:8:12: NESTED_CLASS_ACCESSED_VIA_INSTANCE_REFERENCE
-// OTHER COLUMNS: Main.kt:6:16
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C<T> { companion object }
 class D { val b = D(); val c = 1 }

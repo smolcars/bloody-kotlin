@@ -113,6 +113,7 @@ proof build
 proof compare-cases
 proof compare-programs
 proof compare-generated
+proof compare-broken
 proof compare-kotlin "${KOTLIN_SOURCE:?}"
 proof check-files
 proof check-options
@@ -167,6 +168,22 @@ takes about seven minutes:
 
 ```sh
 proof compare-generated --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
+```
+
+[compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
+lost, which valid programs can't. It takes the valid programs of `tests/cases` about
+lambdas, calls, overloads, branches and smart casts and breaks each in one place,
+chosen by a fixed seed: a type that can be null, another type, a member that
+isn't there, a second value for a `val`, another literal. Both compilers must
+find as many errors in each line. If both accept a broken program, a JVM verifies
+every class of it, and it must print the same. The summary
+counts first the programs that only JetBrains' compiler refuses, as ours then accepts unsafe
+code. The [known differences](../tests/generated/broken.tsv) are recorded
+as those of `compare-generated` are. For a change to the checker, name the
+cases it's about and break them in more places:
+
+```sh
+proof compare-broken lambda --each 20 --base OLD_COMPILER
 ```
 
 Run `blood lint` separately and inspect all warnings. `blood test -k TEXT` runs

@@ -57,3 +57,52 @@ fun <T> k12(x: T): T { val y = if (x == null || x is I && x is J) x else return 
 fun <T> k17(x: T): T { val y = if (x == null || x is String || x is Int) x else return x; return y }
 fun <T> k18(x: T): T { val y = if (x is String? || x is Int?) x else return x; return y }
 fun main() {}
+// CASE: null of another type parameter
+// REJECT: type mismatch: inferred type is
+interface I
+class N(val n: Int) : I
+inline fun <reified U : Any, T> bad(x: T): U {
+    if (x == null || x is I && x is U) { val y = x; return y }
+    throw IllegalStateException()
+}
+inline fun <reified U : Any, T> bad2(x: T): List<U> {
+    if (x == null || x is I && x is U) { val y = x; return listOf(y) }
+    throw IllegalStateException()
+}
+inline fun <reified U, T> bad3(x: T): U {
+    if (x == null || x is I && x is U) { val y = x; return y }
+    throw IllegalStateException()
+}
+inline fun <reified U : Any, T> bad4(x: T): U {
+    if (x == null || x is U) { val y = x; return y }
+    throw IllegalStateException()
+}
+inline fun <reified U : Any, T> bad5(x: T): U {
+    if (x is U?) { val y = x; return y }
+    throw IllegalStateException()
+}
+inline fun <reified U : Any, T> bad6(x: T): U {
+    if (x is I?) { if (x is U?) { val y = x; return y } }
+    throw IllegalStateException()
+}
+inline fun <reified U : Any, T> bad7(x: T): U {
+    if (x is U?) { if (x is I?) { val y = x; return y } }
+    throw IllegalStateException()
+}
+inline fun <reified U : Any, T> bad8(x: T): U {
+    when (x) { null, is U -> { val y = x; return y } }
+    throw IllegalStateException()
+}
+fun main() {}
+
+// CASE: checked twice
+// REJECT: type mismatch: inferred type is
+interface I
+class N(val n: Int) : I
+class H<T>(val v: T)
+fun <T> w1(h: H<T?>): T { if (h.v == null || h.v is I) { val y = h.v; return y }; throw Error() }
+fun <T> w2(x: T?): T { if (x is I?) { if (x == null || x is N) { val y = x; return y } }; throw Error() }
+fun <T> w3(x: T): T & Any { if (x is I?) { if (x == null || x is N) { val y = x; return y } }; throw Error() }
+fun <T> w4(x: T): T { var y: T? = x; when (y) { null -> print(1); is N -> print(2); else -> return x }; val z = y; return z }
+fun <T> w5(x: T): N { if (x is I?) { if (x == null || x is N) { val y = x; return y } }; throw Error() }
+fun main() {}

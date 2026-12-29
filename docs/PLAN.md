@@ -681,6 +681,8 @@ that returns one. None has a fix planned yet.
   function casts most objects that it loads.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `if (x is U?) { val y = x; return y }` for an `x: T` in a function that returns a `T`, with a reified
+  `U : Any`: an intersection can't say yet that its null is that of the `T` and not of the `U`.
 - `if (x == null) { val z = x; return z }` for an `x: T` in a function that returns a `T`, and
   `listOf(x)` for a `List<T>` there: "Nothing? but T was expected". `return x` works.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.

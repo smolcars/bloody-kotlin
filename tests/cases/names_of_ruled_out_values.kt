@@ -1,6 +1,7 @@
 // Which values a `when` needn't cover after an `is`, a cast, a comparison or a branch of another `when`, as K2 has it.
 // CASE: sealed classes that share a subclass
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 sealed interface A
 interface B : A
 sealed interface C : A
@@ -127,6 +128,7 @@ fun <U : T?> c45(s: U) { when (s) { null, is T1 -> {}; else -> when (s) { is T2 
 fun main() {}
 // CASE: null beside a class
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 sealed interface S { fun s() = 1 }
 class A(val a: Int) : S
 class B(val b: Int) : S

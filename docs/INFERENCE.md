@@ -129,11 +129,11 @@ finish the call and report the error. They solve each branch of a tree alone, as
 `open_join` puts off what the branches have in common until each has its type. These calls
 are left to them:
 
-- calls with a collection literal in an argument, and calls inside a builder's lambda
-- calls with a lambda that gives a collection literal or, with `return@label`, a lambda, has
-  annotations, takes a parameter from a `*`, is passed to a function with `@OnlyInputTypes`, or
-  is for a builder or a composable function, and calls with an anonymous function that has a
-  receiver, context parameters or a name
+- calls with a collection literal or a name that only its type explains in an argument, and calls
+  inside a builder's lambda
+- calls with a lambda that gives a collection literal or, with `return@label`, a lambda, is for a
+  `@NoInfer` type, a builder or a functional interface with a composable method, and calls with an
+  anonymous function that has a name or is a `suspend fun`
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
   `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
 - calls with a callable reference whose name the checker can't list everything for, as a static
@@ -143,15 +143,21 @@ are left to them:
   because one is an extension of another type, one needs a context or none is clearly the best.
   The old rules resolve the call again then, and report the errors. The right side of a number's
   operator is solved with the choice of its overload, in [operands.blood](../compiler/check/operands.blood)
-- calls with type arguments, context arguments, `@NoInfer` or an argument that turns into a
-  functional interface or a suspend function, or may for one of several overloads
-- a reified parameter that would be an intersection, which can be an error
-- calls whose solution mentions a captured type, and calls of a function with an `@Exact`
-  parameter or receiver
+- calls with a value that turns into a functional interface or a suspend function, or may for one
+  of several overloads
+- a reified parameter that would be an intersection, which can be an error, and one of a Java
+  function with a class as its bound
+- calls of a function whose type parameter has a captured type as its bound: the `bar` of a
+  `Foo<*>` with a `fun <T : B> bar(t: T)`
 - an elvis whose right side is a name that only the left side's type explains, as `RED` in
   `color() ?: RED`
 
 The old rules can only go when the last of these has moved.
+
+A value of a type with a projection has captured types. `Types.capture_of_host` and `captures_of_host` pair them
+with type parameters of the checker, so that the body of a lambda, a call in it and an error can name them. What
+a lambda takes from the receiver of its call, the `it` of `box.map { it }` for a `Box<*>`, is one of them too, and
+reads of one value share theirs ([inferred_captures.blood](../compiler/check/inferred_captures.blood)).
 
 A tree stays with the old checker when a leaf isn't finished: a generic call that is left to
 the old rules, a call with a lambda, a callable reference or a collection literal. It also does if a class in it has
@@ -222,7 +228,7 @@ what is right, not its source, which can be of another version.
 ## Left out for now
 
 Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-They are refused. Also `@NoInfer`, raw and dynamic types,
+They are refused. Also raw and dynamic types,
 solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
 about empty intersections. Comments marked `shortcut:` name the places in the
 code.
@@ -334,7 +340,7 @@ These valid programs are refused. The old checker accepts those marked "main".
 - [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
       doesn't compile either.
 - [ ] Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-- [ ] Raw and dynamic types and `@NoInfer`, see "Left out for now".
+- [ ] Raw and dynamic types, see "Left out for now".
 - [ ] A call with two lambdas, of which one is passed for a type variable and the other
       decides between the overloads.
 - [ ] A lambda without a written type for a `F<*>` with a
@@ -375,12 +381,10 @@ written against the rules.
 | `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
 | `same({ x: String -> println(x) }, { s })` for a `same(f: (T) -> Unit, g: () -> T)`, where `s` is a `String?` and the call also has a type from Java | refuses it | accepted, fails when it runs | The step that reports the inference's errors. Until then only types that never fit are reported, as for `{ "a" }`, not a function, another number or a null beside a type from Java |
 | `over(1, { x: Int -> println(x) }, { "a" })` with a second `over` for a String, or `same({ x: Int -> println(x) }, { "a" })` in the lambda of a `buildList` without type arguments | refuses them | accepted, fails when it runs | The steps for overloads and builders: the older rules finish these calls alone |
-| `add(m) { 1 }` and `add(m, ::one)` for an `m: MutableList<out Any>`, `MutableList<in String>` or `MutableList<*>` and an `add(m: MutableList<T>, g: () -> T)` | refuses it | accepted | The step for special types: the lambda isn't compared with a captured type |
 | `same({ x: MutableList<Any> -> x.add("") }, { mutableListOf<Int>(1) })`, also with an `in` instead of an invariant type argument | refuses it | accepted | The step that reports the inference's errors. Some calls are typed before the type that is expected of them is known: those in `return@label f()`, `run { return@run f() }` and `f()!!` and those with a lambda without types. So the type arguments of a call aren't certain |
 | `same({ x: Byte? -> println(x) }, { 1 + 2 })`, also for a `Long`, a `Long?` or an unsigned number | refuses it | accepted, fails when it runs | The same step and for the same reason: an `Int` can still be a literal of another type |
-| `same({ x: U -> println(x) }, { 1 })` for a `<U : A>`, and `same({ x: List<String> -> println(x) }, { list })` for a `List<*>`, an `Inv<*>` or an `Inv<out A>` | refuses them | accepted | The step for special types: what is captured has its bounds here, so it's not certain what a literal or a captured type is compared with |
+| `same({ x: U -> println(x) }, { 1 })` for a `<U : A>` | refuses it | accepted | The step that reports the inference's errors: the older rules give the literal the type `U` |
 | `id(name ?: same({ x: Int -> println(x) }, { "a" }))` for a `String?` | refuses it | accepted, fails when it runs | The step that reports the inference's errors: the call around the `?:` is finished by the older rules |
-| `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: captured types |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
 | `id(En::compareTo)` for an enum `En` | accepts it | refused, ambiguous | Nothing here: the checker has no type for what these name |
 | `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |

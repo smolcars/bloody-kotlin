@@ -466,6 +466,15 @@ interface E {
     operator fun compareTo(other: Any): Unknown
     operator fun contains(other: Any): Unknown
 }
+// CASE: element through extensions without the operator modifier
+// NAMES:
+class Foo
+fun Foo.get(i: Int) = 1
+fun Foo.set(i: Int, v: Int) {}
+val x = Foo()[0]
+fun f() {
+    Foo()[0] = 1
+}
 // CASE: increment of a literal
 // NAMES:
 fun f() {

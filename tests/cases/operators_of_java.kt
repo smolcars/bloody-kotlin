@@ -544,6 +544,12 @@ fun d(r: Str<String>) { var x = r; x++; x-- }
 fun e(r: Str<Int>) { var x = r; x++ }
 fun f() { var i = In<String>().Inner(); i++; i--; var g = In<String>().Generic<Int>(); g++ }
 
+// CASE: a step whose type parameters are the bounds of each other
+// NAMES:
+// FILE: C.java
+public class C { public <T extends U, U extends T> T inc() { return null; } public C dec() { return this; } }
+// FILE: Main.kt
+fun f(c: C) { var x = c; x--; c.inc() }
 // CASE: operators beside functions that lack the modifier
 // FILE: J.java
 public class J {

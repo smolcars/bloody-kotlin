@@ -30,7 +30,6 @@ fun <T, S : Number> cast21(x: T): S? { if (x is String) return x as S; return nu
 fun <T, S> cast22(x: T): S? { if (x != null) return x as S; return null }
 fun <T, S> cast23(x: T & Any): S? { if (x is P) return x as S; return null }
 fun <T, S> cast24(x: T): List<S>? { if (x is List<*>) return x as List<S>; return null }
-fun <T, S> cast25(x: T): List<S>? { if (x is Collection<*> && x is P) return x as List<S>; return null }
 fun <T, S> cast26(x: T): S? { x as P; x as Q; return x as S }
 fun <T, S> cast27(x: T): S? { x as P; x as Q; return x as? S }
 fun <T, S> cast28(i: T): S? { var x = i; if (x is P) return x as S; return null }
@@ -58,3 +57,21 @@ fun <T : K, S : K2> never18(x: T): S? { x as P; return x as S }
 fun <T : K, S : K2> never19(x: T): S? { x as F; return x as S }
 fun <T : K, S : K2> never20(x: T): S? { x as K2; return x as S }
 fun <T : K, S : P> never21(x: T): S? { x as K2; x as P; return x as S }
+fun <S : K> class1(x: Any): S? { if (x is P) return x as S; return null }
+fun <S : K> class2(x: Any?): S? { if (x is P) return x as S; return null }
+fun <T, S : K> class3(x: T): S? { if (x is P) return x as S; return null }
+fun <T : Any, S : K> class4(x: T): S? { if (x is P) return x as S; return null }
+fun <T : Q, S : K> class5(x: T): S? { if (x is P) return x as S; return null }
+fun <T : K2, S : K> class6(x: T): S? { if (x is P) return x as S; return null }
+fun <S : K> class7(x: P): S? = x as S
+fun <T : P, S : K> class8(x: T): S? = x as S
+fun <T, S : K> class9(x: T): S? = x as S
+fun <T> class10(x: T): K? { if (x is P) return x as K; return null }
+fun class11(x: Any): K? { if (x is P) return x as K; return null }
+fun <T, S : K> class12(x: T): S? { if (x is P && x is Q) return x as S; return null }
+fun <T, S : K> class13(x: T & Any): S? { if (x is P) return x as S; return null }
+fun <T, S : Q> class14(x: T): S? { if (x is P) return x as S; return null }
+fun <T> class15(x: T): Q? { if (x is P) return x as Q; return null }
+fun <T, S : K> class16(x: T): S? { x as P; return x as S }
+fun <T, S : K> class17(x: T): S? { if (x is K2) return x as S; return null }
+fun <T, S : K> class18(x: T): S? { if (x is P?) return x as S; return null }

@@ -431,6 +431,8 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `c.q(null)` for a Java class `C extends J implements K` that doesn't declare `q`, where
+  `J` has a `void q(String x)` and Kotlin's `K` a `fun q(x: String)`.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -637,6 +639,9 @@ that returns one. None has a fix planned yet.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `x.g.length` for an `x: Both`, where `interface Both extends J, K` is Java's, `J` has a
+  `String getG()` and Kotlin's `K` a `val g: String?`. JetBrains' takes the getter of `J`,
+  a `String!`, ours the property.
 - `s.length` for `var s: String? = first` after the statement
   `s != null || (if (c) { s = "a"; true } else { s = "b"; true })`. In a condition it works.
 - `s.length` after `c || (try { s = "a"; b } catch (e: Exception) { return })`, if `s` had a

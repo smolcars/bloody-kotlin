@@ -1,0 +1,146 @@
+// The type of a Java method's result or parameter where the methods that it overrides, or those beside it in a class that inherits it, say different things.
+// FILE: Shared.kt
+interface N { fun f(): String? }
+interface S { fun f(): String }
+interface G<T> { fun i(): T; fun h(): T? }
+interface PN { fun q(x: String) }
+interface PQ { fun q(x: String?) }
+interface X1 : JIN, S
+interface X2 : S, JIN
+interface X3 : N, JINN
+interface X4 : JINN, N
+abstract class X5 : Un(), N
+abstract class X6 : JG1<String>(), G<String>
+abstract class X7 : JG1<String?>(), G<String?>
+abstract class X8 : Conf(), N
+abstract class X9 : Conf(), S
+abstract class Y1 : JB(), JIN
+abstract class Y2 : JB(), JINN
+abstract class Y3 : JB(), JMk
+interface Y4 : JIU, N
+interface KM : N { override fun f(): String }
+abstract class Y5 : JB(), KM, N
+abstract class Y6 : JBKM()
+abstract class KC : JQ(), PN
+// FILE: org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target({ElementType.METHOD, ElementType.PARAMETER, ElementType.FIELD, ElementType.TYPE_USE}) public @interface NotNull {}
+// FILE: org/jetbrains/annotations/Nullable.java
+package org.jetbrains.annotations; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target({ElementType.METHOD, ElementType.PARAMETER, ElementType.FIELD, ElementType.TYPE_USE}) public @interface Nullable {}
+// FILE: org/jspecify/annotations/NullMarked.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE, ElementType.METHOD, ElementType.CONSTRUCTOR, ElementType.PACKAGE, ElementType.MODULE})
+public @interface NullMarked {}
+// FILE: org/jspecify/annotations/NullUnmarked.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE, ElementType.METHOD, ElementType.CONSTRUCTOR, ElementType.PACKAGE, ElementType.MODULE})
+public @interface NullUnmarked {}
+// FILE: A.java
+import org.jetbrains.annotations.*; public abstract class A implements I { public @Nullable String f(){return null;} public void q(@NotNull String x){} }
+// FILE: B.java
+public interface B extends I { }
+// FILE: Conf.java
+import org.jetbrains.annotations.*; public abstract class Conf implements S { public @Nullable String f(){return null;} }
+// FILE: ConfN.java
+public abstract class ConfN extends Conf implements N { }
+// FILE: ConfS.java
+public abstract class ConfS extends Conf implements S { }
+// FILE: Dia.java
+import org.jetbrains.annotations.*; public abstract class Dia extends A implements B { public @Nullable String f(){return null;} }
+// FILE: Dia2.java
+import org.jetbrains.annotations.*; public abstract class Dia2 extends A implements B { public void q(@NotNull String x){} }
+// FILE: I.java
+import org.jetbrains.annotations.*; public interface I { @NotNull String f(); void q(@Nullable String x); }
+// FILE: JB.java
+public abstract class JB { public String f(){return null;} }
+// FILE: JBIN.java
+public abstract class JBIN extends JB implements JIN { }
+// FILE: JBKM.java
+public abstract class JBKM extends JB implements KM, N { }
+// FILE: JBMk.java
+public abstract class JBMk extends JB implements JMk { }
+// FILE: JG1.java
+public abstract class JG1<T> implements G<T> { public T i(){return null;} public T h(){return null;} }
+// FILE: JIN.java
+import org.jetbrains.annotations.*; public interface JIN { @Nullable String f(); }
+// FILE: JINN.java
+import org.jetbrains.annotations.*; public interface JINN { @NotNull String f(); }
+// FILE: JIU.java
+import org.jspecify.annotations.*; @NullUnmarked public interface JIU { String f(); }
+// FILE: JMk.java
+import org.jspecify.annotations.*; @NullMarked public interface JMk { String f(); }
+// FILE: JNS.java
+public interface JNS extends JIN, S { }
+// FILE: JQ.java
+public abstract class JQ { public void q(String x){} }
+// FILE: M0.java
+import org.jetbrains.annotations.*; public class M0 { public void q(@NotNull String x){} }
+// FILE: M1.java
+import org.jetbrains.annotations.*; public class M1 extends M0 { public void q(@Nullable String x){} }
+// FILE: M2.java
+import org.jetbrains.annotations.*; public class M2 extends M1 { public void q(@NotNull String x){} }
+// FILE: Un.java
+import org.jspecify.annotations.*; @NullUnmarked public abstract class Un { public String f(){return null;} }
+// FILE: UnN.java
+public abstract class UnN extends Un implements N { }
+// FILE: W0.java
+import org.jetbrains.annotations.*; public class W0 { public @NotNull Object f(){return "";} public void q(@Nullable String x){} }
+// FILE: Wide.java
+import org.jetbrains.annotations.*; public class Wide extends W0 { public @Nullable String f(){return null;} public void q(@NotNull String x){} }
+// FILE: Wide2.java
+public class Wide2 extends Wide { public String f(){return null;} }
+// CASE: results of methods beside others
+// NAMES:
+// FILE: Main.kt
+fun use(x1: X1, x2: X2, x3: X3, x4: X4, x5: X5, x6: X6, x7: X7, x8: X8, x9: X9, y1: Y1, y2: Y2, y3: Y3, y4: Y4, y5: Y5, y6: Y6, unn: UnN, cn: ConfN, cs: ConfS, jm: JBMk, jn: JBIN, js: JNS) {
+    val a01: Unit = x1.f()
+    val a02: Unit = x2.f()
+    val a03: Unit = x3.f()
+    val a04: Unit = x4.f()
+    val a05: Unit = x5.f()
+    val a06: Unit = x6.i()
+    val a07: Unit = x7.i()
+    val a08: Unit = x8.f()
+    val a09: Unit = x9.f()
+    val b01: Unit = y1.f()
+    val b02: Unit = y2.f()
+    val b03: Unit = y3.f()
+    val b04: Unit = y4.f()
+    val b05: Unit = y5.f()
+    val b06: Unit = y6.f()
+    val c01: Unit = unn.f()
+    val c02: Unit = cn.f()
+    val c03: Unit = cs.f()
+    val c04: Unit = jm.f()
+    val c05: Unit = jn.f()
+    val c06: Unit = js.f()
+}
+fun main() {}
+// CASE: types that annotations of Java disagree about
+// NAMES:
+// FILE: Main.kt
+fun use(d: Dia, d2: Dia2, m2: M2, k: KC, w: Wide, w2: Wide2) {
+    val a1: Unit = d.f()
+    d2.q(null)
+    m2.q(null)
+    k.q(null)
+    val a2: Unit = w.f()
+    val a3: Unit = w2.f()
+    w.q(null)
+}
+fun main() {}
+// CASE: override of one of two methods whose parameters differ
+// NAMES:
+// FILE: Above.java
+import org.jetbrains.annotations.*; public interface Above { Above foo(@NotNull String name); }
+// FILE: Below.java
+import org.jetbrains.annotations.*; public interface Below extends Above { @NotNull Below foo(@Nullable String name); }
+// FILE: Main.kt
+abstract class Kotlins : Above { override fun foo(name: String): Above = this }
+abstract class First : Kotlins(), Below { abstract override fun foo(name: String?): Below }
+abstract class Second : Below, Kotlins() { abstract override fun foo(name: String?): Below }
+abstract class Third : Kotlins(), Below { abstract override fun foo(name: String): Below }
+abstract class Neither : Kotlins(), Below
+fun use(a: First, b: Below, c: Second) { a.foo(null); b.foo(null); c.foo(null); a.foo(""); c.foo(""); val t: Unit = a.foo("") }
+fun main() {}

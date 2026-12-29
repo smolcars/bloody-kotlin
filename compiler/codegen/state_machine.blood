@@ -14,7 +14,6 @@ pub struct StateMachine {
     /// The class of its continuation.
     class: arena.Bytes = arena.Bytes {}
     result_type: types.Type = types.Type {}
-    line: i64 = 0
     /// How its continuation calls it to resume it. A lambda's own class does that.
     callee: Option<Callee> = .None
     /// Its continuation keeps `this` for it.
@@ -45,9 +44,9 @@ pub struct StateMachine {
     restored: arena.Row<i64> = arena.Row<i64> {}
     /// The locals that have a value at the dispatch.
     entry: arena.Row<i64> = arena.Row<i64> {}
-    dispatch: classfile.LabelPtr = classfile.LabelPtr {}
+    dispatch: Option<classfile.Label> = .None
     /// The resume points, and for each whether the result is checked after the dispatch instead of there.
-    resumes: arena.Row<classfile.LabelPtr> = arena.Row<classfile.LabelPtr> {}
+    resumes: arena.Row<classfile.Label> = arena.Row<classfile.Label> {}
     checked_later: arena.Row<bool> = arena.Row<bool> {}
     /// The fields of the continuation's class for locals.
     fields: arena.Row<arena.Bytes> = arena.Row<arena.Bytes> {}
@@ -79,18 +78,18 @@ struct ZeroedLocal { slot: i64, descriptor: arena.Bytes }
 /// Starts the body of the suspend function `d`. Its parameters have locals, and so has its continuation, `completion`.
 pub fn GenPtr.suspendFun(g: codegen.GenPtr, d: syntax.FunDeclPtr, name: arena.Bytes, descriptor: arena.Bytes, completion: i64, resume: ResumeCall) needs { arena.Memory } {
     let sm = arena.Ref.new(StateMachine {
-        name, descriptor, completion, returns_unit: d.get().sym.get().ret.kind == .Unit, has_this: resume.has_this, this_is_parameter: resume.this_is_parameter, callee: resume.callee, line: d.get().p.line,
+        name, descriptor, completion, returns_unit: d.get().sym.get().ret.kind == .Unit, has_this: resume.has_this, this_is_parameter: resume.this_is_parameter, callee: resume.callee,
         for_inliners: resume.for_inliners, is_public: resume.is_public, result_type: types.jvm_ret(d.get().sym),
     })
     g.update { it => it.sm = .Some(sm) }
     if resume.for_inliners {
-        if resume.marked is .Some(class) { g.mark_continuation(class.view(), sm.get().constructor_descriptor(g.get().cls).view(), completion) }
+        if resume.marked is .Some(class) { g.mark_continuation(class.view(), sm.get().constructor_descriptor(g.class()).view(), completion) }
         return
     }
     let (is_tail, tails) = scanTail(d, resume.lambda)
     if is_tail { return sm.update({ mut s => s.tails = tails }) }
     sm.update({ mut s => s.class = d.get().continuation })
-    g.get().code.TraceLiveness()
+    g.code().update { c => c.traced = true }
     g.start_state_machine(sm)
 }
 
@@ -104,13 +103,13 @@ fn GenPtr.start_state_machine(g: codegen.GenPtr, sm: arena.Ref<StateMachine>) ne
     }
     g.push_suspended_marker()
     g.local(jvm.ASTORE, sm.get().suspended)
-    let dispatch = classfile.Label.new().shared()
+    let dispatch = classfile.Label.new()
     sm.update({ mut s =>
-        s.entry = g.get().code.Assigned()
-        s.dispatch = dispatch
+        s.entry = g.assigned()
+        s.dispatch = .Some(dispatch)
     })
     g.push_label(sm.get())
-    g.get().code.Jump(jvm.IFNE, dispatch)
+    g.branch(jvm.IFNE, dispatch)
     g.throw_on_failure(sm.get().result)
 }
 
@@ -155,7 +154,7 @@ priv fn GenPtr.find_continuation(g: codegen.GenPtr, sm: arena.Ref<StateMachine>)
     g.create(class)
     if machine.has_this { g.local(jvm.ALOAD, 0) }
     g.local(jvm.ALOAD, machine.completion)
-    g.call_constructor(class, machine.constructor_descriptor(g.get().cls).view())
+    g.call_constructor(class, machine.constructor_descriptor(g.class()).view())
     g.local(jvm.ASTORE, continuation)
     g.place(found)
     g.local(jvm.ALOAD, continuation)
@@ -194,31 +193,30 @@ priv fn GenPtr.is_restored_anyway(g: codegen.GenPtr, sm: StateMachine, slot: i64
     if [sm.completion, sm.continuation, sm.result, sm.suspended].any({ own => own == slot }) { return true }
     // The `this` of `f$suspendImpl` is a parameter, which kotlinc saves as `$this`.
     if slot == 0 { return sm.has_this && !sm.this_is_parameter }
-    sm.restored.view().any({ s => s == slot }) || sm.aliases.view().any({ s => s == slot }) || g.get().code.LocalDesc(slot).is_empty()
+    sm.restored.view().any({ s => s == slot }) || sm.aliases.view().any({ s => s == slot }) || g.descriptor_of(slot).is_empty()
 }
 
 /// In a state machine, saves the locals that have a value, first the references and then the primitive values, and sets the label to that of the next resume point.
 ///
 /// A variable in scope is saved even if nothing reads it again, but a reference as null then, unless debuggers are to see it (see endSuspend).
 fn GenPtr.save_locals(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { arena.Memory } {
-    let c = g.get().code
     let sm = p.get().sm
     if !(sm.get().form() is .StateMachine) { return }
     // Code that is never reached isn't written, so it has no place for the saves.
-    if !c.Reachable() { return }
+    if !g.is_reachable() { return }
     let machine = sm.get()
     let point = p.get()
     let references: Vec<SavedLocal> = []
     let primitives: Vec<SavedLocal> = []
     let kept = machine.kept.view()
-    for slot in c.Assigned().view() {
+    for slot in g.assigned().view() {
         if machine.aliases.view().any({ s => s == slot }) { point.aliases = point.aliases.with(slot) }
         if g.is_restored_anyway(machine, slot) { continue }
-        let descriptor = c.LocalDesc(slot)
-        let (name, is_in_scope) = c.Named(slot)
+        let descriptor = g.descriptor_of(slot)
+        let (name, is_in_scope) = g.name_of(slot)
         let is_kept = kept.any({ s => s == slot })
         if is_kept && !is_in_scope { name = arena.Bytes {} }
-        let is_dead = if name.is_empty() { c.Retired(slot) } else { !is_in_scope }
+        let is_dead = if name.is_empty() { g.is_retired(slot) } else { !is_in_scope }
         if !is_kept && (is_dead || name.view().starts_with("$$i$")) {
             // Nothing reads it again, so it's zero when the code resumes. So are the markers of inlined code, which kotlinc doesn't save.
             point.zeroed = point.zeroed.with(ZeroedLocal { slot, descriptor })
@@ -237,10 +235,10 @@ fn GenPtr.save_locals(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { are
         counts[kind.to_u64()] += 1
         machine.use_field(local.field)
         g.local(jvm.ALOAD, machine.continuation)
-        local.position = c.Pos()
+        local.position = g.position().to_i64()
         g.load_as(local.descriptor.view(), local.slot)
         if kind == 'L' && !local.name.is_empty() && g.get().shared.get().opts.spilling {
-            local.nulled_out = .Some(c.Pos())
+            local.nulled_out = .Some(g.position().to_i64())
             g.call_static("kotlin/coroutines/jvm/internal/SpillingKt", "nullOutSpilledVariable", "(Ljava/lang/Object;)Ljava/lang/Object;")
         }
         g.put_field(class, local.field.view(), fieldDesc(local.field).view())
@@ -249,8 +247,8 @@ fn GenPtr.save_locals(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { are
     g.local(jvm.ALOAD, machine.continuation)
     g.int((machine.resumes.len() + 1).to_i32())
     g.put_field(class, "label", "I")
-    point.line = c.LastLine()
-    point.position = c.Pos()
+    point.line = g.last_line()
+    point.position = g.position().to_i64()
     p.set(point)
     machine.saved = machine.saved.with(p)
     sm.set(machine)
@@ -259,22 +257,22 @@ fn GenPtr.save_locals(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { are
 /// Follows the call of a suspension point, whose result is on the stack: returns it if it is `COROUTINE_SUSPENDED`. The resume point comes next, where the result is what the continuation was resumed with.
 fn GenPtr.resume_here(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { arena.Memory } {
     let sm = p.get().sm
-    let (machine, c, f) = (sm.get(), g.get().code, p.get().function)
+    let (machine, f) = (sm.get(), p.get().function)
     // An unboxed value, of its underlying type.
     let is_raw = !f.is_nil() && rawSuspendRet(types.jvm_ret(f))
     let has_result = if is_raw { joint(OBJECT_DESCRIPTOR) } else { classfile.Label.new() }
-    let start = c.Pos()
+    let start = g.position().to_i64()
     g.op(jvm.DUP)
     g.local(jvm.ALOAD, machine.suspended)
     g.branch(jvm.IF_ACMPNE, has_result)
     g.local(jvm.ALOAD, machine.suspended)
     g.op(jvm.ARETURN)
-    let resumed = c.NewFrameLabel(arena.Row<classfile.Vtype> {}, machine.entry)
-    c.Place(resumed)
+    let resumed = g.label_with_assigned(machine.entry)
+    g.place(resumed)
     g.restore_locals(machine, p.get())
     // The `try` blocks around the point don't protect the code that returns or restores the locals, which have no values yet.
-    for t in g.get().tries.view() { t.update { it => it.gaps = t.get().gaps.with([start, c.Pos()]) } }
-    p.update({ mut point => point.resumed = c.Pos() })
+    for t in g.get().tries.view() { t.update { it => it.gaps = t.get().gaps.with([start, g.position().to_i64()]) } }
+    p.update({ mut point => point.resumed = g.position().to_i64() })
     // kotlinc 2.5 checks the result of a suspend lambda before its dispatch and not at each point, if none of them is in a `try` (see write_dispatch).
     let checks_later = machine.is_lambda && !g.get().tries.view().any({ t => t.get().protects })
     sm.update({ mut s =>
@@ -317,7 +315,6 @@ priv fn GenPtr.restore_locals(g: codegen.GenPtr, sm: StateMachine, p: SuspendPoi
 
 /// Ends the method of a suspend function: writes a state machine's dispatch and the class of its continuation.
 pub fn GenPtr.endSuspend(g: codegen.GenPtr) needs { arena.Memory } {
-    let c = g.get().code
     let found = g.state_machine()
     g.update { it => it.sm = .None }
     let .Some(sm) = found else { return }
@@ -325,23 +322,23 @@ pub fn GenPtr.endSuspend(g: codegen.GenPtr) needs { arena.Memory } {
     let points = machine.saved.view()
     g.write_dispatch(machine)
     // The positions of the points are those before `check`, which can widen jumps and so move the instructions.
-    machine.next_lines = arena.Row.of<i64>([c.NextLine(p.get().position, p.get().line) for p in points])
+    let code = g.code()
+    machine.next_lines = arena.Row.of<i64>([code.get().next_line(p.get().position.to_u64(), p.get().line) ?? -1 for p in points])
     sm.set(machine)
     g.check_dropped(points)
     // A reference that is read after its point isn't nulled out, also if that is in a `catch` block, where a failure goes.
     for p in points {
-        for local in p.get().saved.view() { if local.nulled_out is .Some(at) && c.LiveAt(p.get().resumed, local.slot) { c.Patch(at, 3) } }
+        for local in p.get().saved.view() { if local.nulled_out is .Some(at) && g.is_live_at(p.get().resumed, local.slot) { code.get().blank(at.to_u64(), 3) } }
     }
     g.check()
     if !machine.is_lambda { g.write_continuation_class(machine) }
 }
 
 priv fn GenPtr.write_dispatch(g: codegen.GenPtr, sm: StateMachine) needs { arena.Memory } {
-    let c = g.get().code
     let invalid = classfile.Label.new()
     let resumes = sm.resumes
     let checks_later = sm.checked_later.view()
-    c.Place(sm.dispatch)
+    g.place(required(sm.dispatch, "codegen: a state machine without a dispatch"))
     if resumes.len() == 0 {
         g.branch(jvm.GOTO, invalid)
     } else {
@@ -350,13 +347,13 @@ priv fn GenPtr.write_dispatch(g: codegen.GenPtr, sm: StateMachine) needs { arena
         if is_checked_once { g.throw_on_failure(sm.result) }
         let on_the_way = if is_checked_once { [] } else { [i for i in 0..resumes.len() if checks_later[i.to_u64()]] }
         let targets = resumes.duplicate()
-        for i in on_the_way { targets.set(i, c.NewFrameLabel(arena.Row<classfile.Vtype> {}, sm.entry)) }
+        for i in on_the_way { targets.set(i, g.label_with_assigned(sm.entry)) }
         g.push_label(sm)
-        c.TableSwitch(1, invalid.shared(), targets)
+        g.table_switch(1, invalid, targets.view())
         for i in on_the_way {
-            c.Place(targets.at(i))
+            g.place(targets.at(i))
             g.throw_on_failure(sm.result)
-            c.Jump(jvm.GOTO, resumes.at(i))
+            g.branch(jvm.GOTO, resumes.at(i))
         }
     }
     g.place(invalid)
@@ -366,9 +363,14 @@ priv fn GenPtr.write_dispatch(g: codegen.GenPtr, sm: StateMachine) needs { arena
     g.op(jvm.ATHROW)
 }
 
+/// A label for a place with an empty stack, where these locals have a value.
+priv fn GenPtr.label_with_assigned(g: codegen.GenPtr, locals: arena.Row<i64>) -> classfile.Label needs { arena.Memory } { g.code().get().label_with_frame([], [slot.to_u64() for slot in locals.view()]) }
+
+/// Whether the code at a position, or some that follows it, reads the value that a local has there.
+priv fn GenPtr.is_live_at(g: codegen.GenPtr, position: i64, slot: i64) -> bool needs { arena.Memory } { g.code().update { c => c.live_at(position.to_u64(), slot.to_u64()) } }
+
 /// Stops if a suspension point doesn't save a local whose value the code uses after resuming.
 priv fn GenPtr.check_dropped(g: codegen.GenPtr, points: [arena.Ref<SuspendPoint>]) needs { arena.Memory } {
-    let c = g.get().code
     let dropped: Vec<(i64, i64)> = []
     let saves: Vec<(u64, u64)> = []
     for each in points {
@@ -376,11 +378,11 @@ priv fn GenPtr.check_dropped(g: codegen.GenPtr, points: [arena.Ref<SuspendPoint>
         // A point whose call never gives a result doesn't resume.
         let resumes = p.resumed != 0
         for local in p.saved.view() { saves.push((local.position.to_u64(), (if resumes { p.resumed } else { local.position }).to_u64())) }
-        if resumes { for local in p.zeroed.view() { if c.LiveAt(p.resumed, local.slot) { dropped.push((p.resumed, local.slot)) } } }
+        if resumes { for local in p.zeroed.view() { if g.is_live_at(p.resumed, local.slot) { dropped.push((p.resumed, local.slot)) } } }
     }
     if dropped.is_empty() { return }
     // A later point can save such a local for debuggers only.
-    let uses = c.uses(saves)
+    let uses = g.code().get().uses(saves)
     for (resumed, slot) in dropped {
         if uses.after(resumed.to_u64(), slot.to_u64()) { rt.panic(arena.Bytes.of("a local that a suspension point doesn't save is read after resuming")) }
     }

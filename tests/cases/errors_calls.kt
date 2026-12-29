@@ -2,11 +2,9 @@
 // NAMES:
 // ONLY JETBRAINS: Main.kt:1:53: NONE_APPLICABLE
 // ONLY JETBRAINS: Main.kt:1:80: NONE_APPLICABLE
-// OTHER COLUMNS: Main.kt:1:66 Main.kt:1:93
 fun f(a: Any, s: String) = a.equals(other = s) && a.toString(x = 1) == "" && s.hashCode(y = 2) == 0
 // CASE: suspend function called with the wrong number of arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:6 Main.kt:4:6
 suspend fun s(x: Int) {}
 fun m() {
     s()
@@ -21,7 +19,6 @@ import java.util
 import nosuch
 // CASE: return in expression body at
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:1
 fun f() = fun() = return 1
 fun g() = return 42
 // CASE: actual typealias not multiplatform
@@ -70,7 +67,6 @@ fun t(u: UInt) {
 // ONLY JETBRAINS: Main.kt:5:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:7:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:8:10: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:10:24 Main.kt:2:27 Main.kt:4:20 Main.kt:5:17 Main.kt:6:17 Main.kt:7:16 Main.kt:8:19 Main.kt:9:19
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun t(x: Int) {
     "abc".substring(zzz = 1)
@@ -86,7 +82,6 @@ fun t(x: Int) {
 }
 // CASE: nameless param arg
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:53
 fun normalParams(first: Int, , third: Char) {}
 fun useSite() {
     normalParams(first = 42, `<no name provided>` = "str", third = 'c')

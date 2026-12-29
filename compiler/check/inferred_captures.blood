@@ -2,13 +2,20 @@
 namespace check
 
 /// A value whose type has projections
-priv struct ReadValue {
+struct ReadValue {
     /// The variable that it is, or None if it is something else, which has captured types of its own each time.
     variable: Option<types.VarSymPtr>
     t: types.Type
     /// `t` with a type parameter of the checker for each captured type, and these with what they are for the inference
     captured: types.Type
     captures: Vec<(infer.TypeId, infer.ParamId)>
+}
+
+/// What a type parameter that stands for a captured type in a lambda was captured from: the variable, and the place among its captured types
+@derive(Copy)
+struct CaptureOrigin {
+    variable: types.VarSymPtr
+    place: u64
 }
 
 /// The type of the function that is wanted for the lambda `l`, argument `i` of `x`, with what is captured from the receiver. None if nothing is.
@@ -31,7 +38,7 @@ fn CheckerPtr.captured_function(c: CheckerPtr, mut v: infer.Solver, x: syntax.Ca
 fn CheckerPtr.captured_argument(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, i: i64, mut read: BranchReading) -> Option<infer.TypeId> needs { arena.Memory } {
     let args = x.get().args
     let (member, variable, t) = c.projected_read(args.at(i))?
-    if check.is_var(variable) && is_assigned_in(variable, args) { return .None }
+    if check.is_var(variable) && is_assigned_in(variable, arena.Row.of<syntax.Node>([read.root?])) { return .None }
     let is_shared = ([j for j in 0..args.len() if j != i]).any({ j =>
         if passes_lambdas(args.at(j)) { return true }
         member_read(args.at(j)) is .Some(other) && c.stable_value(other.receiver) == .Some(variable) && c.same_type(syntax.node(other.receiver).type().non_null(), t)
@@ -43,10 +50,54 @@ fn CheckerPtr.captured_argument(c: CheckerPtr, mut v: infer.Solver, x: syntax.Ca
 
 /// The type of `x`, which the body of a lambda gives, with its captured types, if a call around it reads the same value: the `v.value` of `give(v.box) { v.value }`.
 fn CheckerPtr.captured_result(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, read: BranchReading) -> Option<infer.TypeId> needs { arena.Memory } {
-    if read.values.is_empty() { return .None }
-    if syntax.node(x) is .Lambda(l) { return c.captured_reference(mut v, l, read) }
+    if syntax.node(x) is .Lambda(l) { return if c.bound_value(l) is .Some((variable, _)) && c.is_one_value(variable, x, read) { c.captured_reference(mut v, l, read) } else { .None } }
     let (member, variable, t) = c.projected_read(x)?
-    c.type_in_known_value(mut v, x, member, variable, t, read)
+    if !c.is_one_value(variable, x, read) { return .None }
+    if c.type_in_known_value(mut v, x, member, variable, t, read) is .Some(ty) { return .Some(ty) }
+    let own = c.type_in_named(x, member, variable, t)?
+    let is_odd = false
+    let ty = to_infer(mut v.system.types, own, mut is_odd)
+    if is_odd { .None } else { .Some(ty) }
+}
+
+/// Whether `variable` has the value of the call around the lambda where that reads `x`. Code after a lambda that doesn't run in place can assign it before the lambda runs.
+priv fn CheckerPtr.is_one_value(c: CheckerPtr, variable: types.VarSymPtr, x: syntax.Node, read: BranchReading) -> bool needs { arena.Memory } {
+    if !check.is_var(variable) || !variable.get().mutable { return true }
+    let site = c.get().flow.sites.find(variable) ?? { return false }
+    !read.lambdas.any({ open => !runs_during_call(open.l) && has_node(open.l.as_node(), x) && is_assigned_beside(site.rest(), variable.get().name, open.l) })
+}
+
+/// The type of `x` with the type parameters that a lambda around it has for what was captured from the same value: the `s.v` of `with(s.box) { box -> put(box, s.v) }`.
+priv fn CheckerPtr.type_in_named(c: CheckerPtr, x: syntax.Node, member: MemberRead, variable: types.VarSymPtr, t: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let arguments = t.args.list().duplicate()
+    let place = 0u64
+    let is_named = false
+    for i in 0..arguments.len() {
+        if arguments.at(i).variance == .Invariant { continue }
+        for l in c.get().state.lambdas.view() {
+            for parameter in c.call_notes().get().captured.get(l).view() {
+                let origin = c.call_notes().get().origins.find(parameter) ?? { continue }
+                if origin.variable != variable || origin.place != place || !types.Arg.same(parameter.get().projection, known_projection(arguments.at(i))) { continue }
+                arguments.set(i, types.Arg { t: types.param_type(parameter) })
+                is_named = true
+            }
+        }
+        place += 1
+    }
+    if !is_named { return .None }
+    if !c.same_type(syntax.node(x).type(), types.subst_apply(c.member_subst(t, member.owner), member.declared)) { return .None }
+    let own = types.subst_apply(c.member_subst(types.generic_type(t.class, arguments), member.owner), member.declared)
+    if own.has({ part => part.is_capture() }) { .Some(own) } else { .None }
+}
+
+/// `argument` as `what_is_captured` gives it.
+priv fn known_projection(argument: types.Arg) -> types.Arg { if argument.variance == .Star { types.Arg { variance: .Star } } else { argument } }
+
+/// Whether the argument `x`, which is no `want` to the checker, reads one from the value that a lambda around it got a captured type from: the `s.list` of `with(s.other) { it.addAll(s.list) }`.
+fn CheckerPtr.is_named_read(c: CheckerPtr, x: syntax.Node, want: types.Type) -> bool needs { arena.Memory } {
+    if !want.has({ part => part.is_capture() }) || !c.get().state.lambdas.any_match({ l => c.call_notes().get().captured.has(l) }) { return false }
+    let (member, variable, t) = c.projected_read(x) ?? { return false }
+    c.type_in_named(x, member, variable, t) is .Some(own) && c.subtype(own, want)
 }
 
 /// The type of `x`, which reads `member` from the `variable` of type `t`. None if no call around it reads that one.
@@ -60,7 +111,7 @@ fn CheckerPtr.read_left_side(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallP
     let args = x.get().args
     let .Lambda(l) = syntax.node(args.at(i)) else { return }
     let (variable, t) = c.bound_value(l) ?? { return }
-    if check.is_var(variable) && is_assigned_in(variable, args) { return }
+    if check.is_var(variable) && is_assigned_in(variable, arena.Row.of<syntax.Node>([read.root ?? { return }])) { return }
     let is_shared = ([j for j in 0..args.len() if j != i]).any({ j =>
         if syntax.node(args.at(j)) is .Lambda(other) { return other.get().ref.is_none() || c.bound_value(other).map({ move side => side.0 }) == .Some(variable) }
         member_read(args.at(j)) is .Some(other) && c.stable_value(other.receiver) == .Some(variable)
@@ -116,22 +167,39 @@ priv fn CheckerPtr.read_from_variable(c: CheckerPtr, x: syntax.Node) -> Option<M
 
 /// The type of `x`, which reads `member` from `value`. None if nothing in it is captured.
 priv fn CheckerPtr.type_of_member(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, member: MemberRead, value: ReadValue) -> Option<infer.TypeId> needs { arena.Memory } {
-    // One with a smart cast has another type.
-    if !c.same_type(syntax.node(x).type(), types.subst_apply(c.member_subst(value.t, member.owner), member.declared)) { return .None }
+    let (t, seen) = (syntax.node(x).type(), types.subst_apply(c.member_subst(value.t, member.owner), member.declared))
+    // As in K2, one with a smart cast is of both types.
+    let is_cast = !c.same_type(t, seen)
+    if is_cast && !c.subtype(t, seen) { return .None }
     let own = types.subst_apply(c.member_subst(value.captured, member.owner), member.declared)
     if !own.has({ part => part.is_capture() }) { return .None }
     let is_odd = false
     let ty = value.to_infer(mut v, own, mut is_odd)
+    if is_cast {
+        let cast = to_infer(mut v.system.types, t, mut is_odd)
+        c.declare_missing(mut v.system.types, mut is_odd)
+        if !is_odd { ty = v.system.meet([ty, cast]) }
+    }
     if is_odd { .None } else { .Some(ty) }
+}
+
+/// The place of `ty` among the captured types, whatever null is to it
+fn ReadValue.place_of(value: ReadValue, v: infer.Solver, ty: infer.TypeId) -> Option<u64> {
+    for i in 0..value.captures.len() { if v.system.types.head(value.captures[i].0) == v.system.types.head(ty) { return .Some(i) } }
+    .None
 }
 
 /// Whether the captured types `lower` and `upper` are of two values for sure. The inference makes one for each value in a call, and one that a lambda around it takes is of `CallNotes.origins`.
 fn CheckerPtr.are_of_other_values(c: CheckerPtr, v: infer.Solver, lower: infer.TypeId, upper: infer.TypeId, read: BranchReading) -> bool needs { arena.Memory } {
-    let (below, above) = (v.system.types.head(lower), v.system.types.head(upper))
-    let value = read.values.find({ value => value.captures.any({ capture => v.system.types.head(capture.0) == above }) }) ?? { return true }
-    let variable = value.variable ?? { return true }
-    let known = v.system.types.captures_of_host.find({ known => v.system.types.head(known.0) == below }) ?? { return true }
-    c.call_notes().get().origins.find(types.TypeParamSymPtr.of_id(known.1.raw)) != .Some(variable)
+    for value in read.values {
+        let place = value.place_of(v, upper) ?? { continue }
+        // `two(p.first, p.second) { it }` for a `Pair<*, *>`
+        if value.place_of(v, lower).is_some() { return true }
+        let known = v.system.types.captures_of_host.find({ known => v.system.types.head(known.0) == v.system.types.head(lower) }) ?? { return true }
+        let origin = c.call_notes().get().origins.find(types.TypeParamSymPtr.of_id(known.1.raw)) ?? { return true }
+        return value.variable != .Some(origin.variable) || origin.place != place
+    }
+    true
 }
 
 /// The value that the member of `callee` is called on, if it is a variable, and its type.

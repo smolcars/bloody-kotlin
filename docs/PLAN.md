@@ -257,6 +257,11 @@ that returns one. None has a fix planned yet.
   object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
+- A public `suspend inline` function whose own lambda calls its `crossinline` one, passed
+  on by another inline function of a library: `suspend inline fun f(crossinline a: suspend
+  () -> Int): Any? { val g: suspend () -> Any? = { "g${a()}" }; return g() }` and `suspend
+  inline fun h(crossinline a: suspend () -> Int) = f(a)`. If we compiled that library, a
+  caller of `h` that JetBrains' compiled ends in a `VerifyError`.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.

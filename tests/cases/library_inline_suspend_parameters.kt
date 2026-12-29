@@ -144,3 +144,48 @@ fun main() {
     go("t10") { t10() }
     go("t11") { t11() }
 }
+
+// CASE: lambdas that suspend, inlined in the library's own inline functions
+// FILE: lib/Lib.kt
+package lib
+
+import kotlin.coroutines.*
+
+val waiting = ArrayDeque<() -> Unit>()
+suspend fun <T> later(v: T): T = suspendCoroutine { c -> waiting.addLast { c.resume(v) } }
+suspend inline fun ret(a: suspend () -> Any?): Any? = a()
+suspend inline fun one(a: suspend () -> Any?): Any? { val t = a(); return later(t) }
+// The value at the end of the outer call isn't an Object.
+suspend inline fun text(a: suspend () -> Any?): Any? { val r = ret { "p" + a() }; return r }
+suspend inline fun cast(a: suspend () -> Any?): Any? { val r = ret { a() as String }; return "$r${a()}" }
+suspend inline fun number(a: suspend () -> Int): Any? { val r = ret { a() + 1 }; return "$r" }
+suspend inline fun nothing(a: suspend () -> Any?): Any? { val r = ret { a(); null }; return "$r" }
+suspend inline fun jump(a: suspend () -> Any?): Any? = "j" + ret { if (a() == null) return "n"; 1 }
+// The local for the continuation lives on behind a frame.
+suspend inline fun nested(b: Boolean, a: suspend () -> Any?): Any? = one { one { if (b) a(); 1 } }
+suspend inline fun two(a: suspend () -> Any?): Any? = ret { val x = a(); one { "$x${a()}" } }
+suspend inline fun waits(a: suspend () -> Any?): Any? = ret { suspendCoroutine<Any?> { c -> waiting.addLast { c.resume("c") } } }.toString() + a()
+suspend inline fun tried(a: suspend () -> Any?): Any? = one { try { "${a()}" } catch (e: Exception) { "caught ${a()}" } finally { println("f" + a()) } }
+
+// FILE: Main.kt
+import kotlin.coroutines.*
+import lib.*
+
+fun go(name: String, f: suspend () -> Any?) {
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { println("$name: ${it.getOrElse { e -> e.toString() }}") })
+    while (waiting.isNotEmpty()) waiting.removeFirst()()
+}
+
+fun main() {
+    val p: suspend () -> Any? = { later("P") }
+    go("text") { "${text(p)} ${text { later("L") }}" }
+    go("cast") { "${cast(p)} ${cast { later("L") }}" }
+    go("cast, null") { cast { later(null) } }
+    go("number") { "${number { later(1) }}" }
+    go("nothing") { "${nothing(p)} ${nothing { later("L") }}" }
+    go("jump") { "${jump(p)} ${jump { later(null) }}" }
+    go("nested") { "${nested(true, p)} ${nested(false) { later(1) }}" }
+    go("two") { "${two(p)} ${two { later("L") }}" }
+    go("waits") { "${waits(p)} ${waits { later("L") }}" }
+    go("tried") { "${tried(p)} ${tried { later("L") }}" }
+}

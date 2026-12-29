@@ -13,7 +13,6 @@ fun f3() {}
 fun f4() {}
 // CASE: infix and operator calls of candidates without the modifier
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:1
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Example {
     fun minus(other: Example) = 0
@@ -46,7 +45,8 @@ fun lambda(x: Int?) = x?.let l { 0 }
 override const package p
 // CASE: candidates without the convention's modifier
 // NAMES:
-// OTHER COLUMNS: Main.kt:27:10 Main.kt:35:5
+// OTHER COLUMNS: Main.kt:35:5
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.KProperty
 class A
 infix operator fun A.plus(a: Any) {}

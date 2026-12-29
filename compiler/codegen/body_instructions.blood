@@ -4,7 +4,7 @@ namespace codegen
 /// Copies instruction `i` of the body.
 fn InlinerPtr.copy_instruction(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64) needs { arena.Memory } {
     // After a lambda that doesn't complete normally.
-    if !g.get().code.Reachable() { return }
+    if !g.is_reachable() { return }
     if r.get().b.get().fakes.get(i) {
         if g.in_suspend_code() { return g.currentContinuation() }
         // It stays a placeholder in a copy that is copied in turn.
@@ -18,50 +18,53 @@ fn InlinerPtr.copy_instruction(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64)
 
 /// Copies an instruction that doesn't depend on the call's lambdas and type arguments, except for a method call.
 priv fn InlinerPtr.copy_plain(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, ins: classfile.Insn) needs { arena.Memory } {
-    let (code, op) = (g.get().code, ins.Op)
+    let op = ins.opcode
     if op == jvm.BIPUSH || op == jvm.SIPUSH {
-        g.int(ins.Int.to_i32())
+        g.int(ins.whole.to_i32())
     } else if op == jvm.LDC {
         g.copy_constant(ins)
     } else if op == jvm.ALOAD {
-        r.copy_load(g, i, ins.Local)
+        r.copy_load(g, i, ins.local)
     } else if jvm.ILOAD <= op && op <= jvm.DLOAD {
-        g.local(op, r.local(ins.Local, NUMBER_KINDS[(op - jvm.ILOAD).to_u64()]))
+        g.local(op, r.local(ins.local, NUMBER_KINDS[(op - jvm.ILOAD).to_u64()]))
     } else if op == jvm.ASTORE {
-        let value = code.StackTop()
-        if value.Tag() == UNINITIALIZED { rt.panic(arena.text("inlined code stores an object under construction")) }
-        r.get().refs.set(ins.Local, value)
-        g.local(op, r.local(ins.Local, 'A'))
+        let value = g.top()
+        if value is .Uninitialized { .. } { rt.panic(arena.text("inlined code stores an object under construction")) }
+        r.get().refs.set(ins.local, value)
+        // In code that others copy, the loads keep their casts: kotlinc's copy has only an Object where values of two classes met.
+        let is_copied = g.copiedByOthers() || is_in_inline_object(g.get().owner)
+        if value is .Object(class) && !is_copied && r.get().b.stores_object_once(ins.local) { r.type_local(g, ins.local, class) }
+        g.local(op, r.local(ins.local, 'A'))
     } else if jvm.ISTORE <= op && op <= jvm.DSTORE {
-        g.local(op, r.local(ins.Local, NUMBER_KINDS[(op - jvm.ISTORE).to_u64()]))
+        g.local(op, r.local(ins.local, NUMBER_KINDS[(op - jvm.ISTORE).to_u64()]))
     } else if op == jvm.IINC {
-        code.Iinc(r.local(ins.Local, 'I'), ins.Int)
+        g.increment(r.local(ins.local, 'I'), ins.whole)
     } else if jvm.IFEQ <= op && op <= jvm.IF_ACMPNE || op == jvm.GOTO || op == jvm.IFNULL || op == jvm.IFNONNULL {
-        code.Jump(op, r.label(ins.Target))
+        g.branch(op, r.label(ins.target))
     } else if op == jvm.TABLESWITCH || op == jvm.LOOKUPSWITCH {
-        let targets = arena.Row.of<classfile.LabelPtr>([r.label(target) for target in ins.Targets.view()])
-        let otherwise = r.label(ins.Target)
-        if op == jvm.TABLESWITCH { code.TableSwitch(ins.Keys.at(0), otherwise, targets) } else { code.LookupSwitch(otherwise, ins.Keys, targets) }
+        let targets = [r.label(target) for target in ins.targets.view()]
+        let otherwise = r.label(ins.target)
+        if op == jvm.TABLESWITCH { g.table_switch(ins.keys.at(0), otherwise, targets) } else { g.lookup_switch(otherwise, ins.keys.view(), targets) }
     } else if jvm.IRETURN <= op && op <= jvm.RETURN {
         r.copy_return(g, i, op)
     } else if jvm.GETSTATIC <= op && op <= jvm.PUTFIELD {
-        code.use_field(op, r.copied_class(r.get().b.owner(ins.Owner)).view(), ins.Name.view(), r.copied_descriptor(ins.Desc).view())
+        g.access_field(op, r.copied_class(r.get().b.owner(ins.owner)).view(), ins.name.view(), r.copied_descriptor(ins.descriptor).view())
     } else if jvm.INVOKEVIRTUAL <= op && op <= jvm.INVOKEINTERFACE {
         r.copy_call(g, i, ins)
     } else if op == jvm.INVOKEDYNAMIC {
         r.copy_dynamic_call(g, ins)
     } else if op == jvm.NEW {
-        code.New(r.copied_class(ins.Class))
+        g.new_object(r.copied_class(ins.class).view())
     } else if op == jvm.NEWARRAY {
-        code.NewArray(ins.Int.to_u8())
+        g.primitive_array(ins.whole.to_u8())
     } else if op == jvm.ANEWARRAY {
-        code.ANewArray(r.copied_class(ins.Class))
+        g.array(r.copied_class(ins.class).view())
     } else if op == jvm.CHECKCAST {
-        code.Checkcast(r.copied_class(ins.Class))
+        g.cast(r.copied_class(ins.class).view())
     } else if op == jvm.INSTANCEOF {
-        code.InstanceOf(r.copied_class(ins.Class))
+        g.test_class(r.copied_class(ins.class).view())
     } else if op == jvm.MULTIANEWARRAY {
-        code.MultiANewArray(r.copied_class(ins.Class), ins.Int)
+        g.arrays(r.copied_class(ins.class).view(), ins.whole)
     } else {
         g.op(op)
     }
@@ -71,25 +74,27 @@ priv fn InlinerPtr.copy_plain(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, 
 priv const NUMBER_KINDS: [u8; 4] = ['I', 'J', 'F', 'D']
 
 priv fn GenPtr.copy_constant(g: codegen.GenPtr, ins: classfile.Insn) needs { arena.Memory } {
-    match ins.Const {
-        classfile.ConstInt => g.int(ins.Int.to_i32())
-        classfile.ConstFloat => g.get().code.Fconst(ins.Float.to_f32())
-        classfile.ConstLong => g.get().code.Lconst(ins.Int)
-        classfile.ConstDouble => g.get().code.Dconst(ins.Float)
-        classfile.ConstString => g.text(ins.Str.view())
-        classfile.ConstClass => g.get().code.push_class(ins.Class.view())
+    match ins.constant {
+        classfile.CONST_INT => g.int(ins.whole.to_i32())
+        classfile.CONST_FLOAT => g.float(ins.real.to_f32())
+        classfile.CONST_LONG => g.long(ins.whole)
+        classfile.CONST_DOUBLE => g.double(ins.real)
+        classfile.CONST_STRING => g.text(ins.text.view())
+        classfile.CONST_CLASS => g.class_object(ins.class.view())
         _ => {}
     }
 }
 
-/// Loads an object from the copy's local for `slot`. The verifier knows only that the local has an object, so a cast to the class follows that the body's
-/// frames have.
+/// Loads an object from the copy's local for `slot`. A cast to the class that the body's frames have follows, unless the local is of that class: for the
+/// verifier, one that gets several values just has an object.
 priv fn InlinerPtr.copy_load(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, slot: i64) needs { arena.Memory } {
     let .Some(held) = r.get().refs.find(slot) else { return g.local(jvm.ALOAD, r.local(slot, 'A')) }
-    if held.Tag() == NULL { return g.op(jvm.ACONST_NULL) }
+    if held is .Null { return g.op(jvm.ACONST_NULL) }
     g.local(jvm.ALOAD, r.local(slot, 'A'))
-    if held.Tag() != OBJECT || held.Class().is("java/lang/Object") || r.get().typed.get(slot) { return }
-    if !is_checked_parameter(r.get().b.get().insns, i) && !is_serializers_module(r.get().b.get().insns, i) { g.cast(r.copied_class(held.Class()).view()) }
+    let .Object(class) = held else { return }
+    if class.is("java/lang/Object") || r.get().typed.get(slot) { return }
+    if g.top() is .Object(loaded) && loaded.eq(r.copied_class(class)) { return }
+    if !is_checked_parameter(r.get().b.get().insns, i) && !is_serializers_module(r.get().b.get().insns, i) { g.cast(r.copied_class(class).view()) }
 }
 
 /// Whether load `i` is of a parameter that `Intrinsics.checkNotNullParameter` checks next. kotlinc's inliner wants the load right in front of the
@@ -97,8 +102,8 @@ priv fn InlinerPtr.copy_load(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, s
 priv fn is_checked_parameter(insns: arena.Row<classfile.Insn>, i: i64) -> bool needs { arena.Memory } {
     if i + 2 >= insns.len() { return false }
     let (name, call) = (insns.at(i + 1), insns.at(i + 2))
-    if name.Op != jvm.LDC || name.Const != classfile.ConstString || call.Op != jvm.INVOKESTATIC || !call.Owner.is("kotlin/jvm/internal/Intrinsics") { return false }
-    call.Name.is("checkNotNullParameter") || call.Name.is("checkParameterIsNotNull")
+    if name.opcode != jvm.LDC || name.constant != classfile.CONST_STRING || call.opcode != jvm.INVOKESTATIC || !call.owner.is("kotlin/jvm/internal/Intrinsics") { return false }
+    call.name.is("checkNotNullParameter") || call.name.is("checkParameterIsNotNull")
 }
 
 /// Whether load `i` is of the module that kotlinc's serialization plugin loads behind the marker of `serializer<T>()` on a module. The plugin finds the
@@ -106,71 +111,71 @@ priv fn is_checked_parameter(insns: arena.Row<classfile.Insn>, i: i64) -> bool n
 priv fn is_serializers_module(insns: arena.Row<classfile.Insn>, i: i64) -> bool needs { arena.Memory } {
     if i == 0 { return false }
     let before = insns.at(i - 1)
-    before.Op == jvm.INVOKESTATIC && before.Owner.is("kotlin/jvm/internal/MagicApiIntrinsics") && before.Name.is("voidMagicApiCall")
+    before.opcode == jvm.INVOKESTATIC && before.owner.is("kotlin/jvm/internal/MagicApiIntrinsics") && before.name.is("voidMagicApiCall")
 }
 
 /// Copies a return: it leaves only the result on the stack, and jumps to the end of the copy unless that comes next.
 priv fn InlinerPtr.copy_return(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, op: u8) needs { arena.Memory } {
-    let (code, depth) = (g.get().code, r.get().prefix.len())
+    let depth = r.get().prefix.len()
     if op == jvm.RETURN {
-        code.PopTo(depth)
-    } else if code.Depth() > depth + 1 {
-        let descriptor = descriptor_on_stack(code.StackTop())
+        g.pop_to(depth)
+    } else if g.depth() > depth + 1 {
+        let descriptor = descriptor_on_stack(g.top())
         let result = g.new_local(descriptor.view())
         g.local(storeOpOf(descriptor), result)
-        code.PopTo(depth)
+        g.pop_to(depth)
         g.load_as(descriptor.view(), result)
     }
-    if i < r.get().b.get().insns.len() - 1 { code.Jump(jvm.GOTO, r.get().end) }
+    if i < r.get().b.get().insns.len() - 1 { g.branch(jvm.GOTO, r.get().end) }
 }
 
 /// Copies a string concatenation: the body has no other calls of this kind. The class gets the same bootstrap method.
 priv fn InlinerPtr.copy_dynamic_call(r: codegen.InlinerPtr, g: codegen.GenPtr, ins: classfile.Insn) needs { arena.Memory } {
-    let (method, pool) = (ins.Bootstrap, g.get().cls.Pool())
-    let owned = if method.get().Iface {
-        pool.InterfaceMethod(method.get().Owner, method.get().Name, method.get().Desc)
+    let method = ins.bootstrap
+    let owned = if method.get().in_interface {
+        g.constant { it => it.interface_method(method.get().owner.view(), method.get().name.view(), method.get().descriptor.view()) }
     } else {
-        pool.Method(method.get().Owner, method.get().Name, method.get().Desc)
+        g.constant { it => it.method(method.get().owner.view(), method.get().name.view(), method.get().descriptor.view()) }
     }
-    let args = arena.Row<u16> {}
-    for a in method.get().Args.view() {
-        args.push(match a.Kind {
-            classfile.ConstInt => pool.Int(a.Int.to_i32())
-            classfile.ConstFloat => pool.Float(a.Float.to_f32())
-            classfile.ConstLong => pool.Long(a.Int)
-            classfile.ConstDouble => pool.Double(a.Float)
-            classfile.ConstString => pool.String(a.Str)
-            classfile.ConstClass => pool.Class(r.copied_class(a.Str))
+    let args: Vec<u16> = []
+    for a in method.get().arguments.view() {
+        args.push(match a.kind {
+            classfile.CONST_INT => g.constant { it => it.int(a.whole.to_i32()) }
+            classfile.CONST_FLOAT => g.constant { it => it.float(a.real.to_f32()) }
+            classfile.CONST_LONG => g.constant { it => it.long(a.whole) }
+            classfile.CONST_DOUBLE => g.constant { it => it.double(a.real) }
+            classfile.CONST_STRING => g.constant { it => it.string(a.text.view()) }
+            classfile.CONST_CLASS => g.constant { it => it.class(r.copied_class(a.text).view()) }
             _ => {
                 rt.panic(arena.text("invokedynamic with a method handle or method type argument"))
                 0
             }
         })
     }
-    g.get().code.InvokeDynamic(pool.Bootstrap(pool.MethodHandle(method.get().Kind, owned), args), ins.Name, r.copied_descriptor(ins.Desc))
+    let handle = g.constant { it => it.method_handle(method.get().kind, owned) }
+    g.call_dynamic(g.constant { it => it.bootstrap(handle, args) }, ins.name.view(), r.copied_descriptor(ins.descriptor).view())
 }
 
 /// Copies a method call. In place of a call of a lambda that the copy inlines comes the lambda's code, and in place of one of a private method the
 /// method's.
 priv fn InlinerPtr.copy_call(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64, ins: classfile.Insn) needs { arena.Memory } {
-    let code = g.get().code
     if r.get().late.find(i) is .Some(created_at) {
-        let (args, _) = code.SpillAbove(code.Depth() - classfile.DescParams(ins.Desc).len())
+        let args = g.store_above(g.depth() - classfile.parameters_of(ins.descriptor).len()) ?? arena.Row {}
         r.copy_instruction(g, created_at)
         r.copy_instruction(g, created_at + 1)
-        code.Unspill(args)
+        g.load_back(args)
     }
     if r.get().b.get().calls.find(i) is .Some(method) {
         let kept = r.keep(g, i)
         g.inline(method, syntax.CallPtr {})
         return r.restore(g, kept)
     }
-    if r.get().invokes.find(i) is .Some(lambda) { return r.copy_lambda(g, i, ins.Off, lambda) }
-    let (owner, descriptor) = (r.copied_class(r.get().b.owner(ins.Owner)), r.copied_descriptor(ins.Desc))
-    if ins.Op == jvm.INVOKEINTERFACE || ins.Iface && ins.Op != jvm.INVOKEVIRTUAL {
-        code.call_interface(ins.Op, owner.view(), ins.Name.view(), descriptor.view())
+    if r.get().invokes.find(i) is .Some(lambda) { return r.copy_lambda(g, i, ins.offset, lambda) }
+    let (owner, descriptor) = (r.copied_class(r.get().b.owner(ins.owner)), r.copied_descriptor(ins.descriptor))
+    if ins.opcode == jvm.INVOKEINTERFACE || ins.in_interface && ins.opcode != jvm.INVOKEVIRTUAL {
+        g.write_interface_call(ins.opcode, owner.view(), ins.name.view(), descriptor.view())
     } else {
-        code.call_method(ins.Op, owner.view(), ins.Name.view(), descriptor.view())
+        g.write_call(ins.opcode, owner.view(), ins.name.view(), descriptor.view())
     }
 }
 
@@ -180,7 +185,7 @@ priv fn InlinerPtr.copy_lambda(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64,
     if lambda.get().suspend { g.op(jvm.POP) }
     let tries = g.get().tries.len()
     r.enter_finally_blocks(g, at)
-    let line = g.get().code.LastLine()
+    let line = g.last_line()
     let kept = r.keep(g, i)
     if r.get().owners.find(lambda) is .Some(owner) {
         // It was passed on: it is code of that copy's caller.
@@ -189,7 +194,7 @@ priv fn InlinerPtr.copy_lambda(r: codegen.InlinerPtr, g: codegen.GenPtr, i: i64,
         g.inlineLambda(lambda)
     }
     r.restore(g, kept)
-    if g.get().lib_line > 0 { g.get().code.Line(line) }
+    if g.get().lib_line >= 0 { g.start_line(line) }
     g.update { it => it.tries = g.get().tries.sub(0, tries) }
 }
 

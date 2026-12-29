@@ -222,6 +222,10 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A friend module's call of an `internal inline` function that returns a lambda of a
+  `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
+  `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
+  which only its package sees, so `g(1)` ends in an `IllegalAccessError`. A `suspend` lambda does too.
 - A public inline function's object with a private property that holds another
   object, and a lambda that reads it and is called in place: `object { private val
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
@@ -571,15 +575,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- `x.length` for a `var x: String?` after `if (x == null) return` and
-  `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
-  lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
-  sound if the lambda checks `x` again. The same goes for a `when (e)` after `if (e == E.X) return`.
-- `o.x.length` after `if (o.x == null) return` and `run { o = next() }`, or an object whose
-  initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
-- `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
-  what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
-- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

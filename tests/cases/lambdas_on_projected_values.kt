@@ -230,6 +230,7 @@ fun outs(b: Box<out String?>, o: Own<out String?>) {
     b.fill { null }
     b.change { null }
 }
+fun <K, V> maps(m: java.util.concurrent.ConcurrentHashMap<K, V>) { m.replaceAll { k: K?, v: V? -> null } }
 // CASE: values that don't fit a captured type
 // REJECT: type mismatch: inferred type is String but
 // FILE: Box.java

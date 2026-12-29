@@ -2,7 +2,7 @@
 namespace codegen
 
 /// The type arguments of class `of` in the supertype of `class` that it is.
-fn supertype_arguments(class: types.ClassSymPtr, of: types.ClassSymPtr) -> Substitution needs { arena.Memory } {
+fn supertype_arguments(class: types.ClassSymPtr, of: Option<types.ClassSymPtr>) -> Substitution needs { arena.Memory } {
     let seen: Vec<types.ClassSymPtr> = [class]
     let queue: Vec<types.Type> = [class.this()]
     let next = 0u64
@@ -10,12 +10,14 @@ fn supertype_arguments(class: types.ClassSymPtr, of: types.ClassSymPtr) -> Subst
         let t = queue[next]
         next += 1
         if t.class == of { return Substitution.in_type(t) }
-        t.class.ensure()
+        t.class_symbol().ensure()
         let known = Substitution.in_type(t)
-        for written in t.class.get().supers.view() {
+        for written in t.class_symbol().get().supers.view() {
             let super = known.apply(written)
-            if super.kind != .Class || super.class.is_nil() || seen.contains(super.class) { continue }
-            seen.push(super.class)
+            if super.kind != .Class { continue }
+            let written_class = super.class ?? { continue }
+            if seen.contains(written_class) { continue }
+            seen.push(written_class)
             queue.push(super)
         }
     }
@@ -35,7 +37,7 @@ priv fn changed(before: Option<arena.Bytes>, now: Option<arena.Bytes>) -> Option
 fn inherited_descriptor(class: types.ClassSymPtr, of: types.ClassSymPtr, f: types.FunSymPtr, is_boxed: bool) -> arena.Bytes needs { arena.Memory } {
     let own = fun_desc(f)
     if class == of || f.get().composable { return own }
-    let known = supertype_arguments(class, of)
+    let known = supertype_arguments(class, .Some(of))
     if known.is_empty() { return own }
     let params = bridge_params(f).view()
     let descriptors = jvm_parameters(own.view())
@@ -76,7 +78,7 @@ fn GenPtr.inherited_arguments(g: codegen.GenPtr, descriptor: [u8], target: [u8])
 
 /// Gives a method of the `DefaultImpls` of interface `class` the signature of a member that it inherits from interface `of`.
 fn GenPtr.sign_inherited(
-    g: codegen.GenPtr, m: arena.Ref<classfile.MemberDraft>, class: types.ClassSymPtr, of: types.ClassSymPtr, f: types.FunSymPtr, descriptor: [u8],
+    g: codegen.GenPtr, m: arena.Ref<classfile.MemberDraft>, class: types.ClassSymPtr, of: Option<types.ClassSymPtr>, f: types.FunSymPtr, descriptor: [u8],
 ) needs { arena.Memory } {
     let with_this = with_first_param(descriptor, class_descriptor(class.get().name.view()).view())
     g.sign_with(m, f, function_declaration(f), with_this, class.this(), f.get().params.view(), supertype_arguments(class, of))
@@ -84,7 +86,7 @@ fn GenPtr.sign_inherited(
 
 /// A member of an interface as a class that inherits it sees it, if its descriptor changes.
 priv fn seen_by(class: types.ClassSymPtr, f: types.FunSymPtr) -> Option<types.FunSymPtr> needs { arena.Memory } {
-    let descriptor = inherited_descriptor(class, f.get().owner, f, true)
+    let descriptor = inherited_descriptor(class, f.get().owner_class(), f, true)
     if descriptor.view() == fun_desc(f).view() { return .None }
     let known = supertype_arguments(class, f.get().owner)
     let seen = types.FunSymPtr.new_(f.get())
@@ -105,9 +107,10 @@ priv fn seen_by(class: types.ClassSymPtr, f: types.FunSymPtr) -> Option<types.Fu
 /// `DefaultImpls` of an interface.
 pub fn GenPtr.super_function(g: codegen.GenPtr, s: syntax.SuperPtr, f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
     if g.super_bridge(s.get().cls, f) is .Some(seen) { return seen }
-    if f.get().owner.is_nil() || f.get().abstract { return f }
-    let class = super_impls(s, f.get().owner)
-    if class.is_nil() { f } else { seen_by(class, f) ?? f }
+    let owner = f.get().owner ?? { return f }
+    if f.get().abstract { return f }
+    let class = super_impls(s, .Some(owner))
+    if class is .Some(class) { seen_by(class, f) ?? f } else { f }
 }
 
 /// The same for the getter of the property that `super.p` reads.
@@ -133,25 +136,27 @@ pub fn GenPtr.super_setter(g: codegen.GenPtr, s: syntax.SuperPtr, p: types.VarSy
 /// An interface's default method as a class sees it, if the class or a superclass has a bridge with that descriptor. `super.f()` calls
 /// this one, since the bridge with the interface's own descriptor calls the member virtually. A class of the program has it with
 /// `-jvm-default=enable`, and one of the class path if its class file does.
-priv fn GenPtr.super_bridge(g: codegen.GenPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> Option<types.FunSymPtr> needs { arena.Memory } {
-    let of = f.get().owner
-    if class.get().interface || of.is_nil() || !of.get().interface || !of.get().jvm_default || f.get().abstract || f.get().static { return .None }
+priv fn GenPtr.super_bridge(g: codegen.GenPtr, class: Option<types.ClassSymPtr>, f: types.FunSymPtr) -> Option<types.FunSymPtr> needs { arena.Memory } {
+    let class = class ?? { return .None }
+    if class.get().interface { return .None }
+    let of = f.get().owner ?? { return .None }
+    if !of.get().interface || !of.get().jvm_default || f.get().abstract || f.get().static { return .None }
     let seen = seen_by(class, f) ?? { return .None }
     let descriptor = seen.get().desc
-    let at = class
-    while !at.is_nil() {
-        let implements_it = at.get().super.is_nil() || !at.get().super.is_subclass_of(of)
-        if g.is_program_class(at) {
+    let at: Option<types.ClassSymPtr> = .Some(class)
+    while at is .Some(current) {
+        let implements_it = !(current.get().super is .Some(super) && super.is_subclass_of(of))
+        if g.is_program_class(current) {
             if implements_it {
-                let has_bridge = g.get().shared.get().opts.jvm_default_compat && inherited_descriptor(at, of, f, true).eq(descriptor)
+                let has_bridge = g.get().shared.get().opts.jvm_default_compat && inherited_descriptor(current, of, f, true).eq(descriptor)
                 return if has_bridge { .Some(seen) } else { .None }
             }
         } else {
-            let has_bridge = g.library_method(at, f.jvm().view(), descriptor.view()) ?? { return .None }
+            let has_bridge = g.library_method(current, f.jvm().view(), descriptor.view()) ?? { return .None }
             if has_bridge { return .Some(seen) }
             if implements_it { return .None }
         }
-        at = at.get().super
+        at = current.get().super
     }
     .None
 }

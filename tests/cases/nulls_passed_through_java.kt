@@ -141,6 +141,9 @@ fun <T : CharSequence?> g(t: T): Int { var p: T = t; p = J.last(t, t); return p.
 fun <T> h(t: T): Any { var p: T = t; p = J.id(t) ?: J.id(t); return p }
 fun <T> i(t: T, l: List<T>): Any { var p: T = t; p = J.any(l); return p }
 fun <T> j(t: T, m: Map<String, T>): Any { var p: T = t; p = J.value(m); return p }
+fun <T> k(t: T, l: MutableList<T>): Any { var p: T = t; p = J.below(l); return p }
+fun <T> l(t: T, l: MutableList<in T>): Any { var p: T = t; p = J.below(l); return p }
+fun <T> m(t: T, l: MutableList<Any?>): Any { var p: T = t; p = J.below(l); return p }
 // CASE: warnings about a variable that can't be null
 // MESSAGES
 // FILE: Main.kt

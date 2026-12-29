@@ -143,3 +143,63 @@ fun main() {
     println(entry(1, 2))
     println(JSet.of(1))
 }
+
+// CASE: Kotlin's classes imported under other names
+import java.util.*
+import java.lang.*
+import kotlin.collections.List as KList
+import kotlin.collections.Map as KMap
+import kotlin.CharSequence as KC
+fun main() {
+    println(List.of(1))
+    println(Map.of(1, 2))
+    println(Map.Entry.comparingByKey<Int, Int>() != null)
+    println(CharSequence.compare("a", "b"))
+    val k: KList<Int> = listOf(1)
+    val m: KMap<Int, Int> = mapOf(1 to 2)
+    val c: KC = "x"
+    println("$k $m $c")
+}
+
+// CASE: static members that need an opt-in for their class, imported and inherited
+// NAMES:
+// FILE: j/Exp.kt
+package j
+@RequiresOptIn annotation class Exp
+// FILE: j/J.java
+package j;
+@Exp public class J {
+    public static int n = 1;
+    public static int f() { return 1; }
+}
+// FILE: Main.kt
+import j.J
+import j.J.f
+import j.J.n
+@OptIn(j.Exp::class) open class M : J()
+class L : M() {
+    fun a() = f()
+    fun b() { n = 2 }
+}
+fun main() {
+    println(f())
+    n = 2
+    n++
+}
+
+// CASE: imported static members of a deprecated class
+// FILE: j/J.java
+package j;
+/** @deprecated old */
+@Deprecated public class J {
+    public static int n = 1;
+    public static int f() { return 1; }
+}
+// FILE: Main.kt
+import j.J
+import j.J.f
+import j.J.n
+fun main() {
+    n = 2
+    println(f() + n)
+}

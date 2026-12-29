@@ -427,6 +427,11 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `copyOf(listOf(1))` with `import java.util.List.*` and `import java.util.Set.*`, which is
+  ambiguous, as are the static methods that two star imports of other Java classes give.
+- `K.valueOf(K::class.java, "A")` for a Java enum `K`.
+- Reading an imported static field `n` of a Java class that needs an opt-in. `n = 1` and
+  `J.n` are reported.
 - `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
@@ -607,6 +612,11 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `count = 4` with an import of `J.count`, a static field of a Java class `J` that isn't
+  imported itself: `J` is unresolved.
+- `::f` with an import of `J.f`, a static method, and
+  `val c: (Int) -> Any = java.util.List<Int>::of`.
+- `import kotlin.String as KS`.
 - `!r.let { R(2) }` with a class `R` that has its own `operator fun not()`: the lambda is
   expected to give a `Boolean`.
 - `l += run { 1 }` for a `val l: MutableList<Any>`: "ambiguous".

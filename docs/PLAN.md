@@ -63,8 +63,8 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
-fields any more: reads take the whole record, `p.get().Name`, changes happen in
-place, `p.update { it => it.Name = name }`, and
+fields any more: reads take the whole record, `p.get().name`, changes happen in
+place, `p.update { it => it.name = name }`, and
 `p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
 [`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
 package: functions with wrapping arithmetic. CI fails when a package gets more,
@@ -78,8 +78,8 @@ Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
 
-For the speed pass: `p.get().Name` is a single load, but where the field goes
-straight into a function that isn't inlined, as in `f(p.get().Type)`, that
+For the speed pass: `p.get().name` is a single load, but where the field goes
+straight into a function that isn't inlined, as in `f(p.get().type)`, that
 function gets its address, and the whole record is copied. The compiler has
 about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
 a variable first where it is hot, or inline the function.

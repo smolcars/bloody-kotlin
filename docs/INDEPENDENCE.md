@@ -2,8 +2,8 @@
 
 Start with the [build instructions](../README.md#build-the-compiler).
 The only compiler sources are [compiler](../compiler) and [rt](../rt).
-There is no regeneration step. The old [translator and patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
-remain in history.
+The [translator and patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
+that made the first version are only in the history.
 
 ## Where to edit
 

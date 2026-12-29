@@ -362,10 +362,6 @@ that returns one. None has a fix planned yet.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
-- A `when` on a value of a sealed type in the `else` branch of another `when` on
-  the same value doesn't have to be exhaustive:
-  `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
-  throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
   `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
   between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after

@@ -230,6 +230,11 @@ that returns one. None has a fix planned yet.
 - A star import's function with the name and parameters of a built-in one or of
   a built-in class's constructor is called: kotlinc calls its own `List(2) { it }`,
   `Char(65)`, `Throwable("t")` and `Any()`.
+- For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
+  JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
+  calls `toString`, as both do for 1.8.
+- After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
+  `NullPointerException`.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
@@ -343,7 +348,6 @@ that returns one. None has a fix planned yet.
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
-- `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
 - `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
   local function itself and on those in it, not on a function or file around it.
@@ -393,8 +397,6 @@ that returns one. None has a fix planned yet.
 - A value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException` in `x.toString()` and as the value of an `if` beside
   `null`, where JetBrains' accepts it.
-- `J.same(7u) / 2u` and other arithmetic on an unsigned number that a generic
-  Java method returns ends in a `VerifyError`.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.

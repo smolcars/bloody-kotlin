@@ -105,6 +105,10 @@ An integer literal that is the value of such a branch is an `Int` or a `UInt` al
 once and finds the function. The calls that are arguments, or that end a branch of one,
 stay open until then, and `Solver` infers them together with the outer call. What it finds
 goes into the old checker's type variables, so that what comes after a call needs no change.
+An index such as `h[k]` and the operators `-`, `+`, `!`, `*`, `/`, `%`, `..` and `..<` call functions
+too, and end branches as calls do: `h["a"] ?: text()` for an `operator fun <T> get(k: String): T?`.
+They become calls while they are checked, so `operators_in` finds them before that.
+
 An expression with branches that nothing expects a type of is the root of such a tree as well.
 
 If the inference finds something wrong or meets a part that it can't read, the old rules
@@ -344,6 +348,11 @@ written against the rules.
 | `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
 | `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
 | `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |
+| `listOf(h["a"], text())` for that `get`, also with `-h` or `h..1` as the argument | accepts it | refused, no type for `T` | Nothing here: an index or a prefix operator that is itself an argument is typed before the call. In a branch of the argument it isn't |
+| `val x: String = if (c) h["a"] else text()` and `h["a"] ?: missing()`, also with `h.get("a")` | reports a `String?` for the `String`, and no type for `T` beside the unresolved `missing` | refused too, but reports no type for `T` in the first and only `missing` in the second | The step that removes the older rules: they report what the engine refuses |
+| `if (c) h[0] else listOf(1)` or `if (c) !h else listOf(1)` for an `Any?`, with a `get` and a `not` that give a `List<T>` | accepts it | refused, `h.get(0)` isn't | The step for lambdas: branches for an `Any` are typed by the older rules |
+| `if (c) h[{ 1 }] else long()` or `h / { 1 }`, for a `T` that the lambda gives | gives a `Long` | an `Any` with an `Int` | The step for lambdas |
+| `if (c) h.get("a") else text()` or `h.get("a") ?: text()` at the end of `run { }`, also with `h["a"]` | gives a `String?` and a `String` | refused, or an `Any` | The step for lambdas: the last expression of a lambda is joined with the call |
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
 | `b?.f(3, 4)` for an `f: F` with `F : Make, F : One`, where only `One` has an `invoke` of two arguments | accepts it | refused | Nothing here: a called value has the `invoke` of all its bounds, not only of the first |
 | `take(ArrayList(nn))` for a `take(List<String>)` and an `nn: List<String?>` | accepts it | refused | The step for overloads: the argument's type argument is a platform type |

@@ -158,6 +158,7 @@ fun d19(x: S?): Int = when (x) { null, is A, is B -> when (x) { null -> 1; is A 
 fun d20(x: S?): Int { val y = when (x) { null, is A -> x; else -> return 1 }; return y?.a ?: 0 }
 fun d21(x: S?): Int { when (x) { null, is A -> {}; else -> return 1 }; return x?.a ?: 0 }
 fun d22(x: S?): Int { when (x) { null, is A -> return 1; else -> {} }; return x.s() }
+fun <T : S?> d23(x: T): Int = when (x) { null, is A -> x?.a ?: 0; else -> 1 }
 fun d25(m: java.util.HashMap<String, S>): Int { val x = m.get("a"); return when (x) { null, is A -> x?.a ?: 0; else -> 1 } }
 fun d26(m: Map<String, S?>): Int { val x = m["a"]; return when (x) { null, is A -> x?.a ?: 0; else -> 1 } }
 class H(val s: S?)

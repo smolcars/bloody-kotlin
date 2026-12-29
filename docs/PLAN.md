@@ -608,9 +608,6 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
-  JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
-  returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
 - `count = 4` with an import of `J.count`, a static field of a Java class `J` that isn't
   imported itself: `J` is unresolved.
 - `::f` with an import of `J.f`, a static method, and

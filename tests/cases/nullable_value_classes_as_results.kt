@@ -165,3 +165,44 @@ fun main() {
     println("throw ${call { s(true) ?: throw Exception() }}")
     println("when ${call { when { s(true) != null -> s(true) ?: S("o"); else -> 1 } }}")
 }
+
+// CASE: suspend functions that return a type parameter bounded by a value class
+// FILE: lib/Lib.kt
+package lib
+import kotlin.coroutines.*
+val waiting = ArrayDeque<() -> Unit>()
+suspend fun <T> later(v: T): T = suspendCoroutine { c -> waiting.addLast { c.resume(v) } }
+@JvmInline value class V(val s: String)
+suspend fun <T : V> opt(t: T): T? = t
+suspend fun <T : V> plain(t: T): T = t
+suspend fun <T : V> optLater(t: T): T? = later(t)
+suspend fun <T : V> plainLater(t: T): T = later(t)
+suspend fun <T : V?> same(t: T): T = t
+suspend fun <T : V?> sameLater(t: T): T = later(t)
+suspend fun <T : V> through(t: T): T? = opt(t)
+open class Box<T : V>(val t: T) { suspend fun get(): T? = t; open suspend fun plain(): T = later(t) }
+class Sub : Box<V>(V("sub")) { override suspend fun plain(): V = V("own") }
+interface I<T : V> { suspend fun i(): T? }
+class C : I<V> { override suspend fun i(): V? = later(V("c")) }
+
+// FILE: Main.kt
+import kotlin.coroutines.*
+import lib.*
+fun go(name: String, f: suspend () -> Any?) {
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { println("$name: ${it.getOrElse { e -> e.toString() }}") })
+    while (waiting.isNotEmpty()) waiting.removeFirst()()
+}
+suspend fun <T : V> own(t: T): T? = opt(t)
+fun main() {
+    go("opt") { opt(V("a")) }
+    go("opt, s") { opt(V("a"))?.s }
+    go("plain") { "${plain(V("a"))} ${plain(V("a")).s}" }
+    go("later") { "${optLater(V("a"))} ${optLater(V("a"))?.s} ${plainLater(V("a"))} ${plainLater(V("a")).s}" }
+    go("same") { "${same(V("a"))} ${same(V("a")).s} ${same<V?>(null)} ${same<V?>(V("b"))?.s}" }
+    go("sameLater") { "${sameLater(V("a"))} ${sameLater<V?>(null)} ${sameLater<V?>(V("b"))?.s}" }
+    go("through") { "${through(V("a"))} ${through(V("a"))?.s}" }
+    go("own") { "${own(V("a"))} ${own(V("a"))?.s}" }
+    go("Box") { "${Box(V("a")).get()} ${Box(V("a")).get()?.s} ${Box(V("a")).plain()} ${Box(V("a")).plain().s}" }
+    go("Sub") { val b: Box<V> = Sub(); "${b.plain()} ${b.plain().s} ${Sub().plain()} ${Sub().plain().s} ${Sub().get()?.s}" }
+    go("I") { val i: I<V> = C(); "${i.i()} ${i.i()?.s} ${C().i()} ${C().i()?.s}" }
+}

@@ -331,6 +331,9 @@ that returns one. None has a fix planned yet.
   metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
 - A member of a library's value class with parameters of function types of different
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
+- JetBrains' library has a `suspend inline fun f(): V = g() ?: h()`, with `V` a value class
+  over a reference type and `g` a `suspend` function that returns a `V?`: the call of `f`
+  ends in a `ClassCastException`.
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.

@@ -129,7 +129,7 @@ estimates, and those marked "earlier" are from `d77d43722` or a trial before it:
 
 | Change | Cause | Gain |
 | --- | --- | --- |
-| Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". Earlier: about 60% of the memory for such functions |
+| Share the list of assigned locals between labels | Each label copies the list, which has a bit for every local that the method ever had. Those of a finished inlined call or handler give their slots back, but not their bits | Less memory and time for functions with hundreds of inlined calls |
 | Build releases with a profile | | Earlier: 28% of the time on 251 files and 8% on a small program. Needs a profile for each platform |
 | Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | Calls are solved twice, as above. `next_ready` and `complete` go through all variables for each one that is solved | At most 21% of the time at `f90baa115` on generic code, the share of the older rules and of `settle`. Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Earlier: 2,000 entries took 5.0 and 3.0 s, where JetBrains' needed 41 and 16 |
 | Undo a trial of a candidate instead of copying the system | `clone_`, and `copied` for each variable. `applicable`, `within_bounds` and `empty_uppers` ask for copies | Up to 12% of the memory on generic code and 19% on the statements. Comes with the row above |

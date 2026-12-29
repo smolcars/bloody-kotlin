@@ -28,45 +28,74 @@ pub fn CheckerPtr.strict_protected_via(c: check.CheckerPtr, owner: types.ClassSy
     c.is_in_class_that({ class => is_or_extends(class, owner) && is_or_extends(receiver, class) })
 }
 
-priv fn is_or_extends(class: types.ClassSymPtr, other: types.ClassSymPtr) -> bool needs { arena.Memory } { class == other || class.is_subclass_of(other) }
+fn is_or_extends(class: types.ClassSymPtr, other: types.ClassSymPtr) -> bool needs { arena.Memory } { class == other || class.is_subclass_of(other) }
 
-/// Whether the code can use a protected member of `owner` on the receiver `x`. In `User : BaseClass`, `tree.ui` of `tree: BaseClass` reads
+/// Whether the code can use a protected member of `owner` on the receiver of `m`. In `User : BaseClass`, `tree.ui` of `tree: BaseClass` reads
 /// a field that it can't, but `this.ui` can. The rule isn't for `this` and `super`, for the members of a companion object, or for a Java
 /// class in its own package.
-pub fn CheckerPtr.protected_via(c: check.CheckerPtr, owner: types.ClassSymPtr, x: syntax.Node) -> bool needs { arena.Memory } {
-    c.protected_via1(owner, types.FunSymPtr {}, x)
+pub fn CheckerPtr.protected_via(c: check.CheckerPtr, owner: types.ClassSymPtr, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    c.protected_via1(owner, .None, m)
 }
 
-/// `protected_via` for the function `f`, or a property if it is nil.
-pub fn CheckerPtr.protected_via1(c: check.CheckerPtr, owner: types.ClassSymPtr, f: types.FunSymPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+/// `protected_via` for the function `f`, or for a property if there is none.
+pub fn CheckerPtr.protected_via1(c: check.CheckerPtr, owner: types.ClassSymPtr, f: Option<types.FunSymPtr>, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
     if owner.is_nil() || !owner.get().companion_of.is_nil() || owner.get().object || c.java_package(owner) || c.sees_everything() { return true }
+    let x = m.get().x ?? { return true }
     let is_plain = match syntax.node(x) {
-        .Missing | .This(_) | .Super(_) => true
+        .Super(_) => true
+        // As in K2, `this?.f()` asks the type that `this` is smart cast to.
+        .This(_) => !is_safe(m) || !c.smart_cast_from(x, syntax.node(x).type()).1
         _ => false
     }
     if is_plain { return true }
     let t = syntax.node(x).type()
-    if t.kind == .Invalid || t.is_intersection() { return true }
-    let receiver = c.class_of_type(t.non_null())
+    if t.kind == .Invalid { return true }
     // As in K2, an override of a member that the code sees is visible on the class of the override only through a smart cast from a type
     // whose member the code sees: `other.kind()` of `other: Shape` smart-cast to `Square` in the code of `Shape`, but not `x.kind()` of
     // `x: Square`, nor of `x: Any` smart-cast to `Square`. Java's rule goes by the package.
-    c.protected_via_class(owner, f, receiver, if check.is_java_class(owner) { receiver } else { c.class_before_cast(x) })
+    let is_java = check.is_java_class(owner)
+    let before = if is_java { types.ClassSymPtr {} } else { c.class_before_cast(m) }
+    // The declared type has the override itself: `x: Square` smart-cast to an interface.
+    if !before.is_nil() && is_or_extends(before, owner) { before = types.ClassSymPtr {} }
+    let bounds = bounds_or_self(t.non_null())
+    for bound in bounds.view() {
+        let class = c.class_of_type(bound)
+        // Of several bounds or smart casts, one that has the member has to allow it.
+        if bounds.len() > 1 && (class.is_nil() || !is_or_extends(class, owner)) { continue }
+        if c.protected_via_class(owner, f, class, if is_java { class } else { before }) { return true }
+    }
+    false
 }
 
-/// The class of the declared type of the variable `x`, if a smart cast changes it.
-priv fn CheckerPtr.class_before_cast(c: check.CheckerPtr, x: syntax.Node) -> types.ClassSymPtr needs { arena.Memory } {
-    let none = types.ClassSymPtr {}
-    match syntax.node(x) {
-        .Ident(id) => if id.get().cast && !id.get().sym.is_nil() { c.class_of_type(id.get().sym.get().type.non_null()) } else { none }
-        .Member(m) => if m.get().cast && !m.get().prop.is_nil() { c.class_of_type(m.get().prop.get().type.non_null()) } else { none }
-        _ => none
-    }
+/// The type that the receiver of `m` is declared with, if a smart cast changes it, or an invalid one. As in K2, a safe call only asks the
+/// type of the cast: `if (a is B) a?.p` can't read the private `p` of `A`.
+fn CheckerPtr.type_before_cast(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
+    if is_safe(m) { types.INVALID_TYPE } else { c.smart_cast_from(m.get().receiver(), syntax.node(m.get().x).type()).0 }
+}
+
+/// Whether `m` is a safe call, `a?.b` or `a|.b`.
+priv fn is_safe(m: syntax.MemberPtr) -> bool needs { arena.Memory } { m.get().safe || m.get().error_safe }
+
+/// The class of that type if it can't be null: as in K2, protected members that the class of the cast overrides aren't there otherwise. A
+/// type of Java counts as one that can't.
+fn CheckerPtr.class_before_cast(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.ClassSymPtr needs { arena.Memory } {
+    let declared = c.type_before_cast(m)
+    c.class_of_own(if types.may_be_null(declared) && !declared.is_platform { types.INVALID_TYPE } else { declared.non_null() })
+}
+
+/// The class of `t`. Of several bounds it's one that is of a class that the code is in, the innermost one that has a bound.
+fn CheckerPtr.class_of_own(c: check.CheckerPtr, t: types.Type) -> types.ClassSymPtr needs { arena.Memory } {
+    let bound = t
+    let _ = c.is_in_class_that({ own =>
+        bound = c.bound_with(t, { class => is_or_extends(class, own) })
+        !types.Type.same(bound, t)
+    })
+    c.class_of_type(bound)
 }
 
 /// `protected_via1` for a receiver of the class `receiver`, nil if it isn't known. A member of `owner` that overrides one that the code
 /// sees is visible too if the receiver is also a `via`, the class that a smart cast is from, or nil.
-pub fn CheckerPtr.protected_via_class(c: check.CheckerPtr, owner: types.ClassSymPtr, f: types.FunSymPtr, receiver: types.ClassSymPtr, via: types.ClassSymPtr) -> bool needs { arena.Memory } {
+pub fn CheckerPtr.protected_via_class(c: check.CheckerPtr, owner: types.ClassSymPtr, f: Option<types.FunSymPtr>, receiver: types.ClassSymPtr, via: types.ClassSymPtr) -> bool needs { arena.Memory } {
     if receiver.is_nil() { return true }
     c.is_in_class_that({ class =>
         let companion = class.get().companion
@@ -75,10 +104,10 @@ pub fn CheckerPtr.protected_via_class(c: check.CheckerPtr, owner: types.ClassSym
     })
 }
 
-/// Whether `class` declares a member that `f`, a member of a subclass, overrides, and doesn't only inherit it. A property, a nil `f`, is
+/// Whether `class` declares a member that `f`, a member of a subclass, overrides, and doesn't only inherit it. A property, for which `f` is `None`, is
 /// taken for one.
-priv fn CheckerPtr.declares_overridden(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    f.is_nil() || class.get().methods.get(f.get().name).any_match({ g => g.get().owner == class && c.same_params(f.get().owner.this(), f, g) })
+priv fn CheckerPtr.declares_overridden(c: check.CheckerPtr, class: types.ClassSymPtr, f: Option<types.FunSymPtr>) -> bool needs { arena.Memory } {
+    if f is .Some(f) { class.get().methods.get(f.get().name).any_match({ g => g.get().owner == class && c.same_params(f.get().owner.this(), f, g) }) } else { true }
 }
 
 /// Whether `f` is a protected member whose receiver `protected_via` checks.
@@ -93,30 +122,30 @@ pub fn protected_member(p: types.VarSymPtr) -> bool needs { arena.Memory } {
     if is_known { v == syntax.PROTECTED } else { p.get().protected }
 }
 
-/// Whether `p` is a protected field of Java that isn't visible on the receiver `x`.
-pub fn CheckerPtr.protected_away(c: check.CheckerPtr, p: types.VarSymPtr, x: syntax.Node) -> bool needs { arena.Memory } {
-    p.get().protected && !c.protected_via(p.get().owner, x)
+/// Whether `p` is a protected field of Java that isn't visible on the receiver of `m`.
+pub fn CheckerPtr.protected_away(c: check.CheckerPtr, p: types.VarSymPtr, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    p.get().protected && !c.protected_via(p.get().owner, m)
 }
 
-/// Whether the code can call `f` on the receiver `x`, as far as `f` is protected.
-priv fn CheckerPtr.is_callable_on(c: check.CheckerPtr, f: types.FunSymPtr, x: syntax.Node) -> bool needs { arena.Memory } {
-    !check.protected_fun(f) || c.protected_via1(f.get().owner, f, x)
+/// Whether the code can call `f` on the receiver of `m`, as far as `f` is protected.
+priv fn CheckerPtr.is_callable_on(c: check.CheckerPtr, f: types.FunSymPtr, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    !check.protected_fun(f) || c.protected_via1(f.get().owner, .Some(f), m)
 }
 
-/// Those of `fs` that the code can call on the receiver `x`, so that a call finds another overload, as kotlinc's: `a.foo(d, d)` of `a: A`
+/// Those of `fs` that the code can call on the receiver of `m`, so that a call finds another overload, as kotlinc's: `a.foo(d, d)` of `a: A`
 /// in a subclass of `A` calls the public `foo` of `A` and not a more specific protected one.
-pub fn CheckerPtr.callable_on(c: check.CheckerPtr, fs: arena.Row<types.FunSymPtr>, x: syntax.Node) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
-    if !fs.any_match({ f => !c.is_callable_on(f, x) }) { return fs }
+pub fn CheckerPtr.callable_on(c: check.CheckerPtr, fs: arena.Row<types.FunSymPtr>, m: syntax.MemberPtr) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+    if !fs.any_match({ f => !c.is_callable_on(f, m) }) { return fs }
     let callable = arena.Row<types.FunSymPtr> {}
-    for i in 0..fs.len() { if c.is_callable_on(fs.at(i), x) { callable.push(fs.at(i)) } }
+    for i in 0..fs.len() { if c.is_callable_on(fs.at(i), m) { callable.push(fs.at(i)) } }
     callable
 }
 
-/// Whether the code can call `setter`, that of a synthetic property of Java, on the receiver `x`: `J().x = 1` in a subclass of `J` doesn't
+/// Whether the code can call `setter`, that of a synthetic property of Java, on the receiver of `m`: `J().x = 1` in a subclass of `J` doesn't
 /// call the protected `setX` of `J`.
-pub fn CheckerPtr.java_setter_visible(c: check.CheckerPtr, setter: types.FunSymPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+pub fn CheckerPtr.java_setter_visible(c: check.CheckerPtr, setter: types.FunSymPtr, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
     if setter.get().ext || setter.get().owner.is_nil() || !setter.get().owner.get().external { return true }
-    c.fun_visible(setter) && (!check.protected_fun(setter) || c.protected_via(setter.get().owner, x))
+    c.fun_visible(setter) && (!check.protected_fun(setter) || c.protected_via(setter.get().owner, m))
 }
 
 /// Whether the code can use `accessor`, one of the extension property that `x` names, whose dispatch receiver is known.
@@ -142,19 +171,19 @@ fn CheckerPtr.is_inherited_by_companion(c: check.CheckerPtr, f: types.FunSymPtr,
 /// Whether the code can call the protected member `f` on a value of the class `class`.
 fn CheckerPtr.takes_protected(c: check.CheckerPtr, f: types.FunSymPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
     let owner = f.get().owner
-    c.sees_everything() || !owner.get().companion_of.is_nil() || owner.get().object || c.java_package(owner) || c.protected_via_class(owner, f, class, types.ClassSymPtr {})
+    c.sees_everything() || !owner.get().companion_of.is_nil() || owner.get().object || c.java_package(owner) || c.protected_via_class(owner, .Some(f), class, types.ClassSymPtr {})
 }
 
-/// Whether the code can assign the property `p`, whose setter is protected, on the receiver `x`. As kotlinc's, this goes by the declared
+/// Whether the code can assign the property `p`, whose setter is protected, on the receiver of `m`. As kotlinc's, this goes by the declared
 /// type of a smart cast `x` if it isn't nullable: `x.y = 1` in `if (x is Derived)` is an error for `x: Base`, but not for `x: Base?`.
-pub fn CheckerPtr.protected_setter_via(c: check.CheckerPtr, p: types.VarSymPtr, x: syntax.Node) -> bool needs { arena.Memory } {
-    if !c.protected_via(p.get().owner, x) { return false }
-    if x.is_nil() { return true }
-    let (declared, is_cast) = c.smart_cast_from(x, syntax.node(x).type())
+pub fn CheckerPtr.protected_setter_via(c: check.CheckerPtr, p: types.VarSymPtr, m: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    if !c.protected_via(p.get().owner, m) { return false }
+    if m.get().x.is_none() { return true }
+    let declared = c.type_before_cast(m)
     let owner = p.get().owner
-    if !is_cast || declared.is_nullable || owner.is_nil() || !owner.get().companion_of.is_nil() || owner.get().object || c.java_package(owner) { return true }
-    let class = c.class_of_type(declared.non_null())
-    c.protected_via_class(owner, types.FunSymPtr {}, class, class)
+    if declared.kind == .Invalid || declared.is_nullable || owner.is_nil() || !owner.get().companion_of.is_nil() || owner.get().object || c.java_package(owner) { return true }
+    let class = c.class_of_type(c.bound_with(declared.non_null(), { bound => c.protected_via_class(owner, .None, bound, bound) }))
+    c.protected_via_class(owner, .None, class, class)
 }
 
 /// `java_property` for a read of `x` whose getter has to be visible on the receiver, of the type `rt_`, as in an explicit call: `s.name` for
@@ -162,13 +191,13 @@ pub fn CheckerPtr.protected_setter_via(c: check.CheckerPtr, p: types.VarSymPtr, 
 /// it is an error. `x` can be the target of an assignment, whose setter `java_setter_visible` checks.
 pub fn CheckerPtr.getter_on(c: check.CheckerPtr, x: syntax.MemberPtr, rt_: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let t = c.java_property(x, rt_)?
-    let getter = x.get().getter
+    let getter = x.get().getter ?? { return .Some(t) }
     let setter = x.get().setter
-    if getter.is_nil() || getter.get().owner.is_nil() || !getter.get().owner.get().external || c.is_callable_on(getter, x.get().x) { return .Some(t) }
+    if getter.get().owner.is_nil() || !getter.get().owner.get().external || c.is_callable_on(getter, x) { return .Some(t) }
     let (extension, is_extension) = c.ext_prop(x, rt_)
     if is_extension { return .Some(extension) }
     x.update { it =>
-        it.getter = getter
+        it.getter = .Some(getter)
         it.setter = setter
     }
     if c.get().checking.assign_target != .Some(x) { c.invisible_fun(x.get().expr_base.p, getter) }
@@ -202,7 +231,7 @@ fn CheckerPtr.check_companion_accessor(c: check.CheckerPtr, accessor: types.FunS
     let .FunDecl(d) = syntax.node(accessor.get().decl) else { return }
     let is_static = is_annotated(d.modifiers(), "JvmStatic")
     if syntax.node(owner.get().decl) is .ClassDecl(class) {
-        let property = extension_property(x.get().getter, class.get().members)
+        let property = extension_property(x.get().called_getter(), class.get().members)
         if property is .Some(property) && is_annotated(property.modifiers(), "JvmStatic") { is_static = true }
     }
     c.companion_protected(owner, x.get().name, is_static, x.get().expr_base.p)

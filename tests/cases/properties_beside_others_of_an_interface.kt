@@ -80,6 +80,79 @@ fun main() {
     show(ByProgram::class.java)
     println(ByLibrary(Impl()).x)
 }
+// CASE: accessors with bodies
+// Of a delegated property, an accessor that has a body in the interface isn't a default one, so its setter has a parameter in the
+// metadata. A setter is found by its property: `val isFoo` has none, and that of `u` has another name than `setU`.
+// FILE: lib/l.kt
+package l
+
+interface Three {
+    var x: Int
+        get() = 1
+        set(value) {}
+    var u: UInt
+    val isFoo: Int
+    var foo: Int
+}
+// FILE: Main.kt
+import l.*
+
+interface Two {
+    var x: Int
+        get() = 1
+        set(value) {}
+    var u: UInt
+    val isFoo: Int
+    var foo: Int
+}
+class ByLibrary(p: Three) : Three by p
+class ByProgram(p: Two) : Two by p
+
+/// Reads the metadata, a protobuf message.
+class Message(val bytes: ByteArray, var at: Int = 0, val end: Int = bytes.size) {
+    fun number(): Int {
+        var result = 0
+        var shift = 0
+        while (true) {
+            val b = bytes[at++].toInt()
+            result = result or ((b and 127) shl shift)
+            if (b >= 0) return result
+            shift += 7
+        }
+    }
+    fun part(): Message {
+        val size = number()
+        at += size
+        return Message(bytes, at - size, at)
+    }
+    fun forEach(visit: (field: Int, number: Int, part: Message?) -> Unit) {
+        while (at < end) {
+            val tag = number()
+            if (tag and 7 == 2) visit(tag shr 3, 0, part()) else visit(tag shr 3, number(), null)
+        }
+    }
+}
+
+fun show(c: Class<*>) {
+    val text = c.getAnnotation(Metadata::class.java)!!.data1.joinToString("").drop(1)
+    val all = Message(ByteArray(text.length) { text[it].code.toByte() })
+    all.part()
+    val properties = mutableListOf<String>()
+    all.forEach { field, _, part ->
+        if (field == 10) {
+            // The flags of the property, its getter and its setter, and whether it has the setter's parameter.
+            var flags = ""
+            part!!.forEach { inner, n, _ -> if (inner in 6..8 || inner == 11) flags += " $inner=$n" }
+            properties += flags
+        }
+    }
+    println("${c.simpleName}:${properties.sorted()}")
+}
+
+fun main() {
+    show(ByLibrary::class.java)
+    show(ByProgram::class.java)
+}
 // CASE: default accessors
 // The class implements all of them, as the library's interface has no default methods.
 // LIBRARY OPTIONS: -jvm-default=disable

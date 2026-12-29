@@ -593,6 +593,9 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
+- `val y = run { if (x is A?) x else return x }; return y` for an `x: T` in a function that returns a
+  `T`, and `val y = x ?: if (x is A?) x else return x`: `y` is an `A? & T?` or a `T?` for JetBrains', as
+  the other branch gives no value. It is sound, and refused without the `run` and the `?:`.
 
 **Crashes on invalid code**
 
@@ -675,9 +678,6 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
-  JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
-  returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
 - `f(J.sup { s })` and `f(J.map(s) { it })` for a `f(x: String)` and a `s: String?`, with Java's
   `<T> T sup(Supplier<T> f)` and `<T, R> R map(T t, Function<? super T, ? extends R> f)`.
 - `p = swapped.a(); return p` as an `Any`, for a `var p: T?` and a `Swapped<T, T & Any>`, where
@@ -721,6 +721,11 @@ that returns one. None has a fix planned yet.
   function casts most objects that it loads.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `if (x is U?) { val y = x; return y }` for an `x: T` in a function that returns a `T`, with a reified
+  `U : Any`: an intersection can't say yet that its null is that of the `T` and not of the `U`.
+  Nor is `x` a `U?` after `x == null || x is U`.
+- `if (x == null) { val z = x; return z }` for an `x: T` in a function that returns a `T`, and
+  `listOf(x)` for a `List<T>` there: "Nothing? but T was expected". `return x` works.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - `x.g.length` for an `x: Both`, where `interface Both extends J, K` is Java's, `J` has a
   `String getG()` and Kotlin's `K` a `val g: String?`. JetBrains' takes the getter of `J`,

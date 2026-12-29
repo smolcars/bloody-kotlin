@@ -111,13 +111,24 @@ They become calls while they are checked, so `operators_in` finds them before th
 
 An expression with branches that nothing expects a type of is the root of such a tree as well.
 
+A lambda that is an argument waits in the old checker's system until the call is solved.
+`Solver` then says when its body is due and what its parameters are, and the old checker checks the
+body once ([inferred_lambdas.blood](../compiler/check/inferred_lambdas.blood)). The generic calls that
+the body ends in, also those in the branches of its last expression, stay open and are solved with the
+call. Those before the end that a `return@label` takes are typed alone. If the inference gives up, the old rules take the body as it was checked, unless they want another type of it. Otherwise
+nested lambdas would double the work at each level.
+
 If the inference finds something wrong or meets a part that it can't read, the old rules
 finish the call and report the error. They solve each branch of a tree alone, as before:
 `open_join` puts off what the branches have in common until each has its type. These calls
 are left to them:
 
-- calls with a lambda or a collection literal in an argument, and calls inside a builder's
-  lambda
+- calls with a collection literal in an argument, and calls inside a builder's lambda
+- calls with a lambda that is an anonymous function, gives a lambda, if only from a branch, gives a collection literal, has
+  annotations, takes a parameter from a `*`, is passed to a function with `@OnlyInputTypes`, is for a
+  builder, a functional interface or a suspend or composable function, or stands in a branch of an argument
+- calls whose lambda ends in branches and chooses an overload for a `Long`, as in
+  `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
 - calls with a callable reference that can mean something the checker knows no type of, as a
   generic function or one with a vararg, and one that has to be adapted, as for a parameter with
   a default value ([inferred_references.blood](../compiler/check/inferred_references.blood))
@@ -137,7 +148,7 @@ are left to them:
 The old rules can only go when the last of these has moved.
 
 A tree stays with the old checker when a leaf isn't finished: a generic call that is left to
-the old rules, a lambda, a callable reference or a collection literal. It also does if a class in it has
+the old rules, a call with a lambda, a callable reference or a collection literal. It also does if a class in it has
 a supertype that the inference has no word for, such as a raw one, and if `s` is a value to
 the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
 a call still infers its type variables from or chooses an overload by, the
@@ -145,8 +156,7 @@ end of a lambda that gives such a variable its type, the
 right operand of an operator of something else than a number and the left one of `in`. If every
 leaf of such a tree is a number, the inference still says which one it is. The old checker keeps such a call
 half solved in its own system. Its variables and constraints would have to be
-copied in and the solutions copied back, and a lambda is checked while its call
-is being solved.
+copied in and the solutions copied back.
 
 These trees keep the old rules alive, such as `own_lits` and `unhint_lits` in
 `literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
@@ -291,6 +301,7 @@ program shows the cause.
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
 | 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
 | 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
+| 7 | `fun f() = anyOf(firstOf(One, Two))` for a `<T : Near> firstOf(vararg all: T): T` and objects that are a `Near` and a `Far`: the method returns an `Object` here and a `Near` in kotlinc. It is a `Near` here too if a variable holds the inner result |
 | 2 | `langID ?: deviceLanguageCode` with a right side from Java: right, but checked for null in the branch, as kotlinc does, and again after both |
 | 2 | `row[column] = 5` with a `set(Column<S>, S)` and a `set(Column<T>, E)` for an `E : Expression<S>`: ambiguous here |
 | 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |
@@ -346,26 +357,25 @@ written against the rules.
 | `if (c) l else (if (d) s else (if (e) 1u else 300))` for a `Long` and a `String` | refuses it | accepted | K2's rule for an intersection that isn't below the upper bound, `specialResultForIntersectionType`. Not certain yet |
 | `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
 | `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
-| `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused | The step for lambdas: a branch without a value gives a `Unit` |
+| `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused, some while the code is generated | The step for lambdas: a branch without a value gives a `Unit` |
 | `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
-| `fun <T> made(v: T): List<() -> String> = listOf(object : () -> String { override fun invoke() = "$v" }, { "b" })` | accepts it | refused, a type mismatch | The step for lambdas |
 | `listOf(h["a"], text())` for that `get`, also with `-h` or `h..1` as the argument | accepts it | refused, no type for `T` | Nothing here: an index or a prefix operator that is itself an argument is typed before the call. In a branch of the argument it isn't |
 | `val x: String = if (c) h["a"] else text()` and `h["a"] ?: missing()`, also with `h.get("a")` | reports a `String?` for the `String`, and no type for `T` beside the unresolved `missing` | refused too, but reports no type for `T` in the first and only `missing` in the second | The step that removes the older rules: they report what the engine refuses |
 | `if (c) h[0] else listOf(1)` or `if (c) !h else listOf(1)` for an `Any?`, with a `get` and a `not` that give a `List<T>` | accepts it | refused, `h.get(0)` isn't | The step for lambdas: branches for an `Any` are typed by the older rules |
 | `if (c) h[{ 1 }] else long()` or `h / { 1 }`, for a `T` that the lambda gives | gives a `Long` | an `Any` with an `Int` | The step for lambdas |
-| `if (c) h.get("a") else text()` or `h.get("a") ?: text()` at the end of `run { }`, also with `h["a"]` | gives a `String?` and a `String` | refused, or an `Any` | The step for lambdas: the last expression of a lambda is joined with the call |
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
+| `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
+| `same({ x: Int -> println(x + 1) }, { "a" })` for a `same(f: (T) -> Unit, g: () -> T)` | refuses it | accepted, fails when it runs | The step for lambdas: the inference finds the fault, but the older rules, which report it, don't |
+| `maxOf(lab { 1 }, lab { 2 })`, `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: a lambda in an argument of an overloaded function, and captured types |
 | `println(with(::a) { name })` | prints `a` | refused | The step for lambdas: a reference beside a lambda has the type of a function, not of a `KFunction` |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
 | `id(Integer::hashCode)`, `id(En::compareTo)` for an enum `En` | accepts them | refused, ambiguous or unsupported | Nothing here: the checker has no type for what these name |
 | `one(eps[0]::added)` with a `one(Get<Long>)` and a `one(KProperty0<String>)` | takes the first | refused, ambiguous | Nothing here: only a name or a call of a constructor is typed before the reference. `val e = eps[0]` helps |
-| `two(::a, { it.inc() })` for an `a(x: Int): String`, also where a `List<(Int) -> Any>` is expected | gives a `List<(Int) -> Any>` | refused, a type mismatch | The step for lambdas: `two(id(::a), { it.inc() })` works |
 | `two(::h, ::g).map { it.name }` where `g` is a top-level function and also a member with a default value or a vararg | accepts it | refused, `name` is unknown | Nothing here: the checker lists such a function only in the last scope |
 | `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |
 | `with("s") { with(file) { ::length } }` | names the method of `File` | names the property of the String | Nothing here: a property of an outer receiver comes before a method of an inner one |
 | `StringBuilder::length` | a `KProperty1` | a `KMutableProperty1` | Nothing here, code generation: `setLength` counts as its setter |
 | `val f: (Int) -> String = id(::va)` for a `va(vararg x: Int)` | refuses it | accepted | Nothing here: the older rules adapt the reference |
-| `val l: List<(P) -> Any> = listOf(P::a, { it.b })` for properties `a` and `b` | accepts it | refused, `it` is unknown | The step for lambdas: only a reference to a function tells a lambda its parameters |
 | `if (c) id(::a) else if (d) { x -> "$x" } else { x -> "$x" }` | accepts it | refused | The step for lambdas: the inner `if` isn't told the function type of the first branch. A `when` works |
 | `two({ x: Int -> "$x" }, ::ov)` with an `ov(Int)` and an `ov(String)` | refuses it | takes the `ov(Int)` | The step for lambdas |
 | `b?.f(3, 4)` for an `f: F` with `F : Make, F : One`, where only `One` has an `invoke` of two arguments | accepts it | refused | Nothing here: a called value has the `invoke` of all its bounds, not only of the first |

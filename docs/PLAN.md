@@ -493,9 +493,6 @@ that returns one. None has a fix planned yet.
   RETURN_TYPE_MISMATCH_ON_INHERITANCE.
 - `x.a().size` for an `x` of a class that inherits `String[] a()` from Java and `fun a(): Array<out String?>?`
   from a Kotlin interface.
-- `x.f(n = 1)` and `x f 1` in a class that inherits `f` from a Kotlin interface and from a Java
-  one that overrides another's. JetBrains' refuses the first if the names of the parameter
-  differ, and the second if only one of them is `infix`.
 - `C()::two` for a class `C : K(), J<String>`, where Kotlin's `K` and Java's `J<X>` both override
   `Object two(Map<String, ? extends T> a, T b)` of a Java `interface A<T>`: ambiguous.
 - `class R : K(), J<Int>`, where `K` implements `ClosedRange<Int>` and Java's

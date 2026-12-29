@@ -920,8 +920,8 @@ that returns one. None has a fix planned yet.
 **Missing warnings**
 
 - `super` in a class that extends `java.lang.Object`, as a use of a class that Kotlin's `Any` stands for.
-- The unused value of `i.compareTo(null)` for a Java source's `C implements Comparable<Gone>`, where the class
-  `Gone` isn't there. The error about that class is given.
+- The unused value of `i.compareTo(null)` for a Java source's class that declares or inherits a `compareTo(Gone)`, where
+  the class `Gone` isn't there. The error about that class is given.
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
 - A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of

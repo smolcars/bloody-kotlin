@@ -368,3 +368,63 @@ class B : A() {
     var u = 1
         private set
 }
+// CASE: private functions seen from a nested class, and what a type argument takes
+// FILE: Main.kt
+open class C {
+    private fun f(x: Int) = "C "
+    private fun g(x: Int) = "C "
+    interface I {
+        fun t() = if (this is C) f(1) + this.f(1) else "I"
+        fun u() = if (this is D) f(1) else "I"
+        fun g(x: Int) = "I "
+        fun v() = if (this is C) g(1) + this.g(1) else "I"
+        companion object { fun f(x: Int) = "co " }
+    }
+}
+class D : C(), C.I
+interface B<T> { fun a(x: T) = "B "; fun b(x: List<T>) = "B " }
+open class L {
+    fun t() = if (this is M) a(1) + a("") + b(listOf(1)) + b(listOf("")) else "L"
+    companion object {
+        fun a(x: Int) = "co "
+        fun b(x: List<Any>) = "co "
+    }
+}
+class M : L(), B<String>
+interface Hum { fun p(x: String) = "hum " }
+open class Node {
+    private fun p(x: String) = "node "
+    fun d(t: Hum) = if (t is Node) t.p("") else ""
+    fun e(t: Node) = if (t is Hum) t.p("") else ""
+    fun f() = if (this is Hum) p("") + this.p("") else ""
+    fun g(t: Hum) = if (t is Node) t.run { p("") } + with(t) { p("") } else ""
+}
+class Leaf : Node(), Hum
+interface First { fun o(x: String): String = "first" }
+interface Wide { fun o(x: Int): Any }
+abstract class Narrow { fun o(x: Int): String = "narrow" }
+class All : Narrow(), First, Wide
+fun <T> f(t: T) where T : First, T : Wide, T : Narrow = t.o(1).length
+fun <T> g(t: T) where T : Narrow, T : First, T : Wide = t.o(1).length + t.o("").length
+fun h(t: First) = if (t is Wide && t is Narrow) t.o(1).length else 0
+fun main() {
+    println(D().t() + D().u() + D().v() + M().t())
+    val leaf = Leaf()
+    println(leaf.d(leaf) + leaf.e(leaf) + leaf.f() + leaf.g(leaf))
+    println(listOf(f(All()), g(All()), h(All())))
+}
+// CASE: a private function beside one of another type with the same parameters
+// NAMES:
+// FILE: Main.kt
+interface Hum { fun p(x: String) = "hum" }
+open class Node {
+    private fun p(x: String) = "node"
+    fun <T> a(t: T) where T : Hum, T : Node = t.p("")
+    fun b(t: Any) = if (t is Hum && t is Node) t.p("") else ""
+    fun c(t: Hum?) = if (t is Node) t.p("") else ""
+    fun d(t: Hum) = if (t is Node) t.p("") else ""
+    fun e(t: Node) = if (t is Hum) t.p("") else ""
+    fun f(t: Node?) = if (t is Hum) t.p("") else ""
+    fun <T> g(t: T) where T : Node, T : Hum = t.p("")
+    fun h(t: Any) = if (t is Node && t is Hum) t.p("") else ""
+}

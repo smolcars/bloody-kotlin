@@ -159,3 +159,12 @@ fun h(m: Look): Int = if (m is Map<*, *>) (m as Map<String, Int>)["zz"] else 0
 fun i(m: LM): Int = m["zz"]
 fun j(m: Look): Int = if (m is LM) m["zz"] else 0
 fun <T> k(m: T): Int where T : Look, T : Map<String, Int> = m["zz"]
+class D(m: Map<String, Int>) : Map<String, Int> by m
+fun l(m: D): Int = m["zz"]
+class E : AbstractMap<String, Int>() { override val entries = emptySet<Map.Entry<String, Int>>() }
+fun n(m: E): Int = m["zz"]
+class F : AbstractMutableMap<String, Int>() {
+    override val entries = mutableSetOf<MutableMap.MutableEntry<String, Int>>()
+    override fun put(key: String, value: Int) = null
+}
+fun o(m: F): Int = m["zz"]

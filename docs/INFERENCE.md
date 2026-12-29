@@ -401,7 +401,8 @@ written against the rules.
 | `ArrayList(listOf(l, 1))` for a `Long?` where a `List<Long>` is expected, and for a `List<String>` `if (c) ArrayList(listOf("a")) else ArrayList(nn)`, `ArrayList(listOf("a".takeIf { c }))` and `id(Vector(Vector(nn)))` | refuses them | accepted | The type of such a call is lost where Java's type arguments can be null or not |
 | `ArrayList(listOf(1, null))` where a `List<Any>` is expected, and `ArrayList(if (c) ArrayList(nn) else nn)` for a `List<String>` | accepts them, but not `ArrayList(listOf(1.0, null))` or `ArrayList(if (c) nn else nn)` | refused | The same |
 | `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
-| `takes(run { buildList { add(System.getProperty(k)) } })` for a `takes(l: List<String>)`, and `xs.flatMap { buildList { add(System.getProperty(k)) } }` where a `List<String>` is expected | throws for a null | adds the null | The step for builders: the lambda is checked before the function is chosen that takes its result |
+| `takes(run { buildList { add(System.getProperty(k)) } })` for a `takes(l: List<String>)`, and where a `List<String>` is expected `xs.flatMap { buildList { add(System.getProperty(k)) } }`, `n ?: run { buildList { … } }`, `map.getOrElse("a") { buildList { … } }` and `two({ list }, { buildList { … } })` | throws for a null | adds the null | The step for builders: the lambda is checked before the function is chosen that takes its result |
+| `val r = n ?: run { buildList { add(1) } }` for an `n: List<String>?`, and `run { last { add("a"); println(last().length) }!! }` for a `fun <E> last(f: MutableList<E>.() -> Unit): E` where a `String` is expected | refuses them | accepted | The same step: `add` and `last` know the type that is expected of the call |
 
 ## Tests
 

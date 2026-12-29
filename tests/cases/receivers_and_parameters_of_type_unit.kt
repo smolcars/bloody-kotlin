@@ -3,6 +3,7 @@
 package app
 
 import kotlin.Unit as U
+import kotlin.coroutines.*
 
 fun interface TakesUnit { fun f(u: U): Int }
 fun interface GivesNullable { fun f(u: U, v: U?): U? }
@@ -57,6 +58,14 @@ tailrec fun U.repeated(n: Int): String = if (n == 0) "end $this" else U.repeated
 
 operator fun U.getValue(owner: Any?, property: Any?): Int = 12
 operator fun U.setValue(owner: Any?, property: Any?, value: Int) = println("$this $value")
+fun U.captured(u: U, i: Int): List<() -> Any?> {
+    fun local() = "local $this $u $i"
+    val changed: U
+    changed = u
+    return listOf({ "$this $u $i" }, { println(u) }, ::local, object : () -> Any? { override fun invoke() = "object $u ${this@captured} $changed" }, { listOf(u, this).map { v -> { "$v" }() } })
+}
+inline fun U.copiedWithCapture(u: U): () -> String = { "copy of $this $u" }
+fun U.suspended(u: U): suspend () -> String = { "suspended $this $u" }
 @Target(AnnotationTarget.PROPERTY) annotation class Marked
 @Marked val U.marked: Int get() = 1
 
@@ -100,5 +109,8 @@ fun main() {
     written = read + 1
     val later = { written += 2; read }
     println(later())
+    for (f in U.captured(U, 13)) println(f())
+    println(U.copiedWithCapture(U)())
+    U.suspended(U).startCoroutine(Continuation(EmptyCoroutineContext) { println(it.getOrNull()) })
     println(Class.forName("app.MainKt").declaredMethods.filter { "marked" in it.name || "topLevel" in it.name }.map { it.toString() }.sorted())
 }

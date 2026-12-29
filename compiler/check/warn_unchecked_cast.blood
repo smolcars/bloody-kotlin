@@ -22,9 +22,9 @@ priv fn CheckerPtr.is_unchecked_as_parameter(c: check.CheckerPtr, x: syntax.AsPt
     let .Some(parameter) = target.parameter() else { return false }
     if parameter.get().reified || parameter.get().intersection { return false }
     if t.is_param() {
-        // Not of a smart cast, for which kotlinc may have other types. `as? T` is a cast to `T?`.
-        let facts = c.get().warn_notes.type_facts.find(x.h) ?? { return false }
-        if t.is_intersection() || facts.casts.len() > 0 || !check.certain_cast_type(t) || x.get().safe && c.subtype(t, target.nullable()) { return false }
+        // `as? T` is a cast to `T?`.
+        let facts = c.get().warnings.type_facts.find(x.h) ?? { return false }
+        if c.never_succeeds(x, facts) || !check.certain_cast_type(t) || x.get().safe && c.subtype(t, target.nullable()) { return false }
     }
     match t.kind {
         .Nothing => false
@@ -35,7 +35,11 @@ priv fn CheckerPtr.is_unchecked_as_parameter(c: check.CheckerPtr, x: syntax.AsPt
 }
 
 priv fn CheckerPtr.is_unchecked_as_class(c: check.CheckerPtr, x: syntax.AsPtr, t: types.Type, target: types.Type) -> bool needs { arena.Memory } {
-    if t.kind == .Any && !has_own_parameters(target) { return true }
+    if t.kind == .Any && !has_own_parameters(target) {
+        // Only the bounds of the class's parameters are known: an `Impl<out Number>` tells no more than `Impl<*>` in `class Impl<T : Number>`. A local or inner class has other parameters too.
+        let class = target.class_symbol()
+        return class.get().local || class.get().inner || !c.subtype(class.this(), target.non_null())
+    }
     // The JVM only checks that a value cast from `(Int) -> Number` to `(Any) -> Int` is a `Function1`.
     if target.is_func() && t.is_func() && t.class == target.class && !t.is_nullable && !(syntax.node(check.unchecked(x.get().x)) is .Lambda(_)) { return true }
     // `MutableList<out Any?>` tells as little as stars do. But the arguments of a type written without them follow from it.
@@ -77,7 +81,7 @@ priv fn has_own_parameters(t: types.Type) -> bool needs { arena.Memory } {
 ///
 /// Says no if it isn't certain: only for a cast that can succeed, and if arguments are for parameters one by one.
 priv fn CheckerPtr.is_erased(c: check.CheckerPtr, x: syntax.AsPtr, t: types.Type, target: types.Type) -> bool needs { arena.Memory } {
-    let facts = c.get().warn_notes.type_facts.find(x.h) ?? { return false }
+    let facts = c.get().warnings.type_facts.find(x.h) ?? { return false }
     if !facts.certain() || !check.certain_cast_type(target) { return false }
     // kotlinc may have another function type for a lambda or a reference.
     if syntax.node(check.unchecked(x.get().x)) is .Lambda(_) && (target.class_symbol().get().interface || target.is_func()) { return false }
@@ -88,8 +92,8 @@ priv fn CheckerPtr.is_erased(c: check.CheckerPtr, x: syntax.AsPtr, t: types.Type
     let target = target.non_null()
     if target.class_symbol().get().local { return false }
     let parts = class_parts(all)
-    let known = KnownArguments { target: target, arguments: [], are_contradictory: false }
-    for i in 0..target.class_symbol().get().type_params.len() { known.arguments.push(.None) }
+    let count = target.class_symbol().get().type_params.len()
+    let known = KnownArguments { target: target, arguments: [.None for _ in 0..count], are_stars: [false for _ in 0..count], are_contradictory: false }
     for part in parts {
         if part.kind == .Any { continue }
         if !is_class(part) || check.platform_args(part) || c.subtype(part, target) { return false }
@@ -97,7 +101,7 @@ priv fn CheckerPtr.is_erased(c: check.CheckerPtr, x: syntax.AsPtr, t: types.Type
         if part.class == target.class && parts.len() == 1 { return true }
         if !c.learn_from(mut known, part) { return false }
     }
-    known.are_contradictory || !c.subtype(known.as_type(), target)
+    known.are_contradictory || known.is_star_lost() || !c.subtype(known.as_type(), target)
 }
 
 /// The types that a value has all of, without type parameters: kotlinc doesn't look at the bounds of a `T : List<String>`.
@@ -118,6 +122,8 @@ priv struct KnownArguments {
     target: types.Type
     /// For each parameter of the class.
     arguments: Vec<Option<types.Arg>>
+    /// Which of them are stars in one of the types.
+    are_stars: Vec<bool>
     /// Whether an argument has two types, as for a value that is both an `Array<Any?>` and an `Array<Int>`.
     are_contradictory: bool
 }
@@ -137,8 +143,7 @@ priv fn CheckerPtr.learn_from(c: check.CheckerPtr, mut known: KnownArguments, pa
         // `KI<String>` tells nothing of the `K` in `class KTest<K> : KI<String>`.
         if index < 0 && !place.t.has({ u => u.is_param() && parameters.index_of(u.param(), { a, b => a == b }) >= 0 }) { continue }
         if index < 0 || argument.variance != .Invariant && argument.variance != .Star { return false }
-        // What a star tells fits anything.
-        known.note(index.to_u64(), if argument.variance == .Star { known.target.args.at(index) } else { argument })
+        if argument.variance == .Star { known.are_stars[index.to_u64()] = true } else { known.note(index.to_u64(), argument) }
     }
     true
 }
@@ -146,6 +151,12 @@ priv fn CheckerPtr.learn_from(c: check.CheckerPtr, mut known: KnownArguments, pa
 priv fn KnownArguments.note(mut known: KnownArguments, index: u64, argument: types.Arg) needs { arena.Memory } {
     if known.arguments[index] is .Some(other) && !types.Arg.same(other, argument) { known.are_contradictory = true }
     known.arguments[index] = .Some(argument)
+}
+
+/// Whether the target has an argument of which the value only tells a star. To kotlinc not even `out Any?` follows from that.
+priv fn KnownArguments.is_star_lost(known: KnownArguments) -> bool needs { arena.Memory } {
+    for i in 0..known.arguments.len() { if known.are_stars[i] && known.arguments[i] is .None && known.target.args.at(i.to_i64()).variance != .Star { return true } }
+    false
 }
 
 /// The class with the known arguments, and its own parameters for the others.
@@ -166,7 +177,7 @@ priv fn KnownArguments.as_type(known: KnownArguments) -> types.Type needs { aren
 priv fn CheckerPtr.is_erased_builtin(c: check.CheckerPtr, x: syntax.AsPtr, t: types.Type, target: types.Type) -> bool needs { arena.Memory } {
     let t = t.non_null()
     if !t.is_primitive() && t.kind != .String { return false }
-    let facts = c.get().warn_notes.type_facts.find(x.h) ?? { return false }
+    let facts = c.get().warnings.type_facts.find(x.h) ?? { return false }
     if facts.casts.len() > 0 || !facts.certain() || !check.certain_cast_type(target) { return false }
     c.as_super(t, target.class) is .Some(own) && check.certain_cast_type(own) && !c.subtype(own, target.non_null())
 }

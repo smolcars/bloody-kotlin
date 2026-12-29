@@ -3,12 +3,11 @@ namespace check
 
 fn CheckerPtr.refuse_name(c: check.CheckerPtr, at: syntax.Pos, problem: checks.NameProblem, values: [str]) needs { arena.Memory } { c.refuse(at, problem.error(), values) }
 
-/// The variable that a name stands for: a local or a parameter, else an enum entry or a property of the class around the code, else a property at top level. Also its type here, whether a smart cast makes that another class, and whether there is one at all.
-pub fn CheckerPtr.lookup_var(c: check.CheckerPtr, name: arena.Bytes) -> (types.VarSymPtr, types.Type, bool, bool) needs { arena.Memory } {
-    let (variable, depth) = c.get().state.r#scope.find(name)
-    if !variable.is_nil() { return c.read_from_scope(variable, depth) }
+/// The variable that a name stands for: a local or a parameter, else an enum entry or a property of the class around the code, else a property at top level. Also its type here, and whether a smart cast makes that another class.
+pub fn CheckerPtr.lookup_var(c: check.CheckerPtr, name: arena.Bytes) -> Option<(types.VarSymPtr, types.Type, bool)> needs { arena.Memory } {
+    if c.get().state.r#scope.find(name) is .Some((variable, depth)) { return .Some(c.read_from_scope(variable, depth)) }
     let entry = c.enum_entry_in_scope(name)
-    if !entry.is_nil() { return (entry, entry.get().type, false, true) }
+    if !entry.is_nil() { return .Some((entry, entry.get().type, false)) }
     if !c.own_cls().is_nil() {
         let property = c.member_prop(c.get().state.cls, name)
         // One that the code can't see, such as a package-private field in Java, gives way to anything else of the name, such as its getter. Without that its use is an error.
@@ -17,18 +16,18 @@ pub fn CheckerPtr.lookup_var(c: check.CheckerPtr, name: arena.Bytes) -> (types.V
             check.ensure_var(property)
             let declared = types.subst_apply(c.member_subst(c.get().state.cls.this(), property.get().owner), property.get().type)
             let t = c.get().state.r#scope.narrowed(property)
-            return if types.Type.same(t, property.get().type) { (property, declared, false, true) } else { (property, t, check.needs_cast(declared, t), true) }
+            return .Some(if types.Type.same(t, property.get().type) { (property, declared, false) } else { (property, t, check.needs_cast(declared, t)) })
         }
     }
     let top = c.top_var(name)
-    if top.is_nil() { return (top, types.Type {}, false, false) }
+    if top.is_nil() { return .None }
     check.ensure_var(top)
     let t = c.get().state.r#scope.narrowed(top)
-    (top, t, check.needs_cast(top.get().type, t), true)
+    .Some((top, t, check.needs_cast(top.get().type, t)))
 }
 
 /// `lookup_var` for a variable that is `depth` scopes away. A lambda captures it.
-priv fn CheckerPtr.read_from_scope(c: check.CheckerPtr, variable: types.VarSymPtr, depth: i64) -> (types.VarSymPtr, types.Type, bool, bool) needs { arena.Memory } {
+priv fn CheckerPtr.read_from_scope(c: check.CheckerPtr, variable: types.VarSymPtr, depth: i64) -> (types.VarSymPtr, types.Type, bool) needs { arena.Memory } {
     let variable = variable
     if !variable.get().delegate.is_nil() {
         // Reading it calls `getValue` on its delegate.
@@ -54,7 +53,7 @@ priv fn CheckerPtr.read_from_scope(c: check.CheckerPtr, variable: types.VarSymPt
             t = variable.get().type
         }
     }
-    (variable, t, check.needs_cast(variable.get().type, t), true)
+    (variable, t, check.needs_cast(variable.get().type, t))
 }
 
 /// Checks a name, and returns the type of its value.
@@ -65,8 +64,7 @@ fn CheckerPtr.check_simple_name(c: check.CheckerPtr, x: syntax.IdentPtr, want: t
     if c.member_of_receivers(x) is .Some(t) { return t }
     let nested = c.nested_object_in_header(x)
     if !nested.is_nil() { return check.object_value(x.as_node(), nested) }
-    let (variable, t, is_cast, is_found) = c.lookup_var(x.get().name)
-    if !is_found { return c.check_other_name(x, want) }
+    let (variable, t, is_cast) = c.lookup_var(x.get().name) ?? { return c.check_other_name(x, want) }
     if variable.get().kind == .Global && c.parameter_without_value(x) is .Some(t) { return t }
     c.recursive_var_ref(variable, x.get().expr_base.p)
     if c.get().flow_vars.last_unstable.kind != .Invalid {
@@ -107,8 +105,7 @@ priv fn CheckerPtr.entries_before_variables(c: check.CheckerPtr, x: syntax.Ident
     if !x.get().name.is("entries") || !c.get().u.get().ext.get().table_shared.get().kotlin { return .None }
     let class = c.entries_enum()
     if class.is_nil() { return .None }
-    let (variable, _, _, is_found) = c.lookup_var(x.get().name)
-    if is_found && (variable.get().kind == .Local || variable.get().kind == .Param) { return .None }
+    if c.lookup_var(x.get().name) is .Some((variable, _, _)) && (variable.get().kind == .Local || variable.get().kind == .Param) { return .None }
     .Some(c.entries_of(class, x))
 }
 
@@ -125,10 +122,11 @@ fn CheckerPtr.entries_of(c: check.CheckerPtr, class: types.ClassSymPtr, x: synta
 /// The type of `x` as a member of the receivers in scope, which come before the variables that aren't local
 priv fn CheckerPtr.member_of_receivers(c: check.CheckerPtr, x: syntax.IdentPtr) -> Option<types.Type> needs { arena.Memory } {
     if c.get().state.recvs.len() == 0 { return .None }
-    let (variable, _, is_local) = c.get().state.r#scope.lookup(x.get().name)
-    // In `super(...)`, a parameter that declares a property is a local argument. A property of the instance around the class doesn't hide it.
-    let is_argument = is_local && !c.get().checking.super_ctor_call.is_nil() && !c.get().state.static_cls.is_nil() && c.get().state.static_cls.get().ctor_params.any_match({ p => p == variable })
-    if is_local && (is_argument || check.prop_param(variable).is_nil()) { return .None }
+    if c.get().state.r#scope.find(x.get().name) is .Some((variable, _)) {
+        // In `super(...)`, a parameter that declares a property is a local argument. A property of the instance around the class doesn't hide it.
+        let is_argument = !c.get().checking.super_ctor_call.is_nil() && !c.get().state.static_cls.is_nil() && c.get().state.static_cls.get().ctor_params.any_match({ p => p == variable })
+        if is_argument || check.prop_param(variable).is_nil() { return .None }
+    }
     let (t, is_member) = c.recv_member(x)
     if !is_member { return .None }
     let property = rt.known(x.get().member, "member of a receiver").get().prop
@@ -144,14 +142,14 @@ priv fn is_low_priority(property: types.VarSymPtr) -> bool needs { arena.Memory 
 priv fn CheckerPtr.is_named_elsewhere(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
     if !c.object_named(name).is_nil() { return true }
     let errors = c.get().diagnostics.errs.len()
-    let (variable, _, _, is_found) = c.lookup_var(name)
+    let found = c.lookup_var(name)
     c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, errors) }
-    is_found && variable.get().kind == .Global && !is_low_priority(variable)
+    found is .Some((variable, _, _)) && variable.get().kind == .Global && !is_low_priority(variable)
 }
 
 /// The object that a name stands for as a value, or nil
 priv fn CheckerPtr.object_named(c: check.CheckerPtr, name: arena.Bytes) -> types.ClassSymPtr needs { arena.Memory } {
-    let (_, _, is_local) = c.get().state.r#scope.lookup(name)
+    let is_local = c.get().state.r#scope.find(name).is_some()
     if is_local { return types.ClassSymPtr {} }
     let class = c.find_class(name)
     if class.is_nil() { return class }
@@ -163,7 +161,7 @@ priv fn CheckerPtr.object_named(c: check.CheckerPtr, name: arena.Bytes) -> types
 priv fn CheckerPtr.nested_object_in_header(c: check.CheckerPtr, x: syntax.IdentPtr) -> types.ClassSymPtr needs { arena.Memory } {
     let none = types.ClassSymPtr {}
     if !c.get().state.cls.is_nil() || c.get().state.static_cls.is_nil() { return none }
-    let (_, _, is_local) = c.get().state.r#scope.lookup(x.get().name)
+    let is_local = c.get().state.r#scope.find(x.get().name).is_some()
     if is_local { return none }
     let class = c.find_class(x.get().name)
     if !class.is_nil() && class.get().outer == c.get().state.static_cls && class.get().object && class != c.get().state.static_cls.get().companion { class } else { none }

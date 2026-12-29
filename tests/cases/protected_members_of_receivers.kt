@@ -69,7 +69,7 @@ fun main() { println(Derived.N().a(Base())); println((Derived.N().c(Base()) as K
 fun f(x: Int) = "top$x"
 open class Base { protected fun f() = "b" }
 class Derived : Base() { class N { fun a(b: Base) = with(b) { ::f } } }
-fun main() = println(Derived.N().a(Base())(3))
+fun main() { val r = Derived.N().a(Base()); println(r(3)) }
 // CASE: that override one of the class around the code
 open class Base(val n: String) {
     protected open val p get() = n

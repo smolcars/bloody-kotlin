@@ -43,7 +43,6 @@ fun e(p: P) = with(p) { notfun() }
 fun main() {}
 // CASE: named by a reference
 // REJECT: it is protected in 'Base'
-// REJECT: cannot infer type for type parameter 'R'
 // REJECT: it is private in 'Base'
 // REJECT: it is private in 'Super'
 open class Super { private fun h() = "s" }

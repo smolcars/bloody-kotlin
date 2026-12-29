@@ -463,6 +463,10 @@ that returns one. None has a fix planned yet.
 - `copyOf(listOf(1))` with `import java.util.List.*` and `import java.util.Set.*`, which is
   ambiguous, as are the static methods that two star imports of other Java classes give.
 - `K.valueOf(K::class.java, "A")` for a Java enum `K`.
+- A `String?` that goes through two calls of Java, `J.id(J.id(s))` for a `<T> T id(T t)`, if an
+  overloaded function, a `<T : Any> f(x: T)` or a `listOf<String>(...)` takes the result, or a
+  branch for a `val x: Any`. So does `val x: String = J.id(J.first(l))` for a `List<String?>`,
+  and `J.map(J.id(s)) { it }`.
 - Reading an imported static field `n` of a Java class that needs an opt-in. `n = 1` and
   `J.n` are reported.
 - `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
@@ -644,6 +648,9 @@ that returns one. None has a fix planned yet.
 - `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
   JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
   returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
+- `f(J.sup { s })` and `f(J.map(s) { it })` for a `f(x: String)` and a `s: String?`, with Java's
+  `<T> T sup(Supplier<T> f)` and `<T, R> R map(T t, Function<? super T, ? extends R> f)`.
+- `when (x) { in 1..3 -> 5; else -> 7 }` for an `x: Any?`.
 - `count = 4` with an import of `J.count`, a static field of a Java class `J` that isn't
   imported itself: `J` is unresolved.
 - `::f` with an import of `J.f`, a static method, and

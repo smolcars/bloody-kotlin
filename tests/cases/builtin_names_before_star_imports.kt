@@ -71,6 +71,53 @@ fun main() {
     println(Annotation())
 }
 
+// CASE: a star import's class where the built-in class of its name doesn't fit
+// FILE: model/Model.kt
+package model
+
+class Target(val s: kotlin.String)
+class Retention(val days: kotlin.Int)
+class Number(val s: kotlin.String)
+class IntProgression(val a: kotlin.Int)
+class IntArray(val s: kotlin.String)
+class Array(val a: kotlin.Int, val b: kotlin.Int)
+class Comparable(val s: kotlin.String?)
+object Suppress { val n = 4 }
+class Map { companion object { val k = 5 } class Other(val n: kotlin.Int = 6) }
+class List { class Inner(val n: kotlin.Int = 7) }
+class Long { class Part(val n: kotlin.Int = 8) }
+fun other() = Map.Other()
+fun inner() = List.Inner()
+fun part() = Long.Part()
+
+// FILE: Main.kt
+import model.*
+
+fun <T> make(s: String, f: (String) -> T): T = f(s)
+fun n(x: Map.Other) = x.n
+fun n(x: List.Inner) = x.n
+fun n(x: Long.Part) = x.n
+fun key(x: Map.Entry<String, Int>) = x.key
+
+fun main() {
+    println(Target("t").s)
+    println(Retention(30).days)
+    println(Number("n").s)
+    println(IntProgression(1).a)
+    println(IntArray("a").s)
+    println(Array(1, 2).b)
+    println(Comparable(null).s)
+    val x = Suppress
+    println(x.n)
+    with(Map) { println(k) }
+    println(n(other()))
+    println(n(inner()))
+    println(n(part()))
+    println(key(mapOf("key" to 1).entries.first()))
+    println(make("m", ::Number).s)
+    println(make("r", ::Target).s)
+}
+
 // CASE: calls of names that java.lang has too
 import kotlin.collections.*
 

@@ -321,3 +321,16 @@ class C : Comparator<String> by Comparator({ a, b -> 1 }) {
         @JvmStatic fun naturalOrder(): Comparator<String> = TODO()
     }
 }
+
+// CASE: static copies of a companion named as the protected methods of Java's Object
+class K { fun i() = 1; companion object { @JvmStatic fun finalize() { println("fin") }; @JvmStatic fun clone(): Any = "cl" } }
+fun main() { K.finalize(); println(K.clone()); println(K().i()) }
+
+// CASE: clashes of both accessors of a property
+// NAMES:
+class A { var x = 1; fun getX() = 1; fun setX(v: Int) {} }
+class B(var x: Int) { fun getX() = 1; fun setX(v: Int) {} }
+class C { var x: Int get() = 1; set(v) {}; fun getX() = 1; fun setX(v: Int) {} }
+class D { lateinit var x: String; companion object { @JvmStatic fun getX() = "a"; @JvmStatic fun setX(s: String) {} } }
+class E { var x by lazy { 1 }; fun getX() = 1; companion object { @JvmStatic val y by lazy { 1 } }; fun getY() = 1 }
+operator fun <T> Lazy<T>.setValue(a: Any?, b: Any?, c: T) {}

@@ -69,3 +69,95 @@ fun main() {
     }
     println(T.A().name() + T.B().name())
 }
+// CASE: the most specific function of the declared type and of the one of a smart cast
+// FILE: Main.kt
+interface Loud {
+    fun say(x: Any) = "loud"
+    fun log(x: CharSequence) = "Llog"
+    fun n(x: Long) = "Ln"
+    fun z(x: Any, y: Int = 0) = "Lz"
+    fun nn(x: Any?) = "Lnn"
+    fun g(x: Int = 1) = "Lg"
+    fun <T> any(x: T) = "Lany"
+}
+abstract class Node {
+    fun say(x: String) = "node"
+    open fun log(x: String) = "Nlog"
+    fun n(x: Int) = "Nn"
+    fun z(x: Any) = "Nz"
+    fun nn(x: String) = "Nnn"
+    internal fun g() = "Ng"
+    private fun any(x: String) = "Nany"
+    fun a() = if (this is Loud) say("") + say(1) + log("") + log(StringBuilder()) + n(1) + n(1L) + z(1) + nn("") + nn(null) + g() + g(2) + any("") + any(1) else "n"
+    fun b() = if (this is Loud) this.say("") + this.say(1) + this.log("") + this.n(1) + this.z(1) + this.nn("") + this.g() + this.any("") + this.any(1) else "n"
+    fun c() = when (this) { is Loud -> say(""); else -> "n" }
+    fun d(): String { this as Loud; return say("") }
+    fun e() = (this as? Loud)?.let { say("") } ?: "n"
+    fun Node.f() = if (this is Loud) say("") + n(1) else "n"
+    fun g1() = f()
+}
+class Leaf : Node(), Loud { override fun log(x: String) = "leaf" }
+fun q(a: Node) = if (a is Loud) a.say("") + a.say(1) + a.n(1) else "n"
+fun r(a: Loud) = if (a is Node) a.say("") + a.say(1) + a.n(1) else "n"
+fun s(a: Node) = with(a) { if (this is Loud) say("") else "n" }
+fun t(a: Any) = if (a is Loud && a is Node) a.say("") + a.log("") else "n"
+fun u(a: Node?) = if (a is Loud) a.say("") + a?.say("") else "n"
+fun Node.w() = if (this is Loud) say("") else "n"
+fun Loud.y() = if (this is Node) say("") else "n"
+fun z(a: Node) = if (a is Loud) with(a) { say("") } else "n"
+fun <T> both(a: T) where T : Node, T : Loud = a.say("") + a.say(1)
+fun main() {
+    val l = Leaf()
+    println(l.a()); println(l.b()); println(l.c() + l.d() + l.e() + l.g1())
+    println(q(l)); println(r(l)); println(s(l)); println(t(l)); println(u(l)); println(l.w() + l.y() + z(l)); println(both(l))
+}
+// CASE: overloads of a superclass and of the class that this is smart cast to
+// FILE: Main.kt
+open class S {
+    private fun nul(x: String) = "Snul"
+    private fun sub(x: String) = "Ssub"
+    private fun gen(x: Int) = "Sgen"
+    fun pub(x: String) = "Spub"
+    private fun two(x: Int, y: Int = 1) = "Stwo"
+    open fun over(x: String) = "Sover"
+    fun a() = if (this is C) nul("a") + sub("a") + gen(1) + pub("a") + two(1) + over("") else "n"
+    fun b() = if (this is C) this.nul("a") + this.sub("a") + this.gen(1) + this.pub("a") + this.two(1) + this.over("") else "n"
+    fun c(s: S) = if (s is C) s.nul("a") + s.nul(null) + s.sub("a") + s.sub(1) + s.gen(1) + s.gen("") else "n"
+    fun d(s: S) = if (s is C) listOf(1).map { s.nul("a") + s.sub("a") } else listOf()
+}
+class C : S() {
+    fun nul(x: String?) = "Cnul"
+    fun sub(x: Any) = "Csub"
+    fun <T> gen(x: T) = "Cgen"
+    fun pub(x: Any) = "Cpub"
+    fun two(x: Int) = "Ctwo"
+    override fun over(x: String) = "Cover"
+    fun over(x: Any) = "Cany"
+}
+fun main() { val c = C(); println(c.a()); println(c.b()); println(c.c(c)); println(c.d(c)) }
+// CASE: private properties beside those of the type of a smart cast
+// FILE: Main.kt
+interface I { var n: Int; val l: MutableList<Int>; val f: () -> String get() = { "If" }; val pl: String get() = "Ipl" }
+open class S {
+    private var n = 1
+    private val l = mutableListOf(1)
+    private var arr = intArrayOf(1)
+    private var nn: String? = "abc"
+    private val f: () -> String = { "Sf" }
+    private val pl = "Spl"
+    fun a() { if (this is C) { n = 5; println(n) }; println(n); println((this as C).n) }
+    fun b() { if (this is C) { n++; println(n); n += 3; println(n); println(n++); println(--n) }; println(n) }
+    fun c() { if (this is C) { l.add(9); l += 8; println(l) }; println(l) }
+    fun d() { if (this is C) { if (nn != null) println(nn!!.length); nn = "de"; println(nn?.length) }; println(nn) }
+    fun e() { if (this is C) { val q = { n }; println(q()); arr[0]++; println(arr[0]); println(::n.get()); println(this::n.get()) } }
+    fun g() { if (this is C) { this.n = 7; println(this.n + n); n = 8; println(this.n + this.l.size) } }
+    fun h() = if (this is C) f() + this.f() + f.invoke() + pl + this.pl else "n"
+    fun i() = if (this is C) { val q = f; q() } else "n"
+}
+class C : S(), I {
+    override var n = 100
+    override val l = mutableListOf(100)
+    val arr = intArrayOf(100)
+    var nn: String? = null
+}
+fun main() { C().a(); C().b(); C().c(); C().d(); C().e(); C().g(); println(C().h()); println(C().i()) }

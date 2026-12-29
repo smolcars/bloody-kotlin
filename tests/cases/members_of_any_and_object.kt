@@ -25,6 +25,10 @@ fun f(a: Any, n: Any?, s: String, c: C<Any>, l: List<Any>, j: java.util.ArrayLis
 fun <T : Any> g(x: T) { x.notify(); x.hashCode() }
 fun Any.lock() { notify() }
 fun Any.unlock() { this.notify() }
+class S : Runnable {
+    override fun run() { super.wait(); super.getClass(); super.clone(); super.finalize(); println(super.toString()) }
+    fun ofInterface() { super<Runnable>.notify(); super<Runnable>.clone() }
+}
 
 fun main() {}
 // CASE: extensions with their names
@@ -45,14 +49,20 @@ class K : java.lang.Object() {
     var done = false
     fun f() { synchronized(this) { notify() } }
     fun g() = clone()
+    fun h() { synchronized(this) { super.notify() } }
+    inner class In { fun h() { synchronized(this@K) { super@K.notifyAll() } } }
     override fun toString() = "K"
 }
+class Copied(val x: Int) : Cloneable { fun copy() = super.clone() as Copied }
 fun <T : java.lang.Object> t(x: T) = synchronized(x) { x.notify() }
 fun Any.lock() = synchronized(this) { (this as O).notify() }
 
 fun main() {
     val a: Any = K()
     K().f()
+    K().h()
+    K().In().h()
+    println(Copied(3).copy().x)
     t(K())
     a.lock()
     synchronized(a) { (a as java.lang.Object).wait(1L) }

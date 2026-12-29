@@ -263,12 +263,14 @@ that returns one. None has a fix planned yet.
 - A star import's function with the name and parameters of a built-in one or of
   a built-in class's constructor is called: kotlinc calls its own `List(2) { it }`,
   `Char(65)`, `Throwable("t")` and `Any()`.
-- A property named like a field that the compiler adds, such as `this$0` in an inner class,
-  `$$delegate_0` beside a delegation or `$$delegatedProperties` beside a delegated property,
-  gives a class with two such fields, which can't be loaded. JetBrains' renames one of them.
 - For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
   JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
   calls `toString`, as both do for 1.8.
+- `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
+  one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
+  in the object.
+- `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with
+  a `VerifyError` when it's used.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
   `NullPointerException`.
 - A Java null for a type argument `Unit` turns into `Unit` in `j.list()[0]` for a
@@ -646,6 +648,10 @@ that returns one. None has a fix planned yet.
 - `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
   arguments can't be mixed, and JetBrains' that Java annotations take only named
   ones. For `@N(value = "b", 1)`, ours says both.
+- `@JvmStatic override fun toString()` in the companion of a data class: ours says ACCIDENTAL_OVERRIDE,
+  and JetBrains' CONFLICTING_JVM_DECLARATIONS, also at the class.
+- `@JvmStatic val size` in the companion of a subclass of `ArrayList`, and `@JvmStatic fun getLength()` in
+  that of a value class with `CharSequence by x`: ours only says that the class has the method twice.
 - Two messages with the same text on one line are printed once, as for `"\q\q"`.
 - Parcelize's own messages have other texts and positions.
 - For `class A : Unit()` ours says SUPERTYPE_NOT_A_CLASS_OR_INTERFACE, and
@@ -760,8 +766,10 @@ that returns one. None has a fix planned yet.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
-- `if (this is I) h("")` in a class with a private `h(x: String)`, for an unrelated interface
-  `I` with an `h(x: Any)`: ours calls that of `I`, and JetBrains' the closer one.
+- A property named like a field that the compiler adds, such as `this$0` in an inner class,
+  `$$delegate_0` beside a delegation or `$$delegatedProperties` beside a delegated property, and
+  a `private val x` or `lateinit var x` beside a companion's `@JvmField val x` or `lateinit var x`:
+  "the class has x twice". JetBrains' renames one of the fields.
 - `::f` where the class has a property `f` and the class around it a function `f`.
 - `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with

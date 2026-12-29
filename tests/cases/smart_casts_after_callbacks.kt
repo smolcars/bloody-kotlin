@@ -426,3 +426,19 @@ fun initializer(next: String?): Int {
     if (r != null) return a.length + o.hashCode()
     return 0
 }
+fun initializerWithTwoValues(first: String?, second: String?): Int {
+    var b = first
+    var x: String? = null
+    var r: String? = null
+    val o = object { init { x = b; b = second; r = b; b = null } }
+    if (r != null) return x.length + o.hashCode()
+    return 0
+}
+fun otherAliasAfterCatch(get: () -> String?, next: String?): Int {
+    var a = get()
+    var b: String? = null
+    var r: String? = null
+    try { b = a; r = b } catch (e: Exception) { r = b } finally { a = next }
+    if (r != null) return b.length
+    return 0
+}

@@ -38,6 +38,8 @@ class G5 : GT<S> { override suspend fun g(): S = later(S("g5")) }
 open class B { open suspend fun g(): Any? = 1 }
 class G6 : B() { override suspend fun g(): S? = later(S("g6")) }
 class G7(g: G) : G by g
+open class G8 : G { override suspend fun g(): S? = S("g8") }
+class G9 : G8() { override suspend fun g(): S = later(S("g9")) }
 suspend inline fun inl(a: suspend () -> S?): S? { val x = a(); println(x); return x }
 suspend fun hi(a: suspend () -> S?): S? = a()
 suspend fun S?.ext(): S? = later(this)
@@ -75,6 +77,9 @@ fun main() {
     go("g, null") { S("a").g { null } }
     go("G") { val l: List<G> = listOf(G1(), G2(), G7(G1()), M1()); var r = ""; for (x in l) r += x.g(); r }
     go("GT") { val l: List<GT<S?>> = listOf(G3(), G4(), M2()); var r = ""; for (x in l) r += "${x.g()} ${x.g()?.s} "; r }
+    go("G1") { "${G1().g()} ${G1().g()?.s} ${G2().g()} ${G2().g().s} ${G8().g()?.s} ${G9().g()} ${G9().g().s}" }
+    go("G1, class") { G2().g() }
+    go("G1, reference") { "${hi(G1()::g)} ${hi(G2()::g)?.s} ${hi(G8()::g)}" }
     go("G3") { "${G3().g()} ${G4().g()} ${G5().g()} ${M2().g()?.s}" }
     go("B") { val b: B = G6(); "${b.g()} ${G6().g()?.s}" }
     go("inl") { inl { later(S("i")) } }

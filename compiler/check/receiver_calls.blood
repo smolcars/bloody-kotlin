@@ -2,12 +2,17 @@
 namespace check
 
 /// A call of a name, and the types of its arguments once they are asked for
-priv struct NamedCall {
+struct NamedCall {
     x: syntax.CallPtr
     name: arena.Bytes
+    /// The name in the call
+    callee: syntax.IdentPtr
     /// Whether a callable reference is meant and not a property of the name
     is_reference: bool
+    /// Whether something else may take the call too, so that the types of all arguments count, once that is known
+    has_others: Option<bool> = .None
     known_types: Option<arena.Row<types.Type>> = .None
+    tried_types: Option<arena.Row<types.Type>> = .None
 }
 
 /// How a call fits an implicit receiver
@@ -20,37 +25,62 @@ priv enum ReceiverFit {
     TakesOthers
 }
 
-priv fn NamedCall.argument_types(mut call: NamedCall, c: check.CheckerPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+fn NamedCall.argument_types(mut call: NamedCall, c: check.CheckerPtr) -> arena.Row<types.Type> needs { arena.Memory } {
     if call.known_types is .Some(known) { return known }
     let found = c.arg_types(call.x)
     call.known_types = .Some(found)
     found
 }
 
-/// Makes `x`, a call of the name `id`, one on the innermost implicit receiver whose function takes the arguments. It reports false if there is none. As in Kotlin a receiver gives way to one further out if the types of the arguments don't fit: `raise("")` in `with(a) { with(b) { raise("") } }` is `a.raise(String)` if `b` is a
+/// The same with the types of arguments such as `buildString { }`, which only the check of a copy gives, where these can make a difference
+fn NamedCall.all_argument_types(mut call: NamedCall, c: check.CheckerPtr) -> arena.Row<types.Type> needs { arena.Memory } {
+    if call.tried_types is .Some(tried) { return tried }
+    if !call.may_mean_others(c) { return call.argument_types(c) }
+    let found = c.tried_types(call.x)
+    call.tried_types = .Some(found)
+    found
+}
+
+/// Whether something else than an object in scope may take the call, or several of them.
+priv fn NamedCall.may_mean_others(mut call: NamedCall, c: check.CheckerPtr) -> bool needs { arena.Memory } {
+    if call.has_others is .Some(known) { return known }
+    let objects = c.scope_objects().duplicate().remove_matching({ object => !c.any_may_take(c.java_methods(object, call.name), call.x) })
+    let found = objects.len() > 1 || c.import_takes(call.name, call.x)
+    call.has_others = .Some(found)
+    found
+}
+
+/// Makes `x`, a call of the name `id`, one on the innermost implicit receiver whose function takes the arguments. If a superclass of a class around the code has something for it before the next receiver, it's that. As in Kotlin a receiver gives way to one further out if the types of the arguments don't fit: `raise("")` in `with(a) { with(b) { raise("") } }` is `a.raise(String)` if `b` is a
 /// `Thrower<Double>`.
-pub fn CheckerPtr.recv_call(c: check.CheckerPtr, x: syntax.CallPtr, id: syntax.IdentPtr) -> bool needs { arena.Memory } {
-    let call = NamedCall { x: x, name: id.get().name, is_reference: c.ref_past_var(id.get().name, x) }
+pub fn CheckerPtr.recv_call(c: check.CheckerPtr, x: syntax.CallPtr, id: syntax.IdentPtr) -> CalleeByName needs { arena.Memory } {
+    let call = NamedCall { x: x, name: id.get().name, callee: id, is_reference: c.ref_past_var(id.get().name, x), has_others: .Some(true) }
     let fallback: Option<syntax.MemberPtr> = .None
+    // The class around the code whose superclasses are next
+    let passed = if c.get().state.class.is_some() { c.own_cls() } else { c.get().state.static_class }
     for i in 0..c.get().state.receivers.len() {
         let r = c.nth_receiver(i)
-        if c.is_of_own_class(mut call, r) { return false }
+        if c.is_of_own_class(mut call, r) { return .Unknown }
+        if r.outer && passed is .Some(class) {
+            if c.callee_above(mut call, class, .Some(r)) is .Some(found) { return found }
+            passed = .None
+        }
         let member = check.member_of_receiver(r, id)
         match c.fit_of_receiver(mut call, i, member, fallback.is_some()) {
             .Fits => {
                 c.poisoned_recv(r, c.get().state.r#scope.narrowed(r.sym), x, id)
                 x.update { it => it.fun = .Some(member.as_node()) }
-                return true
+                return .Member
             }
             .PassedOver => {}
             .TakesOthers => { if fallback.is_none() { fallback = .Some(member) } }
         }
+        if r.outer && r.class { passed = c.class_of_type(r.sym.get().type) }
     }
-    if fallback.is_none() { return false }
+    if fallback.is_none() { return .Unknown }
     let ts = call.argument_types(c)
-    if c.top_level_fits(call.name, x, ts) || c.member_import_takes_types(call.name, false, x, ts) || c.member_import_takes_types(call.name, true, x, ts) { return false }
+    if c.top_level_fits(call.name, x, ts) || c.member_import_takes_types(call.name, false, x, ts) || c.member_import_takes_types(call.name, true, x, ts) { return .Unknown }
     x.update { it => it.fun = syntax.MemberPtr.node_of(fallback) }
-    true
+    .Member
 }
 
 /// Whether the call means a function of the class around the code, and not one of the receiver `r` outside that class. `foo()` in an inner class `B : A()` is `A.foo()`. But as each level of scope the class gives way if it has only members of the name and those of `r` take the types of the arguments and its own don't.
@@ -59,17 +89,16 @@ priv fn CheckerPtr.is_of_own_class(c: check.CheckerPtr, mut call: NamedCall, r: 
     if !r.outer { return false }
     let (x, name) = (call.x, call.name)
     let class = own.this()
-    if !call.is_reference && c.own_property_takes(mut call, class, r) { return true }
-    // Or a static method of a superclass in Java
-    if !c.has_fun(class, name, x) && !c.own_static_takes(name, x) { return false }
+    if !call.is_reference && c.own_property_takes(mut call, class, .Some(r)) { return true }
+    if !c.has_fun(class, name, x) { return false }
     let t = c.get().state.r#scope.narrowed(r.sym)
-    if c.own_static_takes(name, x) || !c.only_members(class, name, x) || !c.member_fun(t, name, x) { return true }
+    if !c.only_members(class, name, x) || !c.member_fun(t, name, x) { return true }
     let ts = call.argument_types(c)
     c.members_take(class, name, x, ts) || !c.members_take(t, name, x, ts)
 }
 
-/// Whether the call surely invokes a property of `class`, the one around the code. As in K2 that comes before the functions of a receiver `outer` further out, but only if the code can see it, its value isn't null and it takes the arguments. The type of some arguments, such as references, isn't known yet. Then the call means the outer function.
-priv fn CheckerPtr.own_property_takes(c: check.CheckerPtr, mut call: NamedCall, class: types.Type, outer: check.ImplicitRecv) -> bool needs { arena.Memory } {
+/// Whether the call surely invokes a property of `class`, the one around the code or an object in its static scope. As in K2 that comes before the functions of a receiver `outer` further out, but only if the code can see it, its value isn't null and it takes the arguments. If the type of an argument isn't known yet, it isn't sure.
+fn CheckerPtr.own_property_takes(c: check.CheckerPtr, mut call: NamedCall, class: types.Type, outer: Option<check.ImplicitRecv>) -> bool needs { arena.Memory } {
     let (x, name) = (call.x, call.name)
     let property = c.user_prop(.Some(class.class_symbol()), name)
     if property is .Some(property) && (inferring(property) || !c.prop_visible(property)) || !c.has_fun_prop(class, name, x) { return false }
@@ -81,7 +110,7 @@ priv fn CheckerPtr.own_property_takes(c: check.CheckerPtr, mut call: NamedCall, 
     // One of a superclass has the type parameters of that.
     if property is .Some(property) && property.get().owner.is_some() { value = types.subst_apply(c.member_subst(class, property.get().owner), value) }
     if types.may_be_null(value) && !value.is_platform { return false }
-    let ts = call.argument_types(c)
+    let ts = call.all_argument_types(c)
     if x.type_arguments().len() > 0 { return false }
     if value.flex().is_func() { return value.flex().contexts == 0 && c.function_takes(value.flex(), x, ts) }
     for i in 0..ts.len() { if ts.at(i).kind == .Invalid || ts.at(i).has_vars() { return false } }
@@ -115,12 +144,12 @@ priv fn CheckerPtr.surely_takes(c: check.CheckerPtr, f: types.FunSymPtr, declari
 }
 
 /// Whether the extension is a local function, or one that `class`, its superclasses or a receiver further in than `outer` declare.
-priv fn CheckerPtr.is_nearer(c: check.CheckerPtr, callee: check.Callee, class: types.ClassSymPtr, outer: check.ImplicitRecv) -> bool needs { arena.Memory } {
+priv fn CheckerPtr.is_nearer(c: check.CheckerPtr, callee: check.Callee, class: types.ClassSymPtr, outer: Option<check.ImplicitRecv>) -> bool needs { arena.Memory } {
     let f = callee.f.get()
     if callee.dispatch_recv is .Some(r) {
         for i in 0..c.get().state.receivers.len() {
             let each = c.nth_receiver(i)
-            if each.sym == outer.sym { return false }
+            if outer is .Some(outer) && each.sym == outer.sym { return false }
             if each.sym == r.sym { return !f.private }
         }
         return false
@@ -136,7 +165,7 @@ priv fn CheckerPtr.function_takes(c: check.CheckerPtr, function: types.Type, x: 
         let (argument, t, p) = (x.get().args.at(i), ts.at(i), parameters.at(first + i))
         if p.t.kind == .Invalid || p.variance == .Out || p.variance == .Star || check.is_spread(argument) { return false }
         let fits = if syntax.node(argument) is .Lambda(lambda) {
-            c.takes_inputs(lambda, p.t)
+            if lambda.get().anon || lambda.get().ref.is_some() { c.function_fits(lambda, p.t) } else { c.takes_inputs(lambda, p.t) }
         } else if t.kind == .Invalid || t.has_vars() { c.passes_open(argument, p.t) } else { c.passes_for(argument, t, p.t) }
         if !fits { return false }
     }
@@ -215,8 +244,7 @@ pub fn CheckerPtr.this_extension(c: check.CheckerPtr, name: arena.Bytes, x: synt
 pub fn CheckerPtr.on_receiver(c: check.CheckerPtr, x: syntax.CallPtr, id: syntax.IdentPtr, want: types.Type, sink: Option<check.SystemPtr>) -> Option<types.Type> needs { arena.Memory } {
     if c.has_other_function(id.get().name, x) {
         // The trial has no sink, as that would keep the errors for later: `append(run(listOf("a")))`. It has its own arguments, as a property that can't be invoked can still add implicit ones.
-        let trial = syntax.CallPtr.new_(x.get())
-        trial.update { it => it.args = arena.Row.of<syntax.Node>([with_new_reference(argument) for argument in x.get().args.view()]) }
+        let trial = with_new_references(x)
         let before = c.get().diagnostics.errs.len()
         let _ = c.call(trial, want, .None)
         if c.get().diagnostics.errs.len() > before {
@@ -246,6 +274,13 @@ priv fn is_checked_once(argument: syntax.Node) -> bool needs { arena.Memory } {
         .This(_) => false
         _ => true
     }
+}
+
+/// A copy of the call with its own references, for a trial
+fn with_new_references(x: syntax.CallPtr) -> syntax.CallPtr needs { arena.Memory } {
+    let trial = syntax.CallPtr.new_(x.get())
+    trial.update { it => it.args = arena.Row.of<syntax.Node>([with_new_reference(argument) for argument in x.get().args.view()]) }
+    trial
 }
 
 /// The argument, or a copy if it's a reference, as a check writes the code of the function that it chooses into it

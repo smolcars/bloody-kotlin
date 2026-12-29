@@ -1,0 +1,72 @@
+// CASE: types with the name of a built-in class that a star import has too
+// FILE: model/Model.kt
+package model
+
+class List(val size: kotlin.String)
+class Map
+class Number
+class Target(val name: kotlin.String)
+class ClosedRange
+class Iterator
+class Array
+class Pair(val only: Int)
+class Box { class Set }
+
+// FILE: Main.kt
+import model.*
+import model.Box.*
+
+// The built-in ones.
+fun size(x: List<Int>): Int = x.size
+fun keys(x: Map<String, Int>): Set<String> = x.keys
+fun sum(x: Array<Int>) = x.sum()
+fun end(x: ClosedRange<Int>) = x.endInclusive
+fun next(x: Iterator<Int>) = x.next()
+@Target(AnnotationTarget.CLASS) annotation class Mark
+// The package's.
+fun pair(x: Pair) = x.only
+
+fun main() {
+    println(size(listOf(1, 2)))
+    println(keys(mapOf("a" to 1)))
+    println(sum(arrayOf(1, 2)))
+    println(end(1..4))
+    println(next(listOf(7).iterator()))
+    println(pair(Pair(3)))
+    val x: Any = 5
+    println(x is Number)
+    println((x as Number).toInt())
+    println(List::class.qualifiedName)
+}
+
+// CASE: calls of a name that a star import has beside a built-in class
+// FILE: lib/Lib.kt
+package lib
+
+class List(val name: kotlin.String)
+class Long { override fun toString() = "a Long" }
+class Any(val n: kotlin.Int = 0) { override fun toString() = "an Any" }
+class IntRange { override fun toString() = "an IntRange" }
+class IntArray { override fun toString() = "an IntArray" }
+class Array { override fun toString() = "an Array" }
+class Comparable(val a: kotlin.Int, val b: kotlin.Int)
+class Annotation { override fun toString() = "an Annotation" }
+
+// FILE: Main.kt
+import lib.*
+
+fun main() {
+    println(List("a").name)
+    println(Long())
+    println(Any() is kotlin.Any && Any().toString().startsWith("java.lang.Object@"))
+    println(Any(3))
+    println(IntRange())
+    println(IntRange(1, 3))
+    println(IntArray())
+    println(IntArray(2).size)
+    println(IntArray(2) { it }.sum())
+    println(Array())
+    println(Array(2) { "$it" }.joinToString())
+    println(Comparable(1, 2).b)
+    println(Annotation())
+}

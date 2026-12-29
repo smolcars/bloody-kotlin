@@ -292,8 +292,6 @@ that returns one. None has a fix planned yet.
   parameters and for a function type with context parameters.
 - `f()` in an inner class `N` of an inner class `M` invokes a property of `M` with a
   top-level `invoke` where JetBrains' calls the function `f` of the class around `M`.
-- `Unit(2)` for an `operator fun Unit.invoke(i: Int)` is refused beside a `fun Unit(s: String)`,
-  and `E("z")` for an enum class `E` whose companion has an `operator fun invoke(s: String)`.
 - An anonymous function with another result type than the expected one compiles if a
   variable or property `k` is called, as `k(fun(i: Int): String = "")` for a
   `((Int) -> Int) -> Int`, and ends in a `VerifyError`.
@@ -695,6 +693,8 @@ that returns one. None has a fix planned yet.
 - `!r.let { R(2) }` with a class `R` that has its own `operator fun not()`: the lambda is
   expected to give a `Boolean`.
 - `l += run { 1 }` for a `val l: MutableList<Any>`: "ambiguous".
+- `Unit(2)` for an `operator fun Unit.invoke(i: Int)` beside a `fun Unit(s: String)`,
+  and `E("z")` for an enum class `E` whose companion has an `operator fun invoke(s: String)`.
 - `listOf({ s() }, b, "a"::ext)` as a `List<() -> Any?>`, where `s` returns nothing, `b` is a `() -> String` and
   `ext` returns a `String`: the lambda has to return a `String` too. It works without the `b` or the reference.
 - `x.length` for a `var x: String?` after `if (x == null) return` and

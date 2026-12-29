@@ -160,3 +160,124 @@ fun main() {
     println("${text(j::name)}, ${run2(j::name)}, ${on(j, J::name)}, ${run2(j::size)}, ${on(j, J::size)}")
     println("${text(J::of)}, ${text(j::of)}, ${K().a()}")
 }
+// CASE: before extensions of receivers further out
+fun text(f: () -> String) = f()
+fun <R> run2(f: () -> R) = f()
+class X
+val X.foo: String get() = "ext property of X"
+fun X.bar() = "ext function of X"
+class C {
+    fun foo() = "member of C"
+    val bar = "property of C"
+    fun a() = with(X()) { text(::foo) + ", " + run2(::foo) }
+    fun b() = with(X()) { text(::bar) + ", " + run2(::bar) }
+}
+class C2 {
+    companion object { fun foo() = "companion"; val bar = "companion prop" }
+    fun a() = text(::foo) + ", " + run2(::foo)
+    fun b() = text(::bar) + ", " + run2(::bar)
+}
+val C2.foo: String get() = "ext property"
+fun C2.bar() = "ext function"
+class C3 { val v = "property of C3"; val w = "property w"; val z = "z"
+    fun a(): String {
+        fun C3.v() = "local ext C3"
+        fun X.w() = "local ext X"
+        fun Int.z() = "local ext Int"
+        return text(::v) + ", " + run2(::v) + ", " + with(X()) { text(::w) + ", " + run2(::w) + ", " + text(::v) } + ", " + text(::z) + ", " + run2(::z) }
+}
+class V { val v = "property of V" }
+class C4 { fun a(): String {
+    fun C4.v() = "local ext C4"
+    return with(V()) { text(::v) + ", " + run2(::v) } } }
+class C5 { fun foo() = "member C5"; fun a() = text(::foo) }
+val C5.foo: String get() = "ext prop"
+fun C5.sin() = "ext fun"; val sin = "file prop"
+class C6 { fun a() = C5().run { text(::sin) + ", " + run2(::sin) } }
+fun main() { println(C().a()); println(C().b()); println(C2().a()); println(C2().b()); println(C3().a()); println(C4().a()); println(C5().a()); println(C6().a()) }
+// CASE: with companions of superclasses before the class outside
+fun text(f: () -> String) = f()
+fun <R> run2(f: () -> R) = f()
+open class P { companion object { val foo = "companion of P"; fun bar() = "companion of P"; val baz = "companion of P" } }
+class Out {
+    fun foo() = "Out"; val bar = "Out"; fun nest() = "Out"; val inn = "Out"
+    inner class In : P() { fun a() = text(::foo) + ", " + run2(::foo) + ", " + text(::bar) + ", " + run2(::bar) }
+    fun b() = object : P() { fun a() = text(::foo) + ", " + text(::bar) }.a()
+    fun c() = with(P()) { text(::foo) + ", " + text(::bar) }
+    inner class Q { fun a() = text(::cc) + ", " + run2(::cc) + ", " + text(::dd) + ", " + run2(::dd) }
+    companion object { fun cc() = "companion of Out"; val dd = "companion of Out" }
+}
+val cc = "file"; fun dd() = "file"
+open class S { fun foo() = "S"; val bar = "S" }
+class T : S() { companion object { val foo = "companion of T"; fun bar() = "companion of T" }; fun a() = text(::foo) + ", " + text(::bar) }
+object Ob { val foo = "Ob"; class N { fun a() = text(::foo) + ", " + text(::bar) }; fun bar() = "Ob" }
+val bar = "file"
+class U { val foo = "U"; fun bar() = "U"; companion object { fun foo() = "companion of U"; val bar = "companion of U"; fun a() = text(::foo) + ", " + text(::bar) } }
+fun main() { println(Out().In().a()); println(Out().b()); println(Out().c()); println(Out().Q().a()); println(T().a()); println(Ob.N().a()); println(U.a()) }
+// CASE: that fit only without suspend and by their result
+fun text(f: () -> String) = f()
+val load = "file"
+val foo = "file"
+val opt = "file"
+val gen = "file"
+val num = "file"
+val two = "file"
+class C {
+    suspend fun load() = "suspend"
+    fun foo(vararg x: Int) = 1
+    fun opt(x: Int = 1) = 2
+    fun <T> gen(x: T) = "gen"
+    fun num() = 5
+    fun two(vararg x: Int) = "vararg"
+    fun a() = text(::load)
+    fun b() = text(::foo)
+    fun c() = text(::opt)
+    fun d() = text(::gen)
+    fun e() = text(::num)
+    fun f() = text(::two)
+}
+fun main() { val c = C(); println(c.a()); println(c.b()); println(c.c()); println(c.d()); println(c.e()); println(c.f()) }
+// CASE: inherited from Java and imported
+// FILE: J.java
+public class J { public static String of() { return "static of J"; } public static String st = "field of J"; public String getGetter() { return "getter of J"; } }
+// FILE: Main.kt
+import m.one
+import m.O.three
+import m.*
+fun text(f: () -> String) = f()
+fun <R> run2(f: () -> R) = f()
+val of = "file"
+fun st() = "file"
+val one = "file"
+fun two() = "file"
+val three = "file"
+fun four() = "file"
+fun getter() = "file"
+class K : J() { fun a() = text(::of) + ", " + run2(::of) + ", " + text(::st) + ", " + run2(::st)
+  inner class I { fun a() = text(::of) }
+}
+class L { val of = "L"; inner class K2 : J() { fun a() = text(::of) + ", " + run2(::of) } }
+fun main() { println(K().a()); println(K().I().a()); println(L().K2().a()); println(text(::one)); println(run2(::one)); println(text(::two)); println(run2(::two)); println(text(::three)); println(run2(::three)); println(text(::four)) }
+// FILE: m/A.kt
+package m
+fun one() = "imported"
+val two = "star imported"
+object O { fun three() = "imported from object" }
+// CASE: in outer code where the inner one doesn't fit
+fun text(f: () -> String) = f()
+class E {
+    val v = "property"
+    fun a(): String {
+        fun v() = "outer local"
+        return run {
+            fun v(x: Int) = "inner"
+            text(::v)
+        }
+    }
+}
+fun <T> on(f: () -> T): T = f()
+class X
+val X.n: Int get() = 5
+fun X.k() = 6
+class C { fun n() = "member"; val k = "member"; fun a() = with(X()) { on(::n) + on(::k) + 1 } }
+fun main() { println(E().a()); println(C().a()) }

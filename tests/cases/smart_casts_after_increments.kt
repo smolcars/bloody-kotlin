@@ -59,3 +59,18 @@ fun inObject(p: Q?): Int { var q = p; if (q == null) return 0; for (i in 1..2) {
 fun main() {
     println(changed(Q())); println(withoutBlock(Q())); println(inWhile(Q())); println(added(P(1))); println(counted(P(1))); println(countedLater(P(1))); println(number(1)); println(inObject(Q()))
 }
+// CASE: by lambdas of calls that end a branch of a try
+class P(val n: Int) { operator fun plus(o: Int) = P(n + o); operator fun inc() = P(n + 1) }
+fun last(p: P?): Int { var q = p; if (q == null) return 0; try { println("a"); run { q += 1 } } catch (e: Exception) { println(q.n) }; return q.n }
+fun inFinally(p: P?): Int { var q = p; if (q == null) return 0; try { println("a"); run { q++ } } finally { println(q.n) }; return q.n }
+fun set(p: P?): Int { var q = p; if (q == null) return 0; try { run { run { q = P(7) }; println("b") } } finally { println(q.n) }; return q.n }
+fun argument(p: P?): Int { var q = p; if (q == null) return 0; try { println(run { q += 1; 1 }) } finally { println(q.n) }; return q.n }
+fun branch(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { if (c) run { q += 1 } else run { q++ }; println("c") } finally { println(q.n) }; return q.n }
+fun nested(p: P?): Int { var q = p; if (q == null) return 0; try { try { run { q += 1 } } catch (e: Exception) { }; println("d") } finally { println(q.n) }; return q.n }
+fun again(p: P?): Int { var q = p; if (q == null) return 0; try { run { q += 1 }; q = P(3) } catch (e: Exception) { println(q.n) }; return q.n }
+fun asserted(p: P?): Int { var q = p; if (q == null) return 0; try { run { q += 1 }; q!!; println("e") } finally { println(q.n) }; return q.n }
+fun checked(p: P?): Int { var q = p; if (q == null) return 0; try { run { q += 1 }; if (q == null) return 1 } catch (e: Exception) { println(q.n) }; return q.n }
+fun main() {
+    println(last(P(1))); println(inFinally(P(1))); println(set(P(1))); println(argument(P(1))); println(branch(P(1), true)); println(branch(P(1), false))
+    println(nested(P(1))); println(again(P(1))); println(asserted(P(1))); println(checked(P(1)))
+}

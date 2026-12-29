@@ -4,12 +4,6 @@
 /// on top of what the caller has on the stack.
 namespace codegen
 
-/// What a frame's type says, for those that the copy treats differently.
-const NULL: u8 = 5
-const OBJECT: u8 = 7
-/// An object that `new` has created but whose constructor hasn't run.
-const UNINITIALIZED: u8 = 8
-
 /// The kind of local that a value with this descriptor needs: `I`, `J`, `F`, `D`, or `A` for any object.
 fn slot_kind(descriptor: arena.Bytes) -> u8 needs { arena.Memory } {
     match descriptor.at(0) {
@@ -20,12 +14,12 @@ fn slot_kind(descriptor: arena.Bytes) -> u8 needs { arena.Memory } {
 }
 
 /// The kind of local that a value of a frame's type needs.
-priv fn kind_in_frame(t: classfile.Vtype) -> u8 {
-    match t.Tag() {
-        1 => 'I'
-        2 => 'F'
-        3 => 'D'
-        4 => 'J'
+priv fn kind_in_frame(t: classfile.Type) -> u8 {
+    match t {
+        .Int => 'I'
+        .Float => 'F'
+        .Double => 'D'
+        .Long => 'J'
         _ => 'A'
     }
 }
@@ -34,8 +28,8 @@ priv fn kind_in_frame(t: classfile.Vtype) -> u8 {
 fn slot_descriptor(kind: u8) -> arena.Bytes needs { arena.Memory } { if kind == 'A' { arena.text("Ljava/lang/Object;") } else { lasting_text([kind]) } }
 
 /// A descriptor for a value of a frame's type.
-fn descriptor_on_stack(t: classfile.Vtype) -> arena.Bytes needs { arena.Memory } {
-    if t.Tag() == OBJECT { object_descriptor(t.Class()) } else { slot_descriptor(kind_in_frame(t)) }
+fn descriptor_on_stack(t: classfile.Type) -> arena.Bytes needs { arena.Memory } {
+    if t is .Object(class) { object_descriptor(class) } else { slot_descriptor(kind_in_frame(t)) }
 }
 
 /// The descriptor of a class, or of an array, whose name is its descriptor.
@@ -45,7 +39,8 @@ fn object_descriptor(class: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
 fn InlinerPtr.local(r: codegen.InlinerPtr, slot: i64, kind: u8) -> i64 needs { arena.Memory } {
     let key = codegen.LocalKey { slot, kind }
     if r.get().locals.find(key) is .Some(local) { return local }
-    let local = r.get().c.AllocLocal(slot_descriptor(kind))
+    let descriptor = slot_descriptor(kind)
+    let local = r.get().code.update { c => c.add_local(descriptor, classfile.Type.of(descriptor)) }.to_i64()
     r.get().locals.set(key, local)
     local
 }
@@ -59,61 +54,61 @@ fn InlinerPtr.holds_lambda(r: codegen.InlinerPtr, slot: i64) -> bool needs { are
 
 /// Puts the label for the frame at an offset of the body here. The objects in locals have the types from the frame now.
 fn InlinerPtr.place_frame(r: codegen.InlinerPtr, at: i64) needs { arena.Memory } {
-    r.get().c.Place(r.label(at))
+    let label = r.label(at)
+    r.get().code.update { c => c.place(label) }
     r.take_locals(at)
 }
 
 fn InlinerPtr.take_locals(r: codegen.InlinerPtr, at: i64) needs { arena.Memory } {
     r.get().refs.clear()
-    let locals = r.get().b.get().method.get().Frames.get(at).get().Locals
+    let locals = r.get().b.get().method.get().frames.get(at).get().locals
     for slot in 0i64..locals.len() {
         let t = locals.at(slot)
-        if t.Tag() == OBJECT || t.Tag() == NULL { r.get().refs.set(slot, t) }
+        if t is .Object(_) | .Null { r.get().refs.set(slot, t) }
     }
 }
 
 /// The label for the frame at an offset of the body. An object under construction in the frame comes from a `new` that the copy already has.
-fn InlinerPtr.label(r: codegen.InlinerPtr, at: i64) -> classfile.LabelPtr needs { arena.Memory } {
-    let known = r.get().labels.get(at)
-    if !known.is_nil() { return known }
-    let frame = r.get().b.get().method.get().Frames.get(at)
+fn InlinerPtr.label(r: codegen.InlinerPtr, at: i64) -> classfile.Label needs { arena.Memory } {
+    if r.get().labels.find(at) is .Some(known) { return known }
+    let frame = r.get().b.get().method.get().frames.get(at)
     if frame.is_nil() { rt.panic(arena.text("inlined code jumps to an offset without a frame")) }
     let stack = r.get().prefix.duplicate()
     for t in r.stack_at(at).view() { stack.push(r.type_in_copy(t)) }
-    let assigned = r.get().start.duplicate()
-    for slot in 0i64..frame.get().Locals.len() {
-        let t = frame.get().Locals.at(slot)
-        if t.Tag() != 0 && !r.holds_lambda(slot) { assigned.push(r.local(slot, kind_in_frame(t))) }
+    let assigned = [slot.to_u64() for slot in r.get().start.view()]
+    for slot in 0i64..frame.get().locals.len() {
+        let t = frame.get().locals.at(slot)
+        if !(t is .Top) && !r.holds_lambda(slot) { assigned.push(r.local(slot, kind_in_frame(t)).to_u64()) }
     }
-    let label = r.get().c.NewFrameLabel(stack, assigned)
-    label.Below(r.get().caller_locals)
+    let label = r.get().code.get().label_with_frame(stack.view(), assigned)
+    label.add_below(r.get().caller_locals)
     r.get().labels.set(at, label)
     label
 }
 
 /// What the body's frame at an offset has on the stack, without what the copy doesn't put there: inlined lambdas, and objects that are created after the
 /// arguments of their constructor.
-fn InlinerPtr.stack_at(r: codegen.InlinerPtr, at: i64) -> arena.Row<classfile.Vtype> needs { arena.Memory } {
-    let (stack, params) = (r.get().b.get().method.get().Frames.get(at).get().Stack, r.get().b.get().frame_params.get(at))
-    let copied = arena.Row<classfile.Vtype> {}
+fn InlinerPtr.stack_at(r: codegen.InlinerPtr, at: i64) -> arena.Row<classfile.Type> needs { arena.Memory } {
+    let (stack, params) = (r.get().b.get().method.get().frames.get(at).get().stack, r.get().b.get().frame_params.get(at))
+    let copied = arena.Row<classfile.Type> {}
     for k in 0i64..stack.len() {
         let (t, param) = (stack.at(k), params.at(k))
         let is_lambda = param >= 0 && r.get().lambdas.has(param)
-        let is_late = t.Tag() == UNINITIALIZED && r.get().skip.get(r.get().b.get().index.get(t.Off()))
+        let is_late = t is .Uninitialized { at: created, .. } && r.get().skip.get(r.get().b.get().index.get(created.to_i64()))
         if !is_lambda && !is_late { copied.push(t) }
     }
     copied
 }
 
 /// A frame's type with the copy's classes and offsets.
-priv fn InlinerPtr.type_in_copy(r: codegen.InlinerPtr, t: classfile.Vtype) -> classfile.Vtype needs { arena.Memory } {
-    if t.Tag() == OBJECT { return classfile.ObjectType(r.copied_class(t.Class())) }
-    if t.Tag() != UNINITIALIZED { return t }
-    let created_at = r.get().b.get().index.get(t.Off())
-    let class = if r.get().regens.find(created_at) is .Some(copy) { copy.get().name } else { r.copied_class(r.get().b.get().insns.at(created_at).Class) }
-    let Some(position) = r.get().pos.find(t.Off()) else {
+priv fn InlinerPtr.type_in_copy(r: codegen.InlinerPtr, t: classfile.Type) -> classfile.Type needs { arena.Memory } {
+    if t is .Object(class) { return .Object(r.copied_class(class)) }
+    let .Uninitialized { at, .. } = t else { return t }
+    let created_at = r.get().b.get().index.get(at.to_i64())
+    let class = if r.get().regens.find(created_at) is .Some(copy) { copy.get().name } else { r.copied_class(r.get().b.get().insns.at(created_at).class) }
+    let Some(position) = r.get().pos.find(at.to_i64()) else {
         rt.panic(arena.text("inlined code refers to an object it hasn't created"))
         return t
     }
-    classfile.UninitType(class, position)
+    .Uninitialized { class, at: position.to_u64() }
 }

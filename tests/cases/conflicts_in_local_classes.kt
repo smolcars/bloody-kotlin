@@ -1,7 +1,6 @@
 // CASE: members of object expressions and local classes
 // NAMES:
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// OTHER COLUMNS: Main.kt:10:5 Main.kt:23:5 Main.kt:24:5 Main.kt:30:9 Main.kt:33:15 Main.kt:34:15 Main.kt:7:5 Main.kt:8:5 Main.kt:9:5
 interface Base { fun some(s: String): Any = s }
 interface J1 { fun a(x: Int) {} }
 interface J2 { fun <T> a(x: Int) {} }
@@ -59,7 +58,6 @@ fun main() {}
 // CASE: overloads that a call could tell apart, or not
 // NAMES:
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// OTHER COLUMNS: Main.kt:38:133 Main.kt:38:145
 fun test() {
     val o = object {
         @Deprecated("", level = DeprecationLevel.HIDDEN) fun h(x: Int) {}
@@ -122,7 +120,6 @@ fun main() {}
 
 // CASE: a local data class's own component1 and copy with the signature of the generated ones
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:10 Main.kt:3:10 Main.kt:4:10 Main.kt:6:6 Main.kt:7:6
 fun main() {
     data class D(val a: Int) { fun copy(a: Int) = this }
     data class E(val a: Int) { operator fun component1() = 5 }
@@ -133,7 +130,6 @@ data class U(val a: Int) { @JvmName("copy") fun f(a: Int) = this }
 
 // CASE: calls of a local data class's own component1 and copy beside the generated ones
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:16 Main.kt:4:20 Main.kt:5:14
 fun main() {
     data class D(val a: Int) { operator fun component1(): String = "x"; fun copy(a: Int): String = "y" }
     val (x) = D(1)

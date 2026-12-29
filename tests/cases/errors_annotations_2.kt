@@ -20,7 +20,6 @@ annotation class Outer(val a: Ann)
 @Deprecated("", ReplaceWith("newFun()", imports = "a")) fun f() {}
 // CASE: lambda result for a @NoInfer result
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:23 Main.kt:6:21
 @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
 fun <T> f(fn: () -> T): @kotlin.internal.NoInfer T = fn()
 @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
@@ -93,7 +92,7 @@ package kotlin
 @JvmInline value class V(val x: Int)
 // CASE: arrayOf of mismatched elements in an annotation
 // NAMES: -XXLanguage:+CollectionLiteralsBasedAnnotationResolution
-// OTHER COLUMNS: Main.kt:2:12 Main.kt:2:13
+// OTHER COLUMNS: Main.kt:2:13
 annotation class B(vararg val args: String)
 @B(*arrayOf(1, "b")) fun t1() {}
 @B(*arrayOf("a")) fun t2() {}
@@ -134,7 +133,6 @@ import java.lang.annotation.RetentionPolicy
 @java.lang.Deprecated(x) fun a() {}
 // CASE: calls
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:23 Main.kt:11:7 Main.kt:5:6 Main.kt:6:6 Main.kt:7:6 Main.kt:8:10 Main.kt:9:10
 package p1.p2.p3
 fun foo() { }
 fun test() {
@@ -150,8 +148,7 @@ fun test() {
 }
 // CASE: annotated qualifiers
 // NAMES:
-// ONLY OURS: Main.kt:14:20: warning: UNUSED_EXPRESSION
-// OTHER COLUMNS: Main.kt:11:20 Main.kt:12:6 Main.kt:13:18 Main.kt:13:6
+// ONLY OURS: Main.kt:14:5: warning: UNUSED_EXPRESSION
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package p1.p2.p3
 @Retention(AnnotationRetention.SOURCE)
@@ -172,7 +169,7 @@ fun test() {
 }
 // CASE: ambiguous @Target
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:30 Main.kt:6:5
+// OTHER COLUMNS: Main.kt:6:5
 abstract class Base {
     annotation class Target(val target: AnnotationTarget)
     enum class AnnotationTarget { TYPE }
@@ -210,7 +207,7 @@ class G {
 }
 // CASE: wrapped LHS, with -XXLanguage:+ForbidParenthesizedLhsInAssignments
 // NAMES: -XXLanguage:+ForbidParenthesizedLhsInAssignments
-// OTHER COLUMNS: Main.kt:10:6 Main.kt:13:6 Main.kt:13:8 Main.kt:14:18 Main.kt:16:6 Main.kt:19:6 Main.kt:8:6
+// OTHER COLUMNS: Main.kt:13:8
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @Target(AnnotationTarget.EXPRESSION) @Retention(AnnotationRetention.SOURCE) annotation class A
 
@@ -236,7 +233,7 @@ fun test(list: MutableList<MutableList<Int>>, m: MutableMap<Int, Int>, b: B?) {
 // NAMES:
 // ONLY JETBRAINS: Main.kt:13:5: warning: WRAPPED_LHS_IN_ASSIGNMENT_WARNING
 // ONLY JETBRAINS: Main.kt:19:5: warning: WRAPPED_LHS_IN_ASSIGNMENT_WARNING
-// OTHER COLUMNS: Main.kt:10:6 Main.kt:13:8 Main.kt:14:18 Main.kt:16:6 Main.kt:8:6 Main.kt:9:6
+// OTHER COLUMNS: Main.kt:13:8
 @Target(AnnotationTarget.EXPRESSION) @Retention(AnnotationRetention.SOURCE) annotation class A
 
 class B { var a: Int = 0 }
@@ -259,7 +256,7 @@ fun test(list: MutableList<MutableList<Int>>, m: MutableMap<Int, Int>, b: B?) {
 }
 // CASE: written any, with -jvm-target 17
 // NAMES: -jvm-target 17
-// OTHER COLUMNS: Main.kt:13:6 Main.kt:15:6 Main.kt:17:7
+// OTHER COLUMNS: Main.kt:17:7
 class X : Any
 class X2(val a: Int) : Any
 class X3 : Any()
@@ -279,7 +276,7 @@ data class R2(val x: Int) : Any()
 value class V(val x: Int) : Any
 // CASE: written any, with -jvm-target 17 -XXLanguage:+FullValueClasses
 // NAMES: -jvm-target 17 -XXLanguage:+FullValueClasses
-// OTHER COLUMNS: Main.kt:13:6 Main.kt:15:6 Main.kt:17:7
+// OTHER COLUMNS: Main.kt:17:7
 class X : Any
 class X2(val a: Int) : Any
 class X3 : Any()

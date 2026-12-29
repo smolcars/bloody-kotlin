@@ -227,9 +227,11 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
-- A Java null for a type argument `Unit` turns into `Unit` in `j.list()[0]` for a
-  `List<T> list()`, in the `x` of `J.F<Unit> { x -> println(x) }`, and in
-  `val u: Unit = j.get()`. JetBrains' keeps it. `println(j.get())` is right.
+- For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
+  JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
+  calls `toString`, as both do for 1.8.
+- After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
+  `NullPointerException`.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
@@ -392,8 +394,6 @@ that returns one. None has a fix planned yet.
 - A value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException` in `x.toString()` and as the value of an `if` beside
   `null`, where JetBrains' accepts it.
-- `J.same(7u) / 2u` and other arithmetic on an unsigned number that a generic
-  Java method returns ends in a `VerifyError`.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.

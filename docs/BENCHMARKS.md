@@ -80,8 +80,9 @@ Mac mini, 10 cores, 24 GB of memory, macOS 27.3. The apps are at the commits in
   Wikipedia's clean builds with ours (11%).
 - **The CPU time of JetBrains' compiler** was still falling in some apps when
   the runs ended. The median in the table is above that of the last run by 11%
-  in noah and Mihon, 12% in LibreTube and 8% in Tasks. Ours stayed the same,
-  within 1%. We only waited for the times to settle.
+  in noah and Mihon, 12% in LibreTube and 8% in Tasks. In Now in Android it is
+  8% below, so a single run also varies by chance. Ours stayed the same, within
+  2%. We only waited for the times to settle.
 - **The heap of Kotlin's daemon** was 8 GB for Tasks and Gallery, 2 GB for
   LibreTube and 4 GB for the others.
 

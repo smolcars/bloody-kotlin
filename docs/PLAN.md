@@ -605,6 +605,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
+  JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
+  returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
 - `!r.let { R(2) }` with a class `R` that has its own `operator fun not()`: the lambda is
   expected to give a `Boolean`.
 - `l += run { 1 }` for a `val l: MutableList<Any>`: "ambiguous".
@@ -815,6 +818,8 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+- A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of
+  an object ours reports one, and JetBrains' doesn't.
 
 **Other order of messages**
 

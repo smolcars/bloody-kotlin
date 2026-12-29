@@ -68,6 +68,32 @@ fun <T> a12(x: T): Int { if (x == null) return when (val y = x) { null -> 6; els
 class B<T>(val x: T) { fun a13(): Int { if (x == null) return when (x) { null -> 6; "" -> 1; else -> 2 }; return 3 } }
 fun <T> a14(x: T): Int = when (x) { is Any -> 1; null -> 2; "" -> 3; else -> 3 }
 fun main() {}
+// CASE: an object, and else
+// NAMES:
+import kotlin.coroutines.EmptyCoroutineContext
+interface I
+object C : I
+data object D : I
+object Q : I { override fun equals(other: Any?) = true }
+class K { companion object; object N }
+open class O; object P : O()
+fun a1(u: C?): Int = when (u) { null -> 1; C -> 2; else -> 3 }
+fun a2(u: C): Int = when (u) { C -> 2; else -> 3 }
+fun a3(u: D): Int = when (u) { D -> 2; else -> 3 }
+fun a4(u: Q): Int = when (u) { Q -> 2; else -> 3 }
+fun a5(u: K.Companion): Int = when (u) { K -> 2; else -> 3 }
+fun a7(u: K.N?): Int = when (u) { K.N -> 2; null -> 4; else -> 3 }
+fun a8(u: EmptyCoroutineContext): Int = when (u) { EmptyCoroutineContext -> 2; else -> 3 }
+fun a9(u: I): Int = when (u) { C -> 2; else -> 3 }
+fun a10(u: I): Int { if (u is C) return when (u) { C -> 2; else -> 3 }; return 1 }
+fun a12(u: O): Int = when (u) { P -> 2; else -> 3 }
+fun a13(u: C?): Int = when (u) { C -> 2; else -> 3 }
+fun <T : C> a14(u: T): Int = when (u) { C -> 2; else -> 3 }
+fun a15(u: C): Int { val c = C; return when (u) { c -> 2; else -> 3 } }
+fun a16(u: C): Int = when { u == C -> 2; else -> 3 }
+fun a17(u: C): Int = when (u) { C, C -> 2; else -> 3 }
+fun a18(u: C?): Int { if (u == null) return 1; return when (u) { C -> 2; else -> 3 } }
+fun main() {}
 // CASE: generic properties that are null
 // NAMES:
 class B<T>(val v: T) { val w: T = v; fun m(o: B<T>): Int { if (o.v == null) { if (o.v == null) return 1 }; return 0 }

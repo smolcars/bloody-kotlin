@@ -22,12 +22,30 @@ pub fn CheckerPtr.run_lambdas(c: check.CheckerPtr, s: check.SystemPtr, ready_onl
         if !ready_only {
             if s.unfixed_var(s.apply(expected)) is .Some(tv) { expected = if shape.kind != .Invalid { shape } else { s.func_shape(tv, expected) } }
             c.fix_related(s, pending)
+        } else if shape.kind != .Invalid {
+            expected = shape
         }
         c.check_in_scope(s, pending, expected)
         // The lambda's type is below the variable too, as K2's argument constraint: the `K` of `select(id { B() }, id { C() })` waits for the second one's result.
         if s.unfixed_var(s.apply(pending.p)) is .Some(tv) && shape.kind != .Invalid && s.unfixed_var(shape) is .None { s.add_lower(tv, shape) }
     }
     s.update { it => it.lambdas = rest }
+}
+
+/// Checks the waiting reference with its own type `t`, and returns whether it is an object of that type. If not, nothing is reported.
+fn CheckerPtr.can_be(c: check.CheckerPtr, s: check.SystemPtr, pending: check.PendingLambda, t: types.Type) -> bool needs { arena.Memory } {
+    let errors = c.get().diagnostics.errs.len()
+    let r = pending.l.get().reference()
+    let was_bound = r.get().bound.is_some()
+    c.check_in_scope(s, pending, t)
+    let found = pending.l.get().expr_base.t
+    let is_it = c.get().diagnostics.errs.len() == errors && found.kind != .Invalid && c.subtype(found, t)
+    if !is_it {
+        c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, errors) }
+        // The next check has to report the errors in its receiver.
+        if !was_bound { forget_receiver(r) }
+    }
+    is_it
 }
 
 /// Checks the lambda with the type `expected`, where it is written.
@@ -65,9 +83,17 @@ priv fn CheckerPtr.shape_beside_others(c: check.CheckerPtr, s: check.SystemPtr, 
 priv fn CheckerPtr.shape_of_bounds(c: check.CheckerPtr, s: check.SystemPtr, pending: check.PendingLambda) -> types.Type needs { arena.Memory } {
     let .Some(tv) = s.unfixed_var(s.apply(pending.p)) else { return types.INVALID_TYPE }
     let is_bounded = tv.get().lower.any_match({ t => s.proper(t) && t.kind != .Nothing && c.lambda_shaped(t) }) || tv.get().upper.any_match({ t => s.proper(t) && t.kind != .Nothing && t.flex().kind != .Any })
-    if !is_bounded || check.own_lambda(s, tv, pending.l) { return types.INVALID_TYPE }
+    // A reference to a single function is one of these objects itself.
+    let is_open = pending.l.get().ref.is_none() || c.ref_shapes(pending.l).len() > 1
+    let is_beside_object = is_open && tv.get().lower.any_match({ t => c.kfun_want(s.apply(t)).is_some() })
+    if !is_bounded && !is_beside_object || check.own_lambda(s, tv, pending.l) { return types.INVALID_TYPE }
+    if is_beside_object {
+        // The expected `List<(Int) -> String>` of `listOf(::f, { "$it" })` comes before the type of `::f`, which no lambda has.
+        let i = tv.get().upper.find_index({ t => s.proper(t) && s.apply(t).flex().is_func() })
+        if i >= 0 { return s.apply(tv.get().upper.at(i)).flex().non_null() }
+    }
     let shape = s.ref_shape(tv, pending.l) ?? {
-        s.fix(tv)
+        if is_bounded { s.fix(tv) }
         return types.INVALID_TYPE
     }
     s.sub(shape, s.apply(pending.p))
@@ -75,17 +101,23 @@ priv fn CheckerPtr.shape_of_bounds(c: check.CheckerPtr, s: check.SystemPtr, pend
 }
 
 /// The function type, with a new variable for its result, that a callable reference passed for `tv` is resolved with, if the variable's known bounds are lower bounds that are function types with the same inputs. As in Kotlin, the reference is then one of them, with a result of its own: the `A::toC` of `select(A::toB, A::toC)` is `toC()`, not `toC(x: Int)`, and the `K` of `select` the common supertype of both.
+///
+/// A lambda gets one beside references, whose types are a `KFunctionN`, that it isn't: `listOf(id(::f), { it.toString() })`.
 priv fn SystemPtr.ref_shape(s: check.SystemPtr, tv: check.TvarPtr, l: syntax.LambdaPtr) -> Option<types.Type> needs { arena.Memory } {
-    if l.get().ref.is_none() || tv.get().upper.any_match({ t => s.proper(t) }) { return .None }
+    // An `Any` above says nothing about a function, nor does a null beside it.
+    if tv.get().upper.any_match({ t => s.proper(t) && t.flex().kind != .Any }) { return .None }
+    let is_beside_reference = l.get().ref.is_some()
     let shape = types.INVALID_TYPE
     for bound in tv.get().lower.view() {
         let t = s.apply(bound)
-        if t.has_vars() { continue }
-        let function = t.flex()
+        if t.has_vars() || t.kind == .Nothing || t.kind == .Null { continue }
+        let of_reference = s.get().c.kfun_want(t)
+        if of_reference.is_some() { is_beside_reference = true }
+        let function = of_reference ?? t.flex()
         if !function.is_func() || shape.kind != .Invalid && !s.get().c.same_inputs(shape, function) { return .None }
         shape = function
     }
-    if shape.kind == .Invalid { .None } else { .Some(s.open_result(shape, tv.get().pos)) }
+    if shape.kind == .Invalid || !is_beside_reference { .None } else { .Some(s.open_result(shape, tv.get().pos)) }
 }
 
 // Whether a lambda can be checked before the call is completed

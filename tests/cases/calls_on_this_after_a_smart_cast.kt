@@ -562,3 +562,59 @@ open class G<T> { fun f(x: T?) = "G"; private fun p(x: T?) = "G"; fun g(s: G<T>)
 class H : G<String>() { fun f(x: Any) = "H"; fun p(x: Any) = "H" }
 fun h(s: G<String>) = if (s is H) s.f("") else ""
 fun i(s: H) = s.f("")
+// CASE: functions with the same parameters from several supertypes of the type of a smart cast
+// NAMES:
+// FILE: Main.kt
+interface Base { fun p(x: String?): String }
+interface I : Base { fun p(x: Any): String = "Iany" }
+open class S : Base {
+    override fun p(x: String?) = "S"
+    fun a() = if (this is C) p("") else ""
+    fun b() = if (this is I) this.p("") else ""
+}
+class C : S(), I
+fun c(s: S) = if (s is C) s.p("") else ""
+fun d(s: S) = if (s is I) s.p("") else ""
+interface J { fun p(x: String?): String; fun p(x: Any) = "Jany" }
+open class T { open fun p(x: String?) = "T" }
+class D : T(), J
+class E : T() { override fun p(x: String?) = "E"; fun p(x: Any) = "Eany" }
+fun e(t: T) = if (t is D) t.p("") else ""
+fun f(t: T) = if (t is J) t.p("") else ""
+fun g(t: T) = if (t is E) t.p("") else ""
+interface K { fun p(x: String?): Any; fun p(x: Any): Any = "Kany" }
+class F : T(), K
+fun h(t: T) = if (t is F) t.p("") else ""
+// CASE: a function that all supertypes of the type of a smart cast share, or that has the narrower result
+// FILE: Main.kt
+interface Base { fun p(x: String?) = "Base " }
+interface I : Base { fun p(x: Any) = "Iany " }
+open class S : Base
+class C : S(), I
+fun a(s: S) = if (s is C) s.p("") else ""
+fun b(s: S) = if (s is I) s.p("") else ""
+open class T { open fun p(x: String?) = "T " }
+open class M : T()
+class N : M() { fun p(x: Any) = "Nany " }
+fun c(t: T) = if (t is N) t.p("") else ""
+interface K { fun p(x: String?): Any; fun p(x: Any): Any = "Kany " }
+class D : T(), K
+fun d(t: T) = if (t is K) t.p("") else ""
+interface L { fun p(x: String?): String }
+open class U { open fun p(x: String?) = "U "; fun p(x: Any) = "Uany " }
+class E : U(), L
+fun e(u: U) = if (u is L) u.p("") else ""
+fun main() = println(a(C()) + b(C()) + c(N()) + d(D()) + e(E()))
+// CASE: a private value called on the receiver of a lambda after a smart cast
+// FILE: Main.kt
+interface I { val f: () -> String }
+open class S(val name: String) {
+    private val f: () -> String = { "S$name " }
+    fun a(s: S) = s.run { if (this is I) f() + this.f() + f.invoke() else f() }
+    fun b(s: S) = with(s) { if (this is C) f() + f.invoke() else f() }
+}
+class C : S("c"), I { override val f: () -> String = { "I$name " } }
+fun main() {
+    val (c, s) = C() to S("s")
+    println(s.a(c) + s.a(s) + s.b(c) + c.b(s))
+}

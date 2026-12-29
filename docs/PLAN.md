@@ -293,6 +293,8 @@ that returns one. None has a fix planned yet.
 - `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
   one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
   in the object.
+- `if (this is Collection<*>) size` in a class with a `private val size` of the same type reads the private
+  one, and JetBrains' that of the collection. `s.size` is right.
 - `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with
   a `VerifyError` when it's used.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a

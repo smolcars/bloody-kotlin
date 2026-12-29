@@ -323,8 +323,6 @@ that returns one. None has a fix planned yet.
 - A value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException` in `x.toString()` and as the value of an `if` beside
   `null`, where JetBrains' accepts it.
-- `J.same(7u) / 2u` and other arithmetic on an unsigned number that a generic
-  Java method returns ends in a `VerifyError`.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.

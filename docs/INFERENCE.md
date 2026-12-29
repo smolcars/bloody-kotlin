@@ -316,7 +316,6 @@ program shows the cause.
 | 2 | `append(null)` on a `StringBuilder`, and `m.xy(3)` for a `Base.xy(Long)` and a `Derived.xy(Any)`: accepted here, ambiguous in kotlinc |
 | 2 | `pick(mapOf(1L to "s"), if (c) listOf(1) else emptyList())` with a `pick(Map<K, String>, K)` and one of a `List<K>`: ambiguous in kotlinc. The code generation refuses it here, without that error |
 | 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
-| 7 | `second(box, if (on) maybe(1) ?: 2 else 3L)` for a `second(Box<T>, V)` and a `Box<*>`: the `1` is an `Int` here and a `Long` in kotlinc. The captured type leaves the call to the older rules |
 | 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
 | 7 | `fun f() = anyOf(firstOf(One, Two))` for a `<T : Near> firstOf(vararg all: T): T` and objects that are a `Near` and a `Far`: the method returns an `Object` here and a `Near` in kotlinc. It is a `Near` here too if a variable holds the inner result |
 | 2 | `langID ?: deviceLanguageCode` with a right side from Java: right, but checked for null in the branch, as kotlinc does, and again after both |
@@ -365,6 +364,7 @@ written against the rules.
 | Program | kotlinc | Here | What it needs |
 | --- | --- | --- | --- |
 | `run { try { when { d -> 1 } } finally { } }` | accepts it | refused, the `when` isn't exhaustive | The step for lambdas: a lambda whose last statement has no value returns `Unit` |
+| `box.change { id(it) }` for a `Box<*>` or a `Box<in String>` and a `change(f: (T) -> T)`, and `out.map { out.put(it) }` for a `val out: Box<out Number>` | accepts them | refused | The step for the errors: these places are checked with the checker's own types, in which only a `Nothing` or a `String` fits |
 | `run { if (c) 1u else 300 }` | refuses it | accepted | The step for lambdas: the last expression of a lambda is joined with the call |
 | `if (c) 1u * 2u else l` for a `ULong`, also `l ?: (1u + 2u)` | throws a `ClassCastException` | gives a number | The same. Decide then whether to follow kotlinc |
 | `g(if (c) 1u + 2u else 3u)` for a `g(ULong)` | throws a `ClassCastException` | refused | The same |

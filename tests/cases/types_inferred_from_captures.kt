@@ -115,3 +115,24 @@ fun u(x: Inv<out CharSequence>) = x.foo { a -> val o = object { val q = a }; o.q
 fun v(x: Inv<out CharSequence>) = x.foo { a -> var o = a; o }
 fun w(x: Inv<out CharSequence>) = x.self { val y = it; y }
 fun main() {}
+// CASE: calls that give what a lambda got from a projection
+class Inv<E>(val e: E) { fun foo(f: (E) -> E): E = f(e); fun bar(f: (E) -> E, i: Int): E = f(e) }
+fun <T> id(t: T): T = t
+fun <T> T.self(): T = this
+fun <T> two(t: T, u: T): T = t
+fun <T> gen(f: () -> T): T = f()
+fun a(x: Inv<out CharSequence>) = x.foo { id(it) }
+fun b(x: Inv<out CharSequence>) = x.foo { it.self() }
+fun c(x: Inv<out CharSequence>) = x.foo { two(it, it) }
+fun d(x: Inv<out CharSequence>) = x.foo { return@foo id(it) }
+fun e(x: Inv<out CharSequence>) = x.foo { gen { it } }
+fun i(x: Inv<out CharSequence>) = x.foo { y -> id(y) }
+fun j(x: Inv<out CharSequence>) = x.foo { if (it.length > 1) id(it) else it }
+fun k(x: Inv<out CharSequence>) = x.foo { (id(it)) }
+fun main() { val x = Inv("abc"); println(a(x)); println(b(x)); println(c(x)); println(d(x)); println(e(x)); println(i(x)); println(j(x)); println(k(x)) }
+// CASE: a literal in a branch beside a value with a star
+class Box<T>(val t: T)
+fun <T> maybe(t: T): T? = t
+fun <T, V> second(b: Box<T>, v: V): V = v
+fun f(box: Box<*>, on: Boolean) { val r = second(box, if (on) maybe(1) ?: 2 else 3L); println(r); println((r as Any).javaClass) }
+fun main() { f(Box(1), true); f(Box(1), false) }

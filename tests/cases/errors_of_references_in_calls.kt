@@ -190,6 +190,14 @@ fun a10(c: Boolean) = if (c) same({ x: Int -> println(x + 1) }, ::text) else Uni
 fun a11() { val f: () -> Unit = { same({ x: Int -> println(x + 1) }, ::text) } }
 fun a13() { listOf(1).forEach { same({ x: Int -> println(x + it) }, ::text) } }
 // CASE: references to extensions behind members
+// REJECT: no function 'f' takes 0 arguments
+// REJECT: no function 'g' takes 0 arguments
+// REJECT: inferred type is Int but String was expected
+// REJECT: cannot infer type for type parameter 'R'
+// REJECT: X::g needs a receiver of type X
+// REJECT: bound callable reference cannot be created on nullable receiver of type 'X?'
+// REJECT: inferred type is Long but String was expected
+// REJECT: inferred type is String? but String was expected
 fun <R> run2(f: () -> R) = f()
 fun <T, R> on(t: T, f: (T) -> R) = f(t)
 class X {

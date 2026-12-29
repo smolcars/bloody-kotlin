@@ -610,7 +610,8 @@ that returns one. None has a fix planned yet.
 - `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
 - `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
 - `x?.p()` for an `x: Any?` after `if (x != null) return` and `if (x is P?)` or `x as P?`: a check
-  that comes after it is known that `x` is `null` adds no members to it.
+  that comes after it is known that `x` is `null` adds no members to it. Nor has `y` those of the
+  smart casts of `x` after a `val y = x` there.
 - `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
   `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
   `equals` of `x`, where JetBrains' compares by identity.

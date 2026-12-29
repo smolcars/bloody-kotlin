@@ -101,8 +101,6 @@ fun String.put(value: JsonObject?, node: ObjectNode) {
 fun <K> select(vararg values: K): K = values[0]
 // CASE: tpAsReifiedDeprecationWarnings
 // NAMES:
-// ONLY OURS: test.kt:1:25: warning: TYPE_INTERSECTION_AS_REIFIED_DEPRECATION_WARNING
-// ONLY JETBRAINS: test.kt:1:18: warning: TYPE_INTERSECTION_AS_REIFIED_DEPRECATION_WARNING
 // FILE: J.java
 public class J {
     public static String str = "J";
@@ -134,8 +132,6 @@ class FooImpl2<E> : Foo<E> {
 fun main() {}
 // CASE: overrideWithFlexibleBaseBox
 // NAMES:
-// ONLY OURS: main.kt:6:14: NOTHING_TO_OVERRIDE
-// ONLY JETBRAINS: main.kt:6:5: NOTHING_TO_OVERRIDE
 // FILE: KotlinBox.kt
 class KotlinBox<T>
 // FILE: Foo.java
@@ -152,8 +148,6 @@ class FooImpl3<E1> : Foo<E1> {
 }
 // CASE: overrideWithFlexibleBaseBox2
 // NAMES:
-// ONLY OURS: main.kt:2:14: NOTHING_TO_OVERRIDE
-// ONLY JETBRAINS: main.kt:2:5: NOTHING_TO_OVERRIDE
 // FILE: KotlinBox.kt
 class KotlinBox<T>
 // FILE: KotlinBase.kt

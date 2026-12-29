@@ -63,8 +63,8 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
-fields any more: reads take the whole record, `p.get().Name`, changes happen in
-place, `p.update { it => it.Name = name }`, and
+fields any more: reads take the whole record, `p.get().name`, changes happen in
+place, `p.update { it => it.name = name }`, and
 `p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
 [`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
 package: functions with wrapping arithmetic. CI fails when a package gets more,
@@ -78,8 +78,8 @@ Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
 
-For the speed pass: `p.get().Name` is a single load, but where the field goes
-straight into a function that isn't inlined, as in `f(p.get().Type)`, that
+For the speed pass: `p.get().name` is a single load, but where the field goes
+straight into a function that isn't inlined, as in `f(p.get().type)`, that
 function gets its address, and the whole record is copied. The compiler has
 about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
 a variable first where it is hot, or inline the function.
@@ -222,6 +222,13 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
+  the `equals` of `x`, where JetBrains' compares by identity.
+- A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
+  also if it assigns an `E`: `f(u)` can call another `f` then, and `u.only()` is refused.
+- After `val b = a`, `var u = b` is an `E` for ours, and an `Any?` with a smart cast for
+  JetBrains'. In a loop that assigns `u`, and after `run { u = E.B }`, `f(u)` can call another
+  `f`, and `u = null` is refused.
 - A friend module's call of an `internal inline` function that returns a lambda of a
   `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
   `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
@@ -502,10 +509,10 @@ that returns one. None has a fix planned yet.
   `x` for one that may be null. Ours warns of the safe call in `x?.length` there.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
-- 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)
-  start at another place, nearly always in another column of the same line.
-  Measured on December 27, 2026 on the tests with a single file of JetBrains'
-  diagnostics suite. It doesn't count missing or extra messages, and pairs can be
+- 3% of the errors (720 of 23,972) and 0.5% of the warnings (14 of 3,047) start at
+  another place, nearly always in another column of the same line. Measured without a
+  JDK on December 28, 2026 on the tests with a single file of JetBrains' diagnostics
+  suite. It doesn't count missing or extra messages, and pairs can be
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
@@ -541,6 +548,11 @@ that returns one. None has a fix planned yet.
   function type ends the smart cast to the interface, and the other way round.
 - `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
 - `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
+- `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
+  `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
+  `equals` of `x`, where JetBrains' compares by identity.
+- `Liar() == this` for a class `Liar` in an extension of `Any?` after `this is E`, an
+  enum: "operator '==' cannot be applied to Liar and E".
 - A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
   Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
   function casts most objects that it loads.
@@ -711,19 +723,15 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
-- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
-  value, where JetBrains' has the name.
-- An annotation that doesn't exist is reported at its `@`, where JetBrains' has
-  the start of its name.
-- An unresolved name after `::` is reported at the `::`, where JetBrains' has the
-  name.
-- A missing argument of an annotation is reported at its `@`, or at the `(` of one in
-  another annotation, where JetBrains' has the start of its name. An argument with a
-  name that is wrong or used twice is reported at its value, where JetBrains' has the name.
-- An unresolved label is reported at the `return` or `this` before it.
-- An operator on an element whose type needs an opt-in, as in `a[0]++`, is
-  reported at the `[`, where JetBrains' has the start of `a`.
-- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
+- Type arguments of an outer class, as in `Outer<Int>.Nested`: ours reports them at the
+  start of the type, and JetBrains' at the later name or at the `<`.
+- `n += 1` with a `plusAssign` that isn't an `operator`: ours is at the `+=`, and
+  JetBrains' at the start.
+- A parameter `(x: String, y)` of a lambda that is taken apart: ours is at the `(`, and
+  JetBrains' at `x`.
+- The argument `*b` for a parameter that isn't `vararg`: ours is at the `*`, and
+  JetBrains' at `b`.
+- Many others that are rare. The cases with `OTHER COLUMNS` name them.
 
 **Missing warnings**
 

@@ -98,7 +98,6 @@ fun wrong() {
 }
 // CASE: overloads and conflicts in another file
 // NAMES:
-// OTHER COLUMNS: base.kt:21:1 base.kt:22:1 checked.kt:12:1 checked.kt:13:1 checked.kt:22:5 checked.kt:23:5 checked.kt:26:6
 // FILE: base.kt
 package p
 
@@ -167,7 +166,6 @@ class Y : p.Base() {
 }
 // CASE: an invoke operator in another file
 // NAMES:
-// OTHER COLUMNS: use.kt:10:10
 // FILE: decl.kt
 package p
 
@@ -828,13 +826,12 @@ fun main() = println(q.use())
 // CASE: overloads and conflicts in another fragment
 // NAMES: -Xmulti-platform -Xfragments=base,jvm -Xfragment-refines=jvm:base -Xfragment-sources=base:$SRC/base.kt,jvm:$SRC/checked.kt,jvm:$SRC/other.kt
 // ONLY OURS: checked.kt:11:1: CONFLICTING_OVERLOADS
-// ONLY OURS: checked.kt:12:1: REDECLARATION
-// ONLY OURS: checked.kt:13:1: CLASSIFIER_REDECLARATION
+// ONLY OURS: checked.kt:12:5: REDECLARATION
+// ONLY OURS: checked.kt:13:7: CLASSIFIER_REDECLARATION
 // ONLY JETBRAINS: base.kt:20:1: CONFLICTING_OVERLOADS
 // ONLY JETBRAINS: base.kt:21:5: REDECLARATION
 // ONLY JETBRAINS: base.kt:22:7: CLASSIFIER_REDECLARATION
 // ONLY JETBRAINS: base.kt:23:9: CONFLICTING_OVERLOADS
-// OTHER COLUMNS: checked.kt:22:5 checked.kt:23:5 checked.kt:26:6
 // FILE: base.kt
 package p
 
@@ -903,7 +900,6 @@ class Y : p.Base() {
 }
 // CASE: an invoke operator in another fragment
 // NAMES: -Xmulti-platform -Xfragments=base,jvm -Xfragment-refines=jvm:base -Xfragment-sources=base:$SRC/decl.kt,jvm:$SRC/use.kt
-// OTHER COLUMNS: use.kt:10:10
 // FILE: decl.kt
 package p
 

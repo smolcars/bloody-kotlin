@@ -23,7 +23,7 @@ records the fixes to kc that are worth contributing upstream.
 
 Our fixes to the checker kept breaking other Kotlin code. Of 64 regressions
 we counted, reviewers found 30 and CI none, because CI compiled no Kotlin.
-The main cause is the design inherited from Go: the checker tries a type,
+The main cause is the design of the first version: the checker tries a type,
 drops the errors and tries again, while other state stays changed, and each
 kind of branch and number literal has rules of its own. The work now goes in
 this order:
@@ -52,30 +52,31 @@ this order:
 4. [x] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
    reflection, deferred calls and the setters of single fields are gone.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
-6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Channels, timers, stack frames, deferred calls and recovery are gone
-   too, and each piece of work runs on a thread of its own. What is left of the heap becomes a small typed arena.
+6. [x] **Runtime.** The garbage collector, channels, timers, stack frames,
+   deferred calls and recovery are gone. The server restarts instead of
+   collecting, each piece of work runs on a thread of its own, and what is left
+   of the heap is a typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
 
-### Until no Go is left
+### Values in place of shared memory
 
-Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
-fields any more: reads take the whole record, `p.get().name`, changes happen in
-place, `p.update { it => it.name = name }`, and
+Nothing is left of the first version's runtime or of code from Go's library: the
+last pieces were its tables of characters and its decoder of DEFLATE data. No code
+has offsets of fields. Reads take the whole record, `p.get().name`, changes happen
+in place, `p.update { it => it.name = name }`, and
 `p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
-[`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
-package: functions with wrapping arithmetic. CI fails when a package gets more,
-unless others lose as many.
+The functions with wrapping arithmetic that are left need it.
 
 Most functions still need the shared memory of the arena, in `check`, `codegen`
 and `lower` nearly all of them, and say so with `needs { arena.Memory }`. That
 ends only where code works on values instead of places in memory.
 
-Speed and memory have no limits per change until then, except that nothing may
-get about twice as slow, run out of memory or get slow with the size of the
-input. A speed pass comes at the end.
+### Speed
+
+No change may get about twice as slow, run out of memory or get slow with the
+size of the input. A speed pass comes at the end.
 
 For the speed pass: `p.get().name` is a single load, but where the field goes
 straight into a function that isn't inlined, as in `f(p.get().type)`, that

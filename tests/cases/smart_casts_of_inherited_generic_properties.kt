@@ -25,7 +25,6 @@ class QA : P<Any?>(N(1), null, null) {
     fun c(): Int { if (v !is N) return 0; val y = v; return y.n }
 }
 fun main() {
-    val (q, n) = listOf(Q("q"), Q(null))
-    for (x in listOf(q, n)) println(listOf(x.a("d"), x.b("d"), x.c("d"), x.e(listOf("d")), x.f("d"), x.g("d"), x.h("d"), x.i("d")))
+    for (x in listOf(Q<String?>("q"), Q<String?>(null))) println(listOf(x.a("d"), x.b("d"), x.c("d"), x.e(listOf("d")), x.f("d"), x.g("d"), x.h("d"), x.i("d")))
     println(listOf(QS().a(), QS().b(), QS().c(), QS().e(), QS().f(), QA().a(), QA().b(), QA().c()))
 }

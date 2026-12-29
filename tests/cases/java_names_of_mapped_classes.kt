@@ -1,7 +1,6 @@
 // Kotlin's own classes that stand for Java's don't have the members of Java's that they have under another name.
 // CASE: names that Kotlin doesn't have
 // NAMES:
-// OTHER COLUMNS: Main.kt:13:28 Main.kt:19:35 Main.kt:20:35 Main.kt:21:28 Main.kt:32:31 Main.kt:37:38 Main.kt:38:34 Main.kt:39:42 Main.kt:41:28 Main.kt:42:64
 // FILE: J.java
 public class J { public Throwable t; public java.util.List<String> l; public CharSequence c; }
 // FILE: JE.java
@@ -153,7 +152,6 @@ fun main() {
 }
 // CASE: accidental overrides of getters
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:1
 // FILE: JM.java
 public interface JM { String getMessage(); }
 // FILE: JVar.java
@@ -168,7 +166,6 @@ class B1 : JVar()
 class B2 : JVar() { override var message: String? = "x" }
 // CASE: overrides of an exception's own function
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:18 Main.kt:4:27
 open class N : Exception() { open fun getMessage() = 5 }
 class M1 : N() { fun getMessage() = 6 }
 class M2 : N() { override fun getMessage() = "x" }

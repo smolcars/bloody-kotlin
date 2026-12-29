@@ -111,4 +111,3 @@ class NumberChar2(value: Int) : NumberChar(value) {
 }
 fun numberChar(n: NumberChar) = n.toChar()
 // NAMES:
-// OTHER COLUMNS: Main.kt:101:14 Main.kt:29:14 Main.kt:33:14 Main.kt:44:14 Main.kt:75:14 Main.kt:77:14 Main.kt:80:14 Main.kt:82:14

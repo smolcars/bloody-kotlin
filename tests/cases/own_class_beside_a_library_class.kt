@@ -1,6 +1,4 @@
 // NAMES:
-// ONLY OURS: Main.kt:4:16: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:4:18: UNRESOLVED_REFERENCE
 // FILE: lib/dep.kt
 package p
 private class C {

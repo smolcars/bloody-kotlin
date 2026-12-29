@@ -104,3 +104,53 @@ fun main() {
     val s = Sub()
     for (f in listOf<() -> Any?>({ s.a() }, { s.c() }, { s.a() }, { s.d() }, { s.f() }, { s.g() }, { Own().a() }, { Extends().a() })) println(try { f() } catch (e: Throwable) { e.javaClass.name })
 }
+// CASE: of a companion object in another file
+// FILE: A.kt
+package p
+open class V { protected fun f() = "f"; @JvmField protected var v = 1 }
+open class Base<T> { companion object : V() }
+// FILE: Main.kt
+package p
+class Sub : Base<Int>() {
+    private inline fun hidden(crossinline b: () -> Unit) = object : Runnable { override fun run() { b(); Base.v++; println(Base.f() + v) } }
+    internal inline fun shown(crossinline b: () -> Unit) = object : Runnable { override fun run() { b(); Base.v++; println(f() + Base.v) } }
+    internal inline fun lambda(crossinline b: () -> Unit) { val r = { b(); println(Base.f() + v) }; r() }
+    internal inline fun plain(b: () -> Unit) { b(); println(Base.f()) }
+    fun go() {
+        hidden { }.run()
+        shown { }.run()
+        lambda { }
+        val r = { println(f()) }
+        r()
+        println(Base.f())
+    }
+}
+fun main() = Sub().go()
+// CASE: of a library's companion object
+// FILE: lib/Lib.kt
+package lib
+open class V { protected fun f() = "f"; @JvmField protected var v = 1 }
+open class Base<T> { companion object : V() }
+open class Both<T> : V() { companion object : V() }
+// FILE: Main.kt
+import lib.*
+class First : Base<Int>() {
+    companion object : V() { fun own() = f() + v }
+    fun f1() = Base.f()
+    fun v1() = Base.v
+    fun own1() = Companion.f()
+}
+class Second : Both<Int>() {
+    fun f2() = Both.f()
+    fun v2() { Both.v = 2 }
+    fun own2() = f() + v
+}
+/** There is no accessor in the library, so these fail, but only when they run. */
+fun attempt(f: () -> Any) = println(try { f() } catch (e: LinkageError) { e.javaClass.simpleName })
+fun main() {
+    println(First.own() + First().own1() + Second().own2())
+    attempt { First().f1() }
+    attempt { First().v1() }
+    attempt { Second().f2() }
+    attempt { Second().v2() }
+}

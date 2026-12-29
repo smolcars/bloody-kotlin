@@ -315,3 +315,49 @@ open class Base {
     private fun j(j: VeryBase.J) {}
 }
 fun main() {}
+// CASE: of a private one
+// REJECT: it is protected in 'V'
+// REJECT: it is private in 'Base'
+open class V { protected fun f() = 1; protected val p = 1; protected var q = 1; protected fun String.e() = 1; protected val String.x get() = 1 }
+open class Base<T> { private companion object : V() }
+class Sub : Base<Int>() {
+    fun a() = f()
+    fun b() = p
+    fun c() { q = 2 }
+    fun d() = "".e()
+    fun e() = "".x
+    fun f1() = Base.f()
+    fun g() = Base.p
+    fun h() { Base.q = 2 }
+}
+fun main() {}
+// CASE: a value of a type parameter
+// REJECT: it is protected in 'V'
+open class V { protected fun f() = 1; protected val p = 1 }
+class App {
+    companion object : V()
+    fun <T : Companion> a(t: T) = t.f()
+    fun <T : Companion> b(t: T) = t.p
+    fun <T : V> c(t: T) = if (t is Companion) t.f() else 0
+    fun <T : V> d(t: T) = if (t is Companion) t.p else 0
+}
+fun main() {}
+// CASE: static ones of a class of Java
+// REJECT: it is protected in 'J'
+// FILE: other/J.java
+package other;
+public class J { protected static int field = 1; protected static int method() { return 2; } }
+// FILE: Main.kt
+import other.J
+open class Base {
+    companion object : J() { fun own() = J.field + J.method() }
+    fun a() = J.field
+    fun b() = J.method()
+    fun c() { J.field = 2 }
+}
+class Sub : Base() {
+    fun a1() = J.field
+    fun b1() = J.method()
+    fun c1() { J.field++ }
+}
+fun main() {}

@@ -133,3 +133,14 @@ class Alone { companion object : Second(); fun a() = f() + Alone.p }
 interface I<T> { companion object : First() { protected fun g() = 5 } }
 class C : I<Int> { fun a() = I.g() + I.f() }
 fun main() = println("${Sub().a()} ${Sub().Inner().b()} ${Alone().a()} ${C().a()}")
+// CASE: after a smart cast to it
+open class V { protected open fun f() = 1; protected open val p = 1; protected var q = 1 }
+class App {
+    companion object : V() { override fun f() = 2; override val p = 2 }
+    fun f(v: V) = if (v is Companion) v.f() + v.p else 0
+}
+class Other {
+    companion object : V()
+    fun f(v: V) = if (v is Companion) { v.q = 4; v.f() + v.p + v.q } else 0
+}
+fun main() = println("${App().f(App)} ${Other().f(Other)} ${App().f(Other)}")

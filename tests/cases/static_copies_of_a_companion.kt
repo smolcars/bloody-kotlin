@@ -323,8 +323,8 @@ class C : Comparator<String> by Comparator({ a, b -> 1 }) {
 }
 
 // CASE: static copies of a companion named as the protected methods of Java's Object
-class K { fun i() = 1; companion object { @JvmStatic fun finalize() { println("fin") }; @JvmStatic fun clone(): Any = "cl" } }
-fun main() { K.finalize(); println(K.clone()); println(K().i()) }
+class K { fun i() = 1; companion object { var n = 0; @JvmStatic fun finalize() { n++ }; @JvmStatic fun clone(): Any = "cl" } }
+fun main() { K.finalize(); println(K.n); println(K.clone()); println(K().i()) }
 
 // CASE: clashes of both accessors of a property
 // NAMES:

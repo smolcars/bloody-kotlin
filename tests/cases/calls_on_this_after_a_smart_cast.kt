@@ -193,3 +193,37 @@ class C : S("Se") {
     val e get() = "Ce"
 }
 fun main() { C().f() }
+
+// CASE: members of the type of a smart cast, beside those of the companion object
+// FILE: Main.kt
+open class L {
+    fun f() = if (this is M) a(1) + b("") + c(1) + d(1) + e<Int>(1) + g { } + h else "L"
+    fun k() = if (this is M && this is I) a("") + i(1) else "L"
+    fun m() = if (this is M) this.h + h.length else "L"
+    fun n() { if (this is M) { v = 5; v += 2; println(v); println(Companion.v) } }
+    inner class In { fun f() = if (this@L is M) a(1) + h else "L" }
+    companion object {
+        fun a(x: Int) = "co "
+        fun b(x: Any) = "co "
+        fun c(x: Int) = "co "
+        fun d(x: Int, y: Int = 1) = "co "
+        fun <T> e(x: T) = "co "
+        fun g(f: () -> Unit) = "co "
+        fun i(x: Int) = "co "
+        val h = "co "
+        var v = 1
+    }
+}
+interface I { fun i(x: Int) = "I " }
+class M : L(), I {
+    fun a(x: Int) = "M "
+    fun a(x: String) = "Ms "
+    fun b(x: Int) = "M "
+    private fun c(x: Int) = "M "
+    fun d(x: Long) = "M "
+    fun <T> e(x: T) = "M "
+    fun g(f: () -> Unit) = "M "
+    val h = "M "
+    var v = 1
+}
+fun main() { println(M().f()); println(M().k()); println(M().m()); M().n(); println(M().In().f()) }

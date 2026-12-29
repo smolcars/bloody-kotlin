@@ -154,7 +154,7 @@ fn WrittenCall.restore(written: WrittenCall) needs { arena.Memory } {
 /// Lets the calls that end the branches in the arguments of `x` stay open, so that they are
 /// solved with `x`. None does if a part needs its type before that.
 fn CheckerPtr.keep_branches_open(c: CheckerPtr, x: syntax.CallPtr, want: types.Type) needs { arena.Memory } {
-    if c.in_builder() || want.has_vars() || c.hinted(x.as_node()) { return }
+    if c.in_older_builder() || want.has_vars() || c.hinted(x.as_node()) { return }
     let found: Vec<syntax.CallPtr> = []
     if !calls_in(x.as_node(), mut found, !c.was_closed(x.as_node())) { return }
     c.start_tree(x.as_node(), x.get().args)
@@ -171,7 +171,7 @@ fn CheckerPtr.keep_tail_open(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs {
     let x = check.last_expr(l.get().body) ?? { return false }
     let found: Vec<syntax.CallPtr> = []
     let is_lambda = syntax.node(x) is .Lambda(_)
-    if !is_lambda && !takes_branches(x) || c.in_builder() || c.ends_in_member(x) || !calls_in(x, mut found, true) || c.chooses_overload(found) { return false }
+    if !is_lambda && !takes_branches(x) || c.in_older_builder() || c.ends_in_member(x) || !calls_in(x, mut found, true) || c.chooses_overload(found) { return false }
     let operators: Vec<syntax.Node> = if is_lambda { [x] } else { operators_in(x) }
     c.keep_open(found, true)
     c.keep_operators_open(operators, true)
@@ -426,7 +426,7 @@ fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
 /// something wrong. The older rules then solve it, or report what is wrong.
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let waits = c.waits_for_older(sys)
-    let builds = c.in_builder() || want.has_vars()
+    let builds = c.in_older_builder() || want.has_vars() && !(c.shared_run().is_some() && c.only_stubs(want))
     if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) && open_result(cd).has_vars() {
         return .None
     }
@@ -467,9 +467,12 @@ priv fn CheckerPtr.is_unknown_alone(c: CheckerPtr, x: syntax.CallPtr, cd: check.
 
 /// The same in a place that expects a `want`, if that is a type.
 priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let around = c.shared_run()
     let before = c.before_bodies(sys)
     let found = c.solve_with(x, cd, sys, want, false)
     if found.is_some() { return found }
+    // The lambda of the builder around it is checked again.
+    if around is .Some(run) && run.get().is_lost { return .None }
     if before is .Some(before) { c.undo_bodies(sys, before) }
     if want.kind != .Invalid && !c.becomes_unit(x, cd) && open_result(cd).has_vars() && c.call_notes().get().call_faults.has(x) {
         // The type can be a hint of an operator: `run { "a" } in 0..2` for an `IntRange.contains(String)`. What is wrong with the call is wrong without it.
@@ -487,7 +490,7 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
 /// Notes what is wrong for sure in `x`, the last call of a branch that the older rules complete. They can miss it if a lambda is passed.
 fn CheckerPtr.look_for_fault(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr) needs { arena.Memory } {
     let before = c.before_bodies(sys) ?? { return }
-    if c.waits_for_older(sys) || c.in_builder() || c.call_notes().get().given_up.has(x) { return }
+    if c.waits_for_older(sys) || c.in_older_builder() || c.call_notes().get().given_up.has(x) { return }
     let _ = c.solve_with(x, cd, sys, check.NO_WANT, true)
     c.undo_bodies(sys, before)
     // They take the bodies that were checked.
@@ -518,8 +521,34 @@ priv fn CheckerPtr.pass_to_written(c: CheckerPtr, mut v: infer.Solver, made: inf
 
 /// With `is_trial`, only looks for what is wrong.
 priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type, is_trial: bool) -> Option<types.Type> needs { arena.Memory } {
+    if c.shared_run() is .Some(run) {
+        // A call that has nothing to do with the builder around it is solved by itself, as in K2.
+        if !c.is_shared_call(x, cd, sys, want) {
+            let v = infer.Solver.new()
+            return c.solve_in(mut v, x, cd, sys, want, is_trial, .None)
+        }
+        let v = run.get().solver.take() ?? {
+            run.lose("a call while another one is solved")
+            return .None
+        }
+        run.give_constraints(mut v)
+        let found = c.solve_in(mut v, x, cd, sys, want, is_trial, .Some(run))
+        if found.is_none() { run.lose("a call that the inference can't solve") }
+        run.give_constraints(mut v)
+        if found.is_some() { run.settle_waiting(mut v, sys) }
+        run.get().solver.put(move v)
+        return found
+    }
     let v = infer.Solver.new()
-    let read = BranchReading { sys: .Some(sys) }
+    let found = c.solve_in(mut v, x, cd, sys, want, is_trial, .None)
+    if c.get().builders.shared is .Some(run) { run.lose("the builder's call isn't solved") }
+    c.end_shared()
+    found
+}
+
+/// The same with the solver `v`. That is the one of `around`, the run of the builder whose lambda has the call, if there is one.
+priv fn CheckerPtr.solve_in(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type, is_trial: bool, around: Option<check.StubRunPtr>) -> Option<types.Type> needs { arena.Memory } {
+    let read = BranchReading { sys: .Some(sys), can_build: around.is_some() || c.shared_run().is_none() }
     // As in K2, a `@NoInfer` result doesn't tell the call what is expected of it. The caller compares them, or the older rules the value of a lambda.
     let is_untold = cd.get().callee.f.get().no_infer_ret
     let expects = want.kind != .Invalid && !(is_untold && sys.get().lambdas.len() == 0)
@@ -528,11 +557,11 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
     // The lambdas of an operand are checked before the operator says what it takes.
     let passed = expects && (c.get().checking.ela_arg == .Some(x.as_node()) || c.is_operand(x) && sys.get().lambdas.len() > 0)
     let is_last = expects && c.becomes_unit(x, cd)
-    let around: Option<(check.CandidatePtr, types.Type)> = if expects && c.get().checking.type_arg_want == .Some(x.as_node()) { c.get().checking.type_arg_call } else { .None }
-    let mode: infer.Mode = if passed || around.is_some() { .Dependent } else if is_untold { .Independent } else if expects { .Expected { ty: wanted, last: is_last } } else { .Independent }
+    let written: Option<(check.CandidatePtr, types.Type)> = if expects && c.get().checking.type_arg_want == .Some(x.as_node()) { c.get().checking.type_arg_call } else { .None }
+    let mode: infer.Mode = if passed || written.is_some() { .Dependent } else if is_untold { .Independent } else if expects { .Expected { ty: wanted, last: is_last } } else { .Independent }
     c.call_notes().get().call_faults.remove(x)
     let made = c.open_call(mut v, x, cd, mode, mut read, false)
-    if around is .Some((outer, declared)) && !read.odd {
+    if written is .Some((outer, declared)) && !read.odd {
         let call = c.pass_to_written(mut v, made, outer, declared, mut read)
         c.answer_bodies(mut v, call, mut read)
     } else if passed && !read.odd {
@@ -540,6 +569,7 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
         if made is .Call { call } { c.answer_bodies(mut v, call, mut read) }
     }
     if read.odd {
+        c.log_unsolved(mut v, x, "something odd")
         if read.is_faulty || read.errors.len() > 0 { c.note_call_fault(mut v, x, read) }
         return .None
     }
@@ -547,17 +577,20 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
     // `T : Comparable<Long>` makes no Int of a 1, though each is below both types.
     let is_other = c.is_operand(x) && v.system.types.node(ty) is .Meet { .. }
     if !v.system.faults().is_empty() || is_other {
+        c.log_unsolved(mut v, x, "it is wrong")
         c.note_call_fault(mut v, x, read)
         if passed { c.note_null_argument(x, cd, want) }
         return .None
     }
-    if is_trial { return .None }
-    let fits = expects && v.system.is_subtype(.Strict, ty, wanted)
+    if is_trial || around.is_none() && read.can_build && !c.finish_shared(mut v, sys) { return .None }
+    let is_open = v.system.types.has_var(ty) || v.system.types.has_var(wanted)
+    let fits = expects && if is_open { v.system.allow(ty, wanted, .ExpectedType) } else { v.system.is_subtype(.Strict, ty, wanted) }
     if is_last && !fits {
         // It isn't used, whatever it is.
         expects = false
     }
     if expects && !fits {
+        c.log_unsolved(mut v, x, "it isn't what is expected")
         if !c.is_operand(x) && read.lambdas.is_empty() && from_infer(c, mut v.system.types, ty) is .Some(found) {
             // The `J<String?>` of `id(J(null))` can fit a `J<String>`, but no String? fits a String.
             let is_null = types.may_be_null(found) && !types.may_be_null(want)
@@ -569,12 +602,21 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
         }
         return .None
     }
-    if !c.take_all(mut v, read, sys) { return .None }
+    v.system.types.is_shared = around.is_some()
+    let is_taken = c.take_all(mut v, read, sys)
+    v.system.types.is_shared = false
+    if around is .Some(run) { run.update { it => it.has_joined = false } }
+    if !is_taken {
+        c.log_unsolved(mut v, x, "the checker can't take what is found")
+        return .None
+    }
     // What checks the call later looks for the expected type among the constraints.
     if expects { sys.sub(open_result(cd), want) }
-    sys.settle()
+    if around is .Some(run) { run.lend(mut v, { => sys.settle() }) } else { sys.settle() }
     // The older rules have given the branches the types that they joined.
+    v.system.types.is_shared = around.is_some()
     let _ = c.take_types(mut v, read.parts)
+    v.system.types.is_shared = false
     let found = c.unit_result(cd.get().callee.f.get().ret, sys.final(open_result(cd)))
     // The inference has compared them. The `T!` of a Java function fits an Int even where T is
     // an Int?, which the checker's own types can't say.

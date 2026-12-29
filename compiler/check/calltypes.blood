@@ -680,7 +680,7 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
     if c.get().diagnostics.errs.len() == errors {
         let before = c.before_bodies(sys)
         if c.solve_tree(mut v, x, sys, mut fault) is .Some(found) { return found }
-        if fault.is_some() { certain = c.certain_fault(mut v) }
+        if fault.is_some() { certain = c.certain_fault(mut v, x) }
         if before is .Some(before) { c.undo_bodies(sys, before) }
     }
     if c.call_notes().get().first_trees.find(x) is .Some(first) {
@@ -783,15 +783,20 @@ fn CheckerPtr.with_misfit(c: CheckerPtr, x: syntax.CallPtr, t: types.Type, error
 /// anonymous function has no receiver.
 // shortcut: other faults are left to the older rules, until the inference finds none in valid calls of Java, with references or with bounds that name themselves.
 priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr) needs { arena.Memory } {
-    if c.certain_fault(mut v) is .Some(fault) { c.call_notes().get().call_faults.set(x, fault) }
+    if c.certain_fault(mut v, x.as_node()) is .Some(fault) { c.call_notes().get().call_faults.set(x, fault) }
 }
 
-priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver) -> Option<CallFault> needs { arena.Memory } {
-    for fault in v.system.faults().to_vec() {
+/// The first fault that `v` found in `x` that is one for sure.
+priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node) -> Option<CallFault> needs { arena.Memory } {
+    let faults = v.system.faults().to_vec()
+    if faults.is_empty() { return .None }
+    // K2 lets more nulls through for Java than the inference does.
+    let sure = SureOf { nulls: !v.system.types.knows_flexible() && !has_other_null(x), params: !v.system.types.knows_captured() }
+    for fault in faults {
         let (found, wanted) = (types.INVALID_TYPE, types.INVALID_TYPE)
         match fault {
             .Mismatch { lower, upper, .. } => {
-                let .Some((lower, upper)) = c.certain_mismatch(mut v.system.types, lower, upper) else { continue }
+                let .Some((lower, upper)) = c.certain_mismatch(mut v.system.types, lower, upper, sure) else { continue }
                 found = lower
                 wanted = upper
             }
@@ -805,20 +810,39 @@ priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver) -> Option<C
 }
 
 /// The types `lower` and `upper` of a mismatch, if it is one for sure.
-priv fn CheckerPtr.certain_mismatch(c: CheckerPtr, mut arena: infer.Types, lower: infer.TypeId, upper: infer.TypeId) -> Option<(types.Type, types.Type)> needs { arena.Memory } {
+priv fn CheckerPtr.certain_mismatch(c: CheckerPtr, mut arena: infer.Types, lower: infer.TypeId, upper: infer.TypeId, sure: SureOf) -> Option<(types.Type, types.Type)> needs { arena.Memory } {
     // A literal can be any number, so as an Int it only says that it is no String.
     let is_literal = arena.node(lower) is .Literal { .. }
     let found = if is_literal { types.INT_TYPE } else { from_infer(c, mut arena, lower) ?? { return .None } }
     let wanted = from_infer(c, mut arena, upper) ?? { return .None }
     let is_number = !is_literal && types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) })
-    // K2 lets more nulls through for Java than the inference does.
-    if is_number || c.never_fits(found, wanted, !arena.knows_flexible()) { .Some((found, wanted)) } else { .None }
+    if is_number || c.never_fits(found, wanted, sure) { .Some((found, wanted)) } else { .None }
 }
 
-/// Whether a `found` is surely no `wanted`. A null is only enough if `nulls_count`. Numbers can be literals of another type, and functions can be converted.
+/// What can be told of the types in a call: whether a null is one, and whether its type parameters and `Nothing`s are what a value was compared with and
+/// not the bounds of a captured type
+@derive(Copy)
+priv struct SureOf { nulls: bool, params: bool }
+
+/// Whether something in `x` other than a `null` has its type. That can be a `Nothing!` of Java.
+priv fn has_other_null(x: syntax.Node) -> bool needs { arena.Memory } {
+    let found = false
+    syntax.inspect(.Some(x), { part =>
+        let n = syntax.node(part)
+        let t = if n.is_expression() { n.type() } else { check.NO_WANT }
+        if !check.is_null_lit(part) && (t.kind == .Null || t.kind == .Nothing && t.is_nullable) { found = true }
+        !found
+    })
+    found
+}
+
+/// Whether a `found` is surely no `wanted`, as far as the call is `sure` of it. Numbers can be literals of another type, and functions can be converted.
 /// An `Array<Dog>` can still become an `Array<Animal>`: the call in `return@label arrayOf(Dog())` is typed without the type that is expected.
-priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Type, nulls_count: bool) -> bool needs { arena.Memory } {
-    if nulls_count && found.is_nullable && !found.is_platform && (found.kind == .Null || is_certain_class(found)) && is_certain_class(wanted) && !types.may_be_null(wanted) { return true }
+priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Type, sure: SureOf) -> bool needs { arena.Memory } {
+    // What is captured from an `in` is at most an `Any?`.
+    if !sure.params && (found.kind == .TypeParam && !found.is_intersection() || found.kind == .Any && found.is_nullable || wanted.kind is .TypeParam | .Nothing) { return false }
+    let takes_no_null = !wanted.is_platform && (wanted.kind == .Class || is_certain_class(wanted)) && !types.may_be_null(wanted)
+    if sure.nulls && found.is_nullable && !found.is_platform && (found.kind == .Null || is_certain_class(found)) && takes_no_null { return true }
     let found = found.non_null()
     if found.is_intersection() { return is_certain_class(wanted) && !c.subtype(found, wanted) }
     // Nothing else is a `Nothing`, and only a function becomes an object of a functional interface.
@@ -831,13 +855,13 @@ priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Ty
     ([i for i in 0..std.num.min(parameters.len(), own.args.len())]).any({ i =>
         let (a, b) = (own.args.at(i), wanted.args.at(i))
         let takes = b.variance == .In || b.variance == .Invariant && parameters.at(i).get().var == .In
-        if takes { a.variance is .Invariant | .In && c.never_fits(b.t, a.t, nulls_count) } else { a.variance is .Invariant | .Out && b.variance is .Invariant | .Out && c.never_fits(a.t, b.t, nulls_count) }
+        if takes { a.variance is .Invariant | .In && c.never_fits(b.t, a.t, sure) } else { a.variance is .Invariant | .Out && b.variance is .Invariant | .Out && c.never_fits(a.t, b.t, sure) }
     })
 }
 
 /// Whether `t` is a class or a type parameter, and neither a function, an interface for one nor a type that Java leaves open to be null.
 priv fn is_certain_class(t: types.Type) -> bool needs { arena.Memory } {
-    !t.is_platform && (check.is_builtin(t) || t.kind == .Any || t.kind == .TypeParam || t.kind == .Class && !t.is_func() && !check.any_function(t) && !check.kcallable(t) && !check.sam_interface(t))
+    !t.is_platform && (check.is_builtin(t) || t.kind == .Any || t.kind == .TypeParam && !t.param().get().captured && !t.param().get().union || t.kind == .Class && !t.is_func() && !check.any_function(t) && !check.kcallable(t) && !check.sam_interface(t))
 }
 
 /// Forgets what `note_call_fault` found in `x`, and reports it if the older rules `are_done` with the call and have reported nothing since there were `errors`.

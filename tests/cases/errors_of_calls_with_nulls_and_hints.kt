@@ -36,6 +36,8 @@ fun n9(s: String?) { same({ x: Map<String, List<String>> -> println(x) }, { mapO
 fun n10(c: Boolean) { same({ x: String -> println(x) }, { if (c) "a" else null }) }
 // CASE: a wrong call where a type is expected
 // NAMES:
+// ONLY JETBRAINS: Main.kt:12:12: warning: INFERRED_TYPE_VARIABLE_INTO_EMPTY_INTERSECTION_WARNING
+// ONLY JETBRAINS: Main.kt:18:28: warning: INFERRED_TYPE_VARIABLE_INTO_EMPTY_INTERSECTION_WARNING
 // ONLY JETBRAINS: Main.kt:5:73: RETURN_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:6:74: RETURN_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:7:63: RETURN_TYPE_MISMATCH
@@ -91,3 +93,20 @@ fun w13(n: Int?) = 1 + pass { n }
 fun w14() = 1..ret({ x: Int -> println(x) }, { "a" })
 fun w15(n: String?) = n ?: ret({ x: P -> println(x) }, { Q() })
 fun w16(l: List<String?>): List<String> = ret({ x: List<String> -> println(x) }, { l })
+// CASE: nulls for an interface or a function
+// NAMES:
+// ONLY JETBRAINS: Main.kt:2:68: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:3:56: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:6:68: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:7:58: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:2:12: TYPE_MISMATCH
+// ONLY OURS: Main.kt:3:12: TYPE_MISMATCH
+// ONLY OURS: Main.kt:6:19: TYPE_MISMATCH
+// ONLY OURS: Main.kt:7:27: TYPE_MISMATCH
+fun <T> same(f: (T) -> Unit, g: () -> T) { f(g()) }
+fun s1() { same({ x: List<java.io.Serializable> -> println(x) }, { listOf(1, null) }) }
+fun s2() { same({ x: List<Runnable> -> println(x) }, { listOf(null) }) }
+fun s3() { same({ x: Runnable -> println(x) }, { null }) }
+fun s4() { same({ x: () -> Unit -> println(x) }, { null }) }
+fun s5(n: Int?) { same({ x: List<Comparable<*>> -> println(x) }, { listOf(n) }) }
+fun <T : Any> s6(t: T?) { same({ x: T -> println(x) }, { t }) }

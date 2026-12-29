@@ -42,18 +42,32 @@ struct BeforeBodies {
 }
 
 /// Whether the inference can take the waiting lambda.
-// shortcut: anonymous functions, functional interfaces, suspend and composable functions are left to the older rules.
+// shortcut: anonymous functions with a receiver are left to the older rules, and so are interfaces with a composable method and those with a `*`.
 fn CheckerPtr.is_plain_lambda(c: CheckerPtr, pending: check.PendingLambda) -> bool needs { arena.Memory } {
     if !is_plainly_written(pending.l) || c.is_no_infer_lambda(pending.l) || c.get().lambda_notes.projected.get(pending.l) { return false }
     // shortcut: the older rules know that the parameter for the `*` of a receiver is an `Any?`, until the inference has captured types there.
-    if check.star_params(pending.p).any_match({ is_star => is_star }) { return false }
-    let function = pending.p.flex()
-    pending.p.kind == .TypeVar || function.is_func() && !check.is_suspend_func(function) && !check.is_composable_func(function)
+    if pending.p.flex().args.list().any_match({ arg => arg.variance == .Star }) { return false }
+    let (method, function) = c.converted_to(pending, pending.p)
+    pending.p.kind == .TypeVar || function.flex().is_func() && !(method is .Some(method) && method.get().composable)
 }
 
-/// Whether `l` is no reference, anonymous function, `suspend { }` or lambda with annotations, and gives no lambda but plain ones at its end.
+/// The function type that the lambda `l`, which waits in `sys`, is checked with where a `wanted` is expected: that of the method of a functional interface.
+fn CheckerPtr.function_for(c: CheckerPtr, sys: check.SystemPtr, l: syntax.LambdaPtr, wanted: types.Type) -> types.Type needs { arena.Memory } {
+    let pending = sys.get().lambdas.find({ pending => pending.l == l }) ?? { return if wanted.flex().is_func() { wanted } else { c.sam_target(wanted).1 } }
+    c.converted_to(pending, wanted).1
+}
+
+/// Whether `l` is no reference, anonymous function with a receiver, `suspend { }` or lambda with annotations, and gives no lambda but plain ones at its end.
 fn is_plainly_written(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
-    l.get().ref.is_none() && !l.get().anon && !l.get().suspend_mod && !l.get().annotated && !returns_lambda(l)
+    l.get().ref.is_none() && !(l.get().anon && has_more_than_parameters(l)) && !l.get().suspend_mod && !l.get().annotated && !returns_lambda(l)
+}
+
+/// Whether the anonymous function `l` declares a receiver, context parameters or a name.
+priv fn has_more_than_parameters(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { l.get().anon_recv.is_some() || l.get().anon_ctx.len() > 0 || l.get().anon_named }
+
+/// The result that the anonymous function `l` declares, or none.
+priv fn CheckerPtr.declared_result_of(c: CheckerPtr, l: syntax.LambdaPtr) -> Option<types.Type> needs { arena.Memory } {
+    if l.get().anon_ret is .Some(result) { .Some(c.type_without_errors(.Some(result))) } else if l.get().anon_unit { .Some(types.UNIT_TYPE) } else { .None }
 }
 
 /// What the calls of `sys` are before the bodies of its lambdas are checked, if it has some.
@@ -114,17 +128,18 @@ priv fn note_declared(found: arena.Table<types.VarSymPtr, bool>, v: Option<types
 /// The lambda `l` as an operand, or None if the inference can't take it.
 fn CheckerPtr.lambda_operand(c: CheckerPtr, mut v: infer.Solver, l: syntax.LambdaPtr, mut read: BranchReading) -> Option<infer.Operand> needs { arena.Memory } {
     let sys = read.sys ?? { return .None }
-    if l.get().ref.is_some() || l.get().anon || sys.get().lambdas.any_match({ pending => pending.l == l && !c.is_plain_lambda(pending) }) || gives_literal(l) { return .None }
+    if l.get().ref.is_some() || sys.get().lambdas.any_match({ pending => pending.l == l && !c.is_plain_lambda(pending) }) || gives_literal(l) { return .None }
     let functions = c.get().u.get().library.classes.functions()
     let params: Option<Vec<Option<infer.TypeId>>> = .None
-    if l.get().arrow {
+    if l.get().arrow || l.get().anon {
         let listed: Vec<Option<infer.TypeId>> = []
         for p in l.get().params.view() {
             listed.push(if p.get().type.is_none() { Option<infer.TypeId>.None } else { .Some(to_infer(mut v.system.types, c.type_without_errors(p.get().type), mut read.odd)) })
         }
         params = .Some(listed)
     }
-    let shape = infer.LambdaShape { params, class: infer_class(functions.class(l.get().params.len())), with_it: infer_class(functions.class(1)) }
+    let result: Option<infer.TypeId> = if c.declared_result_of(l) is .Some(declared) { .Some(to_infer(mut v.system.types, declared, mut read.odd)) } else { .None }
+    let shape = infer.LambdaShape { params, result, class: infer_class(functions.class(l.get().params.len())), with_it: infer_class(functions.class(1)) }
     let lambda = v.lambda(move shape)
     c.declare_missing(mut v.system.types, mut read.odd)
     read.lambdas.push(OpenLambda { l, lambda })
@@ -174,14 +189,15 @@ fn CheckerPtr.answer_bodies(c: CheckerPtr, mut v: infer.Solver, call: infer.Call
 /// Checks the body of `lambda` and reads what it gives. None if it has an error or the inference has no counterpart for a type.
 priv fn CheckerPtr.read_body(c: CheckerPtr, mut v: infer.Solver, lambda: infer.LambdaId, mut read: BranchReading) -> Option<infer.Body> needs { arena.Memory } {
     let l = (read.lambdas.find({ open => open.lambda == lambda }) ?? { return .None }).l
-    // The older rules make the lambda of `listOf({ 1 })` for a `List<suspend () -> Int>` a suspend one, and one for a composable function composable.
-    if v.function_class(lambda) is .Some(class) && is_special_function(class) { return .None }
+    // Unlike a lambda, an anonymous function has no receiver that it doesn't declare.
+    if l.get().anon && v.receivers(lambda) != (infer.Receivers {}) { return .None }
     let inputs = arena.Row<types.Type> {}
     for ty in v.inputs(lambda).to_vec() { inputs.push(from_infer(c, mut v.system.types, ty) ?? { return .None }) }
     let mode = v.result_mode(lambda, true)
     let wanted = check.NO_WANT
     if mode is .Expected { ty, .. } { wanted = from_infer(c, mut v.system.types, ty) ?? { return .None } }
     if !c.has_body(v, lambda, l, inputs, wanted, read) { return .None }
+    if c.declared_result_of(l).is_some() { return .Some(infer.Body { returned: [], last: .Some(.Value { ty: v.output(lambda) }), returns_unit: false }) }
     let returned: Vec<infer.Operand> = []
     let returns_unit = false
     for jump in returns_of(l) {
@@ -211,11 +227,14 @@ priv fn CheckerPtr.has_body(c: CheckerPtr, v: infer.Solver, lambda: infer.Lambda
     let place = if c.get().checked_lambdas.has(l) { Option<i64>.None } else { sys.get().lambdas.find_index({ pending => pending.l == l }) }
     let .Some(i) = place else { return takes(l, inputs) && c.is_still_open(sys, l, wanted) }
     let pending = sys.get().lambdas.at(i)
-    let result = if check.func_parts(pending.p) is .Some((_, result)) { result } else { types.INVALID_TYPE }
+    let (method, function) = c.converted_to(pending, pending.p)
+    let result = if check.func_parts(function) is .Some((_, result)) { result } else { types.INVALID_TYPE }
     let is_known = wanted.kind != .Invalid
+    let (is_suspend, is_composable) = if v.function_class(lambda) is .Some(class) { special_kinds(class) } else { (false, false) }
     let receivers = v.receivers(lambda)
-    let want = check.LambdaWant { params: inputs, known: true, ctx: receivers.contexts.to_i64(), recv: receivers.extension, ret: wanted, check: is_known, stars: check.star_params(pending.p), var_ret: is_known && (pending.var_ret || result.kind == .TypeVar), bound_ret: is_known && pending.p.kind == .TypeVar }
-    if check.func_parts(pending.p) is .Some((params, _)) { c.note_open_lambda(sys, l, params) }
+    let want = check.LambdaWant { params: inputs, known: true, ctx: receivers.contexts.to_i64(), recv: receivers.extension, suspend: is_suspend, composable: is_composable, ret: wanted, check: is_known, stars: check.star_params(function), var_ret: is_known && (pending.var_ret || result.kind == .TypeVar), bound_ret: is_known && pending.p.kind == .TypeVar }
+    if method.is_some() { want.sam_class = pending.p.flex().class }
+    if check.func_parts(function) is .Some((params, _)) { c.note_open_lambda(sys, l, params) }
     let errors = c.get().diagnostics.errs.len()
     let value = c.check_lambda_once(sys, pending, want, result)
     if sys.unfixed_var(result).is_none() { c.note_built(sys, l, result) }
@@ -337,7 +356,7 @@ fn CheckerPtr.never_returns(c: CheckerPtr, sys: check.SystemPtr, result: types.T
     if r.get().lower.len() + r.get().lits.len() > 0 { return false }
     let is_over = false
     for pending in sys.get().lambdas.view() {
-        if sys.unfixed_var(check.func_result(pending.p)) != .Some(r) { continue }
+        if sys.unfixed_var(check.func_result(c.converted_to(pending, pending.p).1)) != .Some(r) { continue }
         is_over = c.call_notes().get().bodies.find(pending.l) is .Some(body) && check.never(body.value)
         if !is_over { return false }
     }

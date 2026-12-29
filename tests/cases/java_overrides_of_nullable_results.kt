@@ -125,3 +125,24 @@ fun main() {
     println("$n ${k.a()} ${k.b()} ${k.c()} ${k.f(1)}")
     println("${Own().b()} ${Own().b().length} ${Own().a()} ${JA().a()} ${JA().b()}")
 }
+// CASE: null-unmarked code below null-marked code
+// MESSAGES
+// FILE: org/jspecify/annotations/NullUnmarked.java
+package org.jspecify.annotations;
+public @interface NullUnmarked {}
+// FILE: Names.java
+import org.jspecify.annotations.NullMarked;
+@NullMarked public interface Names { String name(); String other(); void take(String x); }
+// FILE: Unmarked.java
+import org.jspecify.annotations.NullUnmarked;
+@NullUnmarked public class Unmarked implements Names { public String name() { return null; } public String other() { return null; } public void take(String x) {} }
+// FILE: Partly.java
+import org.jspecify.annotations.NullUnmarked;
+public class Partly implements Names { @NullUnmarked public String name() { return null; } public String other() { return ""; } public void take(String x) {} }
+// FILE: Main.kt
+fun main() {
+    println("${Unmarked().name()?.length} ${Unmarked().other()?.length}")
+    Unmarked().take(null)
+    println(Partly().name()?.length)
+    println(Partly().other()?.length)
+}

@@ -15,8 +15,8 @@ struct JavaLoad {
     is_source: bool
     /// Whether Kotlin code can be in its package, which sees the package-private members: not in the JDK's.
     shares_package: bool = false
-    /// Whether its members are in jSpecify's null-marked code.
-    is_marked: bool = false
+    /// What jSpecify's annotations make the code of its members, if they make types.
+    mark: Option<jvm.Marked> = .None
     /// The defaults of JSR-305's qualifiers around its members.
     scopes: library.Scopes = library.Scopes {}
     /// The collection of Kotlin's that it purely implements, or nil.
@@ -197,8 +197,8 @@ priv fn JavaLoad.read_supertypes(mut l: JavaLoad) needs { arena.Memory } {
     if l.is_source && symbol.get().outer.is_none() && class.outer is .Some(outer) && !outer.class.is_empty() {
         symbol.update { it => it.source_outer = t.class(outer.class) }
     }
-    l.is_marked = l.makes_types && l.library.settings.reads_defaults() && l.library.is_marked(class)
-    if !class.signature.is_empty() || around.len() > 0 { t.read_class_signature(symbol, class, around, l.is_marked) }
+    if l.makes_types && l.library.settings.reads_defaults() { l.mark = l.library.mark_of(class) }
+    if !class.signature.is_empty() || around.len() > 0 { t.read_class_signature(symbol, class, around, l.is_marked()) }
     l.pure = t.pure_collection(symbol, class.purely_implements)
     if l.pure is .Some(pure) && t.has_kotlin() { add_pure_supertype(symbol, pure) }
 }
@@ -247,10 +247,8 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
         protected: m.has(library.PROTECTED), package_private: is_package_private, final: m.has(library.FINAL) || symbol.get().final,
         private: is_hidden && m.has(library.PRIVATE),
     })
-    let is_marked = l.makes_types && match m.marked {
-        .None => l.is_marked
-        .Some(mark) => mark == .NullMarked && l.library.settings.reads_defaults()
-    }
+    let mark = if m.marked.is_some() && l.makes_types && l.library.settings.reads_defaults() { m.marked } else { l.mark }
+    let is_marked = mark == .Some(.NullMarked)
     let is_supported = l.read_method_types(f, m, d, is_marked)
     if d.parameter_names.len().to_i64() > 0 && d.parameter_names.len().to_i64() <= f.get().params.len() {
         // Those of a source are for the last parameters: the constructor of an inner class takes the outer instance first.
@@ -259,7 +257,7 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
         f.update { it => it.java_names = names }
     }
     if l.makes_types {
-        l.enhance(f, m, d, is_marked)
+        l.enhance(f, m, d, mark)
         l.merge_overridden(f, m)
         if !l.scopes.is_empty() || !m.annotations.is_empty() || d.parameters.len() > 0 || d.type_nulls.len() > 0 {
             l.read_warnings(f, m, d)
@@ -337,13 +335,17 @@ priv fn JavaLoad.annotations_of(l: JavaLoad, declared: library.DeclaredType, typ
     if typ.is_platform { l.library.with_strict(declared, move all, warnings, scopes, typ.is_param()) } else { (move all, false) }
 }
 
+/// Whether the members of the class are in jSpecify's null-marked code.
+priv fn JavaLoad.is_marked(l: JavaLoad) -> bool needs { arena.Memory } { l.mark == .Some(.NullMarked) }
+
 /// Gives the result and the parameters of a method the types that annotations make them: its own, the ones on types and
-/// JSR-305's with the level strict. They're also not null in null-marked code.
-priv fn JavaLoad.enhance(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails, is_marked: bool) needs { arena.Memory } {
+/// JSR-305's with the level strict. They're also not null in null-marked code. In null-unmarked code, those that say nothing
+/// stay platform types: they take nothing from the methods that this one overrides.
+priv fn JavaLoad.enhance(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails, mark: Option<jvm.Marked>) needs { arena.Memory } {
     let scopes = l.library.within(l.scopes, m.annotations)
-    if !m.is_constructor() { l.enhance_result(f, m.result(d), is_marked, scopes) }
+    if !m.is_constructor() { l.enhance_result(f, m.result(d), mark, scopes) }
     let count = f.get().params.len().to_u64()
-    let is_marked = is_marked && !m.is_equals()
+    let is_marked = mark == .Some(.NullMarked) && !m.is_equals()
     for i in 0..count {
         let parameter = f.get().params.at(i.to_i64())
         let declared = d.parameter(i, count)
@@ -356,8 +358,8 @@ priv fn JavaLoad.enhance(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember,
         let typ = parameter.get().type
         let arrays = array_depth(typ)
         let (annotations, stays) = l.annotations_of(declared, typ, arrays > 0, declared.for_warnings(arrays > 0), inner)
-        parameter.update { it => it.merged = typ.is_platform && (stays || declared.nonnull == .Unknown) }
         let says = library.nullity_of(annotations)
+        parameter.update { it => it.merged = typ.is_platform && (stays || declared.nonnull == .Unknown || mark == .Some(.NullUnmarked) && says == .Unsaid) }
         let use = l.library.type_use(declared, arrays, false, is_marked, inner, { a => l.table.is_type_annotation(a) })
         let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
         parameter.update { it => it.type = made }
@@ -366,17 +368,18 @@ priv fn JavaLoad.enhance(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember,
     }
 }
 
-priv fn JavaLoad.enhance_result(l: JavaLoad, f: types.FunSymPtr, declared: library.DeclaredType, is_marked: bool, scopes: library.Scopes) needs { arena.Memory } {
+priv fn JavaLoad.enhance_result(l: JavaLoad, f: types.FunSymPtr, declared: library.DeclaredType, mark: Option<jvm.Marked>, scopes: library.Scopes) needs { arena.Memory } {
     let typ = f.get().ret
+    let is_marked = mark == .Some(.NullMarked)
     let arrays = array_depth(typ)
     let inner = declared.within(l.library, scopes)
     let warnings = declared.for_warnings(arrays > 0)
     if arrays > 0 { warnings = [a for a in warnings if !l.table.is_redeclared_for_types(a.view())] }
     let (annotations, stays) = l.annotations_of(declared, typ, arrays > 0, warnings, inner)
     // `@Nonnull(when = UNKNOWN)` keeps a platform type, which takes nothing from the methods that this one overrides.
-    f.update { it => it.merged_ret = typ.is_platform && (stays || declared.nonnull == .Unknown) }
-    f.update { it => it.warn_ret_mut = mutability_for_warnings(typ, annotations) }
     let says = library.nullity_of(annotations)
+    f.update { it => it.merged_ret = typ.is_platform && (stays || declared.nonnull == .Unknown || mark == .Some(.NullUnmarked) && says == .Unsaid) }
+    f.update { it => it.warn_ret_mut = mutability_for_warnings(typ, annotations) }
     let use = l.library.type_use(declared, arrays, false, is_marked, inner, { a => l.table.is_type_annotation(a) })
     let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
     f.update { it =>
@@ -645,7 +648,7 @@ priv fn JavaLoad.field_type(l: JavaLoad, field: library.JavaMember) -> Option<ty
     let typ = l.table.field_type(field.descriptor)?
     if field.signature.is_empty() { return .Some(typ) }
     let known = if field.has(library.STATIC) { arena.Row<types.TypeParamSymPtr> {} } else { l.symbol.get().type_params }
-    .Some(l.table.read_field_signature(field.signature.view(), known, l.is_marked) ?? typ)
+    .Some(l.table.read_field_signature(field.signature.view(), known, l.is_marked()) ?? typ)
 }
 
 /// The type that the annotations of a field make its type, and whether it's a collection that they make not null, which still
@@ -663,11 +666,11 @@ priv fn JavaLoad.enhanced_field(l: JavaLoad, field: library.JavaMember, d: libra
         l.annotations_of(declared, typ, arrays > 0, declared.for_warnings(arrays > 0), scopes).0
     }
     let says = library.nullity_of(annotations)
-    let use = l.library.type_use(declared, arrays, false, l.is_marked, scopes, { a => l.table.is_type_annotation(a) })
+    let use = l.library.type_use(declared, arrays, false, l.is_marked(), scopes, { a => l.table.is_type_annotation(a) })
     let made = with_type_use_inside(with_nullity(with_mutability(typ, annotations), says), use, says)
     // A java.lang.Long that isn't null stays a platform type, because the field has the box.
     if made.is_primitive() { return (typ, false) }
-    let is_not_null = says == .NotNull || l.is_marked && says == .Unsaid
+    let is_not_null = says == .NotNull || l.is_marked() && says == .Unsaid
     (made, is_not_null && java_collection(made) && made.is_platform)
 }
 

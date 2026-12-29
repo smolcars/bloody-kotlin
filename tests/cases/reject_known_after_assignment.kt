@@ -624,3 +624,34 @@ fun f(start: String?, end: String?, c: Boolean): Int {
     return x.length
 }
 fun main() { println(f("a", null, true)) }
+// CASE: the last argument, after a lambda in the first one
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: E, end: E): String {
+    var e = start
+    two(run { e = end; 1 }, if (e == E.X) return "x" else 2)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.X, E.Y)) }
+// CASE: in the last argument, after a lambda in the first one
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+object C : S
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: S, end: S) {
+    var s = start
+    two(run { s = end; 1 }, if (s !is A) (when (s) { is B -> "b"; is C -> "c" }) else "a")
+}
+fun main() { f(A, B) }
+// CASE: the last argument, after a lambda in a call in the first one
+// REJECT: exhaustive
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: Boolean): String {
+    var b = start
+    two(two(run { b = !b; 1 }, 2), if (b == true) return "true" else 3)
+    return when (b) { false -> "false" }
+}
+fun main() { println(f(true)) }

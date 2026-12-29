@@ -183,7 +183,15 @@ fun uncalledInObject(start: String?): Int {
     x = o.empty.value
     return n + x.length
 }
+// The initializers of an object run before the code after it assigns `e`.
+fun inInitializer(start: E): String {
+    var e = start
+    val o = object { val name = if (e != E.X) when (e) { E.Y -> "y"; E.Z -> "z" } else "x" }
+    e = E.X
+    return o.name + e.name
+}
 fun main() {
+    for (e in E.entries) println(inInitializer(e))
     for (s in listOf(A(), B(), C())) println(inFinally(A(), s))
     println(assignedInFinally(E.X))
     for (e in E.entries) for (text in listOf("abc", null)) println(propertiesInFinally(Held(e, text)) + propertiesInFinallyOfLoop(Held(e, text)))

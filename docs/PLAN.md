@@ -272,7 +272,11 @@ that returns one. None has a fix planned yet.
   value isn't always seen by kotlinc: it keeps the smart cast of `s` after
   `if (s == null) return else run { s = null; 1 }`, `noInt() ?: run { s = null; 1 }` and
   `try { run { s = null; 1 } } finally { }`, and that of `n.next` after `run { n = other }`
-  in a loop. Ours refuses to use them, as `s` can be null then.
+  in a loop. Ours refuses to use them, as `s` can be null then. The same goes for a `when (e)`
+  without `E.X` after `if (e == E.X) return`, and in the second branch of
+  `when (s !is A) { run { s = f(); c } -> 1; true -> when (s) { is B -> 2; is C -> 3 }; else -> 4 }`.
+- After `f(run { e = E.Y; 1 }, 2)`, `e` is another name of `E.Y` for kotlinc, so a `when (e)`
+  needs no `E.X`. Ours asks for it.
 - `s?.equals(if (c) { s = "a"; "b" } else "d") == true` says for kotlinc that `s` isn't
   null, and `val ok = (if (c) { n = other; true } else b) && n.next != null` that
   `n.next` isn't where `ok` is true. Ours refuses both.
@@ -286,8 +290,7 @@ that returns one. None has a fix planned yet.
   after `try { s!! } finally { later { s = "a" } }`, and in
   `for (i in 1..2) later { if (s != null) { later { s = "a" }; s.length } }`.
 - In `object { init { val o = object { init { if (s != null) s.length } } } }`, kotlinc lets
-  code after the outer object assign `s`, and in `object { init { if (n.next != null) n.next.x } }`
-  also `n`. Ours refuses that.
+  code after the outer object assign `s`. Ours refuses that.
 - kotlinc keeps the smart casts of `n` at a `break` that runs
   `finally { p?.x = run { n = other; 1 } }`, though `n` is another value then. Ours
   refuses to use them.

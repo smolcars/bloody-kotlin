@@ -75,3 +75,40 @@ fun <T> class15(x: T): Q? { if (x is P) return x as Q; return null }
 fun <T, S : K> class16(x: T): S? { x as P; return x as S }
 fun <T, S : K> class17(x: T): S? { if (x is K2) return x as S; return null }
 fun <T, S : K> class18(x: T): S? { if (x is P?) return x as S; return null }
+open class Two<A, B>
+class Sub<A, B> : Two<A, B>()
+class Swap<A, B> : Two<B, A>()
+interface One<A>
+class Impl<A> : One<A>, P { override fun p(): Int = 1 }
+fun <S> star1(x: Map<*, String>): Any = x as HashMap<S, String>
+fun <S> star2(x: Two<*, String>): Any = x as Sub<S, String>
+fun <S> star3(x: Two<*, String>): Any = x as Sub<Int, String>
+fun <S> star4(x: Two<*, String>): Any = x as Sub<S, Int>
+fun <S> star5(x: Two<*, S>): Any = x as Swap<S, Int>
+fun <S> star6(x: Two<*, S>): Any = x as Swap<S, *>
+fun <S> star7(x: Two<*, S>): Any = x as Swap<*, S>
+fun <S> star8(x: Any): Any = if (x is Collection<*> && x is P) x as List<S> else ""
+fun <S> star9(x: Any): Any = if (x is Collection<*>) x as List<S> else ""
+fun <S> star10(x: Any): Any = if (x is Two<*, *> && x is P) x as Sub<S, String> else ""
+fun <S> star11(x: Two<*, String>): Any = if (x is P) x as Sub<S, String> else ""
+fun <S> star12(x: Two<Int, String>): Any = if (x is P) x as Sub<S, String> else ""
+fun <S> star13(x: Two<Int, String>): Any = if (x is P) x as Two<S, String> else ""
+fun <S> star14(x: Two<Int, String>): Any = if (x is P) x as Swap<String, Int> else ""
+fun <S> star15(x: One<*>): Any = if (x is P) x as Impl<S> else ""
+fun <S> star16(x: One<S>): Any = if (x is P) x as Impl<S> else ""
+fun <S> star17(x: One<out S>): Any = if (x is P) x as Impl<S> else ""
+fun <S> star18(x: One<out S>): Any = if (x is P) x as Impl<out S> else ""
+fun <S> star19(x: One<*>): Any = if (x is P) x as Impl<*> else ""
+fun <S> star20(x: Collection<S>): Any = if (x is P) x as List<S> else ""
+fun <S> star21(x: Collection<S>): Any = if (x is P && x is List<*>) x as List<S> else ""
+fun <S> star22(x: Collection<S>): Any = if (x is List<*>) x as List<S> else ""
+fun <S> star23(x: Any): Any = if (x is Collection<*> && x is List<*>) x as MutableList<S> else ""
+fun <S> star24(x: Collection<S>): Any = if (x is List<*> && x is P) x as MutableList<S> else ""
+fun <S> star25(x: Collection<S>): Any = if (x is List<*>) x as MutableList<S> else ""
+fun <T, S> star26(x: T): Any = if (x is Collection<*>) x as List<S> else ""
+fun <T, S> star27(x: T): Any = if (x is Map<*, *>) x as Map<String, S> else ""
+fun <T, S> star28(x: T): Any = if (x is Map<*, *> && x is P) x as Map<String, S> else ""
+fun <T, S> star29(x: T): Any = if (x is P) x as Map<String, S> else ""
+fun <T : P, S> star30(x: T): Any = if (x is Collection<*>) x as List<S> else ""
+fun <T : Collection<S>, S> star31(x: T): Any = if (x is P) x as List<S> else ""
+fun <T : Collection<S>, S> star32(x: T): Any = x as List<S>

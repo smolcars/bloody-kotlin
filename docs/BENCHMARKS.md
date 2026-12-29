@@ -78,6 +78,10 @@ Mac mini, 10 cores, 24 GB of memory, macOS 27.3. The apps are at the commits in
 - **Not within 10% at the end:** Gallery's Kotlin alone with both compilers
   (JetBrains' 23%, it only settled in the last three of ten runs, ours 14%) and
   Wikipedia's clean builds with ours (11%).
+- **The CPU time of JetBrains' compiler** was still falling in some apps when
+  the runs ended. The median in the table is above that of the last run by 11%
+  in noah and Mihon, 12% in LibreTube and 8% in Tasks. Ours stayed the same,
+  within 1%. We only waited for the times to settle.
 - **The heap of Kotlin's daemon** was 8 GB for Tasks and Gallery, 2 GB for
   LibreTube and 4 GB for the others.
 

@@ -7,6 +7,17 @@ class B : S, Loud { override val name = "b" }
 class C : S { override val name = "c" }
 fun next(e: E) = E.entries[(e.ordinal + 1) % 3]
 operator fun E.inc() = next(this)
+fun onTheRight(start: E, c: Boolean): String {
+    var e: E = start
+    return if (e != E.X || run { e = next(e); c } && e != E.X) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
+}
+fun heldOnTheRight(start: S, end: S, c: Boolean): String {
+    var s = start
+    val moved = c && run { s = end; true }
+    if (s is A) return "a"
+    if (moved) return when (s) { is B -> "b, moved"; is C -> "c, moved" }
+    return when (s) { is B -> "b"; is C -> "c" }
+}
 fun again(start: E, c: Boolean): String {
     var e = start
     if (e == E.X) return "x"
@@ -183,7 +194,16 @@ fun uncalledInObject(start: String?): Int {
     x = o.empty.value
     return n + x.length
 }
+// The initializers of an object run before the code after it assigns `e`.
+fun inInitializer(start: E): String {
+    var e = start
+    val o = object { val name = if (e != E.X) when (e) { E.Y -> "y"; E.Z -> "z" } else "x" }
+    e = E.X
+    return o.name + e.name
+}
 fun main() {
+    for (c in listOf(true, false)) println(heldOnTheRight(B(), C(), c) + heldOnTheRight(A(), B(), c) + heldOnTheRight(C(), A(), c))
+    for (e in E.entries) println(inInitializer(e))
     for (s in listOf(A(), B(), C())) println(inFinally(A(), s))
     println(assignedInFinally(E.X))
     for (e in E.entries) for (text in listOf("abc", null)) println(propertiesInFinally(Held(e, text)) + propertiesInFinallyOfLoop(Held(e, text)))
@@ -195,6 +215,7 @@ fun main() {
     for (e in E.entries) println(unreached(e))
     for (e in E.entries) for (c in listOf(true, false)) println(again(e, c) + " " + skipped(e, if (c) e else null, c))
     for (e in E.entries) println(cast(e))
+    for (e in E.entries) println(onTheRight(e, true) + " " + onTheRight(e, false))
     for (s in listOf(A(), B(), C())) println(branch(s, true) + branch(s, false))
     for (s in listOf(A(), B(), C())) println(subclass(s))
     for (e in E.entries) println(several(e) + " " + both(e, true) + " " + both(e, false))

@@ -254,3 +254,10 @@ class C {
             set(v): Unit {}
     }
 }
+// CASE: companion extensions of what is no class, after a class with type arguments
+// NAMES: -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
+class Box<T>
+companion fun Missing.f() {}
+fun use() {
+    Box<Int>.f()
+}

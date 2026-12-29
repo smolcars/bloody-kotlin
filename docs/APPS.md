@@ -121,24 +121,35 @@ otherwise. The build cache, the configuration cache and incremental compilation
 are off. JetBrains' compiler runs in Kotlin's daemon,
 with the heap that the project sets for it. Ours starts for each task, as the
 [hook](../tools/apps/use-kc.init.gradle.kts) does by default. After one full
-build with each, which also warms up the daemons, the two take turns:
+build with each, which starts the daemons, the two take turns:
 
 1. **Kotlin alone**, five times: all Kotlin of the app and its unit tests
    compiles again, and nothing else has to. The time is from the start of the
    first compile task to the end of the last one, with a few small tasks
-   between them that Gradle repeats with both. `compiling` in `runs.jsonl`
-   leaves out the time when only such other tasks ran.
+   between them that Gradle repeats with both. The table also has the time
+   while a compile task ran, which leaves those out.
 2. **The clean build**, three times: the APK, or the named tasks, after the
-   outputs were removed. The time is that of the whole Gradle call.
+   outputs were removed. The time is that of the whole Gradle call. Here a lot
+   of other work falls between the first and the last compile task, so compare
+   the time while a compile task ran.
+
+JetBrains' daemon gets faster over the first builds. So the two take more
+turns, up to twice as many, until the last five or three runs of each differ
+by at most 10%, or by what `--within` says. The command tells when they still
+don't. A small app then needs more `--rounds`. The medians are those of the
+last runs. The command prints each run and the medians, and keeps the runs in
+`runs.jsonl` in its folder under `results`.
 
 CPU time and peak memory are those of the compiler alone: Kotlin's daemon, or
-all our processes that run at the same time. Before each run, other programs
-have to use less than one of the computer's cores, or than `--others` says for
-a computer where one is always busy. A run during which they use half a core
-more than that is repeated. With `--within 10` the two take more turns, up to
-twice as many, until the last five or three runs of each differ by at most 10%.
-The medians are those of the last ones. The command prints each run and the
-medians, and keeps the runs in `runs.jsonl` in its folder under `results`.
+all our processes that run at the same time. The daemon keeps its heap, so its
+memory grows over the rounds up to the limit that the project sets. Ours is
+looked at every 0.2 seconds. Where many short tasks run at once, the real peak
+can be higher.
+
+Before each run, other programs have to use less than one of the computer's
+cores, or than `--others` says for a computer where one is always busy. A run
+during which they use half a core more than that is repeated. On Linux, the
+files of both copies are dropped from the cache of files before each run.
 
 ## What the runner does
 

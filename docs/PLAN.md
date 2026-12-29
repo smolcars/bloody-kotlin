@@ -96,6 +96,7 @@ What else profiles of `d77d43722` showed, the most worthwhile first. Gains marke
 | Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Today 2,000 entries take 5.0 and 3.0 s, where JetBrains' needs 41 and 16 |
 | Undo a trial of a candidate instead of copying the system | `clone_` in `applicable`, `within_bounds` and `empty_uppers` | About 15 to 30% of the memory. Comes with the row above |
 | Walk through a function once for all warnings | `syntax.inspect` runs for each kind | About 3% of the time on large modules |
+| Let a handle only name whole records, and give parts of records an address | `rt.addr` asks at each access whether the handle is one of the few that need the [table](RUNTIME.md#heap). About 110 places make a handle of a part | Not measured. A build without the question shows whether it is worth it |
 | No box for `long ?: when { ... }` | It is unboxed at once | Smaller code |
 
 The time also grows with the square of the number of overloads or extensions of one
@@ -257,6 +258,11 @@ that returns one. None has a fix planned yet.
   object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
+- A public `suspend inline` function whose own lambda calls its `crossinline` one, passed
+  on by another inline function of a library: `suspend inline fun f(crossinline a: suspend
+  () -> Int): Any? { val g: suspend () -> Any? = { "g${a()}" }; return g() }` and `suspend
+  inline fun h(crossinline a: suspend () -> Int) = f(a)`. If we compiled that library, a
+  caller of `h` that JetBrains' compiled ends in a `VerifyError`.
 - In the lambda of a builder such as `buildList`, the arguments of a call can't be
   tried on a function. A library's function can then be called in place of the
   program's of the same name, `with(make(null)) { }` or `with([1, 2]) { }`, if the
@@ -321,12 +327,14 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- An inline `suspend` member of a value class has no `$$forInline` method. A caller
-  that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
-  has a local `suspend` function.
-- A copy of a library's inline `suspend` function that calls its lambda among the
-  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
-  result is `COROUTINE_SUSPENDED`, or the program fails.
+- A `suspend` function that returns `V?` for a value class `V` of a reference that isn't
+  null, as `V(val s: String)`: JetBrains' returns the value, ours the box. A call between
+  modules of the two compilers ends in a `ClassCastException`.
+- A library function with `java.lang.String` or `java.lang.Object` in its signature: our
+  metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
+- A member of a library's value class with parameters of function types of different
+  arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
+- `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
@@ -601,6 +609,8 @@ that returns one. None has a fix planned yet.
   function type ends the smart cast to the interface, and the other way round.
 - `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
 - `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
+- `x?.p()` for an `x: Any?` after `if (x != null) return` and `if (x is P?)` or `x as P?`: a check
+  that comes after it is known that `x` is `null` adds no members to it.
 - `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
   `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
   `equals` of `x`, where JetBrains' compares by identity.
@@ -649,17 +659,11 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
-  no copy of such a member that others can inline.
-- `return` from a lambda that an inline member of a library's value class passes on to an
-  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- An inline member of a library's value class whose object or lambda uses the
-  member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after
   other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
   `return` in that lambda is refused.

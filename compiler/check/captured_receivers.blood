@@ -26,9 +26,9 @@ priv fn captured_type(t: types.Type) -> Option<CapturedType> needs { arena.Memor
 /// `captured_type` with the bounds of the captures: the argument's type and the bounds of the class's type parameter. For `Impl<out I, F : Foo<Out<I>>>`, the second capture of an `Impl<*, *>` is a
 /// `Foo<Out<Captured(*)>>` of the first one.
 priv fn captured_with_bounds(t: types.Type) -> Option<CapturedType> needs { arena.Memory } {
-    if t.kind != .Class || t.args.is_empty() || t.class.get().type_params.len() != t.args.len() { return .None }
+    if t.kind != .Class || t.args.is_empty() || t.class_symbol().get().type_params.len() != t.args.len() { return .None }
     let captured = captured_type(t)?
-    let parameters = t.class.get().type_params
+    let parameters = t.class_symbol().get().type_params
     let substitution = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
     for i in 0..parameters.len() { substitution.set(parameters.at(i), captured.t.args.at(i)) }
     for (i, p) in captured.captures {
@@ -64,7 +64,8 @@ pub fn type_at_parameter(declared: types.Type, t: types.Type, p: types.TypeParam
 /// type parameter F : Foo<Out<I>>, `bar` takes an `Out<Captured(*)>`, but the type of `get()` is known as `Foo<Out<*>>` here (see docs/unsupported.md). An argument that reads the same
 /// receiver has the same captures: `mapper.get().bar(mapper.get().arg)`.
 pub fn CheckerPtr.call_recv_capture(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> Option<types.Type> needs { arena.Memory } {
-    if callee.get().f.get().owner.is_nil() || callee.get().f.get().owner.get().type_params.len() == 0 || i >= x.get().args.len() || !x.get().ctor.is_nil() { return .None }
+    let owner = callee.get().f.get().owner ?? { return .None }
+    if owner.get().type_params.len() == 0 || i >= x.get().args.len() || x.get().ctor.is_some() { return .None }
     let argument = x.get().args.at(i)
     let p = callee.param(i)
     if p.get().vararg || check.is_spread(argument) { return .None }
@@ -72,17 +73,17 @@ pub fn CheckerPtr.call_recv_capture(c: check.CheckerPtr, x: syntax.CallPtr, call
     if called.get().safe { return .None }
     let .Call(inner) = syntax.node(called.get().x) else { return .None }
     let f = inner.get().sym ?? { return .None }
-    if f.get().owner.is_nil() || f.get().type_params.len() > 0 || !inner.get().ctor.is_nil() { return .None }
+    let written_owner = f.get().owner ?? { return .None }
+    if f.get().type_params.len() > 0 || inner.get().ctor.is_some() { return .None }
     let .Member(inner_called) = syntax.node(inner.get().fun) else { return .None }
     let result = f.get().ret
-    if inner_called.get().safe || !result.is_param() || result.is_nullable || result.is_platform || !f.get().owner.get().type_params.any_match({ own => own == result.param() }) { return .None }
+    if inner_called.get().safe || !result.is_param() || result.is_nullable || result.is_platform || !written_owner.get().type_params.any_match({ own => own == result.param() }) { return .None }
     let captured = captured_with_bounds(syntax.node(inner_called.get().x).type().non_null())?
-    let (instance, is_instance) = c.as_super(captured.t, f.get().owner)
-    if !is_instance { return .None }
+    let instance = c.as_super(captured.t, .Some(written_owner)) ?? { return .None }
     let receiver = check.class_subst(instance).get(result.param()).t
     if !captured.has_capture(receiver) { return .None }
-    let substitution = c.member_subst(receiver, callee.get().f.get().owner)
-    if substitution.is_nil() { return .None }
+    let substitution = c.member_subst(receiver, .Some(owner))
+    if substitution.len() == 0 { return .None }
     let want = types.subst_apply_in(substitution, p.get().type)
     if !want.has({ part => captured.has_capture(part) }) { return .None }
     let read = first_variable(inner_called.get().x)
@@ -90,19 +91,19 @@ pub fn CheckerPtr.call_recv_capture(c: check.CheckerPtr, x: syntax.CallPtr, call
 }
 
 /// The variable that a chain of reads and calls starts with, `x` in `x.a.b()`. Nil if it starts with something else.
-priv fn first_variable(x: syntax.Node) -> Option<types.VarSymPtr> needs { arena.Memory } {
+priv fn first_variable(x: Option<syntax.Node>) -> Option<types.VarSymPtr> needs { arena.Memory } {
     match syntax.node(x) {
         .Ident(name) => name.get().sym
         .Member(member) => first_variable(member.get().x)
         .Call(call) => first_variable(call.get().fun)
-        .Index(element) => first_variable(element.get().x)
+        .Index(element) => first_variable(.Some(element.get().x))
         _ => .None
     }
 }
 
 priv fn mentions_variable(x: syntax.Node, v: types.VarSymPtr) -> bool needs { arena.Memory } {
     let is_found = false
-    syntax.inspect(x, { n =>
+    syntax.inspect(.Some(x), { n =>
         if syntax.node(n) is .Ident(name) && name.get().sym == .Some(v) { is_found = true }
         !is_found
     })
@@ -115,7 +116,7 @@ priv fn mentions_variable(x: syntax.Node, v: types.VarSymPtr) -> bool needs { ar
 priv struct MemberRead {
     receiver: syntax.Node
     declared: types.Type
-    owner: types.ClassSymPtr
+    owner: Option<types.ClassSymPtr>
 }
 
 /// The type of what is read, if the receiver has the captured type.
@@ -132,10 +133,11 @@ pub fn CheckerPtr.same_capture_arg(c: check.CheckerPtr, x: syntax.CallPtr, calle
     if p.get().vararg { return false }
     let declared = p.get().type
     if declared.is_param() && f.get().type_params.any_match({ own => own == declared.param() }) { return c.shares_capture_with_argument(x, callee, i) }
-    if f.get().owner.is_nil() || !is_type_parameter_or_flexible(declared) { return false }
+    let owner = f.get().owner ?? { return false }
+    if !is_type_parameter_or_flexible(declared) { return false }
     let .Some((read, captured)) = c.read_of_same_receiver(x, i) else { return false }
     if !is_type_parameter_or_flexible(read.declared) { return false }
-    let want = types.subst_apply(c.member_subst(captured.t, f.get().owner), declared)
+    let want = types.subst_apply(c.member_subst(captured.t, .Some(owner)), declared)
     let got = c.type_of_read(read, captured)
     captured.has_argument(want) && got.kind == .TypeParam && want.is_param() && got.param() == want.param()
 }
@@ -143,13 +145,14 @@ pub fn CheckerPtr.same_capture_arg(c: check.CheckerPtr, x: syntax.CallPtr, calle
 /// The same for a parameter whose type holds a captured type: `outer.set(outer.bar())` for an `Outer<out String>` with `fun bar(): Inner` and `fun set(inner: Inner)` of its inner class. `t` is the
 /// argument's type, and `want` that of the parameter without captures.
 pub fn CheckerPtr.same_capture_type_arg(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64, t: types.Type, want: types.Type) -> bool needs { arena.Memory } {
-    if i >= x.get().args.len() || callee.get().f.get().owner.is_nil() { return false }
+    if i >= x.get().args.len() { return false }
+    let owner = callee.get().f.get().owner ?? { return false }
     if !want.has({ part => part.kind == .Nothing }) || c.subtype(t, want) { return false }
     let p = callee.param(i)
     if p.get().vararg || p.get().type.is_param() || !p.get().type.has_params() { return false }
     let .Some((read, captured)) = c.read_of_same_receiver(x, i) else { return false }
     if read.declared.is_param() { return false }
-    let expected = types.subst_apply(c.member_subst(captured.t, callee.get().f.get().owner), p.get().type)
+    let expected = types.subst_apply(c.member_subst(captured.t, .Some(owner)), p.get().type)
     expected.has({ part => captured.has_argument(part) }) && c.same_type(expected, c.type_of_read(read, captured))
 }
 
@@ -179,7 +182,7 @@ priv fn CheckerPtr.shares_capture_with_argument(c: check.CheckerPtr, x: syntax.C
 priv fn CheckerPtr.read_of_same_receiver(c: check.CheckerPtr, x: syntax.CallPtr, i: i64) -> Option<(MemberRead, CapturedType)> needs { arena.Memory } {
     let .Member(called) = syntax.node(x.get().fun) else { return .None }
     if called.get().safe { return .None }
-    let value = c.stable_value(called.get().x) ?? { return .None }
+    let value = c.stable_value(called.get().receiver()) ?? { return .None }
     let read = member_read(x.get().args.at(i))?
     // A `var` may have another value once the argument is read.
     if c.stable_value(read.receiver) != .Some(value) || check.is_var(value) && is_assigned_in(value, x.get().args.sub(0, i + 1)) { return .None }
@@ -211,25 +214,26 @@ priv fn member_read(x: syntax.Node) -> Option<MemberRead> needs { arena.Memory }
 
 priv fn read_of_property(member: syntax.MemberPtr) -> Option<MemberRead> needs { arena.Memory } {
     let p = member.get().prop ?? { return .None }
-    if member.get().safe || member.get().x.is_nil() || p.get().owner.is_nil() { .None } else { .Some(MemberRead { receiver: member.get().x, declared: p.get().type, owner: p.get().owner }) }
+    if member.get().safe || member.get().x.is_none() || p.get().owner.is_none() { .None } else { .Some(MemberRead { receiver: member.get().receiver(), declared: p.get().type, owner: p.get().owner }) }
 }
 
 priv fn read_by_call(call: syntax.CallPtr) -> Option<MemberRead> needs { arena.Memory } {
     let .Member(called) = syntax.node(call.get().fun) else { return .None }
-    if called.get().safe || called.get().x.is_nil() { return .None }
+    if called.get().safe { return .None }
+    let x = called.get().x ?? { return .None }
     // `outer.Inner()` is a member of the outer class that returns an Inner, whose type parameters are those of the outer class if it has none of its own.
     let inner = call.get().ctor
-    if !inner.is_nil() && inner.get().inner && !inner.get().outer.is_nil() {
-        return if inner.get().type_params.len() != inner.get().outer_params { .None } else { .Some(MemberRead { receiver: called.get().x, declared: inner.this(), owner: inner.get().outer }) }
+    if inner is .Some(inner) && inner.get().inner && inner.get().outer is .Some(outer) {
+        return if inner.get().type_params.len() != inner.get().outer_params { .None } else { .Some(MemberRead { receiver: x, declared: inner.this(), owner: .Some(outer) }) }
     }
     let f = call.get().sym
-    if f is .Some(f) && !(f.get().owner.is_nil()) { .Some(MemberRead { receiver: called.get().x, declared: f.get().ret, owner: f.get().owner }) } else { .None }
+    if f is .Some(f) && !(f.get().owner.is_none()) { .Some(MemberRead { receiver: x, declared: f.get().ret, owner: f.get().owner }) } else { .None }
 }
 
 priv fn is_assigned_in(v: types.VarSymPtr, code: arena.Row<syntax.Node>) -> bool needs { arena.Memory } {
     let is_found = false
     for x in code.view() {
-        syntax.inspect(x, { n =>
+        syntax.inspect(.Some(x), { n =>
             if syntax.node(n) is .Assign(assignment) && syntax.node(assignment.get().target) is .Ident(name) && name.get().sym == .Some(v) { is_found = true }
             !is_found
         })

@@ -1,4 +1,5 @@
 // PLUGIN: metro
+// LIBRARY: metro
 // `Unit?` as the type of a binding and in others.
 // FILE: lib/lib.kt
 package lib

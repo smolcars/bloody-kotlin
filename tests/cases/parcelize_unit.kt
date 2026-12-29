@@ -1,6 +1,7 @@
 // PLUGIN: parcelize
 // JAVA: parcelize/java
-// `Unit` and `Unit?` are written as any other object.
+// `Unit` and `Unit?` are written as any other object. Lists are empty here, since
+// kotlinc's code for one with an object never ends.
 package app
 
 import android.os.Parcel
@@ -24,16 +25,15 @@ data class InPair(val pair: Pair<Unit, Unit?>?, val next: Optional?) : Parcelabl
 fun both(value: Parcelable) {
     val parcel = Parcel()
     value.writeToParcel(parcel, 0)
-    val written = "${parcel.values}"
     val creator = value.javaClass.getField("CREATOR").get(null) as Parcelable.Creator<*>
-    println("$value $written ${creator.createFromParcel(parcel)}")
+    println("$value ${parcel.log()} ${creator.createFromParcel(parcel)}")
 }
 
 fun main() {
     both(Optional())
     both(Optional(Unit))
     both(Plain(Unit))
-    both(InCollections(listOf(Unit, Unit), listOf(null, Unit), mapOf("a" to null, "b" to Unit), arrayOf(null, Unit)))
+    both(InCollections(listOf(), listOf(), mapOf("a" to null, "b" to Unit), arrayOf(null, Unit)))
     both(InPair(null, null))
     both(InPair(Unit to null, Optional(Unit)))
 }

@@ -18,6 +18,7 @@
 // ONLY OURS: Main.kt:19:60: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:21:42: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:27:51: RETURN_TYPE_MISMATCH
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun interface Make<T> { fun make(): T }
 fun <T> id(x: T): T = x
 fun <T> make(m: Make<T>): T = m.make()

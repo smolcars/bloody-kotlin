@@ -61,22 +61,24 @@ tests. A file compiled for two targets counts twice. Some apps needed small
 [build adjustments](docs/APPS.md#adjustments-applied-equally), applied to both compilers.
 
 We also test against six projects that aren't apps, and against two more apps,
-Pocket Casts and Nextcloud. bloody-kotlin compiles KotlinPoet and ktfmt in full.
-It can't compile all of the others yet, so JetBrains' compiler builds the rest.
+Pocket Casts and Nextcloud. bloody-kotlin compiles all of them but ktlint, where
+five modules need the compiler plugin Poko. It refused 12 modules in five of
+the others when we ran the unit tests, so JetBrains' compiler built those then,
+as it did with ktlint's. Since then we have only compiled the 12 on their own.
 Every unit test we ran ends as with JetBrains Kotlin, including ktlint's one
-failure. In OkHttp, 3,744 of the passed tests are in the module that JetBrains'
-compiler builds, with the tests themselves.
+failure. In OkHttp, 3,744 of the passed tests are in a module that JetBrains'
+compiler built, with the tests themselves.
 
 | Project | Kotlin files by bloody-kotlin | Tests passed | Skipped | Failed |
 | --- | ---: | ---: | ---: | ---: |
-| [Pocket Casts](https://github.com/Automattic/pocket-casts-android/tree/ef481eefe27cb4cf81060fc5fc1b9e3a773c508e) | 2,295 of 2,726 | 4,494 | 0 | 0 |
-| [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/tree/c10e0a66367bf4053de972d4f55dfeaa27f5ac41) | 578 of 712 | 624 | 11 | 0 |
-| [Maestro](https://github.com/mobile-dev-inc/Maestro/tree/0d4114241c437a476bd0ae873bc3d219842cc225) | 548 of 559 | 1,539 | 8 | 0 |
+| [Pocket Casts](https://github.com/Automattic/pocket-casts-android/tree/ef481eefe27cb4cf81060fc5fc1b9e3a773c508e) | all 2,726 | 4,494 | 0 | 0 |
+| [Suwayomi](https://github.com/Suwayomi/Suwayomi-Server/tree/c10e0a66367bf4053de972d4f55dfeaa27f5ac41) | all 712 | 624 | 11 | 0 |
+| [Maestro](https://github.com/mobile-dev-inc/Maestro/tree/0d4114241c437a476bd0ae873bc3d219842cc225) | all 559 | 1,539 | 8 | 0 |
 | [ktlint](https://github.com/pinterest/ktlint/tree/cfb5f4de1e8ae2ead7de1aab2ac652c872ea2664) | 326 of 411 | 4,972 | 9 | 1 |
-| [OkHttp](https://github.com/square/okhttp/tree/2fe847b8d81f538f6429486df6c45169db230617) | 212 of 727 | 4,686 | 207 | 0 |
+| [OkHttp](https://github.com/square/okhttp/tree/2fe847b8d81f538f6429486df6c45169db230617) | all 727 | 4,686 | 207 | 0 |
 | [KotlinPoet](https://github.com/square/kotlinpoet/tree/eddf56c2dc83409693b3281a6f7e57ee2feea7e4) | all 122 | 1,150 | 67 | 0 |
 | [ktfmt](https://github.com/facebook/ktfmt/tree/4bfb4059f2ff3435c1ef92290baffadab5efc7f4) | all 89 | 1,642 | 0 | 0 |
-| [Nextcloud](https://github.com/nextcloud/android/tree/68d622f22c7ee649741c16c9b8a14fcc85f774d9) | 81 of 1,184 | 807 | 3 | 0 |
+| [Nextcloud](https://github.com/nextcloud/android/tree/68d622f22c7ee649741c16c9b8a14fcc85f774d9) | all 1,184 | 807 | 3 | 0 |
 
 We also tried two apps once each as a surprise test, without fixing anything
 for them. [Both failed](docs/BASELINES.md#held-out-apps).
@@ -131,10 +133,11 @@ change, where JetBrains' compiler only compiles a part again.
 | Nextcloud, 2 of 3 tasks | 1.96 s | **0.62 s** | 3,251 MiB | **192 MiB** | – | – |
 | ktfmt | 1.95 s | **0.24 s** | 2,350 MiB | **133 MiB** | 4.43 s | **2.85 s** |
 
-Where the table names a part of the compile tasks, ours can't compile the
-others. They aren't in the numbers for Kotlin alone. JetBrains' compiler builds
-them both times, which counts in the clean build. The two tasks of Nextcloud
-have only 81 of its 1,184 files, so we leave out its clean build. Those of
+Where the table names a part of the compile tasks, ours couldn't compile the
+others at the measured commit, `f90baa115`. Now it can, except for ktlint's.
+They aren't in the numbers for Kotlin alone. JetBrains' compiler built them both
+times, which counts in the clean build. The two tasks of Nextcloud have only 81
+of its 1,184 files, so we leave out its clean build. Those of
 Element X and Pocket Casts reached the memory limit of 18 GB that we had set.
 
 About ten of Maestro's 20.0 and 11.4 seconds aren't compiling: a task that packs

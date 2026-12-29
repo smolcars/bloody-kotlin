@@ -42,38 +42,89 @@ pub fn CheckerPtr.assigned_val(c: check.CheckerPtr, target: syntax.Node, x: synt
     if key.sym.get().kind == .Prop && !key.sym.get().mutable && c.subtype(t, key.sym.get().type) { c.add_narrow(check.Narrow { t: c.as_not_null_as(key.sym.get().type, t, x), ..key }) }
 }
 
-/// The smart casts of `variables` in the `catch` and `finally` blocks of a `try` whose `blocks` assign them. They may run after any of those assignments, so as in kotlinc a variable has the
-/// common type of the one before the `try` and of the values assigned: String after `s = ""` before and in it. It has its declared type if nested code or anything but `=` assigns it.
-pub fn CheckerPtr.try_assigned(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, blocks: arena.Row<syntax.BlockPtr>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+/// The assignments of a variable in a block of a `try`
+priv struct JoinedAssignments {
+    /// The common type of the variable before the `try` and of the values assigned. None if there is none, or if nested code that may run at any time assigns it.
+    t: Option<types.Type>
+    /// Whether a lambda that is called in place, and that K2 doesn't leave open (see `open_lambdas_in`), assigns it. The call drops the variable's smart cast.
+    is_dropped: bool = false
+    /// Whether a jump leaves the block then, which runs the finally block.
+    is_left: bool = false
+}
+
+/// The smart casts of `variables` in the `catch` blocks of a `try` whose `blocks` assign them, or in the `finally` block. `ends` are where the blocks end. They may run after any of those assignments,
+/// so as in kotlinc a variable has the common type of the one before the `try` and of the values assigned: String after `s = ""` before and in it. It has its declared type if nested code assigns it,
+/// but for a lambda that is called in place. If such a call drops the smart cast, what holds where the block ends counts.
+pub fn CheckerPtr.try_assigned(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, blocks: arena.Row<syntax.BlockPtr>, ends: arena.Row<arena.Ref<check.BranchExit>>, is_finally: bool) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
+    if variables.len() == 0 { return found }
+    let open = open_lambdas_in(blocks)
     for i in 0..variables.len() {
         let v = variables.at(i)
-        let joined: Option<types.Type> = .Some(c.get().state.r#scope.narrowed(v))
-        for j in 0..blocks.len() { check.inspect(.Some(blocks.at(j).as_node()), { n => c.join_assigned(v, n, mut joined) }) }
-        if joined is .Some(t) && !types.Type.same(t, v.get().type) && c.subtype(t, v.get().type) { found.push(check.Narrow { sym: v, t: t }) }
+        let joined = JoinedAssignments { t: .Some(c.get().state.r#scope.narrowed(v)) }
+        for j in 0..blocks.len() {
+            joined.is_dropped = false
+            let block = blocks.at(j).as_node()
+            check.inspect(.Some(block), { n => c.join_assigned(v, n, block, open, mut joined) })
+            let state = ends.at(j).get().state
+            if !joined.is_dropped || !state.is_reached { continue }
+            let .Some(before) = joined.t else { continue }
+            joined.t = c.join(before, state.casts.find(check.FlowKey { sym: v }) ?? v.get().type)
+        }
+        if joined.t is .Some(t) && !(is_finally && joined.is_left) && !types.Type.same(t, v.get().type) && c.subtype(t, v.get().type) { found.push(check.Narrow { sym: v, t: t }) }
     }
     found
 }
 
-/// Joins `joined` with the type of the value if `n` assigns `v`. None if there's no common type. Returns whether to go on in the parts of `n`.
-priv fn CheckerPtr.join_assigned(c: check.CheckerPtr, v: types.VarSymPtr, n: syntax.Node, mut joined: Option<types.Type>) -> bool needs { arena.Memory } {
-    let .Some(before) = joined else { return false }
+/// Joins `joined` with what `n` in the `block` of a `try` does to `v`. Returns whether to go on in the parts of `n`.
+priv fn CheckerPtr.join_assigned(c: check.CheckerPtr, v: types.VarSymPtr, n: syntax.Node, block: syntax.Node, open: arena.Row<syntax.Node>, mut joined: JoinedAssignments) -> bool needs { arena.Memory } {
+    match syntax.node(n) {
+        .Lambda(lambda) => if runs_during_call(lambda) && !open.any_match({ other => other == n }) && check.assigned_names(n).get(v.get().name) && !keeps_variable(n, v.get().name) {
+            // The smart cast ends with the call, and holds in the lambda and where that returns from the function.
+            if lambda.get().body is .Some(body) { check.inspect(.Some(body.as_node()), { part => c.join_value(v, part, mut joined) }) }
+            joined.is_dropped = true
+            return false
+        }
+        // Also `return run { v = x }`
+        .Jump(jump) => if (joined.is_dropped || check.assigned_names(n).get(v.get().name)) && leaves(jump, block) { joined.is_left = true }
+        _ => {}
+    }
+    c.join_value(v, n, mut joined)
+}
+
+/// Whether the jump goes to somewhere outside of `code`, and isn't a `throw`.
+priv fn leaves(jump: syntax.JumpPtr, code: syntax.Node) -> bool needs { arena.Memory } {
+    if jump.get().kind == syntax.THROW { return false }
+    let target = if jump.get().lambda is .Some(lambda) { lambda.as_node() } else { jump.get().target_loop ?? { return true } }
+    let is_inside = false
+    check.inspect(.Some(code), { n =>
+        if n == target { is_inside = true }
+        !is_inside
+    })
+    !is_inside
+}
+
+/// Joins `joined` with the type of the value if `n` assigns `v`. Returns whether to go on in the parts of `n`.
+priv fn CheckerPtr.join_value(c: check.CheckerPtr, v: types.VarSymPtr, n: syntax.Node, mut joined: JoinedAssignments) -> bool needs { arena.Memory } {
+    let .Some(before) = joined.t else { return false }
     match syntax.node(n) {
         .Lambda(_) | .LocalFun(_) | .ObjectExpr(_) | .LocalClass(_) => {
             // One that is called in place runs while the `try` is active.
             if syntax.node(n) is .Lambda(lambda) && runs_during_call(lambda) { return true }
-            if check.assigned_names(n).get(v.get().name) { joined = .None }
+            if check.assigned_names(n).get(v.get().name) { joined.t = .None }
             return false
         }
-        .Unary(_) => if assigned_name(n) is .Some(name) && name.eq(v.get().name) { joined = .None }
+        // The `v = v.inc()` or `v = v + x` that one of a smart cast stands for is among its statements. One without them gives v its declared type.
+        .Unary(change) => if change.get().stmts.len() == 0 && assigned_name(n) is .Some(name) && name.eq(v.get().name) { joined.t = .None }
         .Assign(s) => {
+            if s.get().stmts.len() > 0 { return true }
             let .Ident(target) = syntax.node(s.get().target) else { return true }
             if !target.get().name.eq(v.get().name) || target.get().sym is .Some(sym) && sym != v { return true }
-            joined = c.type_with_assigned(v, before, s)
+            joined.t = c.type_with_assigned(v, before, s)
         }
         _ => {}
     }
-    joined is .Some(_)
+    joined.t is .Some(_)
 }
 
 /// The common type of `before` and of the value that `s` assigns to `v`.

@@ -140,13 +140,21 @@ Clean builds are medians of the last three.
 | | **Blood** | 0.24 (0.23–0.26) | 0.8 | 133 | 2.85 (2.59–3.33) |
 
 - **Six projects are partial.** The table says how many of their Kotlin compile
-  tasks are measured: those that ours compiles. In ktlint the others need the
-  compiler plugin Poko, which ours doesn't have, and in the rest ours refuses
-  valid code. The project's own version of JetBrains' compiler builds them, both
-  times. They aren't in the first three columns, but in the clean build.
-  [README](../README.md#tested-apps) has the number of files.
+  tasks are measured: those that ours compiled at the measured commit. In ktlint
+  the others need the compiler plugin Poko, which ours doesn't have. In the rest
+  ours refused valid code. The project's own version of JetBrains' compiler built
+  them, both times. They aren't in the first three columns, but in the clean
+  build.
+- **Only ktlint is still partial.** With `main` at
+  [#615](https://github.com/smolcars/bloody-kotlin/pull/615) we compiled the 12
+  refused modules again, each on its own with the recorded arguments: four of
+  OkHttp and of Pocket Casts, two of Suwayomi, one of Maestro and of Nextcloud,
+  2,194 files. Ours takes them all, and the JVM verifies their classes. One class
+  of Pocket Casts couldn't be loaded for that, as it needs one of a library that
+  isn't on the class path of its module. We didn't measure again, build whole
+  projects or run their tests with these classes.
 - **Nextcloud** is measured with 81 of its 1,184 files, most of them the app's
-  unit tests. Ours refuses the app's production code, which has the other 1,103.
+  unit tests. Ours refused the app's production code, which has the other 1,103.
   So its clean build says little about the two compilers.
 - **Maestro** packs a jar for about ten seconds between two Kotlin tasks, with
   both compilers. A compile task really ran for 9.98 seconds (9.92–10.36) with

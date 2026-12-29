@@ -649,16 +649,10 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
-- The type of an `override val` that is an extension property isn't compared with that of the overridden one:
-  `override val String.e get() = 7` for a `val String.e get() = ""`. A call through the supertype then fails with
-  a `ClassCastException`.
 - `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`,
   and the same with `Base<String?>` and `fun p(x: String)`: JetBrains' reports a "platform declaration clash", as both
   need an `access$p$jd`. Ours calls the `p` of `I` for both. For `interface I : Base<Number> { fun Number.p() = "I" }`
   and a `class C : S(), I`, with an `open class S : Base<Number>`, ours stops with an internal error that has no place.
-- A class that delegates to an interface, or has its members from a `DefaultImpls`, keeps the `T` of a `Base<T>` in the
-  bounds of a `<U : T> id(x: U)`: it has an `id(Object)` where JetBrains' has an `id(Number)`, with a generic
-  signature that Java can't read. Calls of it can't infer `U`.
 - `super<S>.mk()` for an `open class S : J` that JetBrains' compiled, with `interface Base<T> { fun mk(): T? = null }`
   and `interface J : Base<V>` for a value class `V`: it calls the bridge `mk()` of `S` and not its `mk-…()`, and so
   the override again, without an end. A class that ours compiled has no `mk-…()`, so that JetBrains' code for that call

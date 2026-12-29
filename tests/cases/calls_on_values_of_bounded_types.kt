@@ -150,6 +150,7 @@ fun e(m: Map<String, Int>): Int? = if (m is Look) m["zz"] else 0
 fun main() { println(listOf(a(LM()), b(LM()), c(Own()), d(Full()), e(LM()))) }
 // CASE: a value of a map that isn't there
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: Main.kt
 interface Look { operator fun get(k: CharSequence): String = "L" }
 class LM : HashMap<String, Int>(), Look

@@ -233,20 +233,26 @@ fun <T> id(x: T) = x
 open class L {
     fun t() = if (this is M) c(1) else "L"
     fun a() = if (this is M) a(id(1.0)) + b(id(1.0)) else "L"
+    fun d() = if (this is M) d(id(1.0)) + e(id(1.0)) + d(1) else "L"
+    fun e(x: String) = "L "
     companion object {
         fun c(x: Int) = "co "
         fun a(x: Double) = "co "
         fun b(x: Double) = "co "
+        fun d(x: Double) = "co "
+        fun e(x: Double) = "co "
     }
 }
 open class M : L() {
     protected fun c(x: Int) = "M "
     fun a(x: Int) = "M "
+    fun d(x: Int) = "M "
+    fun e(x: Int) = "M "
     fun b(x: Any) = "M "
     open class In : M() { fun n(m: M) = if (this is Deep) c(1) else "In" }
 }
 class Deep : M.In()
-fun main() { println(M().t() + M().a() + Deep().n(M())) }
+fun main() { println(M().t() + M().a() + M().d() + Deep().n(M())) }
 // CASE: functions whose results differ, and the call of a private value
 // FILE: Main.kt
 interface Loud {
@@ -286,6 +292,13 @@ interface Hum {
 }
 class Leaf : Node(), Hum
 
+// A private function has no part in choosing the result.
+open class P {
+    private fun p(x: String): String = "P"
+    fun t(p: P) = if (p is Q) p.p("") else "n"
+}
+class Q : P() { fun p(x: String): Any = "Q" }
+
 open class S {
     private val f: () -> String = { "S" }
     private val g = "S"
@@ -303,7 +316,7 @@ fun main() {
     println(listOf(both.t(), a(both), b(both), c(both), d(both), e(both), f(both)))
     val leaf = Leaf()
     println(Node().run { listOf(f(leaf), g(leaf), h(leaf), i(leaf), j(leaf), k(leaf), l(leaf)) })
-    println(listOf(C().a(), (C().b() as () -> Any)(), C().c(), (C().d() as () -> Any)()))
+    println(listOf(C().a(), (C().b() as () -> Any)(), C().c(), (C().d() as () -> Any)(), Q().t(Q())))
 }
 // CASE: a property written as a member of the type of a smart cast
 // FILE: Main.kt
@@ -334,8 +347,13 @@ open class S {
     fun u(s: S) = if (s is C) s.p("a") else "n"
     fun v(s: S?) = if (s is C) s.q("a") else "n"
     fun w(s: S?) = if (s != null && s is C) s.p("a") else "n"
+    fun x(s: S?) = if (s is C) s?.p("a") else "n"
+    fun <T : S?> y(s: T) = if (s is C) s.p("a") else "n"
+    fun z(): String { val s = J.s(); return if (s is C) s.p("a") else "n" }
 }
 class C : S() { fun p(x: String) = "C" }
+// FILE: J.java
+public class J { public static S s() { return new C(); } }
 // CASE: a value written through a smart cast that can't be
 // NAMES:
 // FILE: Main.kt

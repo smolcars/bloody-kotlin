@@ -165,7 +165,7 @@ open class VeryBase {
     protected operator fun String.getValue(t: Any?, p: KProperty<*>) = 1
     protected operator fun String.setValue(t: Any?, p: KProperty<*>, i: Int) {}
     protected operator fun iterator() = listOf(1).iterator()
-    protected operator fun String.iterator() = listOf(1).iterator()
+    protected operator fun Int.iterator() = listOf(1).iterator()
     protected operator fun Int.component1() = 1
 }
 open class Base { companion object : VeryBase() }
@@ -173,7 +173,7 @@ class Sub : Base() {
     fun a(): Int { val x by ""; return x }
     fun b() { var x by ""; x = 1 }
     fun c() { for (e in Base) println(e) }
-    fun d() { for (e in "") println(e) }
+    fun d() { for (e in 1) println(e) }
     fun e() { val (a) = 1 }
     val p by ""
     var q by ""
@@ -219,7 +219,6 @@ open class VeryBase {
     protected var String.e: Int get() = 1; set(value) {}
 }
 open class Base { companion object : VeryBase() }
-open class Gen<T> { companion object : VeryBase() }
 // FILE: Main.kt
 import lib.*
 class Sub : Base() {
@@ -230,6 +229,20 @@ class Sub : Base() {
     fun e() { "".e = 1 }
     fun f() { v++ }
 }
+fun main() {}
+// CASE: inherited setters of a generic class of a library
+// NAMES:
+// FILE: lib/Lib.kt
+package lib
+open class VeryBase {
+    protected var v = 1
+    var w = 1
+        protected set
+    protected var String.e: Int get() = 1; set(value) {}
+}
+open class Gen<T> { companion object : VeryBase() }
+// FILE: Main.kt
+import lib.*
 class SubGen : Gen<Int>() {
     fun a() { v = 1 }
     fun b() { Gen.v = 1 }

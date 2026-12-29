@@ -9,7 +9,7 @@ open class Inherited {
         get() = 4
         set(value) { println("set $value") }
     protected operator fun iterator() = listOf(1, 2).iterator()
-    protected operator fun String.iterator() = listOf(3).iterator()
+    protected operator fun Int.iterator() = listOf(3).iterator()
     protected operator fun invoke(s: String) = s
     protected operator fun get(i: Int) = i
     protected operator fun set(i: Int, j: Int) { println("$i $j") }
@@ -27,7 +27,7 @@ open class Inherited {
 open class Base<T> { companion object : Inherited() }
 class Sub : Base<Int>() {
     var delegated by "R"
-    fun loops() { for (e in Base) println(e); for (e in "") println(e) }
+    fun loops() { for (e in Base) println(e); for (e in 1) println(e) }
     fun operators() {
         println(Base("b")); println(Base[1]); Base[1] = 2; println(1 in Base); println(2 !in Base); println(Base < 1)
         println(-Base); println(!Base); println(Base..5); println(Base infix 1)

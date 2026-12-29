@@ -59,3 +59,46 @@ fun main() {
     println(Annotated::class.java.getAnnotation(Of::class.java))
     println(Annotated2::class.java.getAnnotation(Of::class.java))
 }
+
+// CASE: Java's own classes of a library as inferred type arguments
+// FILE: lib/Lib.kt
+package lib
+fun s() = "s" as java.lang.String
+fun l(): List<java.lang.String> = listOf(s())
+fun ln(): List<java.lang.Number> = listOf(1 as java.lang.Number)
+fun lo(): List<java.lang.Object> = listOf("o" as java.lang.Object)
+fun lc(): List<java.lang.Comparable<String>> = listOf("c" as java.lang.Comparable<String>)
+fun mk(): Map<java.lang.String, java.lang.Object> = mapOf(s() to ("v" as java.lang.Object))
+
+// FILE: Main.kt
+import lib.*
+fun main() {
+    println(l().joinToString())
+    println(l().toList())
+    println(l().toSet())
+    println(l().reversed())
+    println(l().withIndex().map { (i, x) -> "$i$x" })
+    println(l().map { it.length })
+    println(l().first().length)
+    println(ln().toList())
+    println(ln().joinToString())
+    println(ln().map { it.intValue() })
+    println(lo().toSet())
+    println(lc().toList())
+    println(mk().toList())
+    for ((k, v) in mk()) println("$k $v")
+    mk().forEach { (k, v) -> println("$k $v") }
+    println(s() to 1)
+    println(mapOf(s() to 1))
+    println(sequenceOf(s()).toList())
+    println(l().toTypedArray().size)
+    println(listOf(s(), s()).size)
+    println(listOf(s(), "k").size)
+    println(l() + s())
+    println(l() + "k")
+    println(l().filter { it.length == 1 }.size)
+    println(l().associateBy { it.hashCode() }.size)
+    println(run { s() })
+    println(l().maxByOrNull { it.length })
+    println(if (l().isEmpty()) "x" else s())
+}

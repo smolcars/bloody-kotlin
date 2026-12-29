@@ -329,6 +329,8 @@ that returns one. None has a fix planned yet.
   its own: `ClassFormatError`.
 - A member of a library's value class with parameters of function types of different
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
+- Our metadata gives an inferred type the name of Kotlin's class where it is Java's own:
+  `val x = java.lang.Throwable("x")`, `fun f(s: java.lang.String) = arrayOf(s)`.
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
@@ -606,6 +608,8 @@ that returns one. None has a fix planned yet.
   smart cast before.
 - `when (s) { is B -> 1; is C -> 2 }` for a sealed type of the objects A, B and C where
   `c && (if (b) { s = B; true } else { s = B; true })` is true.
+- `val l: MutableList<java.lang.Object> = mutableListOf("a" as java.lang.Object)`, and a call of
+  a `fun <T> MutableList<T>.f()` on such a list: "MutableList<Any> but MutableList<Object> was expected".
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

@@ -76,36 +76,69 @@ ends only where code works on values instead of places in memory.
 ### Speed
 
 No change may get about twice as slow, run out of memory or get slow with the
-size of the input. A speed pass comes at the end.
+size of the input. The first speed pass is done: against `e0537ff46`, 251 files
+take 16% less time and 13% less memory, and 1,000 overloads of one name half of
+both. A second one through the whole code comes next.
 
 For later, not needed for a release: about 95 small records in
 `compiler/check/types.blood`, such as `RvClass`, still have short names. Give them
 clear ones and move each to the file that it belongs to.
 
-For the speed pass: `p.get().name` is a single load, but where the field goes
-straight into a function that isn't inlined, as in `f(p.get().type)`, that
-function gets its address, and the whole record is copied. The compiler has
-about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
-a variable first where it is hot, or inline the function.
+Where time and memory go at `0fd9c76f5`, in percent of the CPU time and of the
+memory, each with everything called from there. The rows overlap. The programs
+are 251 files that call each other, 100 files of generic calls of the standard
+library, 156 files with 6,200 uses of Java classes, and one file with 1,960
+statements of all kinds:
 
-What else profiles of `d77d43722` showed, the most worthwhile first. Gains marked
-"about" are estimates:
+| Part | 251 files | Generic | Java | Statements |
+| --- | ---: | ---: | ---: | ---: |
+| Checking bodies | 58, 41 | 66, 54 | 35, 17 | 68, 55 |
+| `Resolution.complete`, which ends the inference of a call and checks its lambdas | 10, 4 | 45, 35 | 0, 0 | 20, 9 |
+| `call_receiver`, which also checks what is before the dot | 10, 9 | 30, 24 | 10, 4 | 5, 3 |
+| `ext_callees_for`, the search for extensions | 5, 9 | 8, 14 | 4, 4 | 3, 4 |
+| `SystemPtr.clone_`, a copy of a system to try something | 0, 4 | 2, 12 | 0, 0 | 2, 19 |
+| `syntax.inspect`, walks for warnings and labels | 8, 1 | 7, 2 | 9, 3 | 7, 1 |
+| `load_class`, reading library classes | 0, 0 | 0, 1 | 21, 40 | 0, 1 |
+| Writing class files | 17, 28 | 15, 21 | 9, 6 | 11, 14 |
+| Parsing | 3, 3 | 2, 1 | 3, 0 | 3, 7 |
+
+On the generic files, 34 of the 45% of the time in `complete` are for the bodies
+of lambdas. No single function takes much time itself. The first are copies of
+memory in libc (4 to 7%) and `syntax.kind_of`, which finds the kind of a node (3
+to 5%).
+
+What could be gained, the most worthwhile first. Gains marked "about" are
+estimates, and those marked "earlier" are from `d77d43722` or a trial before it:
 
 | Change | Cause | Gain |
 | --- | --- | --- |
-| Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". About 60% of the memory for such functions |
-| Build releases with a profile | | 28% of the time on 251 files, 8% on a small program. Needs a profile for each platform |
-| Look a pair of classes up in `is_below_class` without a row for it | Each question allocates | About 2% of the memory. With many extensions of one name, about 60% of it and a third of the time |
-| Collect the extensions of a name once for each call | `call_receiver`, `has_fun` and `hiding_exts` search again, up to 8 times | About 5% of the time on generic code |
-| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Today 2,000 entries take 5.0 and 3.0 s, where JetBrains' needs 41 and 16 |
-| Undo a trial of a candidate instead of copying the system | `clone_` in `applicable`, `within_bounds` and `empty_uppers` | About 15 to 30% of the memory. Comes with the row above |
-| Walk through a function once for all warnings | `syntax.inspect` runs for each kind | About 3% of the time on large modules |
+| Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". Earlier: about 60% of the memory for such functions |
+| Build releases with a profile | | Earlier: 28% of the time on 251 files and 8% on a small program. Needs a profile for each platform |
+| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Earlier: 2,000 entries took 5.0 and 3.0 s, where JetBrains' needed 41 and 16 |
+| Undo a trial of a candidate instead of copying the system | `clone_`, and `copied` for each variable. `applicable`, `within_bounds` and `empty_uppers` ask for copies | Up to 12% of the memory on generic code and 19% on the statements. Comes with the row above |
+| Collect the extensions of a name once for each call | `call_receiver`, `has_fun` and `hiding_exts` search again, up to 8 times | About 5% of the time and 10% of the memory on generic code |
+| Keep less of each Java method | A class's load calls `JavaLoad.read_method` for all of its methods at once, and `OpenEntry.bytes` keeps the unpacked file | 27 and 13% of the memory go there with many Java classes |
+| Walk through a function once for all warnings | `syntax.inspect` runs for each kind. `local_warnings` and `opt_in_errors` have the largest shares | About 3 to 5% of the time |
+| Read fields before a call | `p.get().name` is a single load. But in `f(p.get().type)`, a function that isn't inlined gets the field's address, and the whole record is copied. There are about 5,000 such copies | Earlier: 3 to 5% of the time |
 | Let a handle only name whole records, and give parts of records an address | `rt.addr` asks at each access whether the handle is one of the few that need the [table](RUNTIME.md#heap). About 110 places make a handle of a part | Not measured. A build without the question shows whether it is worth it |
 | No box for `long ?: when { ... }` | It is unboxed at once | Smaller code |
 
-The time also grows with the square of the number of overloads or extensions of one
-name, if all are called: 0.3 s for 500 declarations and calls. Thin LTO is right: full
-LTO saves 5% of the time for 6 more minutes of build.
+The time still grows with the square of the number of overloads or extensions of
+one name, if all are called. 1,000 overloads take 1.1 s and 1,061 MiB, and 1,000
+extensions 0.7 s and 85 MiB. Half of the memory for overloads is a system and a
+record for each candidate of each call (`Resolution.candidate`). A candidate that
+can't take the types could be refused before that. Another 29% are the two lists
+of candidates that `taking_arguments` makes for each call. It needs the second
+one only if a candidate has context parameters. Thin LTO is right: full LTO saves 5% of the time for 6 more minutes
+of build.
+
+To measure again, check out the branch `bench/finished-tree-speed`. Write the
+commits to compare into `bench/commits`, the base first, and push. A run takes
+about 7 minutes on free runners, and 4 more if compilers have to be built. It
+measures time and memory (`bench/run.py`) and profiles the last commit
+(`bench/profile3.sh`). The artifact `bench-profile` has the stacks:
+`zcat profile/large251.cpu.gz | python3 bench/callers.py syntax.kind_of` lists who takes
+the time, and who calls `kind_of`. The files `*.mem.gz` have the same for memory.
 
 CI runs on Linux only. After a change to files, streams or threads, run their tests
 and compile a few programs on macOS and Windows too.
@@ -439,10 +472,6 @@ that returns one. None has a fix planned yet.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
-- A `when` on a value of a sealed type in the `else` branch of another `when` on
-  the same value doesn't have to be exhaustive:
-  `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
-  throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
   `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
   between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
@@ -610,6 +639,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
+  JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
+  returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
 - `count = 4` with an import of `J.count`, a static field of a Java class `J` that isn't
   imported itself: `J` is unresolved.
 - `::f` with an import of `J.f`, a static method, and
@@ -626,7 +658,6 @@ that returns one. None has a fix planned yet.
   initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
-- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - `y.v.q()` after `if (y?.v !is Q?) return` and `if (y?.v != null)`, or after `val n = y?.v` and
   `if (n !is Q) return`: ours keeps what it knows of `y?.v` only if that says that it isn't null.
   JetBrains' also reads `y?.v` as a `Q?` then, but not as an argument, an operand of `?:` or `!!`,
@@ -661,10 +692,6 @@ that returns one. None has a fix planned yet.
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
-- `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
-  the smart cast of those before.
-- `when (x) { is String, !is Int -> 0; else -> x + 1 }`: the later branches don't know
-  that `x` is an `Int`.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
 - `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
 - `::f` where the class has a property `f` and the class around it a function `f`.
@@ -830,6 +857,8 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+- A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of
+  an object ours reports one, and JetBrains' doesn't.
 
 **Other order of messages**
 

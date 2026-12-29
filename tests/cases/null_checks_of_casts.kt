@@ -52,7 +52,7 @@ fun cast41(x: H?, c: Boolean): Int = if (c && (x?.v as? Q)!!.q() == 1) x.v.q() e
 fun cast42(x: Any?): Int = listOf((x as Q?)!!.q(), x.q()).sum()
 fun cast43(z: H?): Int { var x = z; x?.v as Q; val n = x.v.q(); x = null; return n + (x?.v?.hashCode() ?: 5) }
 // A value class keeps its members after a cast to a type parameter.
-@Suppress("UNCHECKED_CAST") fun <T : P> cast44(x: HV?): String { val r = x?.v as T; return "${x.v.s} ${x.v} $r" }
+@Suppress("UNCHECKED_CAST") fun <T : Any> cast44(x: HV?): String { val r = x?.v as T; return "${x.v.s} ${x.v} $r" }
 @Suppress("UNCHECKED_CAST") fun <T : P> cast45(x: HV?): String = if ((x?.v as? T) != null) x.v.s + x.v else "none"
 @Suppress("UNCHECKED_CAST") fun <T : Any> cast46(x: H?): T { x?.v as T; return x.v }
 
@@ -68,6 +68,6 @@ fun main() {
         println(listOf(tried { cast39(x, true) }, tried { cast40(x, false) }, tried { cast41(H(x), true) }, tried { cast42(x) }, tried { cast43(H(x)) }, tried { cast46<Any>(H(x)) }))
     }
     println(listOf(tried { cast29(null) }, tried { cast32(null) }, tried { cast33(null) }, tried { cast34(null) }, tried { cast35(null) }, tried { cast36(null) }, tried { cast37(null) }, tried { cast41(null, true) }))
-    println(listOf(cast44<P>(HV(V("v"))), cast45<P>(HV(V("v"))), cast45<P>(null), tried { cast44<P>(null) }, tried { cast46<Any>(null) }))
+    println(listOf(cast44<Any>(HV(V("v"))), cast45<P>(HV(V("v"))), cast45<P>(null), tried { cast44<Any>(null) }, tried { cast46<Any>(null) }))
     println(listOf(cast24(null), cast25(null), cast26(null), cast27(null), cast28(null), cast30(null), cast31(null)))
 }

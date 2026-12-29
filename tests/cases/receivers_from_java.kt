@@ -1,9 +1,11 @@
 // FILE: J.java
 import java.util.*;
+import org.jetbrains.annotations.NotNull;
 public class J {
     public static <T> T same(T t) { return t; }
     public static <T> T nul() { return null; }
     public static C none() { return null; }
+    public static @NotNull C notNull() { return null; }
     public static String text() { return null; }
     public static Integer number() { return null; }
     public static List<String> texts() { return null; }
@@ -11,12 +13,15 @@ public class J {
     public static C field;
     public static class Box<T> { public T v; public Box(T v) { this.v = v; } public T getP() { return v; } public void setP(T t) { v = t; } }
 }
+// FILE: NotNull.java
+package org.jetbrains.annotations;
+public @interface NotNull {}
 // FILE: C.kt
 class C(val n: Int) { override fun toString() = "C" }
 // CASE: operators on the boxes that Java returns
 // FILE: Main.kt
 import kotlin.time.Duration.Companion.seconds
-@JvmInline value class V(val n: Int) { fun f() = n * 2; operator fun plus(o: V) = V(n + o.n); operator fun component1() = n; operator fun get(i: Int) = n + i; operator fun invoke(i: Int) = n * i }
+@JvmInline value class V(val n: Int) { fun f() = n * 2; operator fun plus(o: V) = V(n + o.n); operator fun component1() = n; operator fun get(i: Int) = n + i; operator fun invoke(i: Int) = n * i; fun V.member() = n * 10 + this@V.n; val V.property get() = n * 10 + this@V.n; inline fun V.copied() = n * 10 + this@V.n; operator fun V.minus(i: Int) = n * 10 + this@V.n - i }
 fun V.ext() = n + 100
 fun main() {
     println("${J.same(7u) / 2u} ${J.same(7u) + 2u} ${J.same(7u) - 2u} ${J.same(7u) * 2u} ${J.same(7u) % 2u} ${7u / J.same(2u)}")
@@ -44,6 +49,9 @@ fun main() {
     for (u in J.same(1u)..J.same(3u)) sum += u
     println("$sum ${J.same(uintArrayOf(1u, 2u))[1] + 1u}")
     println("${J.same('a') + 1} ${J.same('a') - 'A'} ${J.same('a')..'c'} ${J.same('a') < 'b'} ${J.same('a').code + 1} ${J.same('a').plus(1)}")
+    with(J.same(V(4))) { println("${V(3).member()} ${V(3).property} ${V(3).copied()} ${V(3) - 1} ${J.same(V(3)).member()}") }
+    val v = J.same(V(4))
+    println(v.run { V(3).member() })
     println("${J.same(5) + 1L} ${J.same(5L) + 1} ${J.same(5) + 1.5} ${J.same(5.toByte()) + 1L} ${J.same(5.toShort()) * J.same(2f)} ${-J.same(1.5)} ${!J.same(true)}")
 }
 // CASE: null of Java as the receiver of an extension
@@ -69,6 +77,14 @@ private fun <T : C> T.bounded() = "bounded"
 private val <T : Any> T.anyProperty get() = "any property"
 private inline fun <T : Any> T.copiedAny() = "copied any"
 private fun Int.number() = "number"
+private fun Any.anyone() = if ((this as Any?) == null) "null got in" else "anyone"
+private fun Number.numeric() = if ((this as Any?) == null) "null got in" else "numeric"
+private inline fun Comparable<*>.compared() = if ((this as Any?) == null) "null got in" else "compared"
+private val Any.anyValue get() = if ((this as Any?) == null) "null got in" else "any value"
+private operator fun Any.plus(i: Int) = if ((this as Any?) == null) "null got in" else "plus"
+private operator fun Any.get(i: Int) = if ((this as Any?) == null) "null got in" else "get"
+private fun <T> (T & Any).definite() = "definite"
+@JvmInline value class V(val n: Int)
 private fun String.text() = "text"
 object O { private fun C.member() = "member"; private val C.value get() = "value"; fun f() = J.none().member(); fun g() = J.none().value }
 fun shown(name: String, f: () -> Any?) = println("$name: ${try { f() } catch (e: Exception) { "${e.javaClass.simpleName} ${e.message?.takeIf { "must not be" in it }}" }}")
@@ -100,6 +116,20 @@ fun main() {
     shown("copied any") { J.none().copiedAny() }
     shown("any of a box") { J.number().any() }
     shown("number") { try { J.number().number() } catch (e: NullPointerException) { "thrown" } }
+    shown("anyone") { J.number().anyone() }
+    shown("numeric") { J.number().numeric() }
+    shown("compared") { J.number().compared() }
+    shown("any value") { J.number().anyValue }
+    shown("plus of any") { J.nul<V>() + 1 }
+    shown("get of any") { J.nul<V>()[1] }
+    shown("anyone of a value class") { J.nul<V>().anyone() }
+    shown("anyone of UInt") { J.nul<UInt>().anyone() }
+    shown("anyone of Boolean") { J.nul<Boolean>().anyone() }
+    shown("anyone of a variable") { val i = J.number(); i.anyone() }
+    shown("definite") { J.none().definite() }
+    shown("not null") { J.notNull().own() }
+    shown("not null, copied") { J.notNull().copied() }
+    println("${J.same(4).anyone()} ${J.same(V(4)).anyone()} ${J.same(4u) + 1} ${J.same(V(4))[1]} ${J.same(4).numeric()} ${J.same('a').compared()}")
     shown("text") { J.text().text() }
     shown("trim") { J.text().trim() }
     shown("toInt") { J.text().toInt() }

@@ -342,7 +342,10 @@ fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePt
     }
     // shortcut: the older rules compare an argument with a parameter whose type is written as a
     // type argument, until it is typed here without the `!` that the checker gives it.
-    if c.get().checking.type_arg_want == .Some(x.as_node()) && c.get().checking.type_arg_strict { return .None }
+    if c.get().checking.type_arg_want == .Some(x.as_node()) && c.get().checking.type_arg_strict {
+        c.note_null_argument(x, cd, want)
+        return .None
+    }
     if c.is_operand(x) {
         if c.is_unknown_alone(x, cd) { return .None }
         // Each operator of a number takes another type. The Int's is chosen if it fits.
@@ -385,13 +388,18 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     let ty = v.declared_type_of(made)
     // `T : Comparable<Long>` makes no Int of a 1, though each is below both types.
     let is_other = c.is_operand(x) && v.system.types.node(ty) is .Meet { .. }
-    if !v.system.faults().is_empty() || is_other { return .None }
+    if !v.system.faults().is_empty() || is_other {
+        if passed { c.note_null_argument(x, cd, want) }
+        return .None
+    }
     if expects && !v.system.is_subtype(.Strict, ty, wanted) {
         if !c.is_operand(x) && from_infer(c, mut v.system.types, ty) is .Some(found) {
             // The `J<String?>` of `id(J(null))` can fit a `J<String>`, but no String? fits a String.
             let is_null = types.may_be_null(found) && !types.may_be_null(want)
+            // The `String?` of `J.id(J.id(s))` doesn't become a `String!`, though that is a call of Java.
+            let is_null_from_kotlin = is_null && !found.is_platform && !takes_null(cd) && c.has_null_argument(read)
             let is_argument = c.get().checking.arg_want == .Some(x.as_node()) || c.get().checking.type_arg_want == .Some(x.as_node())
-            let is_unfit = !is_argument && read.keeps_nulls() && c.has_null_elements(found, want) || !has_lenient_type(cd) && (is_null || !read.calls.any({ open => has_lenient_args(open.cd) }))
+            let is_unfit = is_null_from_kotlin || !is_argument && read.keeps_nulls() && c.has_null_elements(found, want) || !has_lenient_type(cd) && (is_null || !read.calls.any({ open => has_lenient_args(open.cd) }))
             if is_unfit { c.call_notes().update({ mut notes => notes.misfit = .Some(Misfit { call: x, ty: found }) }) }
         }
         return .None
@@ -451,6 +459,32 @@ priv fn BranchReading.keeps_nulls(read: BranchReading) -> bool needs { arena.Mem
     named + others > 0 && named < 2 && others < 2 && !(is_named && (is_open || is_literal))
 }
 
+/// Notes the type of the call `x`, an argument for a parameter of type `want`, if it can be null and `want` can't: the `String?` of `J.id(J.id(s))`, which the older rules take for a `String!`.
+priv fn CheckerPtr.note_null_argument(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, want: types.Type) needs { arena.Memory } {
+    if want.kind == .Invalid || types.may_be_null(want) || takes_null(cd) { return }
+    let v = infer.Solver.new()
+    let read = BranchReading {}
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let made = c.open_call(mut v, x, cd, .Independent, mut read, false)
+    if read.odd || !v.system.faults().is_empty() || !c.has_null_argument(read) { return }
+    let ty = v.declared_type_of(made)
+    let .Some(found) = from_infer(c, mut v.system.types, ty) else { return }
+    if types.may_be_null(found) && !found.is_platform { c.call_notes().update({ mut notes => notes.misfit = .Some(Misfit { call: x, ty: found }) }) }
+}
+
+/// Whether one of the calls gets a value of Kotlin that can be null.
+priv fn CheckerPtr.has_null_argument(c: CheckerPtr, read: BranchReading) -> bool needs { arena.Memory } {
+    read.calls.any({ open => open.x.get().args.any_match({ argument => c.gives_null(argument) }) })
+}
+
+/// Whether the value of `x` can be null, other than by a written `null`: that one fits a `T!` of Java, whatever `T` is.
+priv fn CheckerPtr.gives_null(c: CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    let inner = check.uncheck(x)
+    if c.branching(inner) is .Some(found) { return found.operands.any({ operand => operand.x is .Some(value) && c.gives_null(value) }) }
+    let t = syntax.node(inner).type()
+    !(syntax.node(inner) is .NullLit(_)) && types.may_be_null(t) && !t.is_platform
+}
+
 /// Whether a type variable of the call gets a literal of a number, or a function of Java a `null`, and nothing else that can be null.
 priv fn takes_literal(open: OpenCall) -> bool needs { arena.Memory } {
     let has_literal = false
@@ -486,8 +520,10 @@ priv fn CheckerPtr.has_null_elements(c: CheckerPtr, found: types.Type, want: typ
 // shortcut: a receiver with a `Nothing` can be the `Nothing!` of such a call, which the checker's
 // own types don't tell from a `Nothing?`.
 priv fn has_lenient_type(cd: check.CandidatePtr) -> bool needs { arena.Memory } {
-    cd.get().callee.f.get().ret.is_platform || has_lenient_args(cd) || cd.get().callee.ext.has({ part => part.kind == .Null || part.kind == .Nothing })
+    cd.get().callee.f.get().ret.is_platform || has_lenient_args(cd) || takes_null(cd)
 }
+
+priv fn takes_null(cd: check.CandidatePtr) -> bool needs { arena.Memory } { cd.get().callee.ext.has({ part => part.kind == .Null || part.kind == .Nothing }) }
 
 /// Whether the type arguments of an object that the function of `cd` gives come from Java.
 priv fn has_lenient_args(cd: check.CandidatePtr) -> bool needs { arena.Memory } {

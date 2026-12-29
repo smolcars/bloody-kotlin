@@ -683,6 +683,7 @@ that returns one. None has a fix planned yet.
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
 - `if (x is U?) { val y = x; return y }` for an `x: T` in a function that returns a `T`, with a reified
   `U : Any`: an intersection can't say yet that its null is that of the `T` and not of the `U`.
+  Nor is `x` a `U?` after `x == null || x is U`.
 - `if (x == null) { val z = x; return z }` for an `x: T` in a function that returns a `T`, and
   `listOf(x)` for a `List<T>` there: "Nothing? but T was expected". `return x` works.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.

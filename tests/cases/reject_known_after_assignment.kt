@@ -624,3 +624,187 @@ fun f(start: String?, end: String?, c: Boolean): Int {
     return x.length
 }
 fun main() { println(f("a", null, true)) }
+// CASE: the last argument, after a lambda in the first one
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: E, end: E): String {
+    var e = start
+    two(run { e = end; 1 }, if (e == E.X) return "x" else 2)
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.X, E.Y)) }
+// CASE: in the last argument, after a lambda in the first one
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+object C : S
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: S, end: S) {
+    var s = start
+    two(run { s = end; 1 }, if (s !is A) (when (s) { is B -> "b"; is C -> "c" }) else "a")
+}
+fun main() { f(A, B) }
+// CASE: the last argument, after a lambda in a call in the first one
+// REJECT: exhaustive
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: Boolean): String {
+    var b = start
+    two(two(run { b = !b; 1 }, 2), if (b == true) return "true" else 3)
+    return when (b) { false -> "false" }
+}
+fun main() { println(f(true)) }
+// CASE: a Boolean in the last argument, after a lambda in the first one
+// REJECT: exhaustive
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: Boolean, end: Boolean) {
+    var b = start
+    two(run { b = end; 1 }, if (b != true) (when (b) { false -> "false" }) else "true")
+}
+fun main() { f(true, false) }
+// CASE: another name of a value, assigned on the right of an operator whose left side decides or that returns
+// REJECT: nullable
+fun f(first: String?, c: Boolean): Int {
+    var s = first
+    s != null || ((if (c) { s = "abc"; true } else { s = "x"; true }) && return 0)
+    return s.length
+}
+fun main() { println(f("a", true)) }
+// CASE: another name of a value, assigned and checked again on the right
+// REJECT: nullable
+fun f(first: String?, next: String?): Int {
+    var s = first
+    return if (s != null || run { s = next; true } && s != null) s.length else 0
+}
+fun main() { println(f("a", null)) }
+// CASE: another name of an enum's value, assigned and checked again on the right
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(first: E, next: E): String {
+    var e = first
+    return if (e != E.X || run { e = next; true } && e != E.X) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
+}
+fun main() { println(f(E.X, E.Y)) }
+// CASE: an entry that both branches on the right assign
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(first: E, c: Boolean): String {
+    var e: E = first
+    return if (c && (if (first == E.Z) { e = E.Y; true } else { e = E.Y; true })) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
+}
+fun main() { println(f(E.X, true)) }
+// CASE: a value that fits the smart cast, but was ruled out
+// REJECT: exhaustive
+fun f(start: Boolean?, next: Boolean): String {
+    var b: Boolean? = start
+    if (b == true) { b = next; println("set") } else return "other"
+    return when (b) { true -> "true" }
+}
+fun main() { println(f(true, false)) }
+// CASE: an entry that fits the smart cast, but was ruled out
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(start: E?, next: E): String {
+    var e: E? = start
+    if (e == null || e == E.X) return "x" else { e = next; println("set") }
+    return when (e) { E.Y -> "y"; E.Z -> "z" }
+}
+fun main() { println(f(E.Y, E.X)) }
+// CASE: a value that fits, assigned by a lambda whose call is done
+// REJECT: nullable
+fun f(start: String?): Int {
+    var s: String? = start
+    if (s != null) { run { s = "abc" }; println("set") } else return 0
+    return s.length
+}
+fun main() { println(f("a")) }
+// CASE: a value that fits, assigned by the lambda of an inline function without a contract
+// REJECT: nullable
+fun f(start: String?): Int {
+    var s: String? = start
+    if (s == null) return 0 else { listOf(1).forEach { s = "abc" }; println("set") }
+    return s.length
+}
+fun main() { println(f("a")) }
+// CASE: an object that fits, assigned by a lambda in a branch of its own
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+fun f(start: S, c: Boolean): String {
+    var s: S = start
+    if (s !is B) return "a" else { if (c) run { s = B }; println("set") }
+    return when (s) { is B -> "b" }
+}
+fun main() { println(f(B, true)) }
+// CASE: another name of a variable that a lambda in an earlier argument assigns
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+object C : S
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: S, end: S) {
+    var s = start
+    two(run { s = end; 1 }, if (s !is A) { val y = s; when (y) { is B -> "b"; is C -> "c" } } else "a")
+}
+fun main() { f(A, B) }
+// CASE: a property's property of a variable that a lambda in an earlier argument assigns
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+class In(val e: E)
+class Out(val i: In)
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: Out, end: Out) {
+    var o = start
+    two(run { o = end; 1 }, if (o.i.e != E.X) (when (o.i.e) { E.Y -> "y"; E.Z -> "z" }) else "x")
+}
+fun main() { f(Out(In(E.X)), Out(In(E.Y))) }
+// CASE: a value that fits, assigned on one way through a loop in the branch that goes on
+// REJECT: nullable
+fun f(start: String?, c: Boolean): Int {
+    var s: String? = start
+    if (s == null) return 0 else { for (i in 1..2) { if (c) s = "a" }; println("set") }
+    return s.length
+}
+fun main() { println(f("abc", true)) }
+// CASE: an object that fits, assigned on one way through a loop in the branch that goes on
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+fun f(start: S, c: Boolean): String {
+    var s: S = start
+    if (s !is B) return "a" else { for (i in 1..2) { if (c) s = B }; println("set") }
+    return when (s) { is B -> "b" }
+}
+fun main() { println(f(B, true)) }
+// CASE: a value that fits, assigned by the initializer of an object
+// REJECT: nullable
+fun f(start: String?): Int {
+    var s: String? = start
+    if (s == null) return 0 else { val o = object { val n = run { s = "a"; 1 } }; println(o.n) }
+    return s.length
+}
+fun main() { println(f("abc")) }
+// CASE: a value that fits, assigned in a loop, beside a local that hides the variable in the last call of the branch
+// REJECT: nullable
+fun f(start: String?, c: Boolean): Int {
+    var s: String? = start
+    if (s == null) return 0 else {
+        for (i in 1..2) { if (c) s = "a" }
+        if (c) { var s = "x"; run { s = "b" } }
+    }
+    return s.length
+}
+fun main() { println(f("abc", true)) }
+// CASE: a value that fits, assigned in a loop in a later argument, beside a local that hides the variable
+// REJECT: nullable
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: String?, c: Boolean): Int {
+    var s: String? = start
+    two(if (s == null) return 0 else 1, if (c) { for (i in 1..2) { if (i > 1) s = "a" }; 1 } else { var s = 1; s = 2; s })
+    return s.length
+}
+fun main() { println(f("abc", true)) }

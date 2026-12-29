@@ -59,8 +59,7 @@ priv fn CheckerPtr.check_variable(c: check.CheckerPtr, s: syntax.VarStmtPtr, sit
     let v = types.VarSymPtr.new_(types.VarSym { name: s.get().name, type: t, kind: .Local, mutable: s.get().mutable, decl: s.as_node(), deferred: s.get().init.is_nil() && !s.get().lateinit })
     s.update { it => it.sym = .Some(v) }
     if found.is_uninferred {
-        if c.get().pcla_state.uninferred.is_nil() { c.update { it => it.pcla_state.uninferred = arena.Table.new<types.VarSymPtr, bool>() } }
-        c.get().pcla_state.uninferred.set(v, true)
+        c.update { it => it.pcla_state.uninferred.put(v, true) }
     }
     if s.get().lateinit {
         c.lateinit_checks(s.get().lateinit_p, s.get().mutable, !s.get().init.is_nil(), false, true, t)
@@ -69,8 +68,7 @@ priv fn CheckerPtr.check_variable(c: check.CheckerPtr, s: syntax.VarStmtPtr, sit
     if s.get().mutable && site.b is .Some(block) && block.get().stmts.at(site.i) == s.as_node() { c.get().flow_vars.var_sites.set(v, site) }
     if s.get().type.is_none() && !s.get().init.is_nil() && !check.enum_entry_name(s.get().init).is_empty() {
         // See `csr_ambiguity`.
-        if c.get().warn_notes.entry_locals.is_nil() { c.update { it => it.warn_notes.entry_locals = arena.Table.new<types.VarSymPtr, bool>() } }
-        c.get().warn_notes.entry_locals.set(v, true)
+        c.update { it => it.warn_notes.entry_locals.put(v, true) }
     }
     if v.get().deferred { c.update { it => it.deferred += 1 } }
     if !s.get().mutable && !s.get().init.is_nil() && types.Type.same(t.flex(), types.BOOL_TYPE) { c.cond_val(v, s.get().init) }
@@ -182,14 +180,15 @@ priv fn CheckerPtr.cond_val(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax.N
     if_true = c.lasting_narrows(if_true)
     if_false = c.lasting_narrows(if_false)
     if if_true.len() == 0 && if_false.len() == 0 { return }
-    if c.get().flow_vars.conds.is_nil() { c.update { it => it.flow_vars.conds = arena.Table.new<types.VarSymPtr, [arena.Row<check.Narrow>; 2]>() } }
-    c.get().flow_vars.conds.set(v, [if_true, if_false])
+    c.update { it => it.flow_vars.conds.put(v, [if_true, if_false]) }
 }
 
 priv fn CheckerPtr.lasting_narrows(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let lasting = arena.Row<check.Narrow> {}
     for i in 0..narrows.len() {
-        let narrow = narrows.at(i)
+        // That `x` assigns a variable is known here already, and a later read of `v` doesn't assign it again.
+        let narrow = check.Narrow { is_reassigned: false, ..narrows.at(i) }
+        if narrow.only_not && narrow.not.is_none() { continue }
         let is_constant = !narrow.sym.get().mutable && (if narrow.recv is .Some(recv) { !recv.get().mutable } else { true })
         let is_variable = narrow.recv.is_none() && check.is_var(narrow.sym)
         // Of a `var` that the lambda it is in assigns too, that it isn't null or is of a type: a read says whether the smart cast is stable.
@@ -206,7 +205,8 @@ priv fn CheckerPtr.lasting_narrows(c: check.CheckerPtr, narrows: arena.Row<check
 pub fn CheckerPtr.bind_value(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax.Node, is_typed: bool) needs { arena.Memory } {
     if !is_typed {
         c.note_entry_value(v, x)
-        if c.narrow_key_of(x) is .Some(key) && c.aliasable(key) { c.alias(v, key) }
+                // `v = v` and `v = v.next` end what the old value told.
+                if c.narrow_key_of(x) is .Some(key) && c.variable_of(flow_key(key)) != v && c.aliasable(key) { c.alias(v, key) }
     }
     if v.get().mutable || !types.may_be_null(v.get().type) { return }
     let implied = c.aliasable_narrows(joined_narrows(c.safe_receivers(x), c.safe_cast_non_null(x)))
@@ -218,8 +218,7 @@ pub fn CheckerPtr.bind_value(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax.
         if c.member_key(m, syntax.node(x).type()) is .Some(key) && types.may_be_null(key.t) && c.aliasable(key) { implied = joined_narrows(implied, arena.Row.of([check.Narrow { t: key.t.non_null(), ..key }])) }
     }
     if implied.len() == 0 { return }
-    if c.get().flow_vars.implied.is_nil() { c.update { it => it.flow_vars.implied = arena.Table.new<types.VarSymPtr, arena.Row<check.Narrow>>() } }
-    c.get().flow_vars.implied.set(v, implied)
+    c.update { it => it.flow_vars.implied.put(v, implied) }
 }
 
 priv fn CheckerPtr.aliasable_narrows(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
@@ -274,7 +273,8 @@ fn CheckerPtr.note_cast_value(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax
     if declared.kind != .Invalid && c.enum_type(declared) != c.enum_type(v.get().type) { v.update { it => it.cast_from = .Some(types.TypePtr.new_(declared)) } }
 }
 
-priv fn CheckerPtr.declared_property_type(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
+/// The type that the property `m` is declared with, for the receiver's type arguments. It's invalid for a safe call.
+fn CheckerPtr.declared_property_type(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
     let prop = m.get().prop ?? { return types.INVALID_TYPE }
     if m.get().safe || m.get().x.is_nil() { return types.INVALID_TYPE }
     types.subst_apply(c.member_subst(syntax.node(m.get().x).type(), prop.get().owner), prop.get().type)

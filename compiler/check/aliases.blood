@@ -61,9 +61,8 @@ pub fn CheckerPtr.aliasable(c: check.CheckerPtr, k: check.Narrow) -> bool needs 
 
 /// Records that the local `v` holds the value of `k`, as after `val v = x`, and so do the others that hold it, until one of them is assigned.
 pub fn CheckerPtr.alias(c: check.CheckerPtr, v: types.VarSymPtr, k: check.Narrow) needs { arena.Memory } {
-    if c.get().flow_vars.same_as.is_nil() { c.update { it => it.flow_vars.same_as = arena.Table.new<check.FlowKey, arena.Row<check.Narrow>>() } }
-    if c.get().flow_vars.alias_vars.is_nil() { c.update { it => it.flow_vars.alias_vars = arena.Table.new<types.VarSymPtr, bool>() } }
-    c.get().flow_vars.alias_vars.set(v, true)
+    c.update { it => it.flow_vars.same_as.make() }
+    c.update { it => it.flow_vars.alias_vars.put(v, true) }
     let of_v = check.FlowKey { sym: v }
     let itself = check.Narrow { recv: k.recv, sym: k.sym, t: if k.recv.is_none() { k.sym.get().type } else { k.t } }
     let same = arena.Row.joined<check.Narrow>([arena.Row.of([itself]), c.get().flow_vars.same_as.get(flow_key(k))])
@@ -72,6 +71,52 @@ pub fn CheckerPtr.alias(c: check.CheckerPtr, v: types.VarSymPtr, k: check.Narrow
         if other.recv.is_none() && other.sym == v { continue }
         c.get().flow_vars.same_as.set(of_v, c.get().flow_vars.same_as.get(of_v).with(other))
         c.get().flow_vars.same_as.set(flow_key(other), c.get().flow_vars.same_as.get(flow_key(other)).with(check.Narrow { sym: v, t: v.get().type }))
+    }
+}
+
+/// Notes that the local `v` isn't an alias anymore. Where the code here jumps, `restore_aliases` undoes it for the code after.
+fn CheckerPtr.end_alias(c: check.CheckerPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    if !c.get().flow_vars.alias_vars.get(v) { return }
+    c.get().flow_vars.alias_vars.remove(v)
+    c.update { it => it.flow_vars.ended_aliases = it.flow_vars.ended_aliases.with(v) }
+}
+
+/// Undoes what `end_alias` did since there were `count` of `ended_aliases`.
+fn CheckerPtr.restore_aliases(c: check.CheckerPtr, count: i64) needs { arena.Memory } {
+    let ended = c.get().flow_vars.ended_aliases
+    for v in ended.from(count).view() { c.get().flow_vars.alias_vars.set(v, true) }
+    c.update { it => it.flow_vars.ended_aliases = ended.sub(0, count) }
+}
+
+/// Undoes it at the end of a branch, for the next one: in `if (c) v = "a" else if (v != null) v.length`, v is still an alias in the second. `merge` does it again.
+fn CheckerPtr.put_off_ended_aliases(c: check.CheckerPtr, exit: arena.Ref<check.BranchExit>, count: i64) needs { arena.Memory } {
+    // Those that a lambda ended are aliases again after it.
+    let ended = c.get().flow_vars.ended_aliases.from(count).duplicate().remove_matching({ v => c.get().flow_vars.alias_vars.get(v) })
+    exit.update { it => it.ended_aliases = ended }
+    c.restore_aliases(count)
+}
+
+/// Whether a check of the local `v` says nothing here: code that may run at any time assigned it while it was an alias, or the function or class here does. K2 makes that a check of the
+/// value that it was an alias of, until the code here assigns `v`, or starts a loop that does.
+fn CheckerPtr.is_stale_alias(c: check.CheckerPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    check.is_var(v) && c.get().flow_vars.alias_vars.get(v) && (c.get().flow_vars.nested_assigns.get(v).len() > 0 || c.is_assigned_in_frame(v))
+}
+
+/// Notes whether a check of `x`, which reads the local `v`, says nothing. What it says is only asked for later, when more code may have assigned `v`.
+fn CheckerPtr.note_stale_read(c: check.CheckerPtr, x: syntax.IdentPtr, v: types.VarSymPtr) needs { arena.Memory } {
+    if c.is_stale_alias(v) {
+        c.update { it => it.flow_vars.stale_reads.put(x, true) }
+    } else {
+        c.get().flow_vars.stale_reads.remove(x)
+    }
+}
+
+fn CheckerPtr.is_stale_read(c: check.CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .Ident(name) => c.get().flow_vars.stale_reads.get(name)
+        .NotNull(e) => c.is_stale_read(e.get().x)
+        .Checked(e) => c.is_stale_read(e.get().x)
+        _ => false
     }
 }
 
@@ -161,11 +206,19 @@ fn CheckerPtr.assigned_vars(c: check.CheckerPtr, nodes: arena.Row<syntax.Node>) 
         let node = nodes.at(i)
         if node.is_nil() { continue }
         let names = c.assigns(node)
-        // `x++` as an argument or a condition
-        if assigned_name(node) is .Some(own) && !has_name(names, own) { names = names.duplicate().with(own) }
         for j in 0..names.len() {
             if c.get().state.r#scope.find(names.at(j)) is .Some((v, _)) && check.is_var(v) && !found.any_match({ other => other == v }) { found.push(v) }
         }
+    }
+    found
+}
+
+/// Those that one of `nodes` doesn't only assign in code that may run at any time.
+fn CheckerPtr.assigned_in_place(c: check.CheckerPtr, nodes: arena.Row<syntax.Node>) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    let found = arena.Row<types.VarSymPtr> {}
+    for node in nodes.view() {
+        let later = check.escaping_assigns(node)
+        found.push_all(c.assigned_vars(arena.Row.of([node])).remove_matching({ v => has_name(later, v.get().name) }))
     }
     found
 }
@@ -182,7 +235,7 @@ fn CheckerPtr.drop_members(c: check.CheckerPtr, v: types.VarSymPtr) needs { aren
         }
         scope = scope.parent()
     }
-    for i in 0..keys.len() { c.add_narrow(check.Narrow { recv: keys.at(i).recv, sym: keys.at(i).sym, t: keys.at(i).sym.get().type, is_reassigned: true }) }
+    for i in 0..keys.len() { c.add_narrow(check.Narrow { recv: keys.at(i).recv, sym: keys.at(i).sym, t: DROPPED, is_reassigned: true }) }
 }
 
 /// Keeps the aliases that all of `exits` have, the ends of branches that go on. The ends of their scopes undid them.

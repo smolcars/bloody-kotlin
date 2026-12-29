@@ -20,7 +20,7 @@ pub fn CheckerPtr.assigned_nested(c: check.CheckerPtr, v: types.VarSymPtr, t: ty
     // while they do.
     let is_in_place = c.is_in_object_initializer(depth)
     // An alias can be bound again (see `bind_value`).
-    if is_nested && !is_in_place { c.get().flow_vars.nested_assigns.set(v, c.get().flow_vars.nested_assigns.get(v).with(t)) } else if !is_in_place { c.get().flow_vars.alias_vars.remove(v) }
+    if is_nested && !is_in_place { c.get().flow_vars.nested_assigns.set(v, c.get().flow_vars.nested_assigns.get(v).with(t)) } else if !is_in_place { c.end_alias(v) }
     if is_in_place || is_nested && depth < c.get().state.lambdas.len() {
         let key = check.VarFrame { v: v, frame: c.get().state.lambdas.at(depth) }
         c.get().flow_vars.frame_assigns.set(key, c.get().flow_vars.frame_assigns.get(key).with(t))
@@ -29,8 +29,7 @@ pub fn CheckerPtr.assigned_nested(c: check.CheckerPtr, v: types.VarSymPtr, t: ty
 
 /// Records that the assignment `s` of a local has been checked and assigns a value of type `t`.
 pub fn CheckerPtr.assign_checked(c: check.CheckerPtr, s: syntax.AssignPtr, t: types.Type) needs { arena.Memory } {
-    if c.get().flow_vars.assign_types.is_nil() { c.update { it => it.flow_vars.assign_types = arena.Table.new<syntax.AssignPtr, types.Type>() } }
-    c.get().flow_vars.assign_types.set(s, t)
+    c.update { it => it.flow_vars.assign_types.put(s, t) }
 }
 
 /// Narrows a `val` property that an initializer block or a constructor assigns to the type `t` of the value, as `assigned_var` does a local.
@@ -46,10 +45,12 @@ pub fn CheckerPtr.assigned_val(c: check.CheckerPtr, target: syntax.Node, t: type
 
 /// The smart casts of `variables` in the `catch` and `finally` blocks of a `try` whose `blocks` assign them. They may run after any of those assignments, so as in kotlinc a variable has the
 /// common type of the one before the `try` and of the values assigned: String after `s = ""` before and in it. It has its declared type if nested code or anything but `=` assigns it.
+/// Nor are the variables aliases there (see `end_alias`).
 pub fn CheckerPtr.try_assigned(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, blocks: arena.Row<syntax.BlockPtr>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
     for i in 0..variables.len() {
         let v = variables.at(i)
+        c.end_alias(v)
         let joined: Option<types.Type> = .Some(c.get().state.r#scope.narrowed(v))
         for j in 0..blocks.len() { check.inspect(blocks.at(j).as_node(), { n => c.join_assigned(v, n, mut joined) }) }
         if joined is .Some(t) && !types.Type.same(t, v.get().type) && c.subtype(t, v.get().type) { found.push(check.Narrow { sym: v, t: t }) }
@@ -90,17 +91,7 @@ priv fn CheckerPtr.type_with_assigned(c: check.CheckerPtr, v: types.VarSymPtr, b
 /// statement of an `init` block and nothing else there assigns it, and to its declared type otherwise.
 pub fn CheckerPtr.object_init_assigns(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
     let assigned: Vec<InitializedLocal> = Vec.new()
-    for supertype in d.get().supers.view() {
-        if supertype.get().call is .Some(call) { note_initialized(call.as_node(), mut assigned) }
-        if !supertype.get().delegate.is_nil() { note_initialized(supertype.get().delegate, mut assigned) }
-    }
-    for i in 0..d.get().members.len() {
-        match syntax.node(d.get().members.at(i)) {
-            .InitBlock(block) => note_initialized(block.get().body.as_node(), mut assigned)
-            .PropDecl(property) => if !property.get().init.is_nil() { note_initialized(property.get().init, mut assigned) }
-            _ => {}
-        }
-    }
+    note_object(d, mut assigned)
     for i in 0..d.get().members.len() { if syntax.node(d.get().members.at(i)) is .InitBlock(block) { note_statements(block.get().body, mut assigned) } }
     for local in assigned {
         let v = local.variable
@@ -123,16 +114,42 @@ priv struct InitializedLocal {
     last: Option<syntax.AssignPtr> = .None
 }
 
-/// Counts the assignments in `code`, not those in nested functions and classes.
+/// The code of the object expression `d` that runs in place: the arguments of the superclass, the values that it delegates to and the initializers.
+fn initializers_of(d: syntax.ClassDeclPtr) -> arena.Row<syntax.Node> needs { arena.Memory } {
+    let code = arena.Row<syntax.Node> {}
+    for supertype in d.get().supers.view() {
+        code.push(syntax.CallPtr.node_of(supertype.get().call))
+        code.push(supertype.get().delegate)
+    }
+    for member in d.get().members.view() {
+        match syntax.node(member) {
+            .InitBlock(block) => code.push(block.get().body.as_node())
+            .PropDecl(property) => code.push(property.get().init)
+            _ => {}
+        }
+    }
+    code
+}
+
+/// Counts the assignments in the initializers of the object expression `d`.
+priv fn note_object(d: syntax.ClassDeclPtr, mut assigned: Vec<InitializedLocal>) needs { arena.Memory } {
+    for code in initializers_of(d).view() { note_initialized(code, mut assigned) }
+}
+
+/// Counts the assignments in `code`, not those in nested functions and classes that may run at any time.
 priv fn note_initialized(code: syntax.Node, mut assigned: Vec<InitializedLocal>) needs { arena.Memory } {
     check.inspect(code, { n =>
-        let is_nested = match syntax.node(n) {
-            .Lambda(lambda) => !runs_during_call(lambda)
-            .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => true
-            _ => false
+        match syntax.node(n) {
+            .Lambda(lambda) => { return runs_during_call(lambda) }
+            .LocalFun(_) | .LocalClass(_) => { return false }
+            .ObjectExpr(object) => {
+                note_object(object.get().decl, mut assigned)
+                return false
+            }
+            .Assign(s) => if syntax.node(s.get().target) is .Ident(target) && target.get().sym is .Some(sym) { count_assignment(sym, mut assigned) }
+            _ => {}
         }
-        if syntax.node(n) is .Assign(s) && syntax.node(s.get().target) is .Ident(target) && target.get().sym is .Some(sym) { count_assignment(sym, mut assigned) }
-        !is_nested
+        true
     })
 }
 

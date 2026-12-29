@@ -10,10 +10,10 @@ pub fn joined_narrows(first: arena.Row<check.Narrow>, second: arena.Row<check.Na
 pub fn CheckerPtr.narrowing(c: check.CheckerPtr, cond: syntax.Node) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
     let none = arena.Row<check.Narrow> {}
     match syntax.node(cond) {
-        .Binary(x) => if (x.get().op is syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ) { c.outlasting(cond, c.equality_narrows(x)) } else { c.binary_narrows(x) }
+        .Binary(x) => if (x.get().op is syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ) { c.equality_narrows(x) } else { c.binary_narrows(x) }
         // `-x`, `+x` or `!x` of an operator function gives what its contract says (AllowContractsOnSomeOperators).
         .Unary(x) => if x.get().call is .Some(written_call) { c.narrowing(written_call.as_node()) } else if x.get().op == syntax.NOT { swapped_narrows(c.narrowing(x.get().x)) } else { (none, none) }
-        .Call(x) => c.outlasting(cond, c.call_narrows(x))
+        .Call(x) => c.call_narrows(x)
         // `if (f(v)!!)`: what the `Boolean?` result of `f` says, as that of `f(v)`.
         .NotNull(x) => if syntax.node(x.get().x) is .Call(call) { c.narrowing(call.as_node()) } else { (none, none) }
         .Is(x) => c.outlasting(cond, c.is_narrows(x))
@@ -28,19 +28,26 @@ priv fn swapped_narrows(n: (arena.Row<check.Narrow>, arena.Row<check.Narrow>)) -
 /// Those of `n`, what `cond` being true or false says, that its own assignments don't end.
 priv fn CheckerPtr.outlasting(c: check.CheckerPtr, cond: syntax.Node, n: (arena.Row<check.Narrow>, arena.Row<check.Narrow>)) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } { (c.without_assigned(n.0, cond), c.without_assigned(n.1, cond)) }
 
-/// Those of `narrows` that aren't of a variable that `code` assigns, or of its properties: what `x?.let { x = null; 1 } != null` says of `x` was true of its old value.
+/// Those of `narrows` that still hold after `code`: what `x?.let { x = null; 1 } != null` says of `x` was true of its old value.
 fn CheckerPtr.without_assigned(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>, code: syntax.Node) -> arena.Row<check.Narrow> needs { arena.Memory } {
-    if !narrows.any_match({ n => c.is_based_on_var(n) }) { return narrows }
-    let assigned = c.assigned_vars(arena.Row.of([code]))
-    if assigned.len() == 0 { narrows } else { c.narrows_not_of(assigned, narrows) }
+    c.narrows_after(arena.Row.of([code]), narrows)
 }
 
-/// Those of `narrows` that aren't of `variables` or their properties.
+/// Those of `narrows` that still hold after `code`, which may assign their variables.
+fn CheckerPtr.narrows_after(c: check.CheckerPtr, code: arena.Row<syntax.Node>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    // Most are of no `var`, and the code needn't be walked.
+    if narrows.any_match({ n => c.is_based_on_var(n) }) { c.narrows_not_of(c.assigned_vars(code), narrows) } else { narrows }
+}
+
+/// Those of `narrows` that aren't of `variables` or read through them.
 fn CheckerPtr.narrows_not_of(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
-    narrows.duplicate().remove_matching({ n => {
-        let of = c.variable_of(flow_key(n))
-        variables.any_match({ v => v == of })
-    } })
+    narrows.duplicate().remove_matching({ n => c.is_narrow_of(n, variables) })
+}
+
+/// Whether `n` is of one of `variables` or read through one.
+fn CheckerPtr.is_narrow_of(c: check.CheckerPtr, n: check.Narrow, variables: arena.Row<types.VarSymPtr>) -> bool needs { arena.Memory } {
+    let of = c.variable_of(flow_key(n))
+    variables.any_match({ v => v == of })
 }
 
 /// The smart casts of the condition that the Boolean `v` holds. A local that holds the value of a Boolean val (see `alias`), as the `b` of `val a = x != null; var b = a`,
@@ -66,7 +73,7 @@ priv fn CheckerPtr.call_narrows(c: check.CheckerPtr, x: syntax.CallPtr) -> (aren
     // The contract's `returns(true)` and `returns(false)`. A Boolean isn't null either, so also its `returnsNotNull()`, and `returns()`.
     let (if_true, if_false) = c.cond_contract_narrows(x)
     // Where `a.equals(b)` is true, `b` is of the equality bound of the class of `a`.
-    (joined_narrows(if_true, c.equals_call_narrows(x)), if_false)
+    (joined_narrows(if_true, c.without_assigned(c.equals_call_narrows(x), x.as_node())), if_false)
 }
 
 // Binary operators.
@@ -87,10 +94,78 @@ priv fn CheckerPtr.binary_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (
         }
         syntax.IN | syntax.NOT_IN => {
             let .Some(call) = call else { return (none, none) }
-            if call.get().sym.is_nil() || call.get().sym.get().implies.len() == 0 { (none, none) } else if x.get().op == syntax.IN { c.narrowing(call.as_node()) } else { swapped_narrows(c.narrowing(call.as_node())) }
+            let implies = call.get().sym is .Some(called) && called.get().implies.len() > 0
+            if !implies { (none, none) } else if x.get().op == syntax.IN { c.narrowing(call.as_node()) } else { swapped_narrows(c.narrowing(call.as_node())) }
         }
         _ => (none, none)
     }
+}
+
+/// What code on the right of `&&` or `||`, or a guard, leaves of the variables that it assigns
+@derive(Copy)
+pub struct RightSide {
+    /// The smart casts at its end: `i` is an Int after `i++ > 0`.
+    narrows: arena.Row<check.Narrow>
+    /// What they aren't there: none of the values that were ruled out before the assignment, but those that were after it.
+    excluded: arena.Row<check.Narrow>
+    /// Those that are an alias of another value there (see `alias`). As in K2 they have no smart cast after the whole, even if they're checked after the assignment: `line` in
+    /// `b && (run { line = next; true } && line != null)`.
+    aliased: arena.Row<types.VarSymPtr>
+    /// Those that were an alias before. What the condition on the left says of one, K2 knows of the other value only: after `var s = x`, `s` has no smart cast where
+    /// `s != null || (if (c) { s = "a"; true } else { s = "b"; true })` is true. After `var s: String? = x` it has.
+    were_aliases: arena.Row<types.VarSymPtr>
+}
+
+/// The variables that the code `y` assigns and that are an alias of another value before it.
+fn CheckerPtr.aliases_assigned_in(c: check.CheckerPtr, y: syntax.Node) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    // Most code has none, and needn't be walked.
+    if c.get().flow_vars.alias_vars.len() == 0 { return arena.Row<types.VarSymPtr> {} }
+    c.assigned_vars(arena.Row.of([y])).remove_matching({ v => !c.get().flow_vars.alias_vars.get(v) })
+}
+
+/// What `y` leaves of the variables that it assigns, if it does. It has just been checked in the current scope. `were_aliases` are those of `aliases_assigned_in` before that.
+fn CheckerPtr.end_of_right_side(c: check.CheckerPtr, y: syntax.Node, were_aliases: arena.Row<types.VarSymPtr>) -> Option<check.RightSide> needs { arena.Memory } {
+    if !c.has_vars() { return .None }
+    let assigned = c.assigned_vars(arena.Row.of([y]))
+    if assigned.len() == 0 { return .None }
+    let scope = c.get().state.r#scope
+    // The scope is that of `y`, and has only what it made an alias.
+    let aliased = scope.aliased().duplicate().remove_matching({ v => c.get().flow_vars.same_as.get(check.FlowKey { sym: v }).len() == 0 })
+    let last = arena.Row<check.Narrow> {}
+    let all = scope.narrows()
+    let i = all.len() - 1
+    while i >= 0 {
+        let n = all.at(i)
+        if !n.only_not && c.is_narrow_of(n, assigned) && !last.any_match({ other => check.FlowKey.same(flow_key(other), flow_key(n)) }) { last.push(check.Narrow { not: .None, is_reassigned: false, is_assigned: false, ..n }) }
+        i -= 1
+    }
+    // That one has no smart cast isn't said here: a check after the assignment may have given it one since.
+    let narrows = last.remove_matching({ n => c.is_narrow_of(n, aliased) || n.unstable.kind == .Invalid && types.Type.same(n.t, without_cast(flow_key(n))) })
+    let excluded = arena.Row<check.Narrow> {}
+    for v in assigned.view() {
+        let known = scope.excluded(.None, v)
+        // K2 knows a variable that was assigned an entry as an alias of it, which it isn't after the whole.
+        let not: Option<arena.Ref<check.Coverage>> = if known is .Some(values) && values.get().assigned.len() > 0 { .None } else { known }
+        excluded.push(check.Narrow { sym: v, t: v.get().type, not, only_not: true, is_reassigned: true, is_assigned: scope.is_assigned(v) })
+    }
+    .Some(check.RightSide { narrows, excluded, aliased, were_aliases })
+}
+
+/// Those of `narrows`, what the value of code says, that hold where it ends as `end`.
+fn CheckerPtr.narrows_at_end(c: check.CheckerPtr, end: Option<check.RightSide>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if end is .Some(end) { c.narrows_not_of(end.aliased, narrows) } else { narrows }
+}
+
+/// What `known`, the smart casts with which the code `y` runs, is once it ends as `end`. Its assignments end some: `x != null && f().also { x = null }`.
+fn CheckerPtr.known_at_end(c: check.CheckerPtr, end: Option<check.RightSide>, y: syntax.Node, known: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let .Some(end) = end else { return known }
+    joined_narrows(joined_narrows(c.without_assigned(known, y), end.narrows), end.excluded)
+}
+
+/// What holds after the right side of `x` has run, an `&&` or `||`, if its value says `narrows`. Its `x!!` and `x as Boolean` smart-cast `x` too.
+priv fn CheckerPtr.right_side_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let y = x.get().y
+    c.narrows_at_end(c.get().flow_vars.right_sides.find(x), joined_narrows(narrows, c.without_assigned(c.ran_narrows(y), y)))
 }
 
 /// The smart casts of the right side of `&&` or `||`, which build on `known`, those of the left side: `x is Int? && x != null` makes `x` an Int.
@@ -102,13 +177,20 @@ priv fn CheckerPtr.right_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr, known
     narrows
 }
 
-/// What `known`, the smart casts with which the right side of the `&&` or `||` x runs, are after that. Its assignments end some: `x != null && f().also { x = null }`.
+/// The smart casts where one side decides an `&&` or `||` whose right side ends as `end`: its left side, whose value says `first` then, or its right side, at whose end `known` holds and whose
+/// value says `second` then.
+fn CheckerPtr.narrows_of_either(c: check.CheckerPtr, end: Option<check.RightSide>, first: arena.Row<check.Narrow>, known: arena.Row<check.Narrow>, second: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    c.either_narrows(c.without_aliases(end, first), known, c.narrows_at_end(end, second))
+}
+
+/// Those of `narrows`, what the left side of an `&&` or `||` says, that K2 still knows where the right side, which ends as `end`, may have run (see `RightSide.were_aliases`).
+priv fn CheckerPtr.without_aliases(c: check.CheckerPtr, end: Option<check.RightSide>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if end is .Some(end) { c.narrows_not_of(end.were_aliases, narrows) } else { narrows }
+}
+
+/// What `known`, the smart casts with which the right side of the `&&` or `||` x runs, is once that has run.
 fn CheckerPtr.after_right_side(c: check.CheckerPtr, x: syntax.BinaryPtr, known: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
-    let assigned = c.get().flow_vars.right_assigned.get(x)
-    if assigned.len() == 0 { return known }
-    let variables = arena.Row<types.VarSymPtr> {}
-    for n in assigned.view() { variables.push(n.sym) }
-    c.narrows_not_of(variables, known).with_all(assigned)
+    c.known_at_end(c.get().flow_vars.right_sides.find(x), x.get().y, known)
 }
 
 priv fn CheckerPtr.and_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
@@ -116,15 +198,16 @@ priv fn CheckerPtr.and_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (are
     // As in K2, the right side of `false && b`, which never runs, smart-casts nothing.
     if is_false_literal(x.get().x) { return (none, none) }
     let (left_true, left_false) = c.narrowing(x.get().x)
-    let left_true = c.after_right_side(x, left_true)
-    let (right_true, right_false) = c.right_narrows(x, left_true)
     // `a != null && throw E()` is never true, and code that can't be reached learns nothing. It's false where `a` is.
     if check.never_completes(x.get().y) { return (none, left_false) }
+    let known = c.after_right_side(x, left_true)
+    let right = c.right_narrows(x, known)
+    let if_false = c.narrows_of_either(c.get().flow_vars.right_sides.find(x), left_false, known, right.1)
     // `a && (b || throw E()) && false`: never true either.
-    if check.ends_false(x.get().y) { return (none, c.either_narrows(left_false, left_true, right_false)) }
+    if check.ends_false(x.get().y) { return (none, if_false) }
     if check.is_true_literal(x.get().y) { return (left_true, left_false) }
-    // The right side ran if it's true, so its `x!!` and `x as Boolean` smart-cast `x`.
-    (joined_narrows(joined_narrows(left_true, right_true), c.without_assigned(c.ran_narrows(x.get().y), x.get().y)), c.either_narrows(left_false, left_true, right_false))
+    // The right side ran if it's true.
+    (joined_narrows(known, c.right_side_narrows(x, right.0)), if_false)
 }
 
 priv fn CheckerPtr.or_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
@@ -132,14 +215,15 @@ priv fn CheckerPtr.or_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (aren
     if check.is_true_literal(x.get().x) { return (none, none) }
     if is_false_literal(x.get().x) { return c.narrowing(x.get().y) }
     let (left_true, left_false) = c.narrowing(x.get().x)
-    let left_false = c.after_right_side(x, left_false)
-    let (right_true, right_false) = c.right_narrows(x, left_false)
     // Never false, and true where the left side is.
     if check.never_completes(x.get().y) { return (left_true, none) }
     if is_false_literal(x.get().y) { return (left_true, left_false) }
+    let known = c.after_right_side(x, left_false)
+    let right = c.right_narrows(x, known)
     // `a || (b && throw E())` is true only where `a` is.
-    let if_true = if check.ends_false(x.get().y) { left_true } else { c.either_narrows(left_true, left_false, right_true) }
-    (if_true, joined_narrows(joined_narrows(left_false, right_false), c.without_assigned(c.ran_narrows(x.get().y), x.get().y)))
+    let end = c.get().flow_vars.right_sides.find(x)
+    let if_true = if check.ends_false(x.get().y) { c.without_aliases(end, left_true) } else { c.narrows_of_either(end, left_true, known, right.0) }
+    (if_true, joined_narrows(known, c.right_side_narrows(x, right.1)))
 }
 
 priv fn is_false_literal(x: syntax.Node) -> bool needs { arena.Memory } { syntax.node(x) is .BoolLit(literal) && !literal.get().val }
@@ -186,7 +270,7 @@ priv fn CheckerPtr.equality_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) ->
         if_equal = joined_narrows(if_equal, ran)
         if_different = joined_narrows(if_different, ran)
     }
-    if (x.get().op is syntax.EQ | syntax.EQ_EQ_EQ) { c.equal_exclusions(x, if_equal, if_different) } else { c.equal_exclusions(x, if_different, if_equal) }
+    c.outlasting(x.as_node(), if (x.get().op is syntax.EQ | syntax.EQ_EQ_EQ) { c.equal_exclusions(x, if_equal, if_different) } else { c.equal_exclusions(x, if_different, if_equal) })
 }
 
 /// The smart casts of a comparison with null or a value that isn't null, for operands that are equal and for others. `a?.b == c` where `c` isn't null means that `a` isn't

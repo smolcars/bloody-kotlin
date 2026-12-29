@@ -36,8 +36,8 @@ pub fn CheckerPtr.choice(c: check.CheckerPtr, place: check.CallPlace, x: syntax.
 pub fn CheckerPtr.keep_choice(c: check.CheckerPtr, place: check.CallPlace, x: syntax.CallPtr, variable: types.Type, chosen: bool) needs { arena.Memory } {
     if !c.keeps_choice(place, x, variable) { return }
     let receiver = c.implicit_receiver(x) ?? { return }
-    if c.get().checking.choices.is_nil() { c.update { it => it.checking.choices = arena.Table.new<check.CallPlace, check.Choice>() } }
-    c.get().checking.choices.set(place, check.Choice { variable: variable, receiver: receiver, narrows: c.get().state.r#scope.narrows().duplicate(), arguments: x.get().args.len(), chosen: chosen })
+    let value = check.Choice { variable: variable, receiver: receiver, narrows: c.get().state.r#scope.narrows().duplicate(), arguments: x.get().args.len(), chosen: chosen }
+    c.update { it => it.checking.choices.put(place, value) }
 }
 
 /// The type of the implicit receiver that the call `x` is tried with: `f()` is tried with each in turn, at the same place. It is
@@ -70,9 +70,9 @@ pub fn CheckerPtr.for_trials(c: check.CheckerPtr, x: syntax.CallPtr) -> syntax.C
     call
 }
 
-/// Whether `x`, a call of `member`, can call a member of the receiver, rather than a local variable or an extension. With an
-/// implicit receiver an extension counts too: `with("q") { repeat(2) }` calls kotlin.text's.
-pub fn CheckerPtr.try_member(c: check.CheckerPtr, member: syntax.MemberPtr, x: syntax.CallPtr) -> check.Trial needs { arena.Memory } {
+/// Whether `x`, a call of `member`, can call a member of the receiver, which has the type `receiver`, rather than a local
+/// variable or an extension. With an implicit receiver an extension counts too: `with("q") { repeat(2) }` calls kotlin.text's.
+pub fn CheckerPtr.try_member(c: check.CheckerPtr, receiver: types.Type, member: syntax.MemberPtr, x: syntax.CallPtr) -> check.Trial needs { arena.Memory } {
     if c.get().pcla_state.pcla_runs.len() > 0 { return .Unknown }
     let before = c.start_trial()
     defer { c.end_trial(before) }
@@ -83,9 +83,14 @@ pub fn CheckerPtr.try_member(c: check.CheckerPtr, member: syntax.MemberPtr, x: s
     let scope = c.get().state.r#scope
     let variables = scope.vars()
     scope.set_vars(variables.clipped().with(types.VarSymPtr.new_(types.VarSym { name: member.get().name, type: types.INT_TYPE, kind: .Local, resolved: true })))
+    let errors = c.get().diagnostics.errs.len()
     let found = c.try_expression(twin.as_node())
+    // An argument can be ambiguous too.
+    let is_ambiguous = c.get().diagnostics.errs.from(errors).any_match({ e => e.get().name.is(AMBIGUITY) && (x.get().args.len() == 0 || e.get().pos.before(syntax.start_pos(x.get().args.at(0)))) })
     scope.set_vars(variables)
-    if member.get().written && !twin.get().sym.is_nil() && twin.get().sym.get().ext { .Fails } else { found }
+    let is_extension = if is_ambiguous { !c.is_ambiguous_among_members(receiver, member, x) } else { twin.get().sym is .Some(sym) && sym.get().ext }
+    // The receiver's own property comes before extensions too.
+    if is_extension && (member.get().written || c.type_has_property(receiver, member.get().name)) { .Fails } else { found }
 }
 
 /// Whether a value of the function type `t` takes the arguments of the call `x`, after `receiver` if there is one.
@@ -103,14 +108,26 @@ pub fn CheckerPtr.try_value(c: check.CheckerPtr, t: types.Type, receiver: syntax
     c.try_expression(twin.as_node())
 }
 
+priv const AMBIGUITY: str = "OVERLOAD_RESOLUTION_AMBIGUITY"
+
+/// Errors about a call that kotlinc reports for the function that it has chosen, or since it can't choose. It doesn't look for
+/// another function then.
+priv const ERRORS_OF_CHOSEN: [str; 6] = [
+    "ILLEGAL_SUSPEND_FUNCTION_CALL", "ILLEGAL_RESTRICTED_SUSPENDING_FUNCTION_CALL", "NON_LOCAL_SUSPENSION_POINT", "SUSPENSION_POINT_INSIDE_CRITICAL_SECTION",
+    "SUSPENSION_POINT_INSIDE_MONITOR", AMBIGUITY,
+]
+
+/// Whether kotlinc looks for another function after the error.
+priv fn rules_out(error: syntax.ErrorPtr) -> bool needs { arena.Memory } { !ERRORS_OF_CHOSEN.any({ name => error.get().name.is(name) }) }
+
 /// The errors of `x`, which is part of a trial.
 priv fn CheckerPtr.try_expression(c: check.CheckerPtr, x: syntax.Node) -> check.Trial needs { arena.Memory } {
     let before = c.get().diagnostics.errs.len()
     let _ = c.value(x, check.NO_WANT)
     let errors = c.get().diagnostics.errs.from(before)
-    if errors.len() == 0 {
+    if !errors.any_match({ e => rules_out(e) }) {
         .Fits
-    } else if errors.any_match({ e => !e.get().name.is("CANNOT_INFER_PARAMETER_TYPE") }) {
+    } else if errors.any_match({ e => !e.get().name.is("CANNOT_INFER_PARAMETER_TYPE") && rules_out(e) }) {
         .Fails
     } else {
         .Unknown
@@ -130,8 +147,8 @@ priv fn idle_lambdas(x: syntax.CallPtr) needs { arena.Memory } {
     }
 }
 
-/// Whether the call `x` of one of the functions `fs` has no errors, apart from those in its lambdas. A copy of it is checked,
-/// with lambdas that never return, so that calls in each other's lambdas don't multiply the work. False in a builder's lambda.
+/// Whether the call `x` can be one of the functions `fs`. A copy of it is checked, with lambdas that never return, so that calls in
+/// each other's lambdas don't multiply the work. False in a builder's lambda.
 pub fn CheckerPtr.resolves_on_trial(c: check.CheckerPtr, fs: arena.Row<types.FunSymPtr>, x: syntax.CallPtr, want: types.Type) -> bool needs { arena.Memory } {
     if c.get().pcla_state.pcla_runs.len() > 0 { return false }
     let before = c.start_trial()
@@ -140,7 +157,7 @@ pub fn CheckerPtr.resolves_on_trial(c: check.CheckerPtr, fs: arena.Row<types.Fun
     idle_lambdas(twin)
     let errors = c.get().diagnostics.errs.len()
     let _ = c.resolve(twin, check.method_callees(fs), want, .None)
-    c.get().diagnostics.errs.len() == errors
+    !c.get().diagnostics.errs.from(errors).any_match({ e => rules_out(e) })
 }
 
 /// What a trial changes, as it was before.
@@ -194,8 +211,8 @@ pub fn CheckerPtr.start_trial(c: check.CheckerPtr) -> check.BeforeTrial needs { 
         sam_objects: c.get().compose_state.sam_objs.duplicate(),
         loops,
         lambda_results,
-        expression_returns: if c.get().state.expr_rets.is_nil() { arena.Row<check.ExprRet> {} } else { c.get().state.expr_rets.get() },
-        local_calls: if c.get().state.local_calls.is_nil() { arena.Row<check.LocalCall> {} } else { c.get().state.local_calls.get() },
+        expression_returns: if c.get().state.expr_rets is .Some(returns) { returns.get() } else { arena.Row<check.ExprRet> {} },
+        local_calls: if c.get().state.local_calls is .Some(calls) { calls.get() } else { arena.Row<check.LocalCall> {} },
         narrows,
     }
     c.update { it => it.lambda_notes.checked = checked.duplicate() }
@@ -220,8 +237,8 @@ pub fn CheckerPtr.end_trial(c: check.CheckerPtr, before: check.BeforeTrial) need
     }
     for i in 0i64..c.get().state.loops.len() { c.get().state.loops.at(i).set(before.loops.at(i)) }
     for i in 0i64..c.get().state.lrets.len() { c.get().state.lrets.at(i).set(before.lambda_results.at(i)) }
-    if !c.get().state.expr_rets.is_nil() { c.get().state.expr_rets.set(before.expression_returns) }
-    if !c.get().state.local_calls.is_nil() { c.get().state.local_calls.set(before.local_calls) }
+    if c.get().state.expr_rets is .Some(returns) { returns.set(before.expression_returns) }
+    if c.get().state.local_calls is .Some(calls) { calls.set(before.local_calls) }
     let scope = c.get().state.r#scope
     for i in 0i64..before.narrows.len() {
         scope.set_narrows(before.narrows.at(i))

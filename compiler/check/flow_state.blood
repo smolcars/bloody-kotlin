@@ -1,6 +1,14 @@
 /// The smart casts at a point of the code, and those where several paths meet
 namespace check
 
+/// The type of a smart cast that says that an assignment dropped those of the property before it. It has its declared type again, which depends on the receiver.
+const DROPPED: types.Type = types.Type { is_nullable: true }
+
+fn is_dropped_cast(t: types.Type) -> bool { types.Type.same(t, DROPPED) }
+
+/// The type of a smart cast that says that the value of `key` has none. That of a local `var` is its declared type, which is joined with the types on other paths.
+fn without_cast(key: check.FlowKey) -> types.Type needs { arena.Memory } { if key.recv.is_none() && check.is_var(key.sym) { key.sym.get().type } else { DROPPED } }
+
 fn CheckerPtr.add_narrow(c: check.CheckerPtr, narrow: check.Narrow) needs { arena.Memory } { c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with(narrow)) }
 
 /// What is known in the current scope.
@@ -49,12 +57,35 @@ fn CheckerPtr.exit_here(c: check.CheckerPtr, t: types.Type) -> check.BranchExit 
             let v = scope.aliased().at(i)
             let same = c.get().flow_vars.same_as.get(check.FlowKey { sym: v })
             if same.len() == 0 { continue }
-            if exit.aliases.is_nil() { exit.aliases = arena.Table.new<types.VarSymPtr, arena.Row<check.Narrow>>() }
-            exit.aliases.set(v, same.duplicate())
+            exit.aliases.put(v, same.duplicate())
         }
         scope = scope.parent()
     }
     exit
+}
+
+/// Code with a scope of its own that may not run, as the arguments of a safe call
+struct OptionalCode {
+    /// Whether it assigns variables whose smart casts it so changes
+    does_assign: bool
+    /// The ways to the code after it, if it does: first the one past it
+    exits: arena.Row<arena.Ref<check.BranchExit>>
+}
+
+/// Opens a scope for `code`, where `narrows` hold.
+fn CheckerPtr.enter_optional(c: check.CheckerPtr, code: arena.Row<syntax.Node>, narrows: arena.Row<check.Narrow>) -> OptionalCode needs { arena.Memory } {
+    let optional = OptionalCode { does_assign: c.watched_vars(code).len() > 0, exits: arena.Row<arena.Ref<check.BranchExit>> {} }
+    if optional.does_assign { optional.exits.push(c.start_exit(arena.Row<check.Narrow> {})) }
+    check.CheckerPtr.push(c)
+    c.get().state.r#scope.set_narrows(narrows)
+    optional
+}
+
+/// Closes the scope. The variables that the code assigns have the join of their types with and without it, unless it always jumps. What it says of others doesn't outlast it.
+fn CheckerPtr.leave_optional(c: check.CheckerPtr, code: OptionalCode, does_jump: bool) needs { arena.Memory } {
+    let exits = if code.does_assign && !does_jump { code.exits.with(arena.Ref.new(c.exit_here(types.UNIT_TYPE))) } else { code.exits }
+    check.CheckerPtr.pop(c)
+    c.merge(exits)
 }
 
 /// Ends the current scope, which the source doesn't have. What has become known in it since it had `start` smart casts still holds.
@@ -77,6 +108,7 @@ pub fn CheckerPtr.merge(c: check.CheckerPtr, exits: arena.Row<arena.Ref<check.Br
     for end in exits.view() {
         let exit = end.get()
         if !exit.does_complete() { continue }
+        for v in exit.ended_aliases.view() { c.end_alias(v) }
         reached.push(exit)
         states.push(exit.state)
     }
@@ -102,7 +134,7 @@ priv fn CheckerPtr.joined_exclusions(c: check.CheckerPtr, states: arena.Row<chec
     found
 }
 
-priv fn FlowState.type_of(state: check.FlowState, key: check.FlowKey) -> types.Type needs { arena.Memory } { if state.casts.find(key) is .Some(t) { t } else { key.sym.get().type } }
+priv fn FlowState.type_of(state: check.FlowState, key: check.FlowKey) -> types.Type needs { arena.Memory } { if state.casts.find(key) is .Some(t) && !is_dropped_cast(t) { t } else { key.sym.get().type } }
 
 /// What is known in the current scope, or nothing if no value there is known not to be another: all that `join_exclusions` needs.
 fn CheckerPtr.state_with_exclusions(c: check.CheckerPtr) -> check.FlowState needs { arena.Memory } {
@@ -127,15 +159,16 @@ pub fn CheckerPtr.join_flows(c: check.CheckerPtr, states: arena.Row<check.FlowSt
 /// The type of the value of `key`, a `first` on one path, where that meets those that end in `others`. None if it's the one that it has here, or there is none.
 priv fn CheckerPtr.joined_type(c: check.CheckerPtr, key: check.FlowKey, first: types.Type, others: arena.Row<check.FlowState>) -> Option<types.Type> needs { arena.Memory } {
     let is_var = key.recv.is_none() && check.is_var(key.sym)
+    let now = c.get().state.r#scope.narrowed_member(key.recv, key.sym, types.INVALID_TYPE)
+    if !is_var {
+        if others.any_match({ other => !other.casts.has(key) }) { return .None }
+        // Where a path dropped the smart casts of a property, none is left.
+        if is_dropped_cast(first) || others.any_match({ other => is_dropped_cast(other.casts.get(key)) }) { return if now.kind == .Invalid { .None } else { .Some(DROPPED) } }
+    }
     let declared = key.sym.get().type
     let t = first
     for i in 0..others.len() {
-        let known = others.at(i).casts.find(key)
-        if known.is_none() && !is_var {
-            t = types.INVALID_TYPE
-            break
-        }
-        let other = known ?? declared
+        let other = others.at(i).casts.find(key) ?? declared
         if types.Type.same(t, other) { continue }
         let (common, has_common) = c.join(t, other)
         t = if has_common { common } else { types.INVALID_TYPE }
@@ -143,14 +176,14 @@ priv fn CheckerPtr.joined_type(c: check.CheckerPtr, key: check.FlowKey, first: t
     }
     // A platform value that is null on one path only has its platform type again, not a nullable one.
     if declared.is_platform && t.kind != .Invalid && types.Type.same(t, declared.nullable()) { t = declared }
-    let now = c.get().state.r#scope.narrowed_member(key.recv, key.sym, types.INVALID_TYPE)
     if is_var {
         if t.kind == .Invalid || !c.subtype(t, declared) { t = declared }
-    } else {
+    } else if now.kind == .Invalid {
         if t.kind == .Invalid { return .None }
-        // A property of a `var` that a path assigns may have a wider type after the paths than before.
-        let is_of_var = key.recv is .Some(recv) && check.is_var(recv)
-        if !is_of_var && now.kind != .Invalid && !c.subtype(t, now) { return .None }
+    } else if t.kind == .Invalid || !c.subtype(t, now) {
+        // Only a property of a `var`, which a path may have assigned, can have a wider type after the paths than before.
+        if !check.is_var(c.variable_of(key)) { return .None }
+        if t.kind == .Invalid { t = DROPPED }
     }
     if types.Type.same(t, now) { .None } else { .Some(t) }
 }

@@ -22,6 +22,7 @@ struct WrittenCall {
     function: syntax.Node
     args: arena.Row<syntax.Node>
     names: arena.Row<arena.Bytes>
+    type_args: arena.Row<syntax.TypeArgPtr>
     is_known: bool
 }
 
@@ -70,7 +71,7 @@ fn CheckerPtr.note_open_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
 /// Remembers how `x` is written, before it becomes the call of a `let`. `is_known` says that nothing around it decides its type.
 fn CheckerPtr.note_rewritten(c: CheckerPtr, x: syntax.CallPtr, is_known: bool) needs { arena.Memory } {
     let written = x.get()
-    c.call_notes().get().rewritten.set(x, WrittenCall { call: x, function: written.fun, args: written.args.duplicate(), names: written.names, is_known })
+    c.call_notes().get().rewritten.set(x, WrittenCall { call: x, function: written.fun, args: written.args.duplicate(), names: written.names, type_args: written.type_args, is_known })
 }
 
 /// Whether `x` is such a call whose type nothing around it decides.
@@ -107,6 +108,7 @@ fn WrittenCall.restore(written: WrittenCall) needs { arena.Memory } {
     written.call.update { it => it.fun = written.function }
     written.call.update { it => it.args = written.args }
     written.call.update { it => it.names = written.names }
+    written.call.update { it => it.type_args = written.type_args }
 }
 
 /// Lets the calls that end the branches in the arguments of `x` stay open, so that they are
@@ -266,8 +268,16 @@ priv fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let waits = sys.get().lambdas.len() > 0 || sys.get().cl_atoms.len() > 0 || sys.get().csr_atoms.len() > 0
     let builds = c.in_builder() || want.has_vars()
-    if waits || builds || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.get().checking.unit_last == x.as_node() || c.hinted(x.as_node()) {
+    if waits || builds || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.becomes_unit(x, cd) && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) {
         return .None
+    }
+    if c.becomes_unit(x, cd) {
+        // As in K2, the result is a `Unit` if the arguments let it.
+        let result = open_result(cd)
+        let can_be_unit = !result.is_nullable && !sys.bound_excludes(result, types.UNIT_TYPE)
+        if can_be_unit && c.solve_for(x, cd, sys, types.UNIT_TYPE) is .Some(found) { return .Some(found) }
+        let _ = c.take_misfit(x)
+        return c.solve_for(x, cd, sys, check.NO_WANT)
     }
     // shortcut: the older rules compare an argument with a parameter whose type is written as a
     // type argument, until it is typed here without the `!` that the checker gives it.
@@ -281,6 +291,9 @@ fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePt
     }
     c.solve_for(x, cd, sys, if want.kind != .Invalid && c.takes_hint(x, sys, open_result(cd)) { want } else { check.NO_WANT })
 }
+
+/// Whether `x` ends a lambda that returns `Unit` and the result of the function of `cd` is still open, so that it can be a `Unit` (see `with_unit`).
+fn CheckerPtr.becomes_unit(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr) -> bool needs { arena.Memory } { c.get().checking.unit_last == x.as_node() && open_result(cd).has_vars() }
 
 /// Whether the arguments of `x` leave a type parameter unknown. An operator of a number doesn't
 /// say more of it, because each one takes another type.
@@ -313,12 +326,12 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     let is_other = c.is_operand(x) && v.system.types.node(ty) is .Meet { .. }
     if !v.system.faults().is_empty() || is_other { return .None }
     if expects && !v.system.is_subtype(.Strict, ty, wanted) {
-        if !c.is_operand(x) && !has_lenient_type(cd) && from_infer(c, mut v.system.types, ty) is .Some(found) {
+        if !c.is_operand(x) && from_infer(c, mut v.system.types, ty) is .Some(found) {
             // The `J<String?>` of `id(J(null))` can fit a `J<String>`, but no String? fits a String.
             let is_null = types.may_be_null(found) && !types.may_be_null(want)
-            if is_null || !read.calls.any({ open => has_lenient_args(open.cd) }) {
-                c.call_notes().update({ mut notes => notes.misfit = .Some(Misfit { call: x, ty: found }) })
-            }
+            let is_argument = c.get().checking.arg_want == x.as_node() || c.get().checking.type_arg_want == x.as_node()
+            let is_unfit = !is_argument && read.keeps_nulls() && c.has_null_elements(found, want) || !has_lenient_type(cd) && (is_null || !read.calls.any({ open => has_lenient_args(open.cd) }))
+            if is_unfit { c.call_notes().update({ mut notes => notes.misfit = .Some(Misfit { call: x, ty: found }) }) }
         }
         return .None
     }
@@ -334,6 +347,77 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     if !expects || c.subtype(found, want) { return .Some(found) }
     if cd.get().callee.f.get().name.is("<init>") { return .Some(with_platform_arguments(found)) }
     .Some(if cd.get().callee.f.get().ret.is_platform { want.platform() } else { want })
+}
+
+/// The classes of Java whose constructors K2 types like those of Kotlin. The other functions of Java give a `T!`.
+priv const NAMED_COLLECTIONS: [str; 10] = [
+    "java/util/ArrayList", "java/util/LinkedList", "java/util/HashSet", "java/util/LinkedHashSet", "java/util/TreeSet", "java/util/HashMap",
+    "java/util/LinkedHashMap", "java/util/TreeMap", "java/util/concurrent/ConcurrentHashMap", "java/util/concurrent/ConcurrentSkipListMap",
+]
+
+priv fn is_named_collection(cd: check.CandidatePtr) -> bool needs { arena.Memory } {
+    let f = cd.get().callee.f
+    f.get().name.is("<init>") && NAMED_COLLECTIONS.any({ name => f.get().owner.get().name.is(name) })
+}
+
+/// Whether a null among what the calls are given is still one in the type of the result: that of `s` in `ArrayList(listOf(s))` or `Vector(ArrayList(nn))`.
+/// kotlinc loses it between two calls of the same kind, as in `ArrayList(HashSet(nn))` or `Vector(ArrayDeque(nn))`, and one of the `NAMED_COLLECTIONS` also
+/// loses that of a Kotlin function with a result as `MutableList<T>` and one beside a literal.
+// shortcut: this is what kotlinc does with the calls that were tried, until the inference has K2's own type for them.
+priv fn BranchReading.keeps_nulls(read: BranchReading) -> bool needs { arena.Memory } {
+    let named: u64 = 0
+    let others: u64 = 0
+    let is_named = false
+    let is_open = false
+    // The calls come after those in their arguments.
+    let i = read.calls.len()
+    while i > 0 {
+        i -= 1
+        let open = read.calls[i]
+        let result = open.cd.get().callee.f.get().ret
+        if has_lenient_args(open.cd) {
+            if named + others == 0 { is_named = is_named_collection(open.cd) }
+            if is_named_collection(open.cd) { named += 1 } else { others += 1 }
+        } else if result.kind == .Class {
+            // What a Kotlin function returns or makes has the type of what it gets.
+            if named + others == 0 { return read.calls.any({ call => has_lenient_args(call.cd) }) }
+            // Nothing gets through a `List<T>`.
+            if !result.class.get().type_params.any_match({ p => p.get().var != .Out }) { break }
+            is_open = true
+        }
+    }
+    let is_literal = read.calls.any({ open => takes_literal(open) })
+    named + others > 0 && named < 2 && others < 2 && !(is_named && (is_open || is_literal))
+}
+
+/// Whether a type variable of the call gets a literal of a number, or a function of Java a `null`, and nothing else that can be null.
+priv fn takes_literal(open: OpenCall) -> bool needs { arena.Memory } {
+    let has_literal = false
+    let args = open.x.get().args
+    for i in 0i64..args.len() {
+        if !open.cd.get().params.at(i).has_vars() { continue }
+        let arg = check.uncheck(args.at(i))
+        if check.ends_in_lit(arg) || syntax.node(arg) is .NullLit(_) && has_lenient_args(open.cd) {
+            has_literal = true
+        } else if syntax.node(arg) is .NullLit(_) {
+            continue
+        } else if types.may_be_null(syntax.node(arg).type()) { return false }
+    }
+    has_literal
+}
+
+/// Whether `found` has a type argument that can be null where `want` has one that can't, as the `ArrayList<String?>` of `ArrayList(listOf(s))` for a
+/// `List<String>`. For a `MutableList<String>` it's a `String!`, which takes the null.
+priv fn CheckerPtr.has_null_elements(c: CheckerPtr, found: types.Type, want: types.Type) -> bool needs { arena.Memory } {
+    if found.kind != .Class || want.kind != .Class { return false }
+    let (view, is_view) = c.as_super(found, want.class)
+    if !is_view || view.args.len() != want.args.len() { return false }
+    for i in 0i64..want.args.len() {
+        let (own, wanted) = (view.args.at(i), want.args.at(i))
+        let is_out = wanted.variance == .Out || wanted.variance == .Invariant && want.class.get().type_params.at(i).get().var == .Out
+        if is_out && own.variance == .Invariant && !own.t.is_platform && types.may_be_null(own.t) && !types.may_be_null(wanted.t) { return true }
+    }
+    false
 }
 
 /// Whether the type of a call of the function of `cd` can fit where the inference says that it
@@ -543,9 +627,7 @@ fn SystemPtr.join_tree(s: SystemPtr) needs { arena.Memory } {
     let first = 0
     while first < joins.len() && joins.at(first).sys != s { first += 1 }
     if first == joins.len() { return }
-    if s.get().vals.is_nil() {
-        s.update { it => it.vals = arena.Table.new<types.TypeParamSymPtr, types.Arg>() }
-    }
+    s.update { it => it.vals.make() }
     for i in first..joins.len() {
         let join = joins.at(i)
         let (all, _) = c.join_branch_type(s.final(join.a), s.final(join.b), check.NO_WANT, join.at)
@@ -767,9 +849,6 @@ fn SystemPtr.take_solution(s: SystemPtr, tv: check.TvarPtr) -> bool needs { aren
         found = s.with_upper_bounds(tv, found, arena.Row.of(uppers))
     }
     tv.update { it => it.fixed = true }
-    if s.get().vals.is_nil() {
-        s.update { it => it.vals = arena.Table.new<types.TypeParamSymPtr, types.Arg>() }
-    }
-    s.get().vals.set(tv.get().v, types.Arg { t: found })
+    s.update { it => it.vals.put(tv.get().v, types.Arg { t: found }) }
     true
 }

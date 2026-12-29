@@ -574,6 +574,10 @@ that returns one. None has a fix planned yet.
   ones. For `@N(value = "b", 1)`, ours says both.
 - Two messages with the same text on one line are printed once, as for `"\q\q"`.
 - Parcelize's own messages have other texts and positions.
+- A `@Serializable` class with a property of type `Unit?` or `List<Unit?>` is
+  refused, where JetBrains' plugin writes it.
+- For `class A : Unit()` ours says SUPERTYPE_NOT_A_CLASS_OR_INTERFACE, and
+  JetBrains' SINGLETON_IN_SUPERTYPE and UNRESOLVED_REFERENCE.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {
   @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
   JetBrains' also refuses the name `a>`.

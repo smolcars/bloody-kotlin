@@ -185,7 +185,6 @@ fun main() {
 // CASE: opt-in
 // Each override needs what the property that it overrides asks for.
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:30 Main.kt:19:33 Main.kt:22:30 Main.kt:27:33
 // FILE: lib/l.kt
 package l
 

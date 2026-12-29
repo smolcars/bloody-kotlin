@@ -1,6 +1,5 @@
 // CASE: an inner superclass's projected outer argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:30
 typealias GIInt = Generic<Int>.Inner
 typealias GIStar = Generic<*>.Inner
 class Generic<T1> {
@@ -130,7 +129,6 @@ fun qux(
 }
 // CASE: dynamic receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:20
 open class C {
     private fun sam(s: Runnable?) {}
 }
@@ -167,7 +165,6 @@ fun t() {
 }
 // CASE: calls on unresolved receivers and arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:19 Main.kt:7:18
 class Foo
 fun <A, B> A.ext(b: B) = b
 fun t(foo: Foo) {
@@ -198,9 +195,8 @@ fun f(x: Any, y: Boolean) {
 // NAMES:
 // ONLY OURS: Main.kt:12:9: warning: UNUSED_LAMBDA_EXPRESSION
 // ONLY OURS: Main.kt:13:9: warning: UNUSED_LAMBDA_EXPRESSION
-// ONLY OURS: Main.kt:8:15: CANNOT_INFER_PARAMETER_TYPE
+// ONLY OURS: Main.kt:8:5: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:13:18: UNRESOLVED_REFERENCE
-// OTHER COLUMNS: Main.kt:9:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Controller<K>
 fun <T1> generate1(lambda: T1.(Controller<T1>) -> Unit): T1 = TODO()
@@ -221,7 +217,6 @@ fun main() {
 }
 // CASE: lambda parameters past a function type's receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:31
 fun takeLambda1(f: String.() -> String) {}
 fun takeLambda2(f: String.(String) -> String) {}
 val x1: String.(String) -> String = { str, str2 -> "this" }
@@ -252,7 +247,6 @@ fun test(fn: String.() -> Unit, g: String.(Int) -> Unit) {
 }
 // CASE: protected member on a nullable receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:11
 open class Base {
     protected fun foo() {}
     protected var x: Int = 1
@@ -287,7 +281,6 @@ fun g(h: Any) {}
 fun k() = g { -> this }
 // CASE: type parameters of a property without a receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:14
 val <T> a = 1
 val <T> List<T>.b get() = size
 open class A {
@@ -365,7 +358,6 @@ class B : A() {
 }
 // CASE: overloads on a receiver a DSL marker hides
 // NAMES:
-// OTHER COLUMNS: Main.kt:13:10 Main.kt:15:14
 @DslMarker
 annotation class Ann
 @Ann
@@ -401,7 +393,6 @@ class C {
 }
 // CASE: ambiguous receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:6 Main.kt:7:6 Main.kt:8:6
 fun f(a: Any, b: String) = 1
 fun f(a: String, b: Any) = 2
 fun Any.ext() {}
@@ -413,6 +404,7 @@ fun test() {
 }
 // CASE: unresolved type
 // NAMES:
+// OTHER COLUMNS: Main.kt:6:7
 fun Any.ext() {}
 fun <T> T.gen() {}
 fun test(y: Unresolved) {
@@ -422,7 +414,6 @@ fun test(y: Unresolved) {
 }
 // CASE: lambda of an inapplicable candidate
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:6
 fun f(a: Any, b: String) = 1
 fun f(a: String, b: Any) = 2
 class CheckTypeInv<T>
@@ -492,7 +483,6 @@ fun test(l: List<Int>) {
 operator fun <T> Set<T>.plusAssign(x: T) {}
 // CASE: contract statements that aren't effects
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:39 Main.kt:5:21 Main.kt:6:21
 import kotlin.contracts.*
 @OptIn(ExperimentalContracts::class)
 fun test(x: Any) {
@@ -515,7 +505,6 @@ fun B.f(e: E) { 1.ext(); e.ext() }
 fun g(b: B) { b.run { 1.ext() } }
 // CASE: context-sensitive name of a member that doesn't fit, for the extension
 // NAMES: -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
-// OTHER COLUMNS: Main.kt:10:15 Main.kt:9:12
 open class MyClass {
     companion object {
         val myClassProp: MyClass = MyClass()
@@ -529,7 +518,6 @@ fun t(map: Map<MyClass, Int>): Int? {
 }
 // CASE: nullable receiver of a type parameter's extension
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:11 Main.kt:5:11
 class A<T : CharSequence?, E2 : T?> {
     fun T.bar() {}
     fun foo(y: E2, z: T?) {
@@ -573,7 +561,6 @@ open class Outer {
 class T : Outer.Inner
 // CASE: receiver of a type not inferred
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:13 Main.kt:6:18 Main.kt:7:13
 fun <T> foo(): T = TODO()
 class B {
     fun <T> fooB(): T = TODO()
@@ -583,7 +570,6 @@ val b2 = B().fooB().fooB() as B
 val b3 = foo().toString()
 // CASE: star projection for a reified type parameter
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:16 Main.kt:11:8 Main.kt:9:14
 interface Parent<PT>
 class Box<BT: Parent<BT>>(var storage: Array<BT?>)
 class Box2<BT>(var storage: Array<BT?>)
@@ -609,7 +595,6 @@ fun <T : String?> T.foo() {
 }
 // CASE: nullable receiver of a primitive without the property
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun v(x: Int?, c: Char?) {
     x.length
@@ -678,7 +663,6 @@ fun f() {
 }
 // CASE: calls on a parameter of a lambda of an uninferred receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:7 Main.kt:7:11 Main.kt:8:21 Main.kt:9:37
 fun <R> b(lambda: R.(List<R>) -> Unit) {}
 fun <T> T.extension() {}
 fun <T> id(t: T): T = t
@@ -693,7 +677,6 @@ fun f() {
 // CASE: this() of a receiver its call can't infer
 // NAMES:
 // ONLY JETBRAINS: Main.kt:6:9: CANNOT_INFER_PARAMETER_TYPE
-// OTHER COLUMNS: Main.kt:5:7 Main.kt:8:7
 fun <T> T.extension() {}
 fun <R> b(lambda: R.(List<R>) -> Unit) {}
 fun test5() {
@@ -719,7 +702,6 @@ fun test() {
 }
 // CASE: wrong receiver of a lambda's result
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:34 Main.kt:11:41 Main.kt:12:21 Main.kt:14:13 Main.kt:8:27 Main.kt:9:19 Main.kt:9:9
 interface Owner<O>
 interface Box<B>
 interface Pack<P>

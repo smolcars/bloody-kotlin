@@ -141,11 +141,11 @@ class CallsAbstract : AbstractH() {
     override fun h(): String = super.h() // ERROR abstract member cannot be accessed directly
 }
 
-interface First {
+open class First {
     operator fun component1(): Int = 1
 }
 
-data class Pair1(val a: Int) : First // ERROR overrides an implementation of a componentN function
+data class Pair1(val a: Int) : First() // ERROR function 'component1' generated for the data class conflicts
 
 // Members that delegation implements.
 interface AnyFoo {

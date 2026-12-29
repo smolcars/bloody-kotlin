@@ -82,5 +82,4 @@ fun requireAndTest(x: Any?, y: Any?) {
 }
 // NAMES:
 // ONLY JETBRAINS: Main.kt:39:25: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:39:25 Main.kt:62:20
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place

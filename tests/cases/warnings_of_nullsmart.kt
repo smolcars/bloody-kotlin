@@ -171,4 +171,3 @@ fun javaOverrides(l: List<Int>, ml: MutableList<Int>, a: ArrayList<Int>, sb: Str
     naUse(t.getName()!!)
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:104:12 Main.kt:36:20 Main.kt:65:19

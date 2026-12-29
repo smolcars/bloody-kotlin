@@ -190,7 +190,6 @@ fun f() = g<(Int) -> Int>(h)
 fun f(g: String.() -> Unit, h: Int.(String) -> Int, k: (String.() -> Unit)?, m: List<Int>?.(x: Int) -> Unit) {}
 // CASE: qualified this
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:34
 class A { fun f() = g { this@A.h(this@g) } }
 // CASE: lambdas
 // NAMES:
@@ -295,7 +294,6 @@ class A private constructor(val x: Int)
 class B internal constructor() {}
 // CASE: secondary constructors
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:2
 class A(val x: Int) {
  constructor(s: String, k: Int = 1) : this(s.length * k) {
   println(s)
@@ -322,7 +320,6 @@ fun f(open: Int) {
 }
 // CASE: class delegation
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:19
 class A(b: I, val c: J) : B(), I by b, J by c
 class C : I by f(1) {
  fun g() {}
@@ -345,7 +342,6 @@ fun f(x: Any) = listOf(::g, String::length, x::m, this::n, a.b.C::d, Box<*>::get
 fun f(x: Any) = listOf(A::class, a.b.C::class.java, Map.Entry<*, *>::class, x::class, this::class.java)
 // CASE: annotations
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:28 Main.kt:4:36 Main.kt:6:11 Main.kt:9:29 Main.kt:9:9
 @file:Suppress("X")
 package a
 @Deprecated("x", level = DeprecationLevel.HIDDEN)
@@ -389,7 +385,6 @@ fun f(value: Int) = value
 // CASE: accessor annotations on their own lines
 // NAMES:
 // ONLY OURS: Main.kt:9:3: INAPPLICABLE_TARGET_ON_PROPERTY
-// OTHER COLUMNS: Main.kt:6:3 Main.kt:9:3
 class A {
  val a: Int
   @JvmName("n")
@@ -504,13 +499,11 @@ fun f() { while (g());
  }
 // CASE: annotations on catch parameters and type parameters
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:6
 fun <@A T> f() {
  try { } catch (@Suppress("x") e: E) { }
 }
 // CASE: annotated primary constructor on the next line
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:1
 class A<S>
 @Inject
 internal constructor(val s: S)
@@ -565,7 +558,7 @@ actual class B
 // CASE: redundant nullable types
 // NAMES:
 // ONLY JETBRAINS: Main.kt:5:14: UNRESOLVED_REFERENCE
-// OTHER COLUMNS: Main.kt:3:13 Main.kt:5:11
+// OTHER COLUMNS: Main.kt:3:13
 val a: Int?? = null
 val b: (Int?)? = null
 val c: Int? ? = null
@@ -590,11 +583,9 @@ fun f() {
 }
 // CASE: annotated reified type parameters
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:21 Main.kt:1:27
 inline fun <reified @A T, @B reified U> f() {}
 // CASE: annotation arguments before a declaration
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:1 Main.kt:2:1
 @A (1) typealias T = Int
 @B ("x") fun f() {}
 // CASE: trailing commas in lambda and catch parameters

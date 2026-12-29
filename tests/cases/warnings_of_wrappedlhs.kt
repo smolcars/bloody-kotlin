@@ -47,4 +47,3 @@ fun u(a: H?, h: H, c: Cell) {
     (c[0])++ // error
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:6 Main.kt:11:6 Main.kt:12:6 Main.kt:13:6 Main.kt:14:6 Main.kt:15:8 Main.kt:16:6 Main.kt:17:7 Main.kt:18:9 Main.kt:45:6 Main.kt:46:8 Main.kt:47:7 Main.kt:9:6

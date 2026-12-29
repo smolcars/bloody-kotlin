@@ -16,4 +16,3 @@ fun main() {
     nmap.forEachValue { v -> println(v?.plus(2)) }
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:40 Main.kt:13:34

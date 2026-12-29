@@ -93,7 +93,7 @@ priv fn CheckerPtr.resolve_alias_use(c: check.CheckerPtr, a: types.AliasSymPtr, 
 
 priv fn CheckerPtr.resolve_parameter_use(c: check.CheckerPtr, parameter: types.TypeParamSymPtr, ref: syntax.TypeRefPtr) -> types.Type needs { arena.Memory } {
     if !ref.get().args.is_nil() {
-        c.refuse_type(ref.get().args.at(0).get().p, .ArgumentsOfParameter, [])
+        c.refuse_type(if ref.get().args_p.line > 0 { ref.get().args_p } else { ref.get().args.at(0).get().p }, .ArgumentsOfParameter, [])
         return types.INVALID_TYPE
     }
     // K2 wants backticks around `_`, also for a type parameter with that name.
@@ -134,7 +134,7 @@ priv fn CheckerPtr.built_in_type_of(c: check.CheckerPtr, name: arena.Bytes) -> O
 priv fn CheckerPtr.resolve_class_use(c: check.CheckerPtr, ref: syntax.TypeRefPtr) -> types.Type needs { arena.Memory } {
     if c.built_in_type_of(ref.get().name) is .Some(t) {
         if ref.get().args.is_nil() { return c.nullable(t, ref) }
-        c.refuse_type(ref.get().args.at(0).get().p, .NoArguments, [ref.get().name.to_str()])
+        c.refuse_type(if ref.get().args_p.line > 0 { ref.get().args_p } else { ref.get().args.at(0).get().p }, .NoArguments, [ref.get().name.to_str()])
         return types.INVALID_TYPE
     }
     let class = c.lookup_class(ref.get().name)
@@ -149,8 +149,9 @@ priv fn CheckerPtr.resolve_class_use(c: check.CheckerPtr, ref: syntax.TypeRefPtr
         c.refuse_type(ref.get().p, .OnlyInvisible, [ref.get().name.to_str()])
         return check.ERROR_NOT_NULL
     }
-    if c.usable(class, ref.get().p) {
-        c.check_class_visible(class, ref.get().p)
+    if c.is_usable_type(class, ref.get().p, last_name_place(ref)) {
+        let hidden = c.invisible_outer(class)
+        if !hidden.is_nil() { c.report_invisible_class(hidden, invisible_name_place(ref, class, hidden)) }
     } else if class.get().missing || !class.get().package_private && !class.get().internal && c.invisible_java_outer(class).is_nil() {
         return types.INVALID_TYPE
     }
@@ -186,9 +187,10 @@ priv fn CheckerPtr.report_unknown_class(c: check.CheckerPtr, ref: syntax.TypeRef
     } else if ref.get().placeholder {
         // K2 takes `_` as the type argument of a call.
         c.refuse_type(ref.get().p, if is_before_reference { .PlaceholderInReference } else { .Placeholder }, [])
-    } else if !c.is_parameter_of_anonymous_function(ref) && !c.enum_entry_type(ref) && !c.has_error_with(ref.get().p, arena.text("unresolved or unsupported type: ").concat(name)) {
+    } else if !c.is_parameter_of_anonymous_function(ref) && !c.enum_entry_type(ref) {
         // Only once: the call of a supertype's constructor resolves its type arguments again, as in `class C : B<Unresolved>()`.
-        c.refuse_type(ref.get().p, .Unresolved, [name.to_str()])
+        let at = c.unknown_name_place(ref)
+        if !c.has_error_with(at, arena.text("unresolved or unsupported type: ").concat(name)) { c.refuse_type(at, .Unresolved, [name.to_str()]) }
     }
     if ref.get().placeholder && !is_before_reference { check.PLACEHOLDER_TYPE } else { check.ERROR_NOT_NULL }
 }
@@ -273,7 +275,7 @@ priv fn CheckerPtr.resolve_context_parameters(c: check.CheckerPtr, ref: syntax.T
         contexts.push(t)
         if t.kind == .Invalid && !p.get().placeholder { return .None }
         // K2 checks the right side of an alias as it is written. So one that is of another alias's type isn't reported: `typealias F = context(A) () -> Unit`
-        let is_alias_in_alias = c.get().u.get().alias_stack.len() > 0 && p.get().ret.is_nil() && p.get().args.len() == 0 && c.lookup_alias(p.get().name).is_some()
+        let is_alias_in_alias = c.aliases_in_progress().len() > 0 && p.get().ret.is_nil() && p.get().args.len() == 0 && c.lookup_alias(p.get().name).is_some()
         if check.reserved_context(t) && !is_alias_in_alias && c.is_first(.ReservedContext, ref.h) { c.reserved_context_error(ref.get().p) }
     }
     .Some(contexts)
@@ -383,18 +385,25 @@ fn CheckerPtr.is_builtin_despite(c: check.CheckerPtr, name: arena.Bytes, a: type
     let qualified = name.strip_prefix(arena.text("kotlin."))
     if !check.is_kotlin_type(qualified ?? name) { return false }
     if qualified.is_some() { return c.is_hidden_alias(a) || !c.class_visible(a.get().outer) }
-    if c.hides_builtin(name) || c.visible_nested(name).alias == .Some(a) || c.get().file_imports.alias_imports.find(name) == .Some(a) { return false }
-    c.get().pkg.aliases.find(name) != .Some(a) || c.is_hidden_alias(a)
+    !c.hides_builtin(name)
 }
 
-/// Whether a class in scope hides the built-in type with a name: a local one, one nested in a class around the code or in its supertypes, or one that is
-/// imported or in the file's package. One of a star import doesn't, nor one that the code can't see or that is deprecated with the level `HIDDEN`.
+/// Whether a class or typealias in scope hides the built-in type with a name: a local one, one nested in a class around the code or in its supertypes, or
+/// one that is imported or in the file's package. One of a star import doesn't, nor one that the code can't see or that is deprecated with the level `HIDDEN`.
 pub fn CheckerPtr.hides_builtin(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
-    if !c.get().state.r#scope.is_nil() && c.get().state.r#scope.has_classifier(name) { return true }
-    let nested = c.visible_nested(name).cls
-    if !nested.is_nil() && !check.hidden_class(nested) { return true }
-    if c.get().file_imports.imports.find(name) is .Some(imported) && c.hides_outer_names(imported) && !imported.get().name.eq(arena.text("kotlin/").concat(name)) { return true }
-    c.get().pkg.classes.find(name) is .Some(class) && c.hides_outer_names(class) && !c.renamed_away(c.get().pkg.name, name) || !c.library_package_class(name).is_nil()
+    if !c.get().state.r#scope.is_nil() && !c.get().state.r#scope.find_classifier_past(name, { k => c.is_skipped(k) }).is_none() { return true }
+    let nested = c.visible_nested(name)
+    if !nested.is_none() && !check.hidden_class(nested.cls) { return true }
+    let (class, alias) = (c.get().file_imports.imports.get(name), c.get().file_imports.alias_imports.find(name))
+    if c.hides_outer_names(class) && !class.get().name.eq(arena.text("kotlin/").concat(name)) && !c.is_skipped(Classifier { cls: class }) { return true }
+    if alias.is_some() && !c.is_skipped(Classifier { alias: alias }) { return true }
+    if !c.renamed_away(c.get().pkg.name, name) {
+        let (class, alias) = (c.get().pkg.classes.get(name), c.get().pkg.aliases.find(name))
+        if c.hides_outer_names(class) && !c.is_skipped(Classifier { cls: class }) { return true }
+        if alias is .Some(a) && !c.is_hidden_alias(a) && !c.is_skipped(Classifier { alias: alias }) { return true }
+    }
+    let library_class = c.library_package_class(name)
+    !library_class.is_nil() && !c.is_skipped(Classifier { cls: library_class })
 }
 
 /// The same for the name `x` as a value or before a dot. As a value, a class without an object doesn't hide it.
@@ -412,7 +421,7 @@ pub fn CheckerPtr.library_package_class(c: check.CheckerPtr, name: arena.Bytes) 
     if class.is_nil() || check.private_class(class) { types.ClassSymPtr {} } else { class }
 }
 
-/// Has type names look past the built-in types once the program declares a class with the name of one. Files are checked at the same time, so this
+/// Has type names look past the built-in types once the program declares a class or typealias with the name of one. Files are checked at the same time, so this
 /// only ever writes true: writing false could undo what another thread found.
 fn UniversePtr.note_class_name(u: UniversePtr, name: arena.Bytes) needs { arena.Memory } { if is_kotlin_type(name) { u.update { it => it.builtin_names = true } } }
 
@@ -453,7 +462,7 @@ priv fn CheckerPtr.apply_type_arguments(c: check.CheckerPtr, class: types.ClassS
         return c.bare_type(class, ref, c.get().checking.bare_subject)
     }
     if own.len() != count {
-        let at = if own.is_nil() { ref.get().p } else { own.at(0).get().p }
+        let at = if own.is_nil() { ref.get().p } else if ref.get().args_p.line > 0 { ref.get().args_p } else { own.at(0).get().p }
         if count == 0 {
             c.refuse_type(at, .NoArguments, [class.display_name().to_str()])
         } else {

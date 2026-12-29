@@ -8,7 +8,6 @@ fun f(a: Any) {
 // CASE: joins with unresolved sides
 // NAMES:
 // ONLY JETBRAINS: Main.kt:8:58: RETURN_TYPE_MISMATCH
-// OTHER COLUMNS: Main.kt:6:1
 fun a(b: Boolean): String? = if (b) arrayOf(1) else XYZ
 fun c(s: String): String? = when (s) { "a" -> XYZ; "b" -> 1; else -> ABC }
 fun d(): String? = try { 1 } catch (e: Exception) { XYZ }
@@ -74,7 +73,6 @@ fun test36() {
 }
 // CASE: smart casts that lambdas which may run later end
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:11
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(x: Int, y: Any?, z: Int) {}
 fun trans(n: Int, f: () -> Boolean) = if (f()) n else null
@@ -103,7 +101,6 @@ fun test3() {
 }
 // CASE: a redeclared local is the later one
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:5 Main.kt:6:5
 data class A(val x: Int, val y: String)
 fun takeInt(i: Int) {}
 fun foo(block: (A) -> Unit) {}
@@ -115,7 +112,7 @@ fun bar() {
 }
 // CASE: annotated when subject variable
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:11
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo() = 1
 fun test() {
     when (@Suppress("x") val x = foo()) { 1 -> x }
@@ -444,7 +441,6 @@ fun withWrongNullableNothingCheck(e: E?) = when (e) {
 }
 // CASE: variance beside an argument that is an error
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:14 Main.kt:4:14
 class Inv<T>
 interface Test<in I, out O> {
     fun f(i: Pair<O, Inv>)
@@ -496,7 +492,6 @@ fun f(flag: Boolean) {
 }
 // CASE: when assertion flow
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:15 Main.kt:9:15
 fun match(s: String) = s.isEmpty()
 fun route(s: String?) = when {
     match(s!!) -> s.length

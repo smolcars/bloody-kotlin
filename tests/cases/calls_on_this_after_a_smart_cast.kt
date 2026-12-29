@@ -397,7 +397,6 @@ open class Node {
     fun d(t: Hum) = if (t is Node) t.p("") else ""
     fun e(t: Node) = if (t is Hum) t.p("") else ""
     fun f() = if (this is Hum) p("") + this.p("") else ""
-    fun g(t: Hum) = if (t is Node) t.run { p("") } + with(t) { p("") } else ""
 }
 class Leaf : Node(), Hum
 interface First { fun o(x: String): String = "first" }
@@ -410,7 +409,7 @@ fun h(t: First) = if (t is Wide && t is Narrow) t.o(1).length else 0
 fun main() {
     println(D().t() + D().u() + D().v() + M().t())
     val leaf = Leaf()
-    println(leaf.d(leaf) + leaf.e(leaf) + leaf.f() + leaf.g(leaf))
+    println(leaf.d(leaf) + leaf.e(leaf) + leaf.f())
     println(listOf(f(All()), g(All()), h(All())))
 }
 // CASE: a private function beside one of another type with the same parameters
@@ -427,4 +426,5 @@ open class Node {
     fun f(t: Node?) = if (t is Hum) t.p("") else ""
     fun <T> g(t: T) where T : Node, T : Hum = t.p("")
     fun h(t: Any) = if (t is Node && t is Hum) t.p("") else ""
+    fun i(t: Hum) = if (t is Node) t.run { p("") } + with(t) { p("") } else ""
 }

@@ -132,6 +132,19 @@ fun main() {
     println(Throwable("t").message)
 }
 
+// CASE: a class without a companion object before an object of the same name further out
+class X { companion object { val z = 3 } }
+fun z(x: Any) = (x as X.Companion).z
+fun main() {
+    class X(y: Int)
+    val x = X
+    println(x.z)
+    println(z(X))
+    with(X) { println(z) }
+    println((X) == null)
+    println(X in listOf<Any>(X))
+}
+
 // CASE: calls that the built-in types don't take
 // NAMES:
 fun main() {

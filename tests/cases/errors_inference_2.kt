@@ -17,7 +17,6 @@ fun test() {
 }
 // CASE: a call compared
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:24 Main.kt:3:27 Main.kt:5:26
 fun test(l: List<Int>, s: Set<String>?) {
     val b = l == listOf()
     val c = l == emptyList()
@@ -35,7 +34,6 @@ fun <T, T> List<T>.g() {}
 fun <T, U> h(x: T, y: U) {}
 // CASE: a left side with the wrong number of type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:8 Main.kt:7:7 Main.kt:8:8
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class G<A> { companion object { fun bar() { } } }
 class NG { companion object { fun bar() { } } }

@@ -13,7 +13,6 @@ fun f(x: Any) {
 }
 // CASE: @ without a name in an assignment's target
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:8
 fun f() {
     var b = 1
     (@ b) = 2
@@ -26,8 +25,6 @@ class Foo() : WithPC0, this() {
 }
 // CASE: file annotation without file:
 // NAMES:
-// ONLY OURS: Main.kt:1:1: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:1:2: UNRESOLVED_REFERENCE
 @myAnnotation public
 package p
 
@@ -79,13 +76,11 @@ fun f(l: List<String>) {
 // ONLY OURS: Main.kt:6:19: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY OURS: Main.kt:6:25: CANNOT_INFER_PARAMETER_TYPE
 // ONLY OURS: Main.kt:7:14: UNRESOLVED_REFERENCE
-// ONLY OURS: Main.kt:8:8: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:6:19: NONE_APPLICABLE
 // ONLY JETBRAINS: Main.kt:6:19: NO_VALUE_FOR_PARAMETER
 // ONLY JETBRAINS: Main.kt:7:13: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:7:13: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:7:14: NO_VALUE_FOR_PARAMETER
-// ONLY JETBRAINS: Main.kt:8:5: CANNOT_INFER_PARAMETER_TYPE
 class Inv<T>
 fun <E> Inv<E>.check() {}
 infix fun <T> T.checkType(f: Inv<T>.() -> Unit) {}
@@ -128,8 +123,6 @@ class C { fun <T> f() {} }
 fun u() = C() f
 // CASE: dangling annotation with a stray target colon
 // NAMES:
-// ONLY OURS: Main.kt:4:22: NAMED_PARAMETER_NOT_FOUND
-// ONLY JETBRAINS: Main.kt:4:11: NAMED_PARAMETER_NOT_FOUND
 package a
 
 @
@@ -154,8 +147,6 @@ annotation class A(val x: IntArray)
 @A(intArrayOf(missing, fun f() {})) class C
 // CASE: illegal escapes in annotation arguments
 // NAMES:
-// ONLY OURS: Main.kt:3:9: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:3:10: UNRESOLVED_REFERENCE
 annotation class A(val s: String, val t: String)
 @A("\q\z", "\y") class B
 val x = @Missing 1
@@ -167,8 +158,6 @@ annotation class A(val f: Int)
 @A(object { fun f() = "\q\z" }) class C
 // CASE: name of only underscores before a broken annotation argument
 // NAMES:
-// ONLY OURS: Main.kt:1:1: UNRESOLVED_REFERENCE
-// ONLY JETBRAINS: Main.kt:1:2: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:2:5: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:3:5: ANNOTATION_ARGUMENT_MUST_BE_CONST
 @Missing(
@@ -183,7 +172,6 @@ annotation class A(val s: String)
 // CASE: annotations inside an object in an annotation argument
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:32: warning: UNUSED_EXPRESSION
-// OTHER COLUMNS: Main.kt:2:23
 annotation class A(val s: String)
 @A(object { fun f() { @Missing 1 } }) class B
 // CASE: annotation arguments that swallow a member

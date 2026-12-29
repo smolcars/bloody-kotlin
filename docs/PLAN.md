@@ -266,9 +266,6 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- An inline `suspend` member of a value class has no `$$forInline` method. A caller
-  that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
-  has a local `suspend` function.
 - A copy of a library's inline `suspend` function that calls its lambda among the
   arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
   result is `COROUTINE_SUSPENDED`, or the program fails.
@@ -574,17 +571,11 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
-  no copy of such a member that others can inline.
-- `return` from a lambda that an inline member of a library's value class passes on to an
-  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- An inline member of a library's value class whose object or lambda uses the
-  member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after
   other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
   `return` in that lambda is refused.

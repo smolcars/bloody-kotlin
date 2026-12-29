@@ -1,4 +1,4 @@
-// CASE: inline suspend members of a library's value class
+// CASE: suspend members of a library's value class
 // FILE: lib/Lib.kt
 package lib
 
@@ -139,6 +139,13 @@ value class Label(val s: String) {
     suspend fun number(): Count = Count(s.length)
 }
 
+// Each overrides a member that returns the other.
+@JvmInline
+value class There(val s: String) : Next<Back> { override suspend fun next(): Back = Back(s + "b") }
+
+@JvmInline
+value class Back(val s: String) : Next<There> { override suspend fun next(): There = There(s + "t") }
+
 // FILE: Main.kt
 import kotlin.coroutines.*
 import lib.*
@@ -150,8 +157,52 @@ suspend fun all() {
     println(after(Name("b")))
     println(Count(12).name().number().next())
     println(after(Count(4)))
+    println(There("x").next().next())
+    println(after(after(Back("y"))))
 }
 
 fun main() {
     ::all.startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
+}
+
+// CASE: inline members that pass their lambda on or keep it
+// FILE: lib/Lib.kt
+package lib
+
+inline fun twice(f: (Int) -> Int): Int = f(1) + f(2)
+inline fun thrice(f: (Int) -> Int): Int = twice(f) + f(3)
+
+@JvmInline
+value class V(val n: Int) {
+    inline fun pass(f: (Int) -> Int): Int = thrice(f) + n
+    inline fun once(f: (Int) -> Int): Int = twice(f) + n
+    inline fun obj(crossinline f: (Int) -> Int): Any = object { override fun toString() = "o${f(n)}$n" }
+    inline fun obj2(noinline f: (Int) -> Int): Any = object { override fun toString() = "o${f(n)}$n" }
+    inline fun obj3(crossinline f: V.(Int) -> Int): Any = object { override fun toString() = "o${this@V.f(n)}$n" }
+    inline fun lam(crossinline f: (Int) -> Int): () -> Int = { f(n) + n }
+    inline fun nest(crossinline f: (Int) -> Int): () -> () -> Int = { { f(n) + n } }
+}
+
+@JvmInline
+value class S(val s: String) {
+    inline fun obj(crossinline f: (S) -> String): Any = object { override fun toString() = "o${f(this@S)}$s" }
+    inline fun lam(crossinline f: (S) -> String): () -> String = { f(this) + s }
+}
+
+// FILE: Main.kt
+import lib.*
+
+fun a(v: V): String { v.pass { if (it > v.n) return "early $it"; it }; return "late" }
+fun b(v: V): String { v.once { if (it > v.n) return "early $it"; it }; return "late" }
+
+fun main() {
+    println(a(V(1)) + a(V(4)))
+    println(b(V(1)) + b(V(4)))
+    println(V(3).obj { it * 2 })
+    println(V(3).obj2 { it * 2 })
+    println(V(3).obj3 { it * n })
+    println(V(3).lam { it * 2 }())
+    println(V(3).nest { it * 2 }()())
+    println(S("a").obj { it.s + "b" })
+    println(S("a").lam { it.s + "b" }())
 }

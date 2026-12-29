@@ -69,7 +69,7 @@ priv fn CheckerPtr.getter_narrows(c: check.CheckerPtr, x: syntax.Node) -> (arena
 
 priv fn CheckerPtr.call_narrows(c: check.CheckerPtr, x: syntax.CallPtr) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
     // `x.not()` is `!x`.
-    if syntax.node(x.get().fun) is .Member(m) && x.get().builtin == .Bitwise && m.get().name.is("not") && x.get().args.len() == 0 && !m.get().safe { return swapped_narrows(c.narrowing(m.get().x)) }
+    if syntax.node(x.get().fun) is .Member(m) && x.get().builtin == .Bitwise && m.get().name.is("not") && x.get().args.len() == 0 && !m.get().safe { return swapped_narrows(c.narrowing(m.get().receiver())) }
     // The contract's `returns(true)` and `returns(false)`. A Boolean isn't null either, so also its `returnsNotNull()`, and `returns()`.
     let (if_true, if_false) = c.cond_contract_narrows(x)
     // Where `a.equals(b)` is true, `b` is of the equality bound of the class of `a`.
@@ -162,10 +162,15 @@ fn CheckerPtr.known_at_end(c: check.CheckerPtr, end: Option<check.RightSide>, y:
     joined_narrows(joined_narrows(c.without_assigned(known, y), end.narrows), end.excluded)
 }
 
-/// What holds after the right side of `x` has run, an `&&` or `||`, if its value says `narrows`. Its `x!!` and `x as Boolean` smart-cast `x` too.
-priv fn CheckerPtr.right_side_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+/// What holds after the right side of `x` has run, an `&&` or `||`, if its value says `narrows`. Its `x!!`, its `x as Boolean` and its calls smart-cast `x` too, which builds on that and on
+/// `known`, what holds before: `myAssert(y is Int) == Unit && myAssert(y is String) == Unit` makes `y` an Int & String.
+priv fn CheckerPtr.right_side_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr, known: arena.Row<check.Narrow>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let y = x.get().y
-    c.narrows_at_end(c.get().flow_vars.right_sides.find(x), joined_narrows(narrows, c.without_assigned(c.ran_narrows(y), y)))
+    check.CheckerPtr.push(c)
+    c.get().state.r#scope.set_narrows(joined_narrows(known, narrows))
+    let ran = c.ran_narrows(y)
+    check.CheckerPtr.pop(c)
+    c.narrows_at_end(c.get().flow_vars.right_sides.find(x), joined_narrows(narrows, c.without_assigned(ran, y)))
 }
 
 /// The smart casts of the right side of `&&` or `||`, which build on `known`, those of the left side: `x is Int? && x != null` makes `x` an Int.
@@ -207,7 +212,7 @@ priv fn CheckerPtr.and_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (are
     if check.ends_false(x.get().y) { return (none, if_false) }
     if check.is_true_literal(x.get().y) { return (left_true, left_false) }
     // The right side ran if it's true.
-    (joined_narrows(known, c.right_side_narrows(x, right.0)), if_false)
+    (joined_narrows(known, c.right_side_narrows(x, known, right.0)), if_false)
 }
 
 priv fn CheckerPtr.or_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
@@ -223,7 +228,7 @@ priv fn CheckerPtr.or_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (aren
     // `a || (b && throw E())` is true only where `a` is.
     let end = c.get().flow_vars.right_sides.find(x)
     let if_true = if check.ends_false(x.get().y) { c.without_aliases(end, left_true) } else { c.narrows_of_either(end, left_true, known, right.0) }
-    (if_true, joined_narrows(known, c.right_side_narrows(x, right.1)))
+    (if_true, joined_narrows(known, c.right_side_narrows(x, known, right.1)))
 }
 
 priv fn is_false_literal(x: syntax.Node) -> bool needs { arena.Memory } { syntax.node(x) is .BoolLit(literal) && !literal.get().val }
@@ -362,8 +367,9 @@ pub fn CheckerPtr.safe_receivers(c: check.CheckerPtr, x: syntax.Node) -> arena.R
         .Call(call) => if syntax.node(call.get().fun) is .Member(m) { m } else { return arena.Row<check.Narrow> {} }
         _ => return arena.Row<check.Narrow> {}
     }
-    if !member.get().safe || member.get().x.is_nil() { return arena.Row<check.Narrow> {} }
-    let narrows = c.equal_non_null(member.get().x, true)
+    if !member.get().safe { return arena.Row<check.Narrow> {} }
+    let written_x = member.get().x ?? { return arena.Row<check.Narrow> {} }
+    let narrows = c.equal_non_null(written_x, true)
     // The arguments run after that: the `x` of `x?.f(run { x = null; 1 })` may be null all the same.
     if syntax.node(x) is .Call(call) { for argument in call.get().args.view() { narrows = c.without_assigned(narrows, argument) } }
     joined_narrows(narrows, c.safe_arg_casts(x))
@@ -389,9 +395,9 @@ pub fn CheckerPtr.asserted(c: check.CheckerPtr, x: syntax.Node) -> arena.Row<che
             // `a?.b!!`: `a` isn't null either.
             joined_narrows(narrows, c.safe_receivers(e.get().x))
         }
-        .Member(e) => if e.get().safe { arena.Row<check.Narrow> {} } else { c.asserted(e.get().x) }
+        .Member(e) => if !e.get().safe && e.get().x is .Some(receiver) { c.asserted(receiver) } else { arena.Row<check.Narrow> {} }
         .Call(e) => {
-            let narrows = if syntax.node(e.get().fun) is .Member(m) && !m.get().safe { c.asserted(m.get().x) } else { arena.Row<check.Narrow> {} }
+            let narrows = if syntax.node(e.get().fun) is .Member(m) && !m.get().safe { c.asserted(m.get().receiver()) } else { arena.Row<check.Narrow> {} }
             for i in 0..e.get().args.len() {
                 if syntax.node(e.get().args.at(i)) is .Lambda(_) { continue }
                 narrows = joined_narrows(narrows, c.asserted(e.get().args.at(i)))
@@ -490,7 +496,7 @@ priv fn CheckerPtr.type_of_equal(c: check.CheckerPtr, known: types.Type, declare
 priv fn contract_call_of(x: syntax.Node) -> Option<syntax.CallPtr> needs { arena.Memory } {
     match syntax.node(x) {
         .Call(call) => .Some(call)
-        .Index(e) => if check.has_safe_call(e.get().x) { .None } else { e.get().call }
+        .Index(e) => if check.has_safe_call(.Some(e.get().x)) { .None } else { e.get().call }
         .Binary(e) => match e.get().op {
             syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT | syntax.LT | syntax.GT | syntax.LE | syntax.GE | syntax.IN | syntax.NOT_IN => e.get().call
             _ => .None

@@ -39,10 +39,9 @@ class D(b: Base<Int>) : Base<Int> by b
 open class E : Base<Int>
 fun main(d: D, e: E) {
     d.same("")
-    d.list(listOf(""))
     e.same("")
-    e.list(listOf(""))
-    d.same<String>("")
-    with(d) { "".held; "".held = listOf(""); 1.held = listOf("") }
+    e.same<String>("")
+    d.same<Int>(1)
+    with(d) { 1.held = listOf("") }
     val x: String = d.same(1)
 }

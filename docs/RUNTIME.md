@@ -53,8 +53,9 @@ change to closures. `blood check` alone doesn't prove that they compile.
 
 With `-serve` the compiler reads one JSON array of arguments per line and
 answers each with a JSON object. It keeps the libraries it has read. Nothing
-is freed, so once its heap reaches 512 MiB the server sets `exit` in the answer
-and ends, as it does after a failure that isn't a diagnostic. The client then
+is freed, so once its heap is twice as large as after its first compile, but at
+least 256 and at most 512 MiB, the server sets `exit` in the answer and ends, as
+it does after a failure that isn't a diagnostic. The client then
 starts another for its next compile, and must not send a request before it has
 the answer to the one before. The [source](../compiler/cmd/kc/serve.blood)
 describes the protocol.

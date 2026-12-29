@@ -61,7 +61,7 @@ fun main() {
 }
 fun Gets.g(): Int = getG()
 // CASE: refused
-// MESSAGES:
+// NAMES:
 // FILE: Main.kt
 import lib.*
 
@@ -79,7 +79,7 @@ class K : Beside(), TakesString
 interface KotlinJoins : Gets, HasG
 class L : KotlinJoins { override val g = 1 }
 // CASE: unresolved
-// MESSAGES:
+// NAMES:
 // FILE: Main.kt
 import lib.*
 

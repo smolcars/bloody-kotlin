@@ -275,7 +275,7 @@ that returns one. None has a fix planned yet.
 - `run { if (c) { s = null; error("") } }` ends the smart cast of `s`, though no way
   past it assigns `s`. So does `p?.let { if (c) return@let; s = null; return }`.
   kotlinc keeps it.
-- An assignment in a lambda that runs in place and gives an `if`, `?:` or `try` its
+- An assignment in a lambda that runs in place and gives an `if`, `when`, `?:` or `try` its
   value isn't always seen by kotlinc: it keeps the smart cast of `s` after
   `if (s == null) return else run { s = null; 1 }`, `noInt() ?: run { s = null; 1 }` and
   `try { run { s = null; 1 } } finally { }`, and that of `n.next` after `run { n = other }`

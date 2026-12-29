@@ -719,6 +719,14 @@ fun f(start: String?): Int {
     return s.length
 }
 fun main() { println(f("a")) }
+// CASE: a value that fits, assigned by the lambda of an inline function without a contract
+// REJECT: nullable
+fun f(start: String?): Int {
+    var s: String? = start
+    if (s == null) return 0 else { listOf(1).forEach { s = "abc" }; println("set") }
+    return s.length
+}
+fun main() { println(f("a")) }
 // CASE: an object that fits, assigned by a lambda in a branch of its own
 // REJECT: exhaustive
 sealed interface S

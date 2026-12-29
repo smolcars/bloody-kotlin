@@ -287,6 +287,11 @@ were then.
 In a few of them kotlinc's program throws a `ClassCastException`, as in
 `val x = larger(1, 1u)`. The new inference gives it the same types, so that ours throws it too.
 
+kotlinc keeps a smart cast that it shouldn't: after `val z = if (c) run { x = null; 1 } else 2`
+for a `var x: String?` that was compared with `null` before, `val y: String = x` compiles and `y`
+is null. The new inference checks such a lambda where the branch is and does the same
+(`null_assigned_in_a_branch_lambda`). The checker refused it before.
+
 **"Still wrong with the old checker's part"** below has 9 causes from the random trees and
 what was found since. Its last column names the step.
 

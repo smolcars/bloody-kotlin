@@ -339,6 +339,7 @@ fun main() {
 }
 // CASE: a private function of a class that can be null
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: Main.kt
 open class S {
     private fun p(x: String) = "S"

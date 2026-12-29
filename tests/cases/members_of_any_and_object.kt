@@ -76,6 +76,7 @@ fun main() {
 }
 // CASE: super in a class inside one that extends Object
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY JETBRAINS: Main.kt:14:54: warning: PLATFORM_CLASS_MAPPED_TO_KOTLIN
 // FILE: Main.kt
 @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")

@@ -25,10 +25,10 @@ that made the first version are only in the history.
 | Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace and case mapping. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
 | Input | [UTF-8](../rt/utf8.blood) is read from borrowed bytes. |
 | Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
-| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. |
+| Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. It also reads environment variables. |
 | Time | The [clocks](../rt/time.blood) count in nanoseconds: `wall_clock` the time of day, `monotonic` what has passed. [Durations](../rt/duration) read and print intervals. |
 | Shared state | [Locks and atomic cells](../rt/shared) refer to state in the heap. [Worker groups and caches](../compiler/parallel) coordinate publication and reuse. |
-| Host integration | [Paths](../rt/paths) and the [environment](../compiler/host/environment.blood). The compiler never starts a program. |
+| Paths | [paths](../rt/paths) joins, shortens and splits them as each system writes them. |
 | Classpath archives | [archive](../compiler/archive) reads JARs and the compressed resources of JDK images. The JARs of the tests come from a [small writer](../compiler/archive/writer_tests.blood). |
 | Server protocol | [protocol](../compiler/protocol) reads and writes JSON lines. |
 | Profiles | [profile](../compiler/profile) writes CPU and memory profiles. |

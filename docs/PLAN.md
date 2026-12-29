@@ -653,6 +653,11 @@ that returns one. None has a fix planned yet.
   and the same with `Base<String?>` and `fun p(x: String)`: JetBrains' reports a "platform declaration clash", as both
   need an `access$p$jd`. Ours calls the `p` of `I` for both. For `interface I : Base<Number> { fun Number.p() = "I" }`
   and a `class C : S(), I`, with an `open class S : Base<Number>`, ours stops with an internal error that has no place.
+- `@JvmInline value class W(val i: Int) : Base<V>` for an `interface Base<T> { fun p(x: T): Any = "B" }` and a value
+  class `V`: JetBrains' gives it a static `p-Wv3fJ18(int, String)`, ours a `p-impl(int, Object)`. JetBrains' code that
+  calls `W(1).p(V(""))` of a library that ours compiled fails with a `NoSuchMethodError`.
+- With `-jvm-default=disable`, `abstract class C : S(), J` for an `open class S : Base<V>` that inherits a `val x: Any`
+  with a body, and an `interface J : Base<V> { override val x: String }`: refused, as the types don't match.
 - `super<S>.mk()` for an `open class S : J` that JetBrains' compiled, with `interface Base<T> { fun mk(): T? = null }`
   and `interface J : Base<V>` for a value class `V`: it calls the bridge `mk()` of `S` and not its `mk-…()`, and so
   the override again, without an end. A class that ours compiled has no `mk-…()`, so that JetBrains' code for that call

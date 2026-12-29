@@ -1,8 +1,8 @@
 # Benchmarks of 29 December 2026
 
-JetBrains' Kotlin 2.5.0 against our compiler at `f90baa115`, a release build with
-thin LTO. [README](../README.md#speed-and-memory) has the short version. The two
-computers aren't comparable with each other.
+JetBrains' Kotlin 2.5.0 against our compiler at `f90baa115`, a release build
+with thin LTO. [README](../README.md#speed-and-memory) has the short version.
+The two computers aren't comparable with each other.
 
 ## Method
 
@@ -12,21 +12,26 @@ how to repeat it.
 
 - **Before a number counts:** `proof build-app` built the app with ours, every
   Kotlin file, without a fallback, and each unit test ended as with JetBrains'
-  compiler. The projects on the Ryzen that aren't in the [matrix](apps.tsv)
-  have their own limits, named below.
+  compiler. Three tests in Now in Android and two in Tasks fail with both, and
+  Gallery has none. The projects on the Ryzen have their own notes below.
 - **Kotlin alone:** all Kotlin compile tasks of production, generated and unit
-  test code run again, and everything else is up to date. The time is from the
-  start of the first one to the end of the last one.
-- **Clean build:** the time of the whole Gradle call that makes the APK, or
-  the named tasks, after the outputs were removed. It has no unit tests.
+  test code run again, and nearly everything else is up to date. The time is
+  from the start of the first one to the end of the last one. A few other tasks
+  run again with both compilers: eight in Tasks, five in Mihon and three in Now
+  in Android.
+- **Clean build:** the time of the whole Gradle call that makes the APK, or the
+  named tasks, after the outputs were removed. It has no unit tests.
 - **JetBrains' compiler** ran in Kotlin's daemon, with the heap that the project
   sets for it. **Ours** started for each task.
 - **Both** had one Gradle daemon with four workers and a heap of 4 GB, no build
   cache, no configuration cache and no incremental compilation.
-- **CPU time and peak memory** are those of the compiler while it compiles Kotlin
-  alone, without Gradle: the daemon's, or the sum of all our processes that run
-  at once. A JVM takes memory up to its heap limit when it can, so
-  JetBrains' compiler may need less than it took.
+- **CPU time and peak memory** are those of the compiler while it compiles
+  Kotlin alone, without Gradle. For ours, the peak is the largest sum of its
+  processes seen when looking every 0.2 seconds, or the largest single process
+  if that is more. With many short tasks the real peak can be higher, as in Now
+  in Android with 49 tasks in 1.2 seconds, and in OkHttp. A JVM takes memory up
+  to its heap limit when it can, so JetBrains' compiler may need less than it
+  took.
 - **The two took turns.** They went on until the last runs of each were within
   10%, up to twice the planned number. The numbers are medians of the last five
   runs of Kotlin alone (three for Tasks) and the last three clean builds. In
@@ -36,9 +41,8 @@ how to repeat it.
 
 ## Android apps on an Apple M4
 
-Mac mini, 10 cores, 24 GB of memory, macOS 27.3. The apps are at the
-commits in [apps.tsv](apps.tsv). Before each run, other programs used less than
-one core.
+Mac mini, 10 cores, 24 GB of memory, macOS 27.3. The apps are at the commits in
+[apps.tsv](apps.tsv). Before each run, other programs used less than one core.
 
 | App | Compiler | Kotlin compile tasks, s | CPU time, s | Peak memory, MiB | Clean build, s |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -58,20 +62,28 @@ one core.
 | | **Blood** | 0.39 (0.38–0.43) | 1.7 | 353 | 6.0 (6.0–6.3) |
 
 - **Now in Android's clean builds** took between 11 and 50 seconds in 18 builds
-  with each compiler. The table has all of them. Which one was faster
-  changed from one series to the next, so don't compare them.
-- **Tasks** ran in an earlier series with exactly three runs each. Its runs of
-  Kotlin alone were within 10% then. Its clean builds with ours weren't (31%).
-- **Not within 10% at the end:** Gallery's Kotlin alone with JetBrains' compiler
-  (22%, it only settled in the last three of ten runs) and Wikipedia's clean
-  builds with ours (11%).
+  with each compiler, in three series. The table has all of them. The medians of
+  all builds of a series were 35.8, 33.1 and 21.3 seconds with JetBrains'
+  compiler and 27.4, 27.8 and 24.8 with ours, so don't compare them.
+- **Tasks** has three runs each from an earlier series, so JetBrains' daemon had
+  less time to warm up. Its runs of Kotlin alone were within 10% then. Its clean
+  builds with ours weren't (31%). We stopped a second series when the computer
+  ran low on memory.
+- **The other six apps** ran in that earlier series too, always five times. Here
+  is only the second one. Before, Kotlin alone took about the same with ours,
+  and up to 45% longer with JetBrains' compiler, which was less warm.
+  Wikipedia's clean builds took longer with both, 42.5 seconds with JetBrains'
+  compiler and 24.0 with ours.
+- **Not within 10% at the end:** Gallery's Kotlin alone with both compilers
+  (JetBrains' 23%, it only settled in the last three of ten runs, ours 14%) and
+  Wikipedia's clean builds with ours (11%).
 - **The heap of Kotlin's daemon** was 8 GB for Tasks and Gallery, 2 GB for
   LibreTube and 4 GB for the others.
 
 ### Every run
 
-In the order in which they ran. The first ones show how JetBrains' daemon
-warms up.
+In the order in which they ran. The first ones show how JetBrains' daemon warms
+up. The first full build with each compiler comes before them and isn't counted.
 
 | App | Compiler | Kotlin compile tasks, s | Clean builds, s |
 | --- | --- | --- | --- |
@@ -94,8 +106,8 @@ warms up.
 
 12 cores and 24 threads, 29 GiB of memory, Linux 7.0, in a container with Ubuntu
 24.04. The Gradle hook was that of
-[#596](https://github.com/smolcars/bloody-kotlin/pull/596). Six more projects are
-being measured there. Every single run follows with them.
+[#596](https://github.com/smolcars/bloody-kotlin/pull/596). Six more projects
+are being measured there. Every single run follows with them.
 
 | Project | Compiler | Kotlin compile tasks, s | CPU time, s | Peak memory, MiB | Clean build, s |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -110,31 +122,33 @@ being measured there. Every single run follows with them.
 
 - **OkHttp and ktlint are partial.** Only the modules that both compile are
   measured. The project's own compiler builds the others, both times.
-- **OkHttp has no time for a clean build.** The four modules left out have 515 of
-  its 727 files. The build took 17 to 43 seconds with ours and 20 to 44 with
+- **OkHttp has no time for a clean build.** The four modules left out have 515
+  of its 727 files. The build took 17 to 43 seconds with ours and 20 to 44 with
   JetBrains' compiler, at random.
-- **ktlint** applies Poko's compiler plugin to every module. Ours leaves it out of
-  the 29 measured ones, which don't use it. JetBrains' compiler loads it.
+- **ktlint** applies Poko's compiler plugin to every module. Ours leaves it out
+  of the 29 measured ones, which don't use it. JetBrains' compiler loads it.
 - **Not within 10% at the end:** the compile tasks of OkHttp (12%) and ktfmt
   (11%), and ktfmt's clean builds with ours (28%, still getting faster).
 - **The desktop's file indexer** used one core at the lowest priority during all
-  runs, with both compilers. So other programs could use two cores there
-  before a run.
+  runs, with both compilers. So other programs could use two cores there before
+  a run.
 
 ## Generated programs
 
 Programs of 31 and 301 generated files, without Gradle, on the same Apple M4.
-Both compilers had four threads. JetBrains' had a heap limit of 2 GiB, and
-600 MB for compiled code when it kept running. Without the latter it drops compiled
-code again and again and takes much longer.
+Both compilers had four threads, JetBrains' for its backend. It had a heap limit
+of 2 GiB, and 600 MB for compiled code when it kept running. Without the latter
+it drops compiled code again and again and takes much longer.
 
 "Started fresh" is the median of 10 compiles of 31 files and 5 of 301. "Kept
-running" is that of the later half of 20 and 10 compiles in a row. Ours starts a
-new process when its memory is large, here after each compile of 301 files. So it
-gains nothing there from running on. [README](../README.md#speed-and-memory) has the table.
+running" is that of the later half of 20 and 10 compiles in a row, but its
+memory is the highest of all of them. Ours starts a new process when its memory
+is large, here after each compile of 301 files. So it gains nothing there from
+running on. [README](../README.md#speed-and-memory) has the table.
 
-The same script on a [free GitHub runner](https://github.com/smolcars/bloody-kotlin/actions/runs/52493318970)
-with four ARM cores, for anybody to repeat:
+The same script on a [free GitHub
+runner](https://github.com/smolcars/bloody-kotlin/actions/runs/52493318970) with
+four ARM cores, for anybody to repeat:
 
 | Program | Compiler | Compile time | CPU time | Peak memory |
 | --- | --- | ---: | ---: | ---: |
@@ -148,5 +162,5 @@ with four ARM cores, for anybody to repeat:
 | | JetBrains 2.5.0 | 40.8 s | 62.0 s | 2,466 MiB |
 
 To repeat it, check out the branch `bench/finished-tree-readme`, set
-`KOTLIN_HOME` to the folder of kotlinc 2.5.0 and run
-`python3 bench/readme.py COMPILER`.
+`KOTLIN_HOME` to the folder of kotlinc 2.5.0 and `BLOODY_KOTLIN_WORK` to an
+existing folder for what it writes, and run `python3 bench/readme.py COMPILER`.

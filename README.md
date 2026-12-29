@@ -92,11 +92,15 @@ needs Kotlin's All-open plugin.
 | Now in Android | 4.0 s | **1.2 s** | 4,198 MiB | **173 MiB** | – | – |
 | Fossify Gallery | 2.5 s | **0.39 s** | 3,816 MiB | **353 MiB** | 7.5 s | **6.0 s** |
 
-"Kotlin alone" compiles all Kotlin of the app and its unit tests again, and
-nothing else. JetBrains' compiler was warmed up in Kotlin's daemon, with the heap
-that the app gives it. Ours started fresh for each task, as our Gradle hook does
-by default. A clean build gains less, as much of it is other work. Those of Now
-in Android took between 11 and 50 seconds, too random to compare.
+"Kotlin alone" compiles all Kotlin of the app and its unit tests again, and next
+to nothing else. JetBrains' compiler was warmed up in Kotlin's daemon, with the
+heap that the app gives it. Ours started fresh for each task, as our Gradle hook
+does by default. Its memory was looked at every 0.2 seconds, so the real peak
+can be higher where many short tasks overlap, as in Now in Android and OkHttp.
+
+A clean build gains less, as much of it is other work. Those of Now in Android
+took between 11 and 50 seconds, too random to compare. The times of Tasks are
+medians of three runs, with less time to warm up than the others had.
 
 Everything was compiled each time. We didn't measure builds after a small
 change, where JetBrains' compiler only compiles a part again.
@@ -113,7 +117,8 @@ change, where JetBrains' compiler only compiles a part again.
 In ktlint and OkHttp, the projects' own compiler built the other modules both
 times. They aren't in these numbers, but in the time of the clean build.
 OkHttp's clean builds were too random to compare. Six more projects are being
-measured: Element X, Blixt Wallet, Maestro, Suwayomi, Pocket Casts and Nextcloud.
+measured: Element X, Blixt Wallet, Maestro, Suwayomi, Pocket Casts and
+Nextcloud.
 
 ### Generated programs, without Gradle
 
@@ -128,12 +133,15 @@ measured: Element X, Blixt Wallet, Maestro, Suwayomi, Pocket Casts and Nextcloud
 | 301 files, kept running | **Blood** | 0.75 s | 2.32 s | 828 MiB |
 | | JetBrains 2.5.0 | 10.5 s | 21.3 s | 2,598 MiB |
 
-These ran on the Apple M4 too, with four threads and a heap limit of 2 GiB for
-JetBrains' compiler. Each program ran correctly afterwards.
+These ran on the Apple M4 too, with four threads (in JetBrains' compiler for its
+backend) and a heap limit of 2 GiB for it. Each program ran correctly
+afterwards.
 
-All numbers are medians, measured on 29 December 2026 at `f90baa115`. [Every
-run, the settings and what limits these numbers](docs/BENCHMARKS.md) are
-written down, and [how to repeat them](docs/APPS.md#measure).
+All numbers were measured on 29 December 2026 at `f90baa115`. They are medians,
+except the memory of "kept running", which is the highest of all its compiles.
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every run of the Android apps, the
+settings and what limits these numbers, and [docs/APPS.md](docs/APPS.md#measure)
+how to repeat them.
 
 ## Compiler plugins
 

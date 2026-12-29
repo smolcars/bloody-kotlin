@@ -129,7 +129,6 @@ fun e20() { same({ x: UInt -> println(x) }, { 1 }) }
 // ONLY OURS: Main.kt:32:12: TYPE_MISMATCH
 // ONLY OURS: Main.kt:33:12: TYPE_MISMATCH
 // ONLY OURS: Main.kt:34:13: TYPE_MISMATCH
-// ONLY OURS: Main.kt:35:13: TYPE_MISMATCH
 // ONLY OURS: Main.kt:36:13: TYPE_MISMATCH
 // ONLY OURS: Main.kt:37:13: TYPE_MISMATCH
 // ONLY OURS: Main.kt:38:13: TYPE_MISMATCH

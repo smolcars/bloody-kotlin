@@ -84,7 +84,7 @@
 // ONLY OURS: Main.kt:40:23: CANNOT_INFER_PARAMETER_TYPE
 // ONLY OURS: Main.kt:41:23: CANNOT_INFER_PARAMETER_TYPE
 // ONLY OURS: Main.kt:41:26: CANNOT_INFER_PARAMETER_TYPE
-// ONLY OURS: Main.kt:42:31: TYPE_MISMATCH
+// ONLY OURS: Main.kt:42:38: TYPE_MISMATCH
 // ONLY OURS: Main.kt:43:31: TYPE_MISMATCH
 // ONLY OURS: Main.kt:44:36: TYPE_MISMATCH
 // ONLY OURS: Main.kt:45:31: TYPE_MISMATCH
@@ -181,8 +181,8 @@ fun f51(c: Boolean) { val o = object { fun g() { same({ x: P -> println(x) }, { 
 // ONLY OURS: Main.kt:8:18: TYPE_MISMATCH
 // ONLY OURS: Main.kt:11:25: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:11:32: TYPE_MISMATCH
-// ONLY OURS: Main.kt:13:22: TYPE_MISMATCH
-// ONLY OURS: Main.kt:14:31: TYPE_MISMATCH
+// ONLY OURS: Main.kt:13:29: TYPE_MISMATCH
+// ONLY OURS: Main.kt:14:38: TYPE_MISMATCH
 class P; class Q
 fun <T> same(f: (T) -> Unit, g: () -> T) { f(g()) }
 fun <T> ret(f: (T) -> Unit, g: () -> T): T = g()

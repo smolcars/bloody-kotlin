@@ -288,7 +288,7 @@ object KcArgs {
   fun unknown(args: List<String>) = each(args).filterNot {
     it.startsWith("-Xcompiler-plugin-order=") ||
       it.startsWith("-XXLanguage:") || it.isOneOf(forwarded) || it.isOneOf(harmless) || it.isOneOf(without) ||
-      it.isOneOf(pairs - "-P")
+      it.isOneOf(pairs - "-P") && it !in pairs // without its value
   }
 
   // leftOut returns the arguments whose modules kc compiles as if they weren't given.
@@ -421,10 +421,11 @@ if (gradle.parent == null) {
         return@doFirst
       }
       // The free compiler arguments, those of kotlinc's flags given a value, -Xdebug=true, as
-      // the flags alone.
+      // the flags alone. A module may be named true.
+      fun isFlag(arg: String) = arg.startsWith("-") && !arg.startsWith("-module-name=")
       val freeArgs = (option("getFreeCompilerArgs") as List<*>?).orEmpty().filterIsInstance<String>()
-        .filterNot { it.startsWith("-") && it.endsWith("=false") }
-        .map { if (it.startsWith("-")) it.removeSuffix("=true") else it }
+        .filterNot { isFlag(it) && it.endsWith("=false") }
+        .map { if (isFlag(it)) it.removeSuffix("=true") else it }
       val ignoredArgs = System.getenv("KC_IGNORE_ARGS").orEmpty()
         .split(',').map { it.trim() }.filter { it.isNotEmpty() }
       val unknownArgs = KcArgs.unknown(freeArgs).filter { a -> ignoredArgs.none { a == it || a.substringBefore('=') == it } }

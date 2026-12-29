@@ -12,6 +12,8 @@ struct OpenLambda {
 @derive(Copy)
 struct CheckedBody {
     want: check.LambdaWant
+    /// What was expected of the builder's calls that it gives
+    bound: Option<types.Type>
     /// The type of the last statement
     value: types.Type
     /// The calls that are still open at the end of the body, and the branches that they join
@@ -61,6 +63,9 @@ fn CheckerPtr.function_for(c: CheckerPtr, sys: check.SystemPtr, l: syntax.Lambda
     let (method, function) = c.converted_to(pending, wanted)
     if method is .Some(method) && method.get().composable { .None } else { .Some(function) }
 }
+
+/// Whether the lambda or reference `l` can wait for its type until the calls around it are solved.
+fn can_wait(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { l.get().ref.is_some() || is_plainly_written(l) }
 
 /// Whether `l` is no reference, anonymous function with a receiver, `suspend { }` or lambda with annotations, and gives no lambda but plain ones at its end.
 fn is_plainly_written(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
@@ -169,7 +174,7 @@ priv fn returns_lambda(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
 fn gives_platform_type(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { values_of(l).any({ end => syntax.node(end).type().is_platform }) }
 
 /// The expressions that can be the result of `l`, at the ends of branches.
-priv fn values_of(l: syntax.LambdaPtr) -> Vec<syntax.Node> needs { arena.Memory } {
+fn values_of(l: syntax.LambdaPtr) -> Vec<syntax.Node> needs { arena.Memory } {
     let ends: Vec<syntax.Node> = []
     if check.last_expr(l.get().body) is .Some(last) { collect_ends(last, mut ends) }
     syntax.inspect(syntax.BlockPtr.node_of(l.get().body), { part =>
@@ -200,6 +205,7 @@ priv fn CheckerPtr.read_body(c: CheckerPtr, mut v: infer.Solver, lambda: infer.L
     let mode = v.result_mode(lambda, true)
     let wanted = check.NO_WANT
     if mode is .Expected { ty, .. } { wanted = from_infer(c, mut v.system.types, ty) ?? { return .None } }
+    if wanted.kind == .Invalid { c.note_result_bound(mut v, lambda, l, read) }
     if !c.has_body(v, lambda, l, inputs, wanted, read) { return .None }
     if c.declared_result_of(l).is_some() { return .Some(infer.Body { returned: [], last: .Some(.Value { ty: v.output(lambda) }), returns_unit: false }) }
     let returned: Vec<infer.Operand> = []
@@ -310,7 +316,7 @@ fn CheckerPtr.check_lambda_once(c: CheckerPtr, s: check.SystemPtr, pending: chec
     let kept = tail.clone_()
     let joins = arena.Row<TreeJoin> {}
     for join in c.call_notes().get().joins.view() { if join.sys == tail { joins.push(join) } }
-    let body = CheckedBody { want, value, tail: kept, joins, gives_lambda, errors: c.get().diagnostics.errs.from(errors).duplicate(), warnings: c.get().diagnostics.warns.from(warnings).duplicate() }
+    let body = CheckedBody { want, bound: c.call_notes().get().result_bounds.find(pending.l.as_node()), value, tail: kept, joins, gives_lambda, errors: c.get().diagnostics.errs.from(errors).duplicate(), warnings: c.get().diagnostics.warns.from(warnings).duplicate() }
     c.call_notes().get().bodies.set(pending.l, body)
     s.merge(tail)
     value
@@ -370,14 +376,16 @@ fn CheckerPtr.never_returns(c: CheckerPtr, sys: check.SystemPtr, result: types.T
 /// Whether the inference has checked the body of `l` and let a lambda that it gives wait. The older rules check that with the body.
 fn CheckerPtr.gave_lambda(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } { c.call_notes().get().bodies.find(l) is .Some(body) && body.gives_lambda }
 
-/// Adds the types of the lambdas in `read` that another one gives to `found`. False if the checker has none for one.
+/// Adds the types of the lambdas and references in `read` that another one gives to `found`. False if the checker has none for one.
 fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr, mut found: Vec<(types.TypeParamSymPtr, types.Type)>) -> bool needs { arena.Memory } {
-    for open in read.lambdas {
-        let .Some(pending) = sys.get().lambdas.find({ pending => pending.l == open.l }) else { continue }
+    let waiting: Vec<(syntax.LambdaPtr, infer.Operand)> = [(open.l, infer.Operand.Lambda(open.lambda)) for open in read.lambdas]
+    for open in read.references { waiting.push((open.l, .Reference(open.reference))) }
+    for (l, operand) in waiting {
+        let .Some(pending) = sys.get().lambdas.find({ pending => pending.l == l }) else { continue }
         if pending.p.kind != .TypeVar { continue }
         let variable = pending.p.param()
         if found.any({ solution => solution.0 == variable }) { continue }
-        let ty = v.type_of(.Lambda(open.lambda))
+        let ty = v.type_of(operand)
         found.push((variable, from_infer(c, mut v.system.types, ty) ?? { return false }))
     }
     true
@@ -387,7 +395,8 @@ fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: Branch
 fn CheckerPtr.known_body(c: CheckerPtr, l: syntax.LambdaPtr, want: check.LambdaWant) -> Option<(types.Type, check.SystemPtr)> needs { arena.Memory } {
     let body = c.call_notes().get().bodies.find(l) ?? { return .None }
     let is_same = types.Type.same(body.want.ret, want.ret) && body.want.check == want.check && body.want.recv == want.recv && body.want.suspend == want.suspend && body.want.composable == want.composable && body.want.ctx == want.ctx && body.want.params.same_items(want.params, { a, b => types.Type.same(a, b) })
-    if !is_same { return .None }
+    let bound = c.call_notes().get().result_bounds.find(l.as_node()) ?? types.INVALID_TYPE
+    if !is_same || !types.Type.same(body.bound ?? types.INVALID_TYPE, bound) { return .None }
     for warning in body.warnings.view() { c.get().diagnostics.warned.set(check.WarnKey { p: warning.get().pos, name: warning.get().name, msg: warning.get().msg }, true) }
     c.update { it =>
         it.diagnostics.errs = c.get().diagnostics.errs.with_all(body.errors)

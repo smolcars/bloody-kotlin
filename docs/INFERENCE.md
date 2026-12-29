@@ -14,14 +14,14 @@ types and for calls of one generic function. The old code in
   values, such as `Int & String`.
 - **Generic calls.** `Solver.invoke` solves a call of a declared function in the
   same system. `Solver.choose` picks one of several functions first: it tries
-  each in a trial and compares those that fit. Only the tests use `choose` so far.
+  each in a trial and compares those that fit.
 - **Lambdas.** Solving a call stops at a lambda once its parameter types are
   known. `Solver.next_body` names it, the caller checks its body and gives the
   values it can return to `Solver.answer`, and solving goes on. The calls in the
   body share the system but not the errors of the call around them. A lambda
   passed for a type variable, as in `id { 1 }`, waits until the constraints or
   the other lambdas of the variable say what function type it has, or until it
-  has to say that itself. Only the tests use this so far.
+  has to say that itself.
 - **Receivers.** A function type says how many of its first parameters are
   context parameters and whether the next one is a receiver, as K2's type
   attributes do. Such types are distinct, but every check of the constraints
@@ -136,9 +136,8 @@ are left to them:
   receiver, context parameters or a name
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
   `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
-- calls with a callable reference that can mean something the checker knows no type of, as a
-  generic function or one with a vararg, and one that has to be adapted, as for a parameter with
-  a default value ([inferred_references.blood](../compiler/check/inferred_references.blood))
+- calls with a callable reference whose name the checker can't list everything for, as a static
+  method of a Java class with type arguments on its left ([refshape.blood](../compiler/check/refshape.blood))
 - calls that are an argument of an overloaded function, where
   [inferred_overloads.blood](../compiler/check/inferred_overloads.blood) can't choose the function,
   because one is an extension of another type, one needs a context or none is clearly the best.
@@ -374,23 +373,27 @@ written against the rules.
 | `if (c) h[{ 1 }] else long()` or `h / { 1 }`, for a `T` that the lambda gives | gives a `Long` | an `Any` with an `Int` | The step for lambdas |
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
 | `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
-| `same({ x: Int -> println(x) }, ::text)` for a `same(f: (T) -> Unit, g: () -> T)` and a `text()` that gives a String, or `{ s }` for a String where `s` is a `String?` and the call also has a type from Java | refuses them | accepted, fails when it runs | The step that reports the inference's errors. Until then only types that never fit are reported, as for `{ "a" }`, not a function, another number or a null beside a type from Java |
+| `same({ x: String -> println(x) }, { s })` for a `same(f: (T) -> Unit, g: () -> T)`, where `s` is a `String?` and the call also has a type from Java | refuses it | accepted, fails when it runs | The step that reports the inference's errors. Until then only types that never fit are reported, as for `{ "a" }`, not a function, another number or a null beside a type from Java |
 | `over(1, { x: Int -> println(x) }, { "a" })` with a second `over` for a String, or `same({ x: Int -> println(x) }, { "a" })` in the lambda of a `buildList` without type arguments | refuses them | accepted, fails when it runs | The steps for overloads and builders: the older rules finish these calls alone |
-| `add(m) { 1 }` for an `m: MutableList<out Any>` and an `add(m: MutableList<T>, g: () -> T)` | refuses it | accepted | The step for special types: the lambda isn't compared with a captured type |
+| `add(m) { 1 }` and `add(m, ::one)` for an `m: MutableList<out Any>`, `MutableList<in String>` or `MutableList<*>` and an `add(m: MutableList<T>, g: () -> T)` | refuses it | accepted | The step for special types: the lambda isn't compared with a captured type |
 | `same({ x: MutableList<Any> -> x.add("") }, { mutableListOf<Int>(1) })`, also with an `in` instead of an invariant type argument | refuses it | accepted | The step that reports the inference's errors. Some calls are typed before the type that is expected of them is known: those in `return@label f()`, `run { return@run f() }` and `f()!!` and those with a lambda without types. So the type arguments of a call aren't certain |
 | `same({ x: Byte? -> println(x) }, { 1 + 2 })`, also for a `Long`, a `Long?` or an unsigned number | refuses it | accepted, fails when it runs | The same step and for the same reason: an `Int` can still be a literal of another type |
 | `same({ x: U -> println(x) }, { 1 })` for a `<U : A>`, and `same({ x: List<String> -> println(x) }, { list })` for a `List<*>`, an `Inv<*>` or an `Inv<out A>` | refuses them | accepted | The step for special types: what is captured has its bounds here, so it's not certain what a literal or a captured type is compared with |
 | `id(name ?: same({ x: Int -> println(x) }, { "a" }))` for a `String?` | refuses it | accepted, fails when it runs | The step that reports the inference's errors: the call around the `?:` is finished by the older rules |
 | `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: captured types |
-| `println(with(::a) { name })` | prints `a` | refused | The step for lambdas: a reference beside a lambda has the type of a function, not of a `KFunction` |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
-| `id(Integer::hashCode)`, `id(En::compareTo)` for an enum `En` | accepts them | refused, ambiguous or unsupported | Nothing here: the checker has no type for what these name |
-| `one(eps[0]::added)` with a `one(Get<Long>)` and a `one(KProperty0<String>)` | takes the first | refused, ambiguous | Nothing here: only a name or a call of a constructor is typed before the reference. `val e = eps[0]` helps |
-| `two(::h, ::g).map { it.name }` where `g` is a top-level function and also a member with a default value or a vararg | accepts it | refused, `name` is unknown | Nothing here: the checker lists such a function only in the last scope |
+| `id(En::compareTo)` for an enum `En` | accepts it | refused, ambiguous | Nothing here: the checker has no type for what these name |
 | `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |
+| `val t: (Int) -> String = conv(1) { _ -> ::text }` for a function `text(x: Int, p: String = "a")` | refuses it, as only an argument is adapted | accepted | The step that reports the inference's errors |
+| `val y: Unit = make(x::ext)` for a `make(f: () -> R): R` and a generic extension `ext` | refuses it | accepted | The step that reports the inference's errors |
+| `Comparator.comparing(P::n, Comparator.naturalOrder())` for an `n: String?`, `stream().sorted(Comparator.naturalOrder())` for a `List<Int?>`, and `stream().map(P::n).collect(Collectors.toList())` for a `List<String>` | refuses them | accepted, the first two fail when they run | The step that reports the inference's errors: a null in a call with types from Java isn't certain to be wrong before |
+| `k(1, ::va)` for a `k(x: T, f: KFunction1<T, R>)` and a `va(vararg x: Int)`, `id<(Int) -> Int>(::withDefault)`, and `val f: (Int) -> List<Int> = id(::generic)` for a generic function with a default value | refuses them, as only a function type of the parameter itself adapts | accepted | The same step |
+| `two(3, 4, ::v)` for a `two(a: A, b: B, f: (A, B) -> D)` and a `v(vararg x: Int, k: Int = 7)` | passes the 4 to `k` | passes both to `x` | The same step: the inference knows it, but the older rules make the call |
+| `rr("a") { if (c) 1 else 2 }` for overloads with an `Int` and a `Long` result and `@OverloadResolutionByLambdaReturnType`, also with `{ id(1) }` or `{ 1 + 1 }` | refuses it, ambiguous | takes the first | The step in which the inference chooses overloads |
+| `ov(text::length)` for an `ov(() -> Int)` and an `ov(() -> String)`, `oa(::withDefault)`, and a property whose setter is private in another file | chooses by the type | refused, ambiguous | The same step |
+| `collect(Collectors.toCollection(::ArrayDeque))` for a `List<Int>` where an `ArrayDeque<String>` is expected | accepts it | refused | The step that reports the inference's errors |
 | `with("s") { with(file) { ::length } }` | names the method of `File` | names the property of the String | Nothing here: a property of an outer receiver comes before a method of an inner one |
 | `StringBuilder::length` | a `KProperty1` | a `KMutableProperty1` | Nothing here, code generation: `setLength` counts as its setter |
-| `val f: (Int) -> String = id(::va)` for a `va(vararg x: Int)` | refuses it | accepted | Nothing here: the older rules adapt the reference |
 | `if (c) id(::a) else if (d) { x -> "$x" } else { x -> "$x" }` | accepts it | refused | The step for lambdas: the inner `if` isn't told the function type of the first branch. A `when` works |
 | `b?.f(3, 4)` for an `f: F` with `F : Make, F : One`, where only `One` has an `invoke` of two arguments | accepts it | refused | Nothing here: a called value has the `invoke` of all its bounds, not only of the first |
 | `take(ArrayList(nn))` for a `take(List<String>)` and an `nn: List<String?>` | accepts it | refused | The step for overloads: the argument's type argument is a platform type |
@@ -398,6 +401,8 @@ written against the rules.
 | `ArrayList(listOf(l, 1))` for a `Long?` where a `List<Long>` is expected, and for a `List<String>` `if (c) ArrayList(listOf("a")) else ArrayList(nn)`, `ArrayList(listOf("a".takeIf { c }))` and `id(Vector(Vector(nn)))` | refuses them | accepted | The type of such a call is lost where Java's type arguments can be null or not |
 | `ArrayList(listOf(1, null))` where a `List<Any>` is expected, and `ArrayList(if (c) ArrayList(nn) else nn)` for a `List<String>` | accepts them, but not `ArrayList(listOf(1.0, null))` or `ArrayList(if (c) nn else nn)` | refused | The same |
 | `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
+| `takes(run { buildList { add(System.getProperty(k)) } })` for a `takes(l: List<String>)`, and where a `List<String>` is expected `xs.flatMap { buildList { add(System.getProperty(k)) } }`, `n ?: run { buildList { … } }`, `map.getOrElse("a") { buildList { … } }` and `two({ list }, { buildList { … } })` | throws for a null | adds the null | The step for builders: the lambda is checked before the function is chosen that takes its result |
+| `val r = n ?: run { buildList { add(1) } }` for an `n: List<String>?`, and `run { last { add("a"); println(last().length) }!! }` for a `fun <E> last(f: MutableList<E>.() -> Unit): E` where a `String` is expected | refuses them | accepted | The same step: `add` and `last` know the type that is expected of the call |
 
 ## Tests
 

@@ -115,8 +115,11 @@ A lambda that is an argument waits in the old checker's system until the call is
 `Solver` then says when its body is due and what its parameters are, and the old checker checks the
 body once ([inferred_lambdas.blood](../compiler/check/inferred_lambdas.blood)). The generic calls that
 the body ends in, also those in the branches of its last expression, stay open and are solved with the
-call. Those before the end that a `return@label` takes are typed alone. If the inference gives up, the old rules take the body as it was checked, unless they want another type of it. Otherwise
-nested lambdas would double the work at each level.
+call. Those before the end that a `return@label` takes are typed alone. If the inference gives up, the old rules take the body as it was checked. Otherwise
+nested lambdas would double the work at each level. If they want another type of it, they check it again.
+As a check rewrites the tree and notes what variables are, the second one starts from how the body was
+written and from what was known before the first
+([repeated_bodies.blood](../compiler/check/repeated_bodies.blood)).
 
 If the inference finds something wrong or meets a part that it can't read, the old rules
 finish the call and report the error. They solve each branch of a tree alone, as before:

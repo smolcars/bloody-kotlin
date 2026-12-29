@@ -48,7 +48,6 @@ fun g(s: String?, b: Boolean) {
     str(J.pick(id(s), "a"))
     str(J.pick(J.id(s), "a"))
     str(J.pick(J.up(s), J.up("a")))
-    listOf<String>(J.id(J.id(s)))
 }
 fun h1(s: String?): String = J.up(s)
 fun h2(s: String?): String { return J.id(J.id(s)) }

@@ -1,71 +1,127 @@
-/// The tables of the classes of a class path. A table with the program's Java sources lies over that of the class path alone.
+/// The tables of the classes of a class path.
 namespace check
 
-pub fn new_class_table(cp: classpath.Path) -> ClassTablePtr needs { arena.Memory } {
-    let shared = TableSharedPtr.new_(TableShared { m: arena.Table.new<arena.Bytes, types.ClassSymPtr>(), known: rt.Ptr.new(KotlinTable.new()), caches: Caches.new(), funcs: types.KC_FUNCTIONS.get() })
-    if cp.has_kotlin() {
-        shared.update { it => it.kotlin = true }
-        shared.update { it => it.funcs = types.KOTLIN_FUNCTIONS.get() }
-    }
-    ClassTablePtr.new_(ClassTable { table_shared: shared, cp: cp })
+/// The classes of a class path. All who hold the table see what is read later.
+@derive(Copy, Eq)
+pub struct ClassTable { h: std.NonZeroU32 }
+
+@derive(Copy)
+priv struct TableContents {
+    cp: classpath.Path
+    /// Whether the class path has Kotlin's standard library, and the function types that there are with it or without.
+    has_kotlin: bool
+    functions: types.FunctionsPtr
+    settings: ReadingSettings
+    known: KotlinTable
+    /// Those that were asked for, by their internal names, and the stand-ins for missing ones. The lock is for them and for the tables in `known`.
+    classes: arena.Table<arena.Bytes, types.ClassSymPtr>
+    lock: rt.shared.Mutex
+    caches: check.Caches
+    defaults: parallel.Cache<types.FunSymPtr, parallel.Once>
+    inline_bodies: parallel.Cache<InlineKey, parallel.Lazy<Result<inline.BodyPtr, failures.Failure>>>
+    /// The table that this one is a layer over, and the packages of the layer, by their names with dots.
+    base: Option<check.ClassTable> = .None
+    own_packages: arena.Table<arena.Bytes, bool> = arena.Table<arena.Bytes, bool> {}
+    /// The program whose Kotlin classes the Java sources name.
+    program: rt.shared.Link<check.Universe>
+    /// The program with classes that hide the library's of the same name.
+    shadow: rt.shared.Link<check.Universe>
 }
+
+/// How the classes of a library are read.
+@derive(Copy)
+pub struct ReadingSettings {
+    /// The version of the libraries' API, kotlinc's `-api-version`: declarations with a later `@SinceKotlin` are hidden, and
+    /// `@DeprecatedSinceKotlin` depends on it. Empty for 2.5.
+    api: arena.Bytes = arena.Bytes {}
+    /// How to read what Java's annotations say about nulls.
+    nullness: library.Nullness = library.Nullness {}
+    /// Whether the types of Java's declarations are read as kotlinc does, where the checker takes simpler ones: those with a nullability
+    /// annotation are nullable or not instead of platform types, and an inner class has the type parameters of its outer classes after its own.
+    java_types: bool = false
+    /// Whether the internal declarations of kotlinx.serialization's runtime are a friend's: the code that its plugin adds uses them.
+    befriends_serialization: bool = false
+}
+
+/// The table of the classes in `cp`.
+fn ClassTable.new(cp: classpath.Path, settings: ReadingSettings) -> check.ClassTable needs { arena.Memory } { ClassTable.of(TableContents.new(cp, settings)) }
+
+/// A table of the classes in `cp`, a layer over the class path of `base` with the packages in `packages`.
+fn ClassTable.over(base: check.ClassTable, cp: classpath.Path, packages: arena.Table<arena.Bytes, bool>) -> check.ClassTable needs { arena.Memory } {
+    ClassTable.of(TableContents { base: .Some(base), own_packages: packages, ..TableContents.new(cp, base.settings()) })
+}
+
+priv fn ClassTable.of(contents: TableContents) -> check.ClassTable needs { arena.Memory } { check.ClassTable { h: std.NonZeroU32(rt.Ptr.new(contents).h) } }
+
+priv fn TableContents.new(cp: classpath.Path, settings: ReadingSettings) -> TableContents needs { arena.Memory } {
+    let has_kotlin = cp.has_kotlin()
+    TableContents {
+        cp, has_kotlin, functions: if has_kotlin { types.KOTLIN_FUNCTIONS.get() } else { types.KC_FUNCTIONS.get() }, settings,
+        known: KotlinTable.new(), classes: arena.Table.new<arena.Bytes, types.ClassSymPtr>(), lock: rt.shared.Mutex.new(),
+        caches: check.Caches.new(), defaults: parallel.Cache.new(), inline_bodies: parallel.Cache.new(),
+        program: rt.shared.Link.empty(), shadow: rt.shared.Link.empty(),
+    }
+}
+
+/// The contents. It's inlined, so that reading one part doesn't copy the others.
+@inline(always)
+priv fn ClassTable.contents(t: check.ClassTable) -> TableContents needs { arena.Memory } { (rt.Ptr<TableContents> { h: t.h }).get() }
+
+pub fn ClassTable.cp(t: check.ClassTable) -> classpath.Path needs { arena.Memory } { t.contents().cp }
+pub fn ClassTable.base(t: check.ClassTable) -> Option<check.ClassTable> needs { arena.Memory } { t.contents().base }
+
+/// Whether a package is the layer's own, by its name with dots.
+fn ClassTable.has_own_package(t: check.ClassTable, package: arena.Bytes) -> bool needs { arena.Memory } { t.contents().own_packages.get(package) }
+
+/// Whether the class path has Kotlin's standard library.
+pub fn ClassTable.has_kotlin(t: check.ClassTable) -> bool needs { arena.Memory } { t.contents().has_kotlin }
+
+/// The types of functions.
+pub fn ClassTable.functions(t: check.ClassTable) -> types.FunctionsPtr needs { arena.Memory } { t.contents().functions }
+
+/// What it knows about the libraries of Kotlin.
+fn ClassTable.known(t: check.ClassTable) -> KotlinTable needs { arena.Memory } { t.contents().known }
+
+/// The classes that were asked for, by their internal names. `lock` is for them.
+fn ClassTable.known_classes(t: check.ClassTable) -> arena.Table<arena.Bytes, types.ClassSymPtr> needs { arena.Memory } { t.contents().classes }
+
+/// The lock for what the table makes: class symbols, and Kotlin's versions of them.
+fn ClassTable.lock(t: check.ClassTable) -> rt.shared.Mutex needs { arena.Memory } { t.contents().lock }
+
+/// What was computed from types that name only classes of the class path.
+fn ClassTable.caches(t: check.ClassTable) -> check.Caches needs { arena.Memory } { t.contents().caches }
+
+/// The methods that have the default values of those that they override.
+fn ClassTable.defaults(t: check.ClassTable) -> parallel.Cache<types.FunSymPtr, parallel.Once> needs { arena.Memory } { t.contents().defaults }
+
+fn ClassTable.inline_bodies(t: check.ClassTable) -> parallel.Cache<InlineKey, parallel.Lazy<Result<inline.BodyPtr, failures.Failure>>> needs { arena.Memory } { t.contents().inline_bodies }
+
+fn ClassTable.settings(t: check.ClassTable) -> ReadingSettings needs { arena.Memory } { t.contents().settings }
 
 /// A new table of the same class path with the same settings that shares nothing with this one.
 ///
 /// A program that has classes with names of the class path's own reads the class path anew: its classes take their places in signatures
 /// (see set_shadow), which a library that checks share must not see (see Libraries in compiler/driver).
-pub fn ClassTablePtr.private(t: ClassTablePtr) -> ClassTablePtr needs { arena.Memory } {
-    let root = t.root()
-    let made = new_class_table(root.get().cp)
-    let (from, to) = (root.get().table_shared, made.get().table_shared)
-    to.update { it => it.serialization = from.get().serialization }
-    to.update { it => it.java_types = from.get().java_types }
-    to.update { it => it.api = from.get().api }
-    to.set_nullness(from.nullness())
-    if t.get().parent.is_none() { made } else { made.with_sources(t.get().cp) }
-}
-
-/// A table over this one's class path with the Java sources that `cp` lays over it.
-pub fn ClassTablePtr.with_sources(t: ClassTablePtr, cp: classpath.Path) -> ClassTablePtr needs { arena.Memory } {
-    let root = t.root()
-    ClassTablePtr.new_(ClassTable { table_shared: root.get().table_shared, cp: cp, parent: .Some(root), src_m: arena.Table.new<arena.Bytes, types.ClassSymPtr>() })
-}
-
-/// The table of the shared class path: this one or its parent.
-pub fn ClassTablePtr.root(t: ClassTablePtr) -> ClassTablePtr needs { arena.Memory } { if t.get().parent is .Some(parent) { parent } else { t } }
-
-/// Lets the table's Java sources name the Kotlin classes of a program.
-fn ClassTablePtr.set_program(t: ClassTablePtr, program: UniversePtr) needs { arena.Memory } {
-    (rt.shared.Link<Universe> { h: t.part { it => rt.place(mut it.sources) } }).set(rt.Ptr<Universe> { h: program.h })
-}
+pub fn ClassTable.private(t: check.ClassTable) -> check.ClassTable needs { arena.Memory } { ClassTable.new(t.cp(), t.settings()) }
 
 /// The program whose Kotlin classes the table's Java sources can name, if there is one.
-fn ClassTablePtr.program(t: ClassTablePtr) -> Option<UniversePtr> needs { arena.Memory } {
-    linked((rt.shared.Link<Universe> { h: t.part { it => rt.place(mut it.sources) } }))
-}
+fn ClassTable.program(t: check.ClassTable) -> Option<check.UniversePtr> needs { arena.Memory } { linked(t.contents().program) }
+
+fn ClassTable.set_program(t: check.ClassTable, program: check.UniversePtr) needs { arena.Memory } { t.contents().program.set(rt.Ptr<check.Universe> { h: program.h }) }
 
 /// The program whose classes hide the table's of the same name, if there is one.
-fn ClassTablePtr.shadow(t: ClassTablePtr) -> Option<UniversePtr> needs { arena.Memory } {
-    linked((rt.shared.Link<Universe> { h: t.part { it => rt.place(mut it.shadow) } }))
+fn ClassTable.shadow(t: check.ClassTable) -> Option<check.UniversePtr> needs { arena.Memory } { linked(t.contents().shadow) }
+
+priv fn linked(link: rt.shared.Link<check.Universe>) -> Option<check.UniversePtr> needs { arena.Memory } {
+    let program = link.read()?
+    .Some(check.UniversePtr { h: std.NonZeroU32(program.h) })
 }
 
-priv fn linked(link: rt.shared.Link<Universe>) -> Option<UniversePtr> needs { arena.Memory } {
-    let program = link.read()
-    if program.is_nil() { .None } else { .Some(UniversePtr { h: std.NonZeroU32(program.h) }) }
-}
-
-/// Lets the classes of a program hide the table's of the same name.
-fn ClassTablePtr.set_shadow(t: ClassTablePtr, program: UniversePtr) needs { arena.Memory } {
-    (rt.shared.Link<Universe> { h: t.part { it => rt.place(mut it.shadow) } }).set(rt.Ptr<Universe> { h: program.h })
-}
-
-fn ClassTablePtr.is_shadowed(t: ClassTablePtr) -> bool needs { arena.Memory } {
-    t.shadow().is_some()
-}
+fn ClassTable.set_shadow(t: check.ClassTable, program: check.UniversePtr) needs { arena.Memory } { t.contents().shadow.set(rt.Ptr<check.Universe> { h: program.h }) }
 
 /// Whether one of the program's files declares a class with the name of one on the class path that isn't of its Java sources.
-pub fn ClassTablePtr.shadowed_by(t: ClassTablePtr, files: arena.Row<syntax.FilePtr>) -> bool needs { arena.Memory } {
-    let libraries = t.root().get().cp
+pub fn ClassTable.shadowed_by(t: ClassTable, files: arena.Row<syntax.FilePtr>) -> bool needs { arena.Memory } {
+    let libraries = t.cp()
     if libraries.is_none() { return false }
     for i in 0..files.len() {
         let package = with_slashes(files.at(i).get().package)
@@ -73,22 +129,22 @@ pub fn ClassTablePtr.shadowed_by(t: ClassTablePtr, files: arena.Row<syntax.FileP
         for k in 0..declarations.len() {
             let .ClassDecl(d) = syntax.node(declarations.at(k)) else { continue }
             let name = name_in_package(package, d.get().name)
-            if libraries.has(name) && !t.get().cp.is_source(name) { return true }
+            if libraries.has(name) && !libraries.is_source(name) { return true }
         }
     }
     false
 }
 
 /// The API version at which the table's classes are read.
-pub fn ClassTablePtr.api_version(t: ClassTablePtr) -> arena.Bytes needs { arena.Memory } {
-    let version = t.get().table_shared.get().api
+pub fn ClassTable.api_version(t: ClassTable) -> arena.Bytes needs { arena.Memory } {
+    let version = t.settings().api
     if version.is_empty() { arena.text("2.5") } else { version }
 }
 
 /// Whether a package has a class, by its internal name.
-pub fn ClassTablePtr.has_package(t: ClassTablePtr, package: arena.Bytes) -> bool needs { arena.Memory } {
-    !t.get().cp.is_none() && (t.get().cp.has_package(package) || t.is_only_builtin(package))
+pub fn ClassTable.has_package(t: ClassTable, package: arena.Bytes) -> bool needs { arena.Memory } {
+    !t.cp().is_none() && (t.cp().has_package(package) || t.is_only_builtin(package))
 }
 
 /// Whether a package or one in it has a class file, by its internal name.
-pub fn ClassTablePtr.has_package_tree(t: ClassTablePtr, package: arena.Bytes) -> bool needs { arena.Memory } { t.get().cp.has_package_tree(package) }
+pub fn ClassTable.has_package_tree(t: ClassTable, package: arena.Bytes) -> bool needs { arena.Memory } { t.cp().has_package_tree(package) }

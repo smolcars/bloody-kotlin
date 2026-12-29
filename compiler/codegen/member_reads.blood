@@ -8,23 +8,24 @@ pub fn GenPtr.member(g: codegen.GenPtr, x: syntax.MemberPtr) needs { arena.Memor
     if syntax.node(x.get().x) is .ClassLit(literal) && literal.get().java { return g.class_literal(literal) }
     // kotlinc knows `E.A.name` without the entry, and so doesn't initialize the enum.
     if enum_name(x) is .Some(name) { return g.text(name.view()) }
-    if !x.get().object.is_nil() {
-        if t.kind != .Unit { g.load_object(x.get().object) }
+    if x.get().object is .Some(object) {
+        if t.kind != .Unit { g.load_object(object) }
         return
     }
     if syntax.node(x.get().x) is .Super(s) { return g.super_property(x, s) }
     if x.get().entries {
+        let getter = x.get().called_getter()
         // Those of a Java enum, as kotlinc's `EntriesMappings` make them.
-        g.call_static(getter.get().owner.get().name.view(), getter.get().name.view(), getter.get().desc.view())
+        g.call_static(getter.get().owner_class().get().name.view(), getter.get().name.view(), getter.get().desc.view())
         return g.call_static("kotlin/enums/EnumEntriesKt", "enumEntries", "([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;")
     }
-    if !getter.is_nil() && getter.get().static && !getter.get().ext {
+    if getter is .Some(getter) && getter.get().static && !getter.get().ext {
         // Such as `E.entries`.
-        g.call_static(getter.get().owner.get().name.view(), getter.get().name.view(), getter.get().desc.view())
+        g.call_static(getter.get().owner_class().get().name.view(), getter.get().name.view(), getter.get().desc.view())
         return g.coerce(types.jvm_ret(getter), t)
     }
-    if !x.get().field.is_nil() { return g.static_member(x, x.get().field) }
-    if !getter.is_nil() { return g.read_with_getter(x, getter) }
+    if x.get().field is .Some(field) { return g.static_member(x, field) }
+    if getter is .Some(getter) { return g.read_with_getter(x, getter) }
     match x.get().builtin {
         .RefName => {
             if syntax.node(x.get().x) is .Lambda(l) {
@@ -32,27 +33,32 @@ pub fn GenPtr.member(g: codegen.GenPtr, x: syntax.MemberPtr) needs { arena.Memor
                 g.bind_receiver(l)
                 g.text(l.ref_name().view())
             } else {
-                g.expr(x.get().x)
+                g.expr(x.get().receiver())
             }
         }
         .IsInitialized => g.is_initialized(x)
         .StrLength => g.safe_call(x, types.INT_TYPE, t, { => g.call_virtual("java/lang/String", "length", "()I") })
         // On the JVM a `Char` is its code.
         .CharCode => g.safe_call(x, types.INT_TYPE, t, { => () })
-        _ => g.property_member(x, x.get().prop)
+        _ => g.property_member(x, x.get().property())
     }
 }
 
 /// Reads `super.p` with the getter of the supertype.
 priv fn GenPtr.super_property(g: codegen.GenPtr, x: syntax.MemberPtr, s: syntax.SuperPtr) needs { arena.Memory } {
-    let (getter, p) = (x.get().getter, x.get().prop)
     g.super_this(s)
-    if getter.is_nil() && p.get().jvm_field {
-        g.load_field(p)
-        return g.coerce(p.get().type, x.get().expr_base.t)
+    let f = if x.get().getter is .Some(getter) {
+        g.compose_args(getter, codegen.ArgMask {}, arena.Row<codegen.CallArg> {})
+        g.super_function(s, getter)
+    } else {
+        let p = x.get().property()
+        if p.get().jvm_field {
+            g.load_field(p)
+            return g.coerce(p.get().type, x.get().expr_base.t)
+        }
+        g.compose_getter_read(p)
+        g.super_getter(s, p)
     }
-    if getter.is_nil() { g.compose_getter_read(p) } else { g.compose_args(getter, codegen.ArgMask {}, arena.Row<codegen.CallArg> {}) }
-    let f = if getter.is_nil() { g.super_getter(s, p) } else { g.super_function(s, getter) }
     g.invoke_super_body(s, f)
     g.coerce(types.jvm_ret(f), x.get().expr_base.t)
 }
@@ -60,40 +66,41 @@ priv fn GenPtr.super_property(g: codegen.GenPtr, x: syntax.MemberPtr, s: syntax.
 /// Reads a static field that is named with a class, or a property of a companion block.
 priv fn GenPtr.static_member(g: codegen.GenPtr, x: syntax.MemberPtr, v: types.VarSymPtr) needs { arena.Memory } {
     if x.get().eval_x {
-        g.expr(x.get().x)
-        g.pop(type_of(x.get().x))
+        g.expr(x.get().receiver())
+        g.pop(type_of(x.get().receiver()))
     }
     if v.get().kind == .Global {
         // A smart cast gives it the type of its explicit backing field.
         g.global(v)
         return g.read_as(v.get().type, x.get().expr_base.t, x.get().cast)
     }
-    g.load_static(x.get().static, v)
+    g.load_static(rt.known(x.get().static, "class of a static field"), v)
     g.coerce(v.get().type, x.get().expr_base.t)
 }
 
 /// Reads an extension property, or a property of a class of the class path, both of which have only a getter.
 priv fn GenPtr.read_with_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: types.FunSymPtr) needs { arena.Memory } {
-    let (t, result) = (type_of(x.get().x), types.jvm_ret(f))
+    let (t, result) = (type_of(x.get().receiver()), types.jvm_ret(f))
     if f.get().ext {
-        if syntax.source_inline(f) is .Some(getter) { return g.inline_getter(x, f, getter) }
+        if syntax.source_inline(.Some(f)) is .Some(getter) { return g.inline_getter(x, f, getter) }
         // Without `?.` the receiver may be null, if the getter takes that.
         let receiver = if x.get().safe { t.non_null() } else { t }
-        if f.get().owner.is_nil() { return g.safe_call(x, result, x.get().expr_base.t, { => g.call_extension_getter(x, f, receiver) }) }
+        let owner = f.get().owner ?? { return g.safe_call(x, result, x.get().expr_base.t, { => g.call_extension_getter(x, f, receiver) }) }
         // One declared in a class is a method of `this`, or of an object in scope.
-        if !x.get().safe && !f.get().static { g.dispatch(x, f.get().owner) }
+        if !x.get().safe && !f.get().static { g.dispatch(x, owner) }
         return g.safe_call(x, result, x.get().expr_base.t, { => g.call_member_extension_getter(x, f, receiver) })
     }
     if f.get().builtin == .ArraySize { return g.safe_call(x, types.INT_TYPE, x.get().expr_base.t, { => g.op(jvm.ARRAYLENGTH) }) }
-    g.safe_call(x, result, if x.get().cast { result } else { x.get().expr_base.t }, { => g.call_library_getter(x, f, t.non_null()) })
-    if x.get().cast { g.smart_cast(result, x.get().expr_base.t) }
+    let read = if x.get().safe { result.nullable() } else { result }
+    g.safe_call(x, result, if x.get().cast { read } else { x.get().expr_base.t }, { => g.call_library_getter(x, f, t.non_null()) })
+    if x.get().cast { g.smart_cast(read, x.get().expr_base.t) }
 }
 
 /// Copies the getter of an extension property with reified type parameters, like a call of an inline function.
 priv fn GenPtr.inline_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: types.FunSymPtr, getter: syntax.FunDeclPtr) needs { arena.Memory } {
-    let (m, t) = (syntax.MemberPtr.new_(x.get()), type_of(x.get().x))
+    let (m, t) = (syntax.MemberPtr.new_(x.get()), type_of(x.get().receiver()))
     m.update { it => it.expr_base.t = if x.get().safe { t.non_null() } else { t } }
-    let call = syntax.CallPtr.new_(syntax.Call { fun: m.as_node(), sym: f, reified: x.get().reified })
+    let call = syntax.CallPtr.new_(syntax.Call { fun: .Some(m.as_node()), sym: .Some(f), reified: x.get().reified })
     call.update { it => it.expr_base.p = x.get().expr_base.p }
     call.update { it => it.expr_base.t = x.get().expr_base.t }
     g.inline_source(call, getter)
@@ -102,8 +109,8 @@ priv fn GenPtr.inline_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: types.Fu
 /// Calls the getter of an extension property of a file on the receiver on the stack.
 priv fn GenPtr.call_extension_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: types.FunSymPtr, receiver: types.Type) needs { arena.Memory } {
     // `5.javaClass` is an intrinsic of kotlinc. But the bound reference `5::javaClass` holds a box.
-    if receiver.is_primitive() && x.get().name.is("javaClass") && f.get().facade.is("kotlin/jvm/JvmClassMappingKt") && !is_ref_receiver(x.get().x) {
-        return g.class_of_primitive(x.get().x, types.held_as(receiver))
+    if receiver.is_primitive() && x.get().name.is("javaClass") && f.get().facade.is("kotlin/jvm/JvmClassMappingKt") && !is_ref_receiver(x.get().receiver()) {
+        return g.class_of_primitive(x.get().receiver(), types.held_as(receiver))
     }
     g.coerce_recv(receiver, recv_type(f))
     g.compose_getter_args(x, f)
@@ -114,7 +121,7 @@ priv fn GenPtr.call_extension_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: 
 priv fn GenPtr.call_member_extension_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: types.FunSymPtr, receiver: types.Type) needs { arena.Memory } {
     g.coerce_recv(receiver, recv_type(f))
     if x.get().safe && !f.get().static {
-        g.dispatch(x, f.get().owner)
+        g.dispatch(x, f.get().owner_class())
         g.swap_under(recv_type(f))
     }
     g.compose_getter_args(x, f)
@@ -129,8 +136,7 @@ priv fn GenPtr.call_library_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: ty
     g.compose_args(f, codegen.ArgMask {}, arena.Row<codegen.CallArg> {})
     g.invoke_java(f, called_on)
     // The classes that an annotation has are Java's.
-    let class = f.get().owner
-    if class.is_nil() { return }
+    let class = f.get().owner ?? { return }
     if class.kotlin_annotation() {
         g.to_kotlin_class(classfile.result_of(f.get().desc), f.get().ret)
     } else if class.get().external && class.get().retention != .None {
@@ -140,9 +146,9 @@ priv fn GenPtr.call_library_getter(g: codegen.GenPtr, x: syntax.MemberPtr, f: ty
 
 /// Writes `this::p.isInitialized`: whether the field isn't null.
 priv fn GenPtr.is_initialized(g: codegen.GenPtr, x: syntax.MemberPtr) needs { arena.Memory } {
-    let p = x.get().prop
-    if p.get().kind != .Global {
-        g.expr(x.get().x)
+    let p = x.get().property()
+    if p.get().kind != .Global && x.get().x is .Some(receiver) {
+        g.expr(receiver)
         // Another class, such as that of a lambda, reads a private field through an accessor.
         if p.get().private { g.read_field(p) } else { g.load_field(p) }
     } else if p.get().private && !g.can_use_field(p) {
@@ -161,26 +167,27 @@ priv fn GenPtr.is_initialized(g: codegen.GenPtr, x: syntax.MemberPtr) needs { ar
 
 /// Reads a property of the program, also one of a file by its qualified name.
 priv fn GenPtr.property_member(g: codegen.GenPtr, x: syntax.MemberPtr, p: types.VarSymPtr) needs { arena.Memory } {
-    let (own, t) = (p.get().type, type_of(x.get().x))
+    let (own, t) = (p.get().type, type_of(x.get().receiver()))
     if p.get().kind == .Global {
         g.global(p)
         return g.read_as(own, x.get().expr_base.t, x.get().cast)
     }
-    if p.get().is_const && !x.get().safe && names_object(x.get().x) {
+    if p.get().is_const && !x.get().safe && names_object(x.get().receiver()) {
         // A constant doesn't initialize its object.
         g.const_prop(p)
         return g.coerce(own, x.get().expr_base.t)
     }
-    let is_direct = is_this(x.get().x) && g.reads_directly(p)
-    g.safe_call(x, own, if x.get().cast { own } else { x.get().expr_base.t }, { => g.get_property_of(p, t, is_direct) })
-    if x.get().cast { g.smart_cast(own, x.get().expr_base.t) }
+    let is_direct = is_this(x.get().receiver()) && g.reads_directly(p)
+    let read = if x.get().safe { own.nullable() } else { own }
+    g.safe_call(x, own, if x.get().cast { read } else { x.get().expr_base.t }, { => g.get_property_of(p, t, is_direct) })
+    if x.get().cast { g.smart_cast(read, x.get().expr_base.t) }
 }
 
 /// Reads a property of the object on the stack, whose type is `t`: from its field, or with its getter.
 priv fn GenPtr.get_property_of(g: codegen.GenPtr, p: types.VarSymPtr, t: types.Type, is_direct: bool) needs { arena.Memory } {
     let (owner, class, present) = (p.get().owner, receiver_class(t), t.non_null())
     if types.unboxed(present) {
-        if !owner.is_nil() && owner.get().value { return g.value_get(p) }
+        if owner is .Some(owner) && owner.get().value { return g.value_get(p) }
         // An inherited property takes the box.
         g.box_value(present)
     }
@@ -188,18 +195,18 @@ priv fn GenPtr.get_property_of(g: codegen.GenPtr, p: types.VarSymPtr, t: types.T
         g.load_field(p)
         return g.lateinit(p)
     }
-    if present.is_param() && !owner.is_nil() && !class.is_nil() && !class.is_subclass_of(owner) {
+    if present.is_param() && owner is .Some(owner) && class is .Some(known) && !known.is_subclass_of(owner) {
         // The receiver has the class of its type parameter's first bound, but the property is another one's.
         g.cast(owner.get().name.view())
-        class = owner
+        class = .Some(owner)
     }
     g.get_property(class, p)
 }
 
 /// The call from which a copy of an extension property's accessor takes the reified type arguments, or none without them.
 pub fn accessor_call(x: syntax.MemberPtr, accessor: types.FunSymPtr) -> Option<syntax.CallPtr> needs { arena.Memory } {
-    if x.get().reified.is_nil() { return .None }
-    let call = syntax.CallPtr.new_(syntax.Call { fun: x.as_node(), sym: accessor, reified: x.get().reified })
+    if x.get().reified.len() == 0 { return .None }
+    let call = syntax.CallPtr.new_(syntax.Call { fun: .Some(x.as_node()), sym: .Some(accessor), reified: x.get().reified })
     call.update { it => it.expr_base.p = x.get().expr_base.p }
     call.update { it => it.expr_base.t = accessor.get().ret }
     .Some(call)

@@ -15,16 +15,16 @@ priv struct SerialConstructor {
 }
 
 priv struct SerialField {
-    property: types.VarSymPtr = types.VarSymPtr {}
-    /// Its value in the class, or nil.
-    value: syntax.Node = syntax.Node {}
+    property: Option<types.VarSymPtr> = .None
+    /// Its value in the class, if it has one.
+    value: Option<syntax.Node> = .None
     declaration: Option<syntax.PropDeclPtr> = .None
     block: Option<syntax.InitBlockPtr> = .None
 }
 
 pub fn GenPtr.serial_ctor(g: codegen.GenPtr, class: syntax.ClassDeclPtr, declared: syntax.SecondaryCtorPtr, serial: syntax.SerialPtr) needs { arena.Memory } {
-    let symbol = class.get().sym
-    let f = declared.get().sym
+    let symbol = class.get().symbol()
+    let f = declared.get().symbol()
     // With a value class among its parameters it is private, as other constructors, and
     // the callers use one that takes a marker.
     let is_private = has_value_param(f)
@@ -51,14 +51,14 @@ pub fn GenPtr.serial_ctor(g: codegen.GenPtr, class: syntax.ClassDeclPtr, declare
     let (super, inherited) = serial.super_ctor()
     let initialized = c.find_fields(properties.len() - serial.get().props.len())
     let steps = plugins.serialization.constructor(
-        [properties.at(i).get().optional for i in 0i64..properties.len()], if super.is_nil() { .None } else { .Some(inherited.len().to_u64()) },
-        !c.serializer().is_nil(), initialized)
+        [properties.at(i).get().optional for i in 0i64..properties.len()], if super.is_none() { .None } else { .Some(inherited.len().to_u64()) },
+        c.serializer().is_some(), initialized)
     for step in steps {
         match step {
             .Check { required } => g.check_read(c, required)
             .SuperRead { masks, properties } => {
                 g.local(ALOAD, 0)
-                g.call_serial_super(c, super, masks, properties.to_i64())
+                g.call_serial_super(c, super ?? rt.known(super, "constructor of a serializable superclass"), masks, properties.to_i64())
                 g.start_fields(class)
             }
             .Super => {
@@ -114,7 +114,7 @@ priv const PUTFIELD: u8 = 181
 priv const INVOKESPECIAL: u8 = 183
 
 /// The object or class `$serializer`, or nil for an abstract class.
-priv fn SerialConstructor.serializer(c: SerialConstructor) -> types.ClassSymPtr needs { arena.Memory } { c.class.get().sym.get().nested.get(arena.text("$$serializer")) }
+priv fn SerialConstructor.serializer(c: SerialConstructor) -> Option<types.ClassSymPtr> needs { arena.Memory } { c.class.get().symbol().get().nested.find(arena.text("$$serializer")) }
 
 /// Finds what the constructor sets and runs, and describes it to the plugin.
 /// `inherited` is how many serialized properties the superclass has.
@@ -136,9 +136,9 @@ priv fn SerialConstructor.find_fields(mut c: SerialConstructor, inherited: i64) 
     for i in 0i64..c.class.get().members.len() {
         match syntax.node(c.class.get().members.at(i)) {
             .PropDecl(p) => {
-                if p.get().sym.get().is_const || p.get().sym.static_field() { continue }
+                if p.get().symbol().get().is_const || p.get().symbol().static_field() { continue }
                 c.fields.push(SerialField { property: p.get().sym, value: p.get().init, declaration: .Some(p) })
-                found.push(.Property { serialized: position_of(positions, p.h), has_value: !p.get().init.is_nil() })
+                found.push(.Property { serialized: position_of(positions, p.h), has_value: p.get().init.is_some() })
             }
             .InitBlock(block) => {
                 c.fields.push(SerialField { block: .Some(block) })
@@ -156,7 +156,10 @@ priv fn position_of(positions: Map<u32, u64>, handle: u32) -> Option<u64> { posi
 /// parameters from the properties.
 priv fn GenPtr.start_fields(g: codegen.GenPtr, class: syntax.ClassDeclPtr) needs { arena.Memory } {
     g.update { it => it.field_params = arena.Table.new<types.VarSymPtr, types.VarSymPtr>() }
-    for i in 0i64..class.get().ctor_params.len() { g.get().field_params.set(class.get().ctor_params.at(i).get().param.sym, class.get().ctor_params.at(i).get().prop_sym) }
+    for i in 0i64..class.get().ctor_params.len() {
+        let p = class.get().ctor_params.at(i)
+        if p.get().prop_sym is .Some(property) { g.get().field_params.set(p.get().param.symbol(), property) }
+    }
 }
 
 priv fn GenPtr.start_field(g: codegen.GenPtr, field: SerialField) needs { arena.Memory } {
@@ -204,14 +207,14 @@ priv fn GenPtr.check_read(g: codegen.GenPtr, c: SerialConstructor, required: [i3
             g.op(IASTORE)
         }
     }
-    let serializer = c.serializer()
+    let serializer = rt.known(c.serializer(), "serializer that the plugin adds")
     let descriptor = "Lkotlinx/serialization/descriptors/SerialDescriptor;"
     if serializer.get().object {
         g.get_static(serializer.get().name.view(), "INSTANCE", arena.text("L").concat(serializer.get().name).concat(arena.text(";")).view())
         g.write_call(INVOKEVIRTUAL, serializer.get().name.view(), "getDescriptor", "()$descriptor")
     } else {
         // Making the serializer of a generic class takes those of its type arguments.
-        g.get_static(c.class.get().sym.get().name.view(), "$$cachedDescriptor", descriptor)
+        g.get_static(c.class.get().symbol().get().name.view(), "$$cachedDescriptor", descriptor)
     }
     let (function, params) = if is_one { ("throwMissingFieldException", "II") } else { ("throwArrayMissingFieldException", "[I[I") }
     g.write_call(INVOKESTATIC, "kotlinx/serialization/internal/PluginExceptionsKt", function, "($params$descriptor)V")
@@ -235,44 +238,45 @@ priv fn GenPtr.call_serial_super(g: codegen.GenPtr, c: SerialConstructor, super:
     g.local(ALOAD, c.marker)
     let descriptor = constructor_descriptor(super)
     if has_value_param(super) { descriptor = g.push_marker(descriptor) }
-    g.invoke(INVOKESPECIAL, super.get().owner.get().name, arena.text("<init>"), descriptor)
+    g.invoke(INVOKESPECIAL, super.get().owner_class().get().name, arena.text("<init>"), descriptor)
 }
 
-priv fn GenPtr.call_plain_super(g: codegen.GenPtr, super: types.ClassSymPtr) needs { arena.Memory } {
+priv fn GenPtr.call_plain_super(g: codegen.GenPtr, super: Option<types.ClassSymPtr>) needs { arena.Memory } {
     let descriptor = arena.text("()V")
-    if !super.is_nil() {
+    if super is .Some(super) {
         // A sealed class's is private, and called through one that takes a marker.
-        let constructors = arena.Row.of<types.FunSymPtr>([super.get().ctor]).with_all(super.get().ctors)
+        let constructors = (if super.get().ctor is .Some(primary) { arena.Row.of<types.FunSymPtr>([primary]) } else { arena.Row<types.FunSymPtr> {} }).with_all(super.get().ctors)
         for i in 0i64..constructors.len() {
             let f = constructors.at(i)
-            if f.is_nil() || f.get().params.len() != 0 || !g.needs_marker(f) { continue }
+            if f.get().params.len() != 0 || !g.needs_marker(f) { continue }
             g.request_marked(f)
             descriptor = g.push_marker(descriptor)
             break
         }
     }
-    g.invoke(INVOKESPECIAL, if super.is_nil() { arena.text("java/lang/Object") } else { super.get().name }, arena.text("<init>"), descriptor)
+    g.invoke(INVOKESPECIAL, if super is .Some(super) { super.get().name } else { arena.text("java/lang/Object") }, arena.text("<init>"), descriptor)
 }
 
 /// Sets a property to the value that the class declares.
 priv fn GenPtr.set_declared(g: codegen.GenPtr, c: SerialConstructor, field: SerialField) needs { arena.Memory } {
+    let property = rt.known(field.property, "serialized property")
     g.local(ALOAD, 0)
-    g.expr_as(field.value, types.field_type(field.property))
-    g.put_property(c, field.property)
+    g.expr_as(rt.known(field.value, "the value that a property declares"), types.field_type(property))
+    g.put_property(c, property)
 }
 
 /// Sets a property to the parameter with what was read.
 priv fn GenPtr.set_read(g: codegen.GenPtr, c: SerialConstructor, field: SerialField, position: i64) needs { arena.Memory } {
-    let p = c.properties.at(position)
+    let (p, property) = (c.properties.at(position), rt.known(field.property, "serialized property"))
     g.local(ALOAD, 0)
     g.local(codegen.load_op(p.get().type), g.slot(p))
     // The field of a Unit holds the object. A value class is unboxed.
-    if field.property.get().type.kind != .Unit { g.coerce(p.get().type, field.property.get().type) }
-    g.put_property(c, field.property)
+    if property.get().type.kind != .Unit { g.coerce(p.get().type, property.get().type) }
+    g.put_property(c, property)
 }
 
 priv fn GenPtr.put_property(g: codegen.GenPtr, c: SerialConstructor, property: types.VarSymPtr) needs { arena.Memory } {
-    g.put_field(c.class.get().sym.get().name.view(), property.get().name.view(), codegen.desc(types.field_type(property)).view())
+    g.put_field(c.class.get().symbol().get().name.view(), property.get().name.view(), codegen.desc(types.field_type(property)).view())
 }
 
 /// Sets the delegates of interfaces last, as the plugin's code does, since they read
@@ -280,10 +284,11 @@ priv fn GenPtr.put_property(g: codegen.GenPtr, c: SerialConstructor, property: t
 priv fn GenPtr.set_delegates(g: codegen.GenPtr, class: syntax.ClassDeclPtr) needs { arena.Memory } {
     for i in 0i64..class.get().supers.len() {
         let super = class.get().supers.at(i)
-        if super.get().delegate.is_nil() || !super.get().field.starts_with(arena.text("$$$$delegate_")) { continue }
+        let delegate = super.get().delegate ?? { continue }
+        if !super.get().field.starts_with(arena.text("$$$$delegate_")) { continue }
         g.update { it => it.prefix = arena.text("_init_$$lambda") }
         g.local(ALOAD, 0)
-        g.expr_as(super.get().delegate, super.get().t)
-        g.put_field(class.get().sym.get().name.view(), super.get().field.view(), codegen.desc(super.get().t).view())
+        g.expr_as(delegate, super.get().t)
+        g.put_field(class.get().symbol().get().name.view(), super.get().field.view(), codegen.desc(super.get().t).view())
     }
 }

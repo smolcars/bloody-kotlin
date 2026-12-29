@@ -3,20 +3,28 @@ namespace check
 // Whether functions take arguments
 
 /// Whether one of `functions` may take the arguments of `x`, which have the types `ts`, as `arg_types` returns them.
-pub fn CheckerPtr.any_takes_types(c: check.CheckerPtr, functions: arena.Row<types.FunSymPtr>, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } { functions.any_match({ f => c.may_take_types(f, x, ts) }) }
+pub fn CheckerPtr.any_takes_types(c: check.CheckerPtr, functions: arena.Row<types.FunSymPtr>, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } { c.members_take_types(types.INVALID_TYPE, functions, x, ts) }
 
-/// Whether `f` may take the arguments of `x`, which have the types `ts`.
-priv fn CheckerPtr.may_take_types(c: check.CheckerPtr, f: types.FunSymPtr, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+/// The same for `members` of a receiver of the type `receiver`. If that is invalid, it is `this`.
+fn CheckerPtr.members_take_types(c: check.CheckerPtr, receiver: types.Type, members: arena.Row<types.FunSymPtr>, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
+    members.any_match({ f =>
+        let own = if receiver.kind == .Invalid && f.get().owner is .Some(owner) && c.get().state.cls is .Some(cls) && cls.is_subclass_of(owner) { cls.this() } else { receiver }
+        c.may_take_types(f, c.member_subst(own, f.get().owner), x, ts)
+    })
+}
+
+/// Whether `f` may take the arguments of `x`, which have the types `ts`. `seen_through` has what the type parameters of its class stand for.
+fn CheckerPtr.may_take_types(c: check.CheckerPtr, f: types.FunSymPtr, seen_through: arena.Table<types.TypeParamSymPtr, types.Arg>, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
     let (places, is_mapped) = check.map_args(f, x)
     if !is_mapped || f.get().unsupported { return false }
     let args = x.get().args
     let callee = check.CalleePtr.new_(check.Callee { f: f, amap: places, names: x.get().names })
-    for i in 0..ts.len() { if !c.may_take_argument(args.at(i), ts.at(i), callee.arg_type(i, args)) { return false } }
+    for i in 0..ts.len() { if !c.may_take_argument(f, seen_through, args.at(i), ts.at(i), callee.arg_type(i, args)) { return false } }
     true
 }
 
-/// Whether the argument, of the type `t`, may be passed for a parameter of the type `p`, whose type parameters aren't inferred yet.
-priv fn CheckerPtr.may_take_argument(c: check.CheckerPtr, argument: syntax.Node, t: types.Type, p: types.Type) -> bool needs { arena.Memory } {
+/// Whether the argument, of the type `t`, may be passed for a parameter of `f` of the type `p`, whose type parameters aren't inferred yet.
+priv fn CheckerPtr.may_take_argument(c: check.CheckerPtr, f: types.FunSymPtr, seen_through: arena.Table<types.TypeParamSymPtr, types.Arg>, argument: syntax.Node, t: types.Type, p: types.Type) -> bool needs { arena.Memory } {
     if t.kind == .Invalid || p.kind == .Invalid { return true }
     if p.kind == .TypeParam && !t.has_vars() {
         // A bare T with a concrete upper bound can't take an unrelated argument. Let a lower-priority extension handle it, such as Map.plus(Pair) inside plus(T).
@@ -30,11 +38,38 @@ priv fn CheckerPtr.may_take_argument(c: check.CheckerPtr, argument: syntax.Node,
     let given = t.flex().non_null()
     let is_function = generic.is_func()
     // A Boolean is no (T) -> Unit, and none of the program's generic classes.
-    if (is_function || generic.kind == .Class && !generic.class.get().external) && (types.is_primitive_kind(given.kind) || given.kind == .String) { return false }
+    if (is_function || generic.kind == .Class && !generic.class_symbol().get().external) && (types.is_primitive_kind(given.kind) || given.kind == .String) { return false }
     if generic.kind != .Class || is_function || given.kind != .Class || given.is_func() || given.has_vars() { return true }
     // Of a generic class, the argument's class must have it as a supertype: an Array of pairs isn't a Map<out K, out V>.
-    let (_, is_subclass) = c.as_super(given, generic.class)
-    is_subclass
+    c.as_super(given, .Some(generic.class_symbol())).is_some() || c.converts_to_interface(given, generic, seen_through, if f.get().name.is("<init>") { f.get().owner_class().get().type_params } else { f.get().type_params })
+}
+
+/// Whether an object of the class type `t`, which implements a function type, converts to the fun interface `p`, the type of a
+/// parameter, for some types in place of `parameters`, the type parameters of the called function. `seen_through` has those of its class.
+priv fn CheckerPtr.converts_to_interface(c: check.CheckerPtr, t: types.Type, p: types.Type, seen_through: arena.Table<types.TypeParamSymPtr, types.Arg>, parameters: arena.Row<types.TypeParamSymPtr>) -> bool needs { arena.Memory } {
+    if !check.sam_interface(p) { return false }
+    let system = check.new_system(c)
+    let inferred = system.fresh(parameters, arena.Table<types.TypeParamSymPtr, types.Arg> {}, syntax.Pos {})
+    for parameter in parameters.view() {
+        let variable = inferred.get(parameter).t
+        let bounds = variable.param().get().bounds
+        for i in 0..bounds.len() { system.sub(variable, bounds.at(i)) }
+    }
+    let (method, wanted) = c.sam_target(types.subst_apply(seen_through, types.subst_apply_in(inferred, p)))
+    let method = method ?? { return false }
+    if !wanted.is_func() { return false }
+    let (found, is_function) = c.func_view(t, method.get().params.len())
+    let function = found.non_null()
+    if !is_function || !function.is_func() || function.class_symbol().get().suspend && !method.get().suspend { return false }
+    let count = wanted.args.len()
+    if function.args.len() != count { return false }
+    for i in 0..count {
+        let (ours, theirs) = (function.args.at(i), wanted.args.at(i))
+        if ours.variance == .Star || theirs.variance == .Star { continue }
+        // The last one is the result.
+        if i == count - 1 { system.sub(ours.t, theirs.t) } else { system.sub(theirs.t, ours.t) }
+    }
+    system.get().ok
 }
 
 // Members before values
@@ -58,8 +93,8 @@ priv fn CheckerPtr.is_member_first(c: check.CheckerPtr, member: syntax.MemberPtr
     if !types.may_be_null(receiver) {
         if c.calls_builtin_member(member, x, receiver, variable) { return true }
         let class = c.class_of_type(receiver.non_null())
-        if class.is_nil() { class = c.jvm_class(receiver.non_null()) }
-        if !class.is_nil() {
+        if class.is_none() { class = c.jvm_class(receiver.non_null()) }
+        if class is .Some(class) {
             class.ensure()
             if c.calls_method(member, x, receiver, class, variable) { return true }
             if c.invokes_property(member, x, receiver, class, variable) is .Some(is_first) { return is_first }
@@ -67,29 +102,25 @@ priv fn CheckerPtr.is_member_first(c: check.CheckerPtr, member: syntax.MemberPtr
     }
     // A top-level val b: Int.() -> Int gives way to an extension property of the receiver, invoked: 5.b() is val Int.b: () -> String's, as in K2 (KT-64891).
     if c.top_ext_func_var(name) && (c.ext_prop_invoked(member, receiver, c.class_of_type(receiver.non_null()), x) || c.ext_at_top_var_level(name, receiver, x)) { return true }
-    let (value, value_depth) = c.get().state.r#scope.find(name)
-    if !value.is_nil() {
+    if c.get().state.r#scope.find(name) is .Some((_, value_depth)) {
         // A local extension function as close as the local, as in Kotlin, where a level of scope's functions come before its properties' invoke: fun String.foo() over val foo: String.() ->.
         let (functions, depth) = c.get().state.r#scope.find_funs(name)
         return depth >= value_depth && functions.any_match({ f => f.get().ext && c.recv_fits(receiver, f.get().recv) && c.may_take(f, x) })
     }
-    let own = c.get().state.cls
-    if own.is_nil() || c.user_prop(own, name).is_nil() { return false }
+    let own = c.get().state.cls ?? { return false }
+    if c.user_prop(.Some(own), name).is_none() { return false }
     c.member_ext_methods(own, name).any_match({ f => c.recv_fits(receiver, f.get().recv) && c.recv_takes(receiver, f.get().recv) && c.may_take(f, x) })
 }
 
 /// The type of the receiver of `x`, a call of `member`, if it's known. After `?.` it isn't null.
 priv fn CheckerPtr.called_receiver(c: check.CheckerPtr, member: syntax.MemberPtr, x: syntax.CallPtr) -> Option<types.Type> needs { arena.Memory } {
-    let (t, is_known) = c.peek_type(member.get().x)
+    let known = c.peek_type(member.get().receiver())
     if syntax.node(member.get().x) is .IntLit(literal) && !literal.get().unsigned {
         // 5.b()
-        t = if literal.long() { types.LONG_TYPE } else { types.INT_TYPE }
-        is_known = true
+        known = .Some(if literal.long() { types.LONG_TYPE } else { types.INT_TYPE })
     }
-    if !is_known {
-        t = c.receiver_type(member, x)
-        if t.kind == .Invalid { return .None }
-    }
+    let t = known ?? c.receiver_type(member, x)
+    if known.is_none() && t.kind == .Invalid { return .None }
     .Some(if member.get().safe { t.flex().non_null() } else { t.flex() })
 }
 
@@ -114,7 +145,7 @@ priv fn CheckerPtr.calls_method(c: check.CheckerPtr, member: syntax.MemberPtr, x
     let tried = c.try_before_value(member, x, receiver, variable)
     if tried != .Unknown { return tried == .Fits }
     let ts = c.tried_types(x)
-    c.accessible(class, methods, arena.Row<types.ClassSymPtr> {}).any_match({ f => !f.get().hidden && c.member_takes(f, receiver, x, ts) })
+    c.accessible(.Some(class), methods, arena.Row<types.ClassSymPtr> {}).any_match({ f => !f.get().hidden && c.member_takes(f, receiver, x, ts) })
 }
 
 /// Whether `x` invokes a property of the receiver's class. None if that has none of the name that Kotlin sees.
@@ -122,13 +153,15 @@ priv fn CheckerPtr.calls_method(c: check.CheckerPtr, member: syntax.MemberPtr, x
 /// A property of a written receiver whose value can't be invoked with the arguments gives way, as an inapplicable candidate in K2: `b.style()` for a `style: B.() -> B` in scope and Notification.Builder's `getStyle()`, whose `Style` has no `invoke`, is `style(b)`.
 priv fn CheckerPtr.invokes_property(c: check.CheckerPtr, member: syntax.MemberPtr, x: syntax.CallPtr, receiver: types.Type, class: types.ClassSymPtr, variable: types.Type) -> Option<bool> needs { arena.Memory } {
     let name = member.get().name
-    let property = c.user_prop(class, name)
+    let property = c.user_prop(.Some(class), name)
     if !class.get().external {
-        if property.is_nil() { return .None }
+        let property = property ?? { return .None }
         if !member.get().written { return .Some(true) }
         // One of a function type with a receiver that only an implicit receiver could pass gives way too: a property of a written receiver doesn't take that (see `invoke_value`).
         if c.invoked_with_implicit(property, x) || !c.invoke_fits(property, x) { return .Some(false) }
-        return .Some(c.try_before_value(member, x, receiver, variable) != .Fails)
+        let tried = c.try_before_value(member, x, receiver, variable)
+        let t = c.smart_type_of(member, property)
+        return .Some(tried == .Fits || tried == .Unknown && c.prop_visible(property) && (t.is_platform || !types.may_be_null(t)))
     }
     // Not a JDK getter of String's, as isBlank(), which Kotlin's String doesn't have as a property either.
     if is_of_written_string(member, receiver) || !c.has_prop(class, name) { return .None }
@@ -142,10 +175,9 @@ priv fn CheckerPtr.invokes_property(c: check.CheckerPtr, member: syntax.MemberPt
 /// shortcut: one with a lambda is checked once more for each call around it, and has no type in a builder's lambda. Keep what
 /// was found, as arg_errors does, when a program has many such calls in each other.
 priv fn CheckerPtr.receiver_type(c: check.CheckerPtr, member: syntax.MemberPtr, x: syntax.CallPtr) -> types.Type needs { arena.Memory } {
-    let receiver = c.standalone(member.get().x)
-    if !check.checks_alone(receiver) {
-        let (t, known) = c.trial_type_of(receiver)
-        return if known { t } else { types.INVALID_TYPE }
+    let receiver = c.standalone(member.get().receiver())
+    if !check.checks_alone(.Some(receiver)) {
+        return c.trial_type_of(receiver) ?? types.INVALID_TYPE
     }
     // With the arguments, as value_gives_way has it.
     let args = arena.Row.of<syntax.Node>([receiver]).with_all(x.get().args)
@@ -158,12 +190,13 @@ priv fn CheckerPtr.try_before_value(c: check.CheckerPtr, member: syntax.MemberPt
     if !variable.flex().is_ext_func() { return .Fits }
     let call = c.for_trials(x)
     let seen = member
-    if !check.checks_alone(member.get().x) {
+    // In the trial of a member, another variable stands for the one of its name, which the receiver can call too.
+    if !check.checks_alone(member.get().x) || check.mentions(member.get().x, member.get().name, arena.Table<syntax.IdentPtr, bool> {}) {
         seen = syntax.MemberPtr.new_(member.get())
-        seen.update { it => it.x = check.checked(member.get().x, receiver).as_node() }
-        call.update { it => it.fun = seen.as_node() }
+        seen.update { it => it.x = .Some(check.checked(member.get().receiver(), receiver).as_node()) }
+        call.update { it => it.fun = .Some(seen.as_node()) }
     }
-    if c.value_takes(variable, receiver, seen, call) { c.try_member(seen, call) } else { .Fits }
+    if c.value_takes(variable, receiver, seen, call) { c.try_member(receiver, seen, call) } else { .Fits }
 }
 
 /// Whether a value of the function type `t`, which may be none, takes the receiver of `x`, a call of `member`, which has the
@@ -173,20 +206,20 @@ priv fn CheckerPtr.value_takes(c: check.CheckerPtr, t: types.Type, receiver: typ
     if !function.is_ext_func() || types.may_be_null(t) && !t.is_platform { return false }
     let first = function.args.at(function.contexts())
     if first.variance == .Star || first.variance == .Out || !c.subtype(receiver, first.t) { return false }
-    let first = member.get().x
+    let first = member.get().receiver()
     if member.get().safe {
         // The arguments are only evaluated if it isn't null.
         let asserted = syntax.NotNullPtr.new_(syntax.NotNull { x: first })
         asserted.update { it => it.expr_base.p = member.get().expr_base.p }
         first = asserted.as_node()
     }
-    c.takes_values(function, first, x)
+    c.takes_values(function, .Some(first), x)
 }
 
 /// Whether the member `f` of a receiver of the type `receiver` takes the arguments of `x`, which have the types `ts`.
 priv fn CheckerPtr.member_takes(c: check.CheckerPtr, f: types.FunSymPtr, receiver: types.Type, x: syntax.CallPtr, ts: arena.Row<types.Type>) -> bool needs { arena.Memory } {
     let (amap, ok) = check.map_args(f, x)
-    if !ok || !c.may_take(f, x) || !c.any_takes_types(arena.Row.of<types.FunSymPtr>([f]), x, ts) { return false }
+    if !ok || !c.may_take(f, x) || !c.members_take_types(receiver, arena.Row.of<types.FunSymPtr>([f]), x, ts) { return false }
     let callee = check.CalleePtr.new_(check.Callee { f: f, amap: amap, names: x.get().names })
     let seen_through = c.member_subst(receiver, f.get().owner)
     for i in 0i64..ts.len() {
@@ -195,11 +228,45 @@ priv fn CheckerPtr.member_takes(c: check.CheckerPtr, f: types.FunSymPtr, receive
         if p.kind == .Invalid || p.has_params() || p.has_vars() || t.has_vars() { continue }
         let fits = match syntax.node(x.get().args.at(i)) {
             .Lambda(l) => !p.flex().non_null().is_func() || c.function_fits(l, p)
-            _ => if t.kind == .Invalid { !check.is_call_arg(x.get().args.at(i)) || !check.checks_alone(x.get().args.at(i)) || c.passes_open(x.get().args.at(i), p) } else { c.passes_for(x.get().args.at(i), t, p) }
+            _ => if t.kind == .Invalid { !check.is_call_arg(.Some(x.get().args.at(i))) || !check.checks_alone(.Some(x.get().args.at(i))) || c.passes_open(x.get().args.at(i), p) } else { c.passes_for(x.get().args.at(i), t, p) }
         }
         if !fits { return false }
     }
     true
+}
+
+/// Whether `x`, an ambiguous call of `member`, is one of members of the receiver, which has the type `receiver`, rather than one of
+/// extensions. A member property's value can have several `invoke` functions.
+fn CheckerPtr.is_ambiguous_among_members(c: check.CheckerPtr, receiver: types.Type, member: syntax.MemberPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if c.several_members_take(receiver, member.get().name, x) { return true }
+    if !c.type_has_property(receiver, member.get().name) { return false }
+    let (value, is_read) = c.prop_on(receiver, member.get().name)
+    is_read && c.several_members_take(value, arena.text("invoke"), x)
+}
+
+/// Whether the class of the type `t` has a property `name`.
+fn CheckerPtr.type_has_property(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let class = c.class_of_type(t.non_null())
+    class is .Some(class) && c.has_prop(class, name)
+}
+
+/// Whether more than one member `name` takes the arguments of `x`.
+priv fn CheckerPtr.several_members_take(c: check.CheckerPtr, receiver: types.Type, name: arena.Bytes, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let class = c.class_of_type(receiver.non_null()) ?? { return false }
+    let types_of_arguments = c.tried_types(x)
+    let count = 0i64
+    for f in c.accessible(.Some(class), c.java_methods(class, name), arena.Row<types.ClassSymPtr> {}).view() {
+        if !f.get().hidden && c.member_takes(f, receiver, x, types_of_arguments) { count += 1 }
+    }
+    count > 1
+}
+
+/// The type of the property `p` where `member` reads it, with a smart cast.
+priv fn CheckerPtr.smart_type_of(c: check.CheckerPtr, member: syntax.MemberPtr, p: types.VarSymPtr) -> types.Type needs { arena.Memory } {
+    let read = syntax.MemberPtr.new_(member.get())
+    read.update { it => it.prop = .Some(p) }
+    read.update { it => it.expr_base.t = p.get().type }
+    if c.narrow_key_of(read.as_node()) is .Some(narrowed) { narrowed.t } else { p.get().type }
 }
 
 /// Whether the built-in member `name` of the type `t`, which takes the number of arguments of `x`, also takes their types.
@@ -207,8 +274,9 @@ priv fn CheckerPtr.builtin_takes(c: check.CheckerPtr, t: types.Type, name: arena
     let is_string = types.Type.same(t, types.STRING_TYPE)
     if x.get().args.len() == 0 || name.is("equals") || is_string && name.is("plus") { return true }
     let is_boolean = types.Type.same(t, types.BOOL_TYPE)
+    let takes_int = is_string && name.is("get") || name.is("shl") || name.is("shr") || name.is("ushr")
     !c.tried_types(x).any_match({ a =>
-        let fits = if is_boolean { types.Type.same(a.flex(), t) } else { a.flex().is_numeric() || types.Type.same(a.flex(), types.CHAR_TYPE) }
+        let fits = if is_boolean { types.Type.same(a.flex(), t) } else if takes_int { types.Type.same(a.flex(), types.INT_TYPE) } else { a.flex().is_numeric() || types.Type.same(a.flex(), types.CHAR_TYPE) }
         a.kind != .Invalid && !fits
     })
 }

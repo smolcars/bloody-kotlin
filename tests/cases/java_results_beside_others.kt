@@ -142,5 +142,5 @@ abstract class First : Kotlins(), Below { abstract override fun foo(name: String
 abstract class Second : Below, Kotlins() { abstract override fun foo(name: String?): Below }
 abstract class Third : Kotlins(), Below { abstract override fun foo(name: String): Below }
 abstract class Neither : Kotlins(), Below
-fun use(a: First, b: Below) { a.foo(null); b.foo(null) }
+fun use(a: First, b: Below, c: Second) { a.foo(null); b.foo(null); c.foo(null); a.foo(""); c.foo(""); val t: Unit = a.foo("") }
 fun main() {}

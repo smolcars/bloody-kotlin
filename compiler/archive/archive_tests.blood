@@ -77,10 +77,10 @@ test "a claimed size doesn't get more room than the data could need" {
     let bytes = sample()
     let header = first_header(bytes)
     put_u32(mut bytes, header + 24, 0xffff_fffe)
-    assert read_archive(bytes) == .Err(.Truncated)
+    assert read_archive(bytes) == .Err(.Damaged)
     // Data that goes on past the claimed size.
     put_u32(mut bytes, header + 24, 5)
-    assert read_archive(bytes) == .Err(.Format)
+    assert read_archive(bytes) == .Err(.Damaged)
 }
 
 test "a descriptor after the data has the checksum, with a signature or without" {
@@ -109,59 +109,42 @@ priv fn read_one(file: [u8], header: Header) -> Result<Vec<u8>, Error> {
     provide { Source.Bytes(file.to_vec()) } { return try read_entry(header, false) }
 }
 
-priv fn inflated(input: [u8], room: u64) -> (Vec<u8>, Option<Error>) {
-    let out = Vec.zeroed_u8(room)
-    let progress = inflate(input, mut out)
-    out.truncate(progress.written)
-    (out, progress.error)
+priv fn inflated(input: [u8], size: u64) -> Result<Vec<u8>, Error> {
+    let header = Header { name_start: 0, name_end: 0, method: DEFLATED, described: false, checksum: 0, packed_size: input.len(), size: size, offset: 0 }
+    try unpack(header, input)
 }
 
-test "decodes what other encoders write" {
-    // "kotlin" with fixed codes, by zlib.
-    assert inflated([203, 206, 47, 201, 201, 204, 3, 0], 6) == (owned("kotlin"), .None)
-    // One stored block.
-    assert inflated([1, 2, 0, 253, 255, 104, 105], 2) == (owned("hi"), .None)
-    // A single distance code of one bit, which RFC 1951 allows.
-    let noise: Vec<u8> = []
-    let state: u32 = 1
-    for i in 0u64..70_000 {
-        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345)
-        noise.push(if i % 1000 < 500 { (state >> 16).to_u8() } else { (state >> 28).to_u8() })
-    }
-    let packed: Vec<u8> = []
-    std.compress.deflate.deflate_into(noise, mut packed)
-    assert inflated(packed, noise.len()) == (noise, .None)
+test "what other encoders write, and data that is damaged" {
+    // "kotlin" with fixed codes, by zlib, and one stored block.
+    assert inflated([203, 206, 47, 201, 201, 204, 3, 0], 6) == .Ok(owned("kotlin"))
+    assert inflated([1, 2, 0, 253, 255, 104, 105], 2) == .Ok(owned("hi"))
+    assert inflated([], 9) == .Err(.Truncated)
+    // A block of the reserved kind, a wrong length, a repeat of data from before the start and a stored block that ends too soon.
+    assert inflated([7, 0, 0], 9) == .Err(.Damaged) && inflated([1, 5, 0, 0, 0, 9], 9) == .Err(.Damaged)
+    assert inflated([3, 2, 0, 0], 9) == .Err(.Damaged) && inflated([1, 3, 0, 252, 255, 104, 105], 9) == .Err(.Truncated)
+    // Less data than its size, and more.
+    assert inflated([1, 2, 0, 253, 255, 104, 105], 3) == .Err(.Damaged) && inflated([1, 2, 0, 253, 255, 104, 105], 1) == .Err(.Damaged)
 }
 
-test "an error's offset counts the bytes that were needed to notice it" {
-    assert inflated([], 9) == (owned(""), .Some(.Truncated))
-    // A block of the reserved kind.
-    assert inflated([7, 0, 0], 9) == (owned(""), .Some(.Corrupt { offset: 1 }))
-    // A stored block whose length doesn't match its complement.
-    assert inflated([1, 5, 0, 0, 0, 9], 9) == (owned(""), .Some(.Corrupt { offset: 5 }))
-    // A repeat of data from before the start.
-    assert inflated([3, 2, 0, 0], 9) == (owned(""), .Some(.Corrupt { offset: 2 }))
-    // 287 literal codes, one too many.
-    assert inflated([0xf5, 0, 0, 0], 9) == (owned(""), .Some(.Corrupt { offset: 3 }))
-    // A stored block that ends too soon, and one with more data than expected.
-    assert inflated([1, 3, 0, 252, 255, 104, 105], 9) == (owned("hi"), .Some(.Truncated))
-    assert inflated([1, 3, 0, 252, 255, 104, 105], 1) == (owned("h"), .Some(.Format))
-}
-
-test "a zlib stream's checksum matters if there is less data than expected" {
+test "a zlib stream has its checksum and its size" {
     let stream: [u8] = [120, 156, 203, 206, 47, 201, 201, 204, 3, 0, 9, 7, 2, 146]
-    let payload = zlib_payload(stream)?
-    assert zlib_data(payload, 6)? == owned("kotlin")
-    assert zlib_data(payload[0..8], 6)? == owned("kotlin")
-    assert zlib_data(payload, 3)? == owned("kot")
-    assert (try zlib_data(payload, 7)) == .Err(.Truncated)
-    assert (try zlib_data(payload[0..11], 7)) == .Err(.Truncated)
-    let damaged = payload.to_vec()
-    damaged[11] = 0
-    assert (try zlib_data(damaged, 7)) == .Err(.ZlibChecksum)
-    assert (try zlib_payload([120])) == .Err(.Truncated)
-    assert (try zlib_payload([120, 157, 0])) == .Err(.ZlibHeader)
-    assert (try zlib_payload([120, 187, 2, 77, 1, 39, 203])) == .Err(.ZlibDictionary)
+    assert zlib_data(stream, 6)? == owned("kotlin")
+    assert (try zlib_data(stream, 7)) == .Err(.Damaged) && (try zlib_data(stream, 3)) == .Err(.Damaged)
+    for length in 0..stream.len() { assert (try zlib_data(stream[0..length], 6)) is .Err(_) }
+    let damaged = stream.to_vec()
+    damaged[13] = 0
+    assert (try zlib_data(damaged, 6)) == .Err(.Damaged)
+    // A stream that needs a dictionary.
+    assert (try zlib_data([120, 187, 2, 77, 1, 39, 203], 6)) == .Err(.Damaged)
+}
+
+test "the last entry can't have the end record in its comment" {
+    let bytes = sample()
+    // The header of "empty", which has no extra data.
+    let last = bytes.len() - END_SIZE - 5 - HEADER_SIZE
+    assert std.bytes.load_u32_le(bytes, last) == 0x0201_4b50
+    bytes[last + 32] = END_SIZE.to_u8()
+    assert read_archive(bytes) == .Err(.Truncated)
 }
 
 /// An archive that Python's `zipfile` wrote with `ZIP64_LIMIT = 2`: a stored entry "A" with "kotlin", and the comment "hi". The

@@ -48,9 +48,9 @@ fn CheckerPtr.report_invisible_class(c: check.CheckerPtr, hidden: types.ClassSym
 
 /// Whether the code is a generated serializer, which names the private nested type `class` of an inherited property.
 priv fn CheckerPtr.is_named_by_serializer(c: check.CheckerPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
-    if !c.get().state.plugin { return false }
+    if !c.get().state.is_from_plugin { return false }
     let outer = class.get().outer ?? { return false }
-    let cls = c.get().state.cls ?? { return false }
+    let cls = c.get().state.class ?? { return false }
     let written_outer = cls.get().outer ?? { return false }
     if !written_outer.is_subclass_of(outer) || !c.same_package(class) { return false }
     syntax.node(class.get().decl) is .ClassDecl(d) && d.get().serial.is_some()
@@ -121,7 +121,7 @@ pub fn CheckerPtr.check_private_to_this(c: check.CheckerPtr, x: syntax.Node, nam
         .Missing => true
         .This(this) => c.class_this(this)
         // The receiver of this::p.
-        .Ident(id) => c.get().this_refs.any_match({ known => id.get().sym == .Some(known) })
+        .Ident(id) => c.get().bound_this.any_match({ known => id.get().sym == .Some(known) })
         _ => false
     }
     if !is_this && !c.sees_everything() { c.report_invisible(p, name, in_class(arena.text("private to this"), owner)) }
@@ -207,8 +207,7 @@ pub fn hidden_field(cls: types.ClassSymPtr, name: arena.Bytes) -> Option<types.V
 priv fn hidden_field_in(class: types.ClassSymPtr, name: arena.Bytes, kind: types.VariableKind) -> Option<types.VarSymPtr> needs { arena.Memory } {
     let .Some(hidden) = class.get().java_hidden else { return .None }
     let fields = hidden.get().fields
-    let at = fields.find_index({ f => f.get().name.eq(name) && f.get().kind == kind })
-    if at < 0 { .None } else { .Some(fields.at(at)) }
+    fields.find({ f => f.get().name.eq(name) && f.get().kind == kind })
 }
 
 /// The getter of the property `name` of `cls`, a class in Java source, or of a superclass, that Kotlin can't use, if there is one.
@@ -226,8 +225,7 @@ priv fn hidden_method(cls: types.ClassSymPtr, matches: (types.FunSymPtr) -> bool
     while class is .Some(current) {
         if current.get().java_hidden is .Some(hidden) {
             let methods = hidden.get().methods
-            let at = methods.find_index({ f => !f.get().static && f.get().type_params.len() == 0 && matches(f) })
-            if at >= 0 { return .Some(methods.at(at)) }
+            if methods.find_index({ f => !f.get().static && f.get().type_params.len() == 0 && matches(f) }) is .Some(at) { return .Some(methods.at(at)) }
         }
         class = current.get().super
     }
@@ -255,11 +253,11 @@ pub fn CheckerPtr.unseen_member(c: check.CheckerPtr, p: syntax.Pos, cls: Option<
 /// Reports the use of `name`, a function or a property, if it is a private or internal declaration at the top level of a library's package
 /// that the file imports with a star. Not of the default imports: the standard library of kotlinc's own tests lacks most of them.
 pub fn CheckerPtr.unseen_top(c: check.CheckerPtr, p: syntax.Pos, name: arena.Bytes, fun: bool) -> bool needs { arena.Memory } {
-    if !c.get().u.get().ext.has_kotlin() || c.sees_everything() { return false }
+    if !c.get().u.get().library.classes.has_kotlin() || c.sees_everything() { return false }
     for i in 0..c.star_pkgs().len() {
         let package = c.star_pkgs().at(i)
         if c.renamed_away(package.get().name, name) { continue }
-        let visibility = c.get().u.get().ext.pkg_unseen(package, name, fun) ?? { continue }
+        let visibility = c.get().u.get().library.classes.pkg_unseen(package, name, fun) ?? { continue }
         c.report_invisible(p, name, if visibility == .Internal { arena.text("internal in file") } else { arena.text("private in file") })
         return true
     }
@@ -306,7 +304,7 @@ fn CheckerPtr.invisible_extension_property(c: check.CheckerPtr, x: syntax.IdentP
     let before = c.get().diagnostics.errs.len()
     for receiver in c.implicit_vals().view() {
         // No property is read of a context parameter without its name.
-        if c.get().state.ctxs.any_match({ parameter => receiver.sym == .Some(parameter.sym) }) { continue }
+        if c.get().state.context_parameters.any_match({ parameter => receiver.sym == .Some(parameter.sym) }) { continue }
         let t = c.ext_prop(property, if receiver.sym is .Some(sym) { c.get().state.r#scope.narrowed(sym) } else { receiver.t })
         if t.is_some() && c.reports_invisible(before) { return t }
         c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, before) }
@@ -332,8 +330,8 @@ priv fn CheckerPtr.report_hidden_companion(c: check.CheckerPtr, class: types.Cla
 /// field of that name that the code can't see.
 pub fn CheckerPtr.invisible_star_static(c: check.CheckerPtr, x: syntax.IdentPtr) -> bool needs { arena.Memory } {
     if c.sees_everything() { return false }
-    for i in 0..c.get().file_imports.star_owners.len() {
-        let owner = c.get().file_imports.star_owners.at(i)
+    for i in 0..c.get().imports.star_classes.len() {
+        let owner = c.get().imports.star_classes.at(i)
         let field = owner.get().fields.find(x.get().name)
         if field is .Some(field) && field.get().package_private && !c.same_package(field.get().owner_class()) {
             c.invisible_prop(x.get().expr_base.p, field)
@@ -367,8 +365,8 @@ pub fn CheckerPtr.hidden_setter(c: check.CheckerPtr, x: syntax.MemberPtr) -> (Op
     let name = arena.text("set").concat(getter.get().name.from(prefix))
     let class = c.class_of_type(syntax.node(x.get().x).type().non_null()) ?? { return none }
     let methods = c.java_methods(class, name)
-    let at = methods.find_index({ f => is_setter_named(f, name) && !c.fun_visible(f) })
-    let setter = if at >= 0 { methods.at(at) } else { hidden_method(class, { f => is_setter_named(f, name) }) ?? { return none } }
+    let setter = methods.find({ f => is_setter_named(f, name) && !c.fun_visible(f) })
+    let setter = setter ?? hidden_method(class, { f => is_setter_named(f, name) }) ?? { return none }
     (setter.get().owner, if setter.get().private { arena.text("private") } else if setter.get().protected { arena.text("protected") } else { arena.text("package-private") })
 }
 

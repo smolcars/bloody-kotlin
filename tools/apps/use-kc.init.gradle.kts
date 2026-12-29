@@ -236,7 +236,7 @@ object KcArgs {
   )
 
   // Those whose value may be the next argument.
-  private val pairs = setOf("-opt-in", "-api-version", "-jvm-target", "-jvm-default", "-language-version", "-P")
+  private val pairs = setOf("-opt-in", "-api-version", "-jvm-target", "-jvm-default", "-language-version", "-module-name", "-P")
 
   // These don't change the class files: they tell kotlinc how to run or what to report, or turn
   // on what Kotlin 2.5 does without them.
@@ -288,7 +288,7 @@ object KcArgs {
   fun unknown(args: List<String>) = each(args).filterNot {
     it.startsWith("-Xcompiler-plugin-order=") ||
       it.startsWith("-XXLanguage:") || it.isOneOf(forwarded) || it.isOneOf(harmless) || it.isOneOf(without) ||
-      it.isOneOf(pairs - "-P")
+      it.isOneOf(pairs - "-P") && it !in pairs // without its value
   }
 
   // leftOut returns the arguments whose modules kc compiles as if they weren't given.
@@ -421,10 +421,11 @@ if (gradle.parent == null) {
         return@doFirst
       }
       // The free compiler arguments, those of kotlinc's flags given a value, -Xdebug=true, as
-      // the flags alone.
+      // the flags alone. A module may be named true.
+      fun isFlag(arg: String) = arg.startsWith("-") && !arg.startsWith("-module-name=")
       val freeArgs = (option("getFreeCompilerArgs") as List<*>?).orEmpty().filterIsInstance<String>()
-        .filterNot { it.startsWith("-") && it.endsWith("=false") }
-        .map { if (it.startsWith("-")) it.removeSuffix("=true") else it }
+        .filterNot { isFlag(it) && it.endsWith("=false") }
+        .map { if (isFlag(it)) it.removeSuffix("=true") else it }
       val ignoredArgs = System.getenv("KC_IGNORE_ARGS").orEmpty()
         .split(',').map { it.trim() }.filter { it.isNotEmpty() }
       val unknownArgs = KcArgs.unknown(freeArgs).filter { a -> ignoredArgs.none { a == it || a.substringBefore('=') == it } }
@@ -445,7 +446,7 @@ if (gradle.parent == null) {
 
       val args = mutableListOf(kc, "-d", dest.path)
       System.getenv("KC_JOBS")?.let { args += listOf("-j", it) }
-      (option("getModuleName") as String?)?.let { args += listOf("-module-name", it) }
+      (KcArgs.value(freeArgs, "-module-name") ?: option("getModuleName") as String?)?.let { args += listOf("-module-name", it) }
       // A module compiles against its class path and then the JDK of the task's Java toolchain,
       // as kotlinc does: an Android module's android.jar stands in for the JDK's classes, and
       // its unit tests still see the ones android.jar lacks, such as java.lang.management.

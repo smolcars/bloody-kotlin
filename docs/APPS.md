@@ -61,13 +61,14 @@ proof build-app noah blood
 ```
 
 `proof check-gradle` builds [small projects](../tools/apps/projects) with a
-pinned Gradle 9.3.1. The first one has an older Kotlin Gradle plugin and two
-repeated compiler flags. JetBrains' 2.5.0 has to compile both of its modules and
-its JUnit test has to pass, then the same with our compiler. After that it
-makes builds that Gradle finds good but the audit must reject: with the classes
-of an earlier build, without one of the compile tasks, with a test task that
-nobody asked for and with Gradle's own compiler. The other projects check what
-the hook does with KSP and the Redacted plugin.
+pinned Gradle 9.3.1. The first one has an older Kotlin Gradle plugin, two
+repeated compiler flags and a module that names itself in them. JetBrains' 2.5.0
+has to compile both of its modules and its JUnit test has to pass, then the same
+with our compiler. After that it makes builds that Gradle finds good but the
+audit must reject: with the classes of an earlier build, without one of the
+compile tasks, with a test task that nobody asked for and with Gradle's own
+compiler. The other projects check what the hook does with KSP and the Redacted
+plugin.
 
 Home Assistant and StreetComplete were [tried once](BASELINES.md#held-out-apps).
 `proof` refuses to build them. The runner that built them, with what it had to

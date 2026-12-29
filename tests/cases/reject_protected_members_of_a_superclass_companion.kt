@@ -158,3 +158,147 @@ open class Base {
 }
 class Other { companion object : VeryBase() { fun all() = inherited() + inheritedValue } }
 fun main() = println(Base.own() + Base().direct() + Base.Nested().all() + Base.Companion.Inside.all() + Other.all())
+// CASE: operators that aren't written
+// NAMES:
+import kotlin.reflect.KProperty
+open class VeryBase {
+    protected operator fun String.getValue(t: Any?, p: KProperty<*>) = 1
+    protected operator fun String.setValue(t: Any?, p: KProperty<*>, i: Int) {}
+    protected operator fun iterator() = listOf(1).iterator()
+    protected operator fun String.iterator() = listOf(1).iterator()
+    protected operator fun Int.component1() = 1
+}
+open class Base { companion object : VeryBase() }
+class Sub : Base() {
+    fun a(): Int { val x by ""; return x }
+    fun b() { var x by ""; x = 1 }
+    fun c() { for (e in Base) println(e) }
+    fun d() { for (e in "") println(e) }
+    fun e() { val (a) = 1 }
+    val p by ""
+    var q by ""
+}
+fun main() {}
+// CASE: operators
+// NAMES:
+open class VeryBase {
+    protected operator fun invoke(s: String) = s
+    protected operator fun get(i: Int) = i
+    protected operator fun set(i: Int, j: Int) {}
+    protected operator fun plus(i: Int) = i
+    protected operator fun contains(i: Int) = true
+    protected operator fun compareTo(i: Int) = i
+    protected operator fun unaryMinus() = 1
+    protected infix fun infix(i: Int) = i
+}
+open class Assigned { protected operator fun plusAssign(i: Int) {} }
+open class Base { companion object : VeryBase() }
+open class Other { companion object : Assigned() }
+class Sub : Base() {
+    fun a() = Base("")
+    fun b() = Base[1]
+    fun c() { Base[1] = 2 }
+    fun d() = Base + 1
+    fun e() = 1 in Base
+    fun f() = 1 !in Base
+    fun g() = Base < 1
+    fun h() = -Base
+    fun i() = Base infix 1
+    fun j() { Base[1]++ }
+}
+class OtherSub : Other() { fun a() { Other += 1 } }
+fun main() {}
+// CASE: inherited setters of a library
+// NAMES:
+// FILE: lib/Lib.kt
+package lib
+open class VeryBase {
+    protected var v = 1
+    var w = 1
+        protected set
+    protected var String.e: Int get() = 1; set(value) {}
+}
+open class Base { companion object : VeryBase() }
+open class Gen<T> { companion object : VeryBase() }
+// FILE: Main.kt
+import lib.*
+class Sub : Base() {
+    fun a() { v = 1 }
+    fun b() { Base.v = 1 }
+    fun c() { w = 1 }
+    fun d() { Base.w += 1 }
+    fun e() { "".e = 1 }
+    fun f() { v++ }
+}
+class SubGen : Gen<Int>() {
+    fun a() { v = 1 }
+    fun b() { Gen.v = 1 }
+    fun c() { w = 1 }
+    fun d() { Gen.w += 1 }
+    fun e() { "".e = 1 }
+}
+fun main() {}
+// CASE: setters and code that doesn't see them
+// NAMES:
+open class VeryBase {
+    var w = 1
+        protected set
+    protected fun f() = 1
+    protected val p = 1
+}
+open class Base {
+    companion object : VeryBase() {
+        var z = 1
+            protected set
+        protected fun g() = 1
+        protected val q = 1
+    }
+}
+class Sub : Base() {
+    fun a() { Base.w = 2 }
+    fun b() { Base.z = 2 }
+    fun c() { w = 2 }
+    fun d() { z = 2 }
+}
+class Other {
+    fun a() { Base.w = 2 }
+    fun b() { Base.z = 2 }
+}
+fun main() { Base.Companion.g(); Base.q; Base.f(); Base.p }
+// CASE: a receiver of the superclass
+// NAMES:
+open class Loggable { protected fun Any.describe() = "d"; protected val Any.des get() = "e" }
+open class Service { companion object : Loggable() }
+class Report : Loggable() { fun f() = Service.describe(); fun g() = Service.des }
+class Both : Service() {
+    fun f() = with(Service.Companion) { "".describe() }
+    fun g() = with(Service.Companion) { "".des }
+    fun h() = "".des
+    fun i() = "".describe()
+}
+fun main() {}
+// CASE: a reified one that isn't static
+// NAMES:
+// FILE: lib/Lib.kt
+package lib
+open class Base { companion object { protected inline fun <reified T> nameOf() = T::class.java.name } }
+// FILE: Main.kt
+import lib.*
+class Sub : Base() { fun f() = nameOf<String>() }
+fun main() {}
+// CASE: nested classes that only the companion inherits
+// REJECT: it is protected in 'VeryBase'
+open class VeryBase(i: Int) {
+    protected constructor() : this(1)
+    protected class N
+    protected interface J
+    protected object O
+}
+open class Base {
+    companion object : VeryBase(1)
+    fun a() = VeryBase()
+    private val n = VeryBase.N()
+    private val o = VeryBase.O
+    private fun j(j: VeryBase.J) {}
+}
+fun main() {}

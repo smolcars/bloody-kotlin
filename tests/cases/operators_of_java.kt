@@ -390,3 +390,199 @@ fun c(j: J) { for ((@Suppress("x") a, b) in listOf(j)) { } }
 // CASE: the operator inv
 class A { operator fun inv() = 1 }
 fun main() { println(A().inv()) }
+
+// CASE: results that a library's overrides take from what they override
+// FILE: lib/org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+public @interface NotNull {}
+// FILE: lib/N.java
+import org.jetbrains.annotations.NotNull;
+public interface N { @NotNull Boolean contains(int x); @NotNull Integer compareTo(int x); @NotNull Boolean hasNext(); int next(); }
+// FILE: lib/N2.java
+public class N2 implements N {
+    int n;
+    public Boolean contains(int x) { return true; }
+    public Integer compareTo(int x) { return 1; }
+    public Boolean hasNext() { return n < 2; }
+    public int next() { return n++; }
+    public N2 iterator() { return this; }
+}
+// FILE: lib/lib.kt
+interface Base<T> { fun contains(x: Int): T; fun compareTo(x: Int): T }
+interface KI : Base<Boolean> { override operator fun contains(x: Int): Boolean }
+interface KC : Base<Int> { override operator fun compareTo(x: Int): Int }
+interface KG<T> { operator fun contains(x: T): Boolean; operator fun compareTo(x: T): Int }
+// FILE: lib/JI.java
+public class JI implements KI { public Boolean contains(int x) { return x == 1; } public Boolean compareTo(int x) { return true; } }
+// FILE: lib/JC.java
+public class JC implements KC { public Integer compareTo(int x) { return x; } public Integer contains(int x) { return 1; } }
+// FILE: lib/JG.java
+public class JG implements KG<String> { public boolean contains(String x) { return x.isEmpty(); } public int compareTo(String x) { return x.length(); } }
+// FILE: Main.kt
+class K : N2() { override fun contains(x: Int) = x == 2; override fun hasNext() = false }
+class D(j: KI) : KI by j
+fun main() {
+    val n = N2()
+    println("${1 in n} ${n > 1}")
+    for (x in n) println(x)
+    println("${1 in JI()} ${2 !in JI()} ${JC() > 1} ${"" in JG()} ${JG() > "a"} ${2 in K()} ${1 in D(JI())}")
+    for (x in K()) println(x)
+}
+
+// CASE: results that overrides in Java sources take from what they override
+// FILE: org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+public @interface NotNull {}
+// FILE: N.java
+import org.jetbrains.annotations.NotNull;
+public interface N { @NotNull Boolean contains(int x); @NotNull Integer compareTo(int x); @NotNull Boolean hasNext(); int next(); }
+// FILE: N2.java
+public class N2 implements N {
+    int n;
+    public Boolean contains(int x) { return true; }
+    public Integer compareTo(int x) { return 1; }
+    public Boolean hasNext() { return n < 2; }
+    public int next() { return n++; }
+    public N2 iterator() { return this; }
+}
+// FILE: JI.java
+public class JI implements KI { public Boolean contains(int x) { return x == 1; } public Boolean compareTo(int x) { return true; } }
+// FILE: Sus.java
+import kotlin.coroutines.Continuation;
+public class Sus implements KS {
+    public Object contains(int x, Continuation<? super Boolean> c) { return x == 1; }
+    public Object compareTo(int x, Continuation<? super Integer> c) { return x; }
+    public Object plusAssign(int x, Continuation<? super kotlin.Unit> c) { System.out.println(x); return kotlin.Unit.INSTANCE; }
+    public Object plus(int x, Continuation<? super String> c) { return "p" + x; }
+}
+// FILE: Main.kt
+import kotlin.coroutines.*
+interface Base<T> { fun contains(x: Int): T; fun compareTo(x: Int): T }
+interface KI : Base<Boolean> { override operator fun contains(x: Int): Boolean }
+interface KS { suspend operator fun contains(x: Int): Boolean; suspend operator fun compareTo(x: Int): Int; suspend operator fun plusAssign(x: Int) }
+class K : N2() { override fun contains(x: Int) = x == 2; override fun hasNext() = false }
+suspend fun f(s: Sus) {
+    println("${1 in s} ${2 !in s} ${s > 1} ${(s + 3).length}")
+}
+suspend fun g(s: KS) { s += 3; println(1 in s) }
+fun main() {
+    val n = N2()
+    println("${1 in n} ${n > 1} ${1 in JI()} ${2 in K()}")
+    for (x in n) println(x)
+    suspend { f(Sus()); g(Sus()) }.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
+}
+
+// CASE: nullable results that overrides take from what they override
+// NAMES:
+// FILE: org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+public @interface NotNull {}
+// FILE: org/jetbrains/annotations/Nullable.java
+package org.jetbrains.annotations;
+public @interface Nullable {}
+// FILE: N.java
+import org.jetbrains.annotations.*;
+public class N {
+    public @NotNull N inc() { return this; }
+    public @Nullable N dec() { return this; }
+    public @Nullable Boolean contains(int x) { return true; }
+    public @Nullable Integer compareTo(int x) { return 1; }
+}
+// FILE: N2.java
+public class N2 extends N {
+    public N2 inc() { return this; }
+    public N2 dec() { return this; }
+    public Boolean contains(int x) { return true; }
+    public Integer compareTo(int x) { return 1; }
+}
+// FILE: Main.kt
+class K : N2() { override fun dec() = K(); override fun inc() = K() }
+fun a(n: N) { var x = n; x++; x-- }
+fun b(n: N2) { var x = n; x++; x--; 1 in n; n > 1 }
+fun c(n: K) { var x = n; x++; x-- }
+
+// CASE: steps of Java that return a Kotlin class of the program
+// FILE: J.java
+public class J {
+    public int n;
+    public K inc() { K k = new K(); k.n = n + 1; return k; }
+    public M dec() { M m = new M(); m.n = n - 1; return m; }
+}
+// FILE: M.java
+public class M extends K { }
+// FILE: Main.kt
+open class K : J()
+fun main() {
+    var j = J()
+    j++
+    println(j.n)
+    j--
+    println("${j.n} ${j is M}")
+}
+
+// CASE: steps of generic Java classes
+// NAMES:
+// FILE: Raw.java
+public class Raw<T> { public RawSub inc() { return new RawSub(); } public RawSub<T> dec() { return null; } }
+// FILE: RawSub.java
+public class RawSub<T> extends Raw<T> {}
+// FILE: Str.java
+public class Str<T> { public Strs inc() { return new Strs(); } public Str<String> dec() { return null; } }
+// FILE: Strs.java
+public class Strs extends Str<String> {}
+// FILE: In.java
+public class In<T> {
+    public class Inner { public Inner inc() { return this; } public In<T>.Inner dec() { return this; } }
+    public class Generic<U> { public Generic<U> inc() { return this; } }
+}
+// FILE: Main.kt
+fun a(r: Raw<String>) { var x = r; x++; x-- }
+fun b(r: Raw<*>) { var x = r; x++ }
+fun c(r: Raw<Any?>) { var x = r; x++; x-- }
+fun d(r: Str<String>) { var x = r; x++; x-- }
+fun e(r: Str<Int>) { var x = r; x++ }
+fun f() { var i = In<String>().Inner(); i++; i--; var g = In<String>().Generic<Int>(); g++ }
+
+// CASE: operators beside functions that lack the modifier
+// FILE: J.java
+public class J {
+    public int v;
+    public J plus(int x) { J j = new J(); j.v = v + x; return j; }
+    public J plusAssign(int x) { return this; }
+    public Object compareTo(int x) { return ""; }
+    public int compareTo(long x) { return 1; }
+    public String contains(int x) { return ""; }
+    public boolean contains(long x) { return true; }
+}
+// FILE: Main.kt
+class K(val v: Int) {
+    operator fun plus(x: Int) = K(v + x)
+    fun plusAssign(x: Int) = 1
+    fun minus(x: Int) = "no"
+    operator fun minus(x: Long) = "yes"
+}
+fun main() {
+    var j = J()
+    j += 5
+    println("${j.v} ${j < 1} ${1 in j}")
+    var k = K(1)
+    k += 2
+    val all = arrayOf(k)
+    all[0] += 3
+    val list = mutableListOf(k)
+    list[0] += 4
+    println("${k.v} ${all[0].v} ${list[0].v} ${k - 1}")
+}
+
+// CASE: a delegate of Java that takes the property of a supertype of String
+// FILE: J.java
+public class J { public String getValue(Object o, kotlin.reflect.KProperty<? super String> p) { return p.getName(); } }
+// FILE: Main.kt
+fun main() { val s by J(); println(s) }
+
+// CASE: an extension not on what a contains without the modifier returns
+// NAMES:
+class Z { fun contains(x: Int) = Z() }
+operator fun Z.not() = true
+fun f(z: Z) = 1 !in z
+fun g(z: Z): String = 1 !in z

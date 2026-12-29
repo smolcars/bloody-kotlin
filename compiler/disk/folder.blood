@@ -1,106 +1,79 @@
 namespace disk
 
-pub enum Kind { File, Folder, Link, Other }
-
 /// What is known about a file.
 pub struct Info {
-    kind: Kind
+    kind: std.sys.FileKind
     size: u64
     /// When it was changed, in nanoseconds since 1970.
     changed: i64
 }
 
-pub fn Info.is_folder(i: Info) -> bool { i.kind is .Folder }
+pub fn Info.is_folder(i: Info) -> bool { i.kind is .Dir }
 pub fn Info.is_file(i: Info) -> bool { i.kind is .File }
 
-/// A time before 1677 or after 2262 wraps around: it doesn't fit in 64 bits.
-@overflow(wrap)
-priv fn info_of(f: Facts) -> Info {
-    let kind = if std.os.target() is .Windows { windows_kind(f.mode.to_u32(), f.tag.to_u32(), f.how) } else { unix_kind(f.mode.to_u64() >> 12) }
-    Info { kind: kind, size: f.size.to_u64(), changed: f.seconds * 1_000_000_000 + f.nanoseconds }
-}
-
-priv fn unix_kind(bits: u64) -> Kind {
-    match bits & 15 { 8 => .File, 4 => .Folder, 10 => .Link, _ => .Other }
-}
-
-/// `tag` says what a file stands for that has another content than its own.
-priv fn windows_kind(attributes: u32, tag: u32, device: i64) -> Kind {
-    let stands_in = attributes & 1024 != 0
-    if stands_in && tag == 0xA000_000C { return .Link }
-    if attributes & 16 != 0 && (!stands_in || tag & 0x2000_0000 == 0) { return .Folder }
-    // The first tag is of a file that shares its content with others.
-    if (stands_in && tag != 0x8000_0013) || device == 2 || device == 3 { .Other } else { .File }
+priv fn info_of(found: std.sys.CStat) -> Info {
+    let facts = std.sys.stat_meta(found)
+    Info { kind: facts.kind, size: facts.len, changed: facts.modified.ns }
 }
 
 /// About what the path leads to.
-pub fn info(path: [u8]) -> Info needs { arena.Memory } fails { Error } { look("stat", path, true)? }
+pub fn info(path: [u8]) -> Info needs { arena.Memory } fails { Error } { info_of(std.os.stat_bytes(path) catch { e => fail refused("stat", path, e) }) }
 
 /// The same, but a link is what it is, except on Windows with a separator at the end.
 pub fn own_info(path: [u8]) -> Info needs { arena.Memory } fails { Error } {
-    look("lstat", path, std.os.target() is .Windows && !path.is_empty() && is_separator(path[path.len() - 1]))?
+    if std.os.target() is .Windows && !path.is_empty() && is_separator(path[path.len() - 1]) { return info(path)? }
+    info_of(std.os.lstat_bytes(path) catch { e => fail refused("lstat", path, e) })
 }
 
-priv fn look(operation: str, path: [u8], follow: bool) -> Info needs { arena.Memory } fails { Error } {
-    match facts(path, follow) {
-        .Ok(found) => info_of(found)
-        .Err(unknown) => {
-            // Windows names the call that failed.
-            let call = if !(std.os.target() is .Windows) { operation }
-                else if path.is_empty() { if follow { "Stat" } else { "Lstat" } }
-                else if unknown.opened { "CreateFile" } else { "GetFileAttributesEx" }
-            fail Error { operation: call.clone(), path: path.to_vec(), reason: unknown.reason }
-        }
-    }
-}
+pub fn exists(path: [u8]) -> bool needs { arena.Memory } { (try std.os.stat_bytes(path)) is .Ok(_) }
 
-pub fn exists(path: [u8]) -> bool needs { arena.Memory } { facts(path, true) is .Ok(_) }
-
-/// The result of a call, or the error that it means.
-priv fn done(operation: str, path: [u8], result: i64) -> i64 fails { Error } {
-    if result < 0 { fail Error { operation: operation.clone(), path: path.to_vec(), reason: (-result).to_u64() } }
-    result
-}
+/// How much is read at a time where the size of a file isn't known.
+priv const BLOCK: u64 = 0x10_0000
 
 pub fn read(path: [u8]) -> Vec<u8> needs { arena.Memory } fails { Error } {
-    let file = done("open", path, open(path, .Read))?
-    defer { let _ = close(file) }
+    let file = std.os.open_bytes(path, std.os.O_RDONLY, 0) catch { e => fail refused("open", path, e) }
+    defer std.os.close_quiet(move file)
     // One more byte than the size shows the end. A file whose size is unknown, such as a pipe, says 0.
-    let size = match open_facts(file) { .Ok(found) => found.size.to_u64(), .Err(_) => 0 }
+    let size = match try file.fstat() { .Ok(found) => std.sys.stat_meta(found).len, .Err(_) => 0 }
     let data: Vec<u8> = Vec.with_capacity(size + 1)
-    while done("read", path, read_some(file, if data.len() <= size { size + 1 - data.len() } else { BLOCK }, mut data))? > 0 {}
+    while (data.read_from_fd(file, if data.len() <= size { 1 } else { BLOCK }) catch { e => fail refused("read", path, e) }) > 0 {}
     data
 }
 
 /// Replaces what the file has. A new one can be read by all.
-pub fn write(path: [u8], data: [u8]) needs { arena.Memory } fails { Error } { put(path, .Replace, data)? }
+pub fn write(path: [u8], data: [u8]) needs { arena.Memory } fails { Error } { put(path, std.os.O_TRUNC, data)? }
 
 /// Adds to the end of a file, or makes a new one.
-pub fn append(path: [u8], data: [u8]) needs { arena.Memory } fails { Error } { put(path, .Append, data)? }
+pub fn append(path: [u8], data: [u8]) needs { arena.Memory } fails { Error } { put(path, std.os.O_APPEND, data)? }
 
-priv fn put(path: [u8], how: Use, data: [u8]) needs { arena.Memory } fails { Error } {
-    let file = done("open", path, open(path, how))?
-    let written = write_all(file, data)
-    let closed = close(file)
-    let _ = done("write", path, written)?
-    let _ = done("close", path, closed)?
+priv fn put(path: [u8], how: i32, data: [u8]) needs { arena.Memory } fails { Error } {
+    let file = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | how, 0o644) catch { e => fail refused("open", path, e) }
+    std.os.write_all(file, data) catch { e => {
+        std.os.close_quiet(move file)
+        fail refused("write", path, e)
+    } }
+    std.os.close(move file) catch { e => fail refused("close", path, e) }
 }
 
 /// Makes an empty file, unless there is something.
 pub fn create(path: [u8]) needs { arena.Memory } fails { Error } {
-    let file = done("open", path, open(path, .Create))?
-    let _ = close(file)
+    std.os.close_quiet(std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o644) catch { e => fail refused("open", path, e) })
 }
 
 /// Removes a file, a link or an empty folder.
-pub fn remove(path: [u8]) needs { arena.Memory } fails { Error } { let _ = done("remove", path, unlink(path))? }
+pub fn remove(path: [u8]) needs { arena.Memory } fails { Error } {
+    let .Err(as_file) = try std.os.unlink_bytes(path) else { return }
+    let .Err(as_folder) = try std.os.rmdir_bytes(path) else { return }
+    // "Not a directory" says nothing new about a file.
+    fail refused("remove", path, if as_folder.code == std.os.ENOTDIR { as_file } else { as_folder })
+}
 
-pub fn make_folder(path: [u8]) needs { arena.Memory } fails { Error } { let _ = done("mkdir", path, make(path))? }
+pub fn make_folder(path: [u8]) needs { arena.Memory } fails { Error } { std.os.mkdir_bytes(path, 0o755) catch { e => fail refused("mkdir", path, e) } }
 
 /// Also makes the folders above it. It is fine if they exist, or if somebody else makes them right now.
 pub fn make_folders(path: [u8]) needs { arena.Memory } fails { Error } {
     if (try info(path)) is .Ok(found) {
-        if !found.is_folder() { fail Error { operation: "mkdir", path: path.to_vec(), reason: NOT_A_FOLDER } }
+        if !found.is_folder() { fail Error { operation: "mkdir", path: path.to_vec(), reason: std.os.ENOTDIR } }
         return
     }
     if above(path) is .Some(parent) { make_folders(parent)? }
@@ -122,29 +95,39 @@ pub fn files(root: [u8]) -> Vec<Vec<u8>> needs { arena.Memory } fails { Error } 
 priv fn collect(folder: [u8], mut found: Vec<Vec<u8>>) needs { arena.Memory } fails { Error } {
     let start = clean(folder)
     if start == b"." { start = [] } else if !is_separator(start[start.len() - 1]) { start.push(SEPARATOR) }
-    let listed = match entries(folder) {
-        .Ok(names) => names
-        .Err(reason) => fail Error { operation: "open", path: folder.to_vec(), reason: reason }
-    }
     // An error about one of them comes before those in the folders.
     let sorted: Vec<(Vec<u8>, bool)> = []
-    for (name, kind) in listed {
+    for (name, kind) in entries(folder) catch { e => fail refused("open", folder, e) } {
         let path = joined(start, name)
-        let is_folder = if std.os.target() is .Windows {
-            windows_kind((kind & 0xffff_ffff).to_u32(), (kind >> 32).to_u32(), 0) is .Folder
-        } else if kind == 0 {
-            // Not every file system tells the kind. The file can be gone meanwhile.
+        // Not every file system tells the kind. The file can be gone meanwhile.
+        let is_folder = if kind != 0 { kind == FOLDER } else {
             match try own_info(path) {
                 .Ok(known) => known.is_folder()
                 .Err(e) => if e.is_missing() { continue } else { fail e }
             }
-        } else { unix_kind(kind) is .Folder }
+        }
         sorted.push((path, is_folder))
     }
     sorted.sort_by_key({ entry => entry.0.clone() })
     for (path, is_folder) in sorted {
         if is_folder { collect(path, mut found)? } else { found.push(path.clone()) }
     }
+}
+
+/// The kind of a folder in a listing. 0 is an unknown one.
+priv const FOLDER: u8 = 4
+
+/// The names in a folder, each with its kind.
+priv fn entries(folder: [u8]) -> Vec<(Vec<u8>, u8)> needs { arena.Memory } fails { std.os.Errno } {
+    let open = std.os.DirFd.open_dir_bytes(folder)?
+    defer open.close_quiet()
+    let found: Vec<(Vec<u8>, u8)> = []
+    let place = std.os.DirCursor.new()
+    let block = std.bytes.Bytes.new()
+    while place.next(open, mut block, 0x1_0000)? is .Some(entry) {
+        found.push((block.view_of()[entry.name_off..entry.name_off + entry.name_len].to_vec(), entry.dtype))
+    }
+    found
 }
 
 priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {

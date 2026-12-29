@@ -262,9 +262,6 @@ that returns one. None has a fix planned yet.
 - An inline `suspend` member of a value class has no `$$forInline` method. A caller
   that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
   has a local `suspend` function.
-- A copy of a library's inline `suspend` function that calls its lambda among the
-  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
-  result is `COROUTINE_SUSPENDED`, or the program fails.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.

@@ -293,10 +293,6 @@ that returns one. None has a fix planned yet.
 - `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
   one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
   in the object.
-- With `interface Base { fun p(x: String?) = "B" }`, `interface I : Base { fun p(x: Number) = "I" }`,
-  `open class S : Base` and `class C : S(), I`, `C().p("")` fails with a `ClassCastException`, as `C` gets a
-  method that passes the `String` to `p(x: Number)`. For a `p(x: Any)`, `C().p(null)` calls that one. It's
-  right without `S`.
 - `if (this is Collection<*>) size` in a class with a `private val size` of the same type reads the private
   one, and JetBrains' that of the collection. `s.size` is right.
 - `s.g(1)` for an `s: Any` that is cast to `S` and to `J`, where `S` has a `private val g: (Int) -> String` and
@@ -651,6 +647,8 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
+- `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`:
+  JetBrains' reports a "platform declaration clash". Ours calls the `p` of `I` for both.
 - `abstract class C : J, K` with Java's `List<String> m()` that overrides Kotlin's
   `fun m(): MutableList<String?>`, and a `fun m(): MutableList<String>` of `K`:
   RETURN_TYPE_MISMATCH_ON_INHERITANCE. The same for `class C(x: J) : J by x, K`.

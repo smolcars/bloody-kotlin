@@ -62,6 +62,29 @@ priv fn Member.parameter_types(m: Member) -> Vec<types.Type> needs { arena.Memor
     all
 }
 
+/// Whether the member overrides `other`, one of the same name from an interface that its own extends: it does if both take the same types as `class` sees
+/// them. So a `p(x: String)` overrides the `p(x: T)` of a `Base<String>`, but a `p(x: Number)` is another function, and so is a `p(x: Int)` for a `Base<Int?>`.
+priv fn Member.overrides_in(m: Member, other: Member, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    // An accessor without a body, or a stub for Compose.
+    let f = m.f ?? { return true }
+    let g = other.f ?? { return true }
+    let known = supertype_arguments(class, m.owner)
+    let known_there = supertype_arguments(class, other.owner)
+    let own = f.get().type_params
+    let others = g.get().type_params
+    if own.len() == others.len() {
+        // The functions' own type parameters are the same if they have the same bounds, in any order.
+        let renamed = [types.Arg { t: types.param_type(p) } for p in others.view()]
+        known = known.with(Substitution.of(own.view(), renamed))
+        for i in 0..own.len() {
+            if known.descriptors(own.at(i).get().bounds.view(), true) != known_there.descriptors(others.at(i).get().bounds.view(), true) { return false }
+        }
+    }
+    let taken = [p.get().type for p in bridge_params(f).view()]
+    let taken_there = [p.get().type for p in bridge_params(g).view()]
+    known.descriptors(taken, false) == known_there.descriptors(taken_there, false)
+}
+
 /// Whether a function has a body.
 priv fn declares_body(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } { d.get().body.is_some() || d.get().expr_body.is_some() }
 
@@ -413,7 +436,8 @@ priv fn has_override(bodies: [Member], m: Member) -> bool needs { arena.Memory }
 
 /// Writes a bridge that calls an interface's default method.
 priv fn GenPtr.default_bridge(g: codegen.GenPtr, b: Bridged, line: i64, interface: types.ClassSymPtr, m: Member, descriptor: arena.Bytes) needs { arena.Memory } {
-    let method = g.begin_in(b.file, 65 | m.synthetic(), m.name.view(), descriptor.view())
+    let varargs = if m.f is .Some(f) { varargs_flag_of(f) } else { 0 }
+    let method = g.begin_in(b.file, 65 | m.synthetic() | varargs, m.name.view(), descriptor.view())
     let known = if m.owner is .Some(owner) { supertype_arguments(b.class, .Some(owner)) } else { Substitution {} }
     if !m.is_hidden && m.f is .Some(f) && m.owner.is_some() {
         g.sign_with(method, f, function_declaration(f), descriptor.view(), types.INVALID_TYPE, f.get().params.view(), known)
@@ -463,10 +487,9 @@ priv fn GenPtr.erased_bridge(g: codegen.GenPtr, b: Bridged, name: arena.Bytes, d
 }
 
 /// Writes a bridge for each member with a body that `m` overrides with another descriptor and that a superclass implements or has a
-/// bridge for: the class's override replaces it there, too.
+/// bridge for: the class's override replaces it there, too. An overload stays as the superclass has it.
 priv fn GenPtr.replaced_bridges(g: codegen.GenPtr, b: Bridged, m: Member, descriptor: arena.Bytes) needs { arena.Memory } {
     let owner = m.owner ?? { return }
-    let count = jvm_parameters(descriptor.view()).len()
     let seen: Vec<types.ClassSymPtr> = []
     let super = b.class.get().super
     while super is .Some(current) {
@@ -477,7 +500,7 @@ priv fn GenPtr.replaced_bridges(g: codegen.GenPtr, b: Bridged, m: Member, descri
                 if !other.name.eq(m.name) { continue }
                 let written_owner = other.owner ?? { continue }
                 if written_owner == owner || !owner.is_subclass_of(written_owner) { continue }
-                if jvm_parameters(other.descriptor.view()).len() != count { continue }
+                if !m.overrides_in(other, b.class) { continue }
                 for erased in [other.descriptor, inherited_descriptor(b.class, written_owner, other.function(), true)] {
                     if !erased.eq(descriptor) && !erased.eq(m.descriptor) && !b.has(m.name, erased) { g.erased_bridge(b, m.name, erased, descriptor) }
                 }
@@ -533,10 +556,28 @@ priv fn erased_bridges(m: Member) -> Vec<arena.Bytes> needs { arena.Memory } {
         if access & (jvm.ACC_STATIC | jvm.ACC_BRIDGE) != 64 { continue }
         let start = jvm.descriptor_start(method.view()) ?? { continue }
         let descriptor = method.from(start.to_i64())
-        if method.sub(0, start.to_i64()).eq(m.name) && !descriptor.eq(m.descriptor) && jvm_parameters(descriptor.view()).len() == count { found.push(method) }
+        if !method.sub(0, start.to_i64()).eq(m.name) || descriptor.eq(m.descriptor) || jvm_parameters(descriptor.view()).len() != count { continue }
+        if !is_bridge_of_overload(owner, m, descriptor) { found.push(method) }
     }
     found.sort_by({ a, b => a.view().cmp(b.view()) })
     found
+}
+
+/// Whether the bridge with this descriptor, which the library's interface `owner` has, isn't one to `m` but to an overload of it: the member with that descriptor,
+/// from an interface that `owner` extends, isn't overridden by `m`.
+priv fn is_bridge_of_overload(owner: types.ClassSymPtr, m: Member, descriptor: arena.Bytes) -> bool needs { arena.Memory } {
+    let is_found = false
+    let is_overridden = false
+    owner.supertypes({ s =>
+        if s == owner { return true }
+        for other in own_members(s) {
+            if !other.name.eq(m.name) || !other.descriptor.eq(descriptor) { continue }
+            is_found = true
+            is_overridden = is_overridden || m.overrides_in(other, owner)
+        }
+        !is_overridden
+    })
+    is_found && !is_overridden
 }
 
 /// Whether a class or a superclass has a method that implements a member of an interface.

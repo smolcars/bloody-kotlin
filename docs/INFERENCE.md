@@ -364,7 +364,7 @@ written against the rules.
 | Program | kotlinc | Here | What it needs |
 | --- | --- | --- | --- |
 | `run { try { when { d -> 1 } } finally { } }` | accepts it | refused, the `when` isn't exhaustive | The step for lambdas: a lambda whose last statement has no value returns `Unit` |
-| `box.change { id(it) }` for a `Box<*>` or a `Box<in String>` and a `change(f: (T) -> T)`, and `out.map { out.put(it) }` for a `val out: Box<out Number>` | accepts them | refused | The step for the errors: these places are checked with the checker's own types, in which only a `Nothing` or a `String` fits |
+| `box.change { box.value }` and `box.change { id(it) }` for a `Box<*>` or a `Box<in String>` and a `change(f: (T) -> T)`, and `out.map { out.put(it) }` for a `val out: Box<out Number>` | accepts them | refused | The step for the errors: these places are checked with the checker's own types, in which only a `Nothing` or a `String` fits |
 | `run { if (c) 1u else 300 }` | refuses it | accepted | The step for lambdas: the last expression of a lambda is joined with the call |
 | `if (c) 1u * 2u else l` for a `ULong`, also `l ?: (1u + 2u)` | throws a `ClassCastException` | gives a number | The same. Decide then whether to follow kotlinc |
 | `g(if (c) 1u + 2u else 3u)` for a `g(ULong)` | throws a `ClassCastException` | refused | The same |
@@ -396,6 +396,12 @@ written against the rules.
 | `rr("a") { if (c) 1 else 2 }` for overloads with an `Int` and a `Long` result and `@OverloadResolutionByLambdaReturnType`, also with `{ id(1) }` or `{ 1 + 1 }` | refuses it, ambiguous | takes the first | The step in which the inference chooses overloads |
 | `ov(text::length)` for an `ov(() -> Int)` and an `ov(() -> String)`, `oa(::withDefault)`, and a property whose setter is private in another file | chooses by the type | refused, ambiguous | The same step |
 | `collect(Collectors.toCollection(::ArrayDeque))` for a `List<Int>` where an `ArrayDeque<String>` is expected | accepts it | refused | The step that reports the inference's errors |
+| `feed(box) { x: Any -> … }` for a `Box<in Number>`, and `show(b.f, b.v)` for a `b: S<out Box<out Number>>` | refuses them | accepted, and they're safe | The step that reports the inference's errors |
+| `pipe({ s.v }, s::take)` for an `s: S<*>` with a `val v: T` and a `fun take(x: T)` | accepts it | refused | The step for the errors: the reference is checked with the checker's own types |
+| `show(n.s.f, n.s.v)` for an `n: N<*>` with a `val s: S<T>` | accepts it | refused | The step that removes the older rules |
+| `with(s) { give(box, this::v) }` for an `s: S<*>` with a `val v: T` and a `val box: Box<T>` | refuses it | accepted, and it's safe | Nothing here: both are read from one value |
+| `swap(it, if (c) it else it)` in a lambda that takes a `Box<*>` | refuses it | accepted, and it's safe | Nothing here: both branches have one captured type |
+| `feed(null as AtomicReference<out String?>) { it }` for a lambda that gives a `String` | throws for the null | gives it | The step that removes the older rules: a value of Java's `T` isn't checked at the end of a lambda |
 | `with("s") { with(file) { ::length } }` | names the method of `File` | names the property of the String | Nothing here: a property of an outer receiver comes before a method of an inner one |
 | `StringBuilder::length` | a `KProperty1` | a `KMutableProperty1` | Nothing here, code generation: `setLength` counts as its setter |
 | `if (c) id(::a) else if (d) { x -> "$x" } else { x -> "$x" }` | accepts it | refused | The step for lambdas: the inner `if` isn't told the function type of the first branch. A `when` works |

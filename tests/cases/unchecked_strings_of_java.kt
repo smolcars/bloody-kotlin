@@ -1,5 +1,4 @@
 // A `toString()` or `subSequence()` of Java that returns null: kotlinc checks its result unless the static type is one that Kotlin has a class for.
-// MESSAGES: -Xrender-internal-diagnostic-names
 // FILE: J.java
 public class J implements CharSequence, Comparable<J> {
     public static final String CONSTANT = "constant";
@@ -10,6 +9,7 @@ public class J implements CharSequence, Comparable<J> {
     public String toString() { return null; }
     public static J get() { return new J(); }
 }
+// CASE: what is checked
 // FILE: Main.kt
 private fun String.own() = "own ${(this as String?)?.length}"
 private inline fun String.copied() = "copied ${(this as String?)?.length}"
@@ -42,4 +42,15 @@ fun main() {
     shown("part of java") { j.subSequence(0, 1).part() }
     shown("name") { Thread.State.NEW.name.own() + (Thread.State.NEW as Enum<*>).name.copied() }
     shown("constant") { J.CONSTANT.own() + J.CONSTANT.copied() + taken(J.CONSTANT) }
+}
+
+// CASE: a safe call on what Kotlin declares isn't needed
+// NAMES:
+// FILE: Main.kt
+fun lengths(chars: CharSequence, j: J, state: Enum<*>) {
+    println(chars.subSequence(0, 1)?.length)
+    println(chars.toString()?.length)
+    println(state.name?.length)
+    println(j.subSequence(0, 1)?.length)
+    println(j.toString()?.length)
 }

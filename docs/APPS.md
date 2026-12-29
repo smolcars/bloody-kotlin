@@ -122,7 +122,8 @@ build with each, which also warms up the daemons, the two take turns:
 1. **Kotlin alone**, five times: all Kotlin of the app and its unit tests
    compiles again, and nothing else has to. The time is from the start of the
    first compile task to the end of the last one, with a few small tasks
-   between them that Gradle repeats with both.
+   between them that Gradle repeats with both. `compiling` in `runs.jsonl`
+   leaves out the time when only such other tasks ran.
 2. **The clean build**, three times: the APK, or the named tasks, after the
    outputs were removed. The time is that of the whole Gradle call.
 

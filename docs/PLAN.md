@@ -14,7 +14,6 @@ and evidence are in the [archived docs](https://github.com/smolcars/bloody-kotli
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 | [kc](https://github.com/barteo/kotlin-compiler-go), the original compiler | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc), used for the translation | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
-| [Go](https://go.dev/), source of the adapted library code | 1.27.2 |
 
 Keep pins stable within a phase. Review upstream changes separately. The
 [patch list](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches)
@@ -24,7 +23,7 @@ records the fixes to kc that are worth contributing upstream.
 
 Our fixes to the checker kept breaking other Kotlin code. Of 64 regressions
 we counted, reviewers found 30 and CI none, because CI compiled no Kotlin.
-The main cause is the design inherited from Go: the checker tries a type,
+The main cause is the design of the first version: the checker tries a type,
 drops the errors and tries again, while other state stays changed, and each
 kind of branch and number literal has rules of its own. The work now goes in
 this order:
@@ -53,30 +52,35 @@ this order:
 4. [x] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
    reflection, deferred calls and the setters of single fields are gone.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
-6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Channels, timers, stack frames, deferred calls and recovery are gone
-   too, and each piece of work runs on a thread of its own. What is left of the heap becomes a small typed arena.
+6. [x] **Runtime.** The garbage collector, channels, timers, stack frames,
+   deferred calls and recovery are gone. The server restarts instead of
+   collecting, each piece of work runs on a thread of its own, and what is left
+   of the heap is a typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
 
-### Until no Go is left
+### Values in place of shared memory
 
-Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
-fields any more: reads take the whole record, `p.get().name`, changes happen in
-place, `p.update { it => it.name = name }`, and
+Nothing is left of Go's runtime or of code from its library: the
+last pieces were its tables of characters and its decoder of DEFLATE data. No code
+has offsets of fields. Reads take the whole record, `p.get().name`, changes happen
+in place, `p.update { it => it.name = name }`, and
 `p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
-[`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
-package: functions with wrapping arithmetic. CI fails when a package gets more,
-unless others lose as many.
+The functions with wrapping arithmetic that are left need it.
 
 Most functions still need the shared memory of the arena, in `check`, `codegen`
 and `lower` nearly all of them, and say so with `needs { arena.Memory }`. That
 ends only where code works on values instead of places in memory.
 
-Speed and memory have no limits per change until then, except that nothing may
-get about twice as slow, run out of memory or get slow with the size of the
-input. A speed pass comes at the end.
+### Speed
+
+No change may get about twice as slow, run out of memory or get slow with the
+size of the input. A speed pass comes at the end.
+
+For later, not needed for a release: about 95 small records in
+`compiler/check/types.blood`, such as `RvClass`, still have short names. Give them
+clear ones and move each to the file that it belongs to.
 
 For the speed pass: `p.get().name` is a single load, but where the field goes
 straight into a function that isn't inlined, as in `f(p.get().type)`, that
@@ -223,6 +227,11 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
+  JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
+  calls `toString`, as both do for 1.8.
+- After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
+  `NullPointerException`.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
@@ -336,7 +345,6 @@ that returns one. None has a fix planned yet.
   ends in a `ClassCastException`.
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
-- `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
 - `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
   local function itself and on those in it, not on a function or file around it.
@@ -386,16 +394,12 @@ that returns one. None has a fix planned yet.
 - A value that an unchecked cast made a `Nothing?` throws a
   `ClassCastException` in `x.toString()` and as the value of an `if` beside
   `null`, where JetBrains' accepts it.
-- `J.same(7u) / 2u` and other arithmetic on an unsigned number that a generic
-  Java method returns ends in a `VerifyError`.
 - A private extension property of a superclass is chosen over a visible one, and
   can be used where JetBrains' refuses it. A subclass can't declare its own.
 - `d(h.s)` in `if (h?.s is A?)` calls `d(Any?)`, not `d(A?)`.
 - `print(try { mutableListOf("a") } catch ...)` beside a function of the program
   `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
   inferred together with a type parameter's bound.
-- A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
-  class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
   `id(J.nn())`, `listOf(J.nn())[0]` or `J.nn().also { }`, nor where a lambda
   returns it, as in `withLock { J.nn() }` or `run { return@run J.nn() }`.

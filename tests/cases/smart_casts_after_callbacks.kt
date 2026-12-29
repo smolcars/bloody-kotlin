@@ -363,3 +363,82 @@ fun inside() {
     later { if (y?.x != null) { y.x.x } }
     y = null
 }
+// CASE: variable whose alias changes in a finally block or an initializer after it
+// The alias keeps the value that it got, and stays one of the other variables with that.
+fun aliasOfTheNewValue(first: String?, next: String?): Int {
+    var a = first
+    var r: String? = null
+    try { r = a } finally { a = next; r = a }
+    if (r != null) return a.length
+    return -1
+}
+fun aliasOfTheOldValue(first: String?, next: String?): Int {
+    var a = first
+    var r: String? = null
+    try { r = a } finally { a = next }
+    println(a)
+    if (r != null) return first.length + r.length
+    return -1
+}
+fun initializer(first: String?, next: String?): Int {
+    var a = first
+    var r: String? = null
+    val o = object { init { r = a; a = next } }
+    println(o.toString().isEmpty())
+    if (r != null) return r.length
+    return a?.length ?: -1
+}
+fun main() {
+    println(aliasOfTheNewValue("a", "ab"))
+    println(aliasOfTheNewValue("a", null))
+    println(aliasOfTheOldValue("abc", null))
+    println(aliasOfTheOldValue(null, "a"))
+    println(initializer("abcd", null))
+    println(initializer(null, "abcde"))
+}
+// CASE: variable whose alias another value has after a finally block or an initializer
+// REJECT: only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver
+fun finallyBlock(first: String?, next: String?): Int {
+    var a = first
+    var r: String? = null
+    try { r = a } finally { a = next }
+    if (r != null) return a.length
+    return 0
+}
+fun finallyBlockWithBranch(first: String?, next: String?, isAsked: Boolean): Int {
+    var a = first
+    var r: String? = null
+    try { r = a } finally { if (isAsked) a = next }
+    r!!
+    return a.length
+}
+fun finallyBlockAfterBreak(first: String?, next: String?): Int {
+    var a = first
+    var r: String? = null
+    while (true) { try { r = a; break } finally { a = next } }
+    if (r != null) return a.length
+    return 0
+}
+fun initializer(next: String?): Int {
+    var a: String? = null
+    var r: String? = null
+    val o = object { init { a = "a"; r = a; a = next } }
+    if (r != null) return a.length + o.hashCode()
+    return 0
+}
+fun initializerWithTwoValues(first: String?, second: String?): Int {
+    var b = first
+    var x: String? = null
+    var r: String? = null
+    val o = object { init { x = b; b = second; r = b; b = null } }
+    if (r != null) return x.length + o.hashCode()
+    return 0
+}
+fun otherAliasAfterCatch(get: () -> String?, next: String?): Int {
+    var a = get()
+    var b: String? = null
+    var r: String? = null
+    try { b = a; r = b } catch (e: Exception) { r = b } finally { a = next }
+    if (r != null) return b.length
+    return 0
+}

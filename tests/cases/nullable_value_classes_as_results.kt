@@ -206,3 +206,56 @@ fun main() {
     go("Sub") { val b: Box<V> = Sub(); "${b.plain()} ${b.plain().s} ${Sub().plain()} ${Sub().plain().s} ${Sub().get()?.s}" }
     go("I") { val i: I<V> = C(); "${i.i()} ${i.i()?.s} ${C().i()} ${C().i()?.s}" }
 }
+
+// CASE: suspend functional interfaces that return a value class or a type parameter
+// FILE: lib/Lib.kt
+package lib
+import kotlin.coroutines.*
+val waiting = ArrayDeque<() -> Unit>()
+suspend fun <T> later(v: T): T = suspendCoroutine { c -> waiting.addLast { c.resume(v) } }
+@JvmInline value class V(val s: String)
+@JvmInline value class N(val n: Int)
+fun interface Bounded<T : V> { suspend fun run(t: T): T }
+fun interface Any1<T> { suspend fun run(t: T): T }
+fun interface OrNull<T> { suspend fun run(t: T): T? }
+fun interface Sub : Any1<V>
+fun interface Own : Any1<V> { override suspend fun run(t: V): V }
+fun interface Plain { suspend fun run(t: V): V }
+fun interface PlainOrNull { suspend fun run(t: V): V? }
+suspend fun <T : V> via(t: T, f: Bounded<T>): T = f.run(t)
+suspend fun same(v: V): V = v
+suspend fun slow(v: V): V = later(v)
+
+// FILE: Main.kt
+import lib.*
+import kotlin.coroutines.*
+
+fun go(f: suspend () -> Any?) {
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { println("${it.getOrElse { e -> e.toString().take(60) }}") })
+    while (waiting.isNotEmpty()) waiting.removeFirst()()
+}
+fun main() {
+    val v = V("v")
+    go { Bounded<V> { it }.run(v) }
+    go { Bounded<V> { later(it) }.run(v).s }
+    go { Bounded<V>(::same).run(v) }
+    go { Bounded<V>(::slow).run(v).s }
+    go { via(v) { it }.s }
+    go { via(v) { later(it) } }
+    go { Any1<V> { it }.run(v).s }
+    go { Any1<V> { later(it) }.run(v) }
+    go { Any1<V>(::slow).run(v).s }
+    go { Any1<N> { later(it) }.run(N(1)).n }
+    go { OrNull<V> { it }.run(v)?.s }
+    go { OrNull<V> { later(null) }.run(v) }
+    go { OrNull<V?> { later(it) }.run(v)?.s }
+    go { Sub { it }.run(v).s }
+    go { Sub { later(it) }.run(v) }
+    go { Own { it }.run(v).s }
+    go { Own { later(it) }.run(v) }
+    go { Plain { it }.run(v).s }
+    go { Plain { later(it) }.run(v) }
+    go { PlainOrNull { null }.run(v) }
+    go { PlainOrNull { later(it) }.run(v)?.s }
+    go { (Own { later(it) } as Any1<V>).run(v).s }
+}

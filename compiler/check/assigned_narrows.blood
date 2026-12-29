@@ -9,7 +9,7 @@ pub fn CheckerPtr.assigned_var(c: check.CheckerPtr, v: types.VarSymPtr, t: types
     let is_narrower = !(t.kind is .Invalid | .Null | .Nothing) && c.subtype(t, declared)
     c.add_narrow(check.Narrow { sym: v, t: if is_null { types.NULL_TYPE } else if is_narrower { t } else { declared }, is_reassigned: true, is_assigned: is_assignment })
     c.drop_members(v)
-    c.unalias(v)
+    c.new_value(v)
 }
 
 /// Records that code nested in the code that declares the local `var` v assigns it a value of type `t`, and so does the outermost frame around it that doesn't run in place.
@@ -20,8 +20,6 @@ pub fn CheckerPtr.assigned_nested(c: check.CheckerPtr, v: types.VarSymPtr, t: ty
     // while they do.
     let is_in_place = c.is_in_object_initializer(depth)
     if is_nested && !is_in_place { c.get().flow.nested_assignments.set(v, c.get().flow.nested_assignments.get(v).with(t)) }
-    // An alias can be bound again (see `bind_value`), and is one again after code that may run at any time (see `leave_code`).
-    c.end_alias(v)
     if is_in_place || is_nested && depth < c.get().state.lambdas.len() {
         let key = check.VarFrame { v: v, frame: c.get().state.lambdas.at(depth) }
         c.get().flow.frame_assignments.set(key, c.get().flow.frame_assignments.get(key).with(t))
@@ -46,12 +44,10 @@ pub fn CheckerPtr.assigned_val(c: check.CheckerPtr, target: syntax.Node, x: synt
 
 /// The smart casts of `variables` in the `catch` and `finally` blocks of a `try` whose `blocks` assign them. They may run after any of those assignments, so as in kotlinc a variable has the
 /// common type of the one before the `try` and of the values assigned: String after `s = ""` before and in it. It has its declared type if nested code or anything but `=` assigns it.
-/// Nor are the variables aliases there (see `end_alias`).
 pub fn CheckerPtr.try_assigned(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, blocks: arena.Row<syntax.BlockPtr>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
     for i in 0..variables.len() {
         let v = variables.at(i)
-        c.end_alias(v)
         let joined: Option<types.Type> = .Some(c.get().state.r#scope.narrowed(v))
         for j in 0..blocks.len() { check.inspect(.Some(blocks.at(j).as_node()), { n => c.join_assigned(v, n, mut joined) }) }
         if joined is .Some(t) && !types.Type.same(t, v.get().type) && c.subtype(t, v.get().type) { found.push(check.Narrow { sym: v, t: t }) }
@@ -93,20 +89,13 @@ pub fn CheckerPtr.object_init_assigns(c: check.CheckerPtr, d: syntax.ClassDeclPt
     let assigned: Vec<InitializedLocal> = Vec.new()
     note_object(d, mut assigned)
     for i in 0..d.get().members.len() { if syntax.node(d.get().members.at(i)) is .InitBlock(block) { note_statements(block.get().body, mut assigned) } }
-    // In the order of their last assignments, as one of them can be an alias of another
-    assigned.sort_by_key({ local => local.last_place })
-    for i in 0..assigned.len() {
-        let local = assigned[i]
+    for local in assigned {
         let v = local.variable
-        c.end_alias(v)
         // Not one that is declared in the object
         if !c.get().state.r#scope.means(v) || !v.get().mutable || v.get().kind != .Local { continue }
         if local.last is .Some(last) && local.count == local.statements {
             c.assigned_var(v, if check.branches(check.uncheck(last.get().value)) { c.get().flow.assigned_types.get(last) } else { syntax.node(last.get().value).type() }, true)
-            // Not of one that has got another value since: x and r aren't the same after `x = b; b = "b"; r = b; b = null`.
-            let source: Option<types.VarSymPtr> = if c.narrow_key_of(last.get().value) is .Some(key) { .Some(c.variable_of(flow_key(key))) } else { .None }
-            let is_changed = assigned[i + 1..].any({ later => source == .Some(later.variable) })
-            if !is_changed && c.branch_alias(v) { c.bind_value(v, last.get().value, false) }
+            c.note_entry_value(v, last.get().value)
         } else {
             c.assigned_var(v, v.get().type, false)
         }
@@ -114,15 +103,12 @@ pub fn CheckerPtr.object_init_assigns(c: check.CheckerPtr, d: syntax.ClassDeclPt
 }
 
 /// A variable that the initializers of an object expression assign.
-@derive(Copy)
 priv struct InitializedLocal {
     variable: types.VarSymPtr
     /// How many assignments there are, and how many are statements `v = x` of an `init` block, the last of which is `last`.
     count: i64 = 0
     statements: i64 = 0
     last: Option<syntax.AssignPtr> = .None
-    /// How many assignments of any variable come before its last one.
-    last_place: i64
 }
 
 /// The code of the object expression `d` that runs in place: the arguments of the superclass, the values that it delegates to and the initializers.
@@ -165,16 +151,13 @@ priv fn note_initialized(code: syntax.Node, mut assigned: Vec<InitializedLocal>)
 }
 
 priv fn count_assignment(v: types.VarSymPtr, mut assigned: Vec<InitializedLocal>) {
-    let place = 0
-    for i in 0..assigned.len() { place += assigned[i].count }
     for i in 0..assigned.len() {
         if assigned[i].variable == v {
             assigned[i].count += 1
-            assigned[i].last_place = place
             return
         }
     }
-    assigned.push(InitializedLocal { variable: v, count: 1, last_place: place })
+    assigned.push(InitializedLocal { variable: v, count: 1 })
 }
 
 priv fn note_statements(block: syntax.BlockPtr, mut assigned: Vec<InitializedLocal>) needs { arena.Memory } {

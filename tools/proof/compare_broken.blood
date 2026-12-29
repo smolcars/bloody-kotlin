@@ -1,0 +1,457 @@
+/// Breaks the valid programs of tests/cases about calls and lambdas in one place each, and compares what both compilers say.
+///
+/// A test of valid programs doesn't see that an error got lost. Here a program that JetBrains' compiler refuses has to be
+/// refused with as many errors in each of its lines. Those in other columns are only counted, but with --base each one that
+/// the older build had in the right place counts. One that both take has to run and print the same, with every class loaded.
+///
+/// tests/generated/broken.tsv lists the known differences. A new one fails, and so does one that is gone, until
+/// --update-known records it. For a longer search raise --each or change --seed, and give the compiler from before a change
+/// as --base: then a difference that it has too doesn't count.
+namespace compare_broken
+
+priv const KNOWN: str = "tests/generated/broken.tsv"
+priv const HEADER: str = "program\tjetbrains\tours"
+/// A case is taken if its name has one of these.
+priv const TOPICS: [str; 14] = [
+    "lambda", "builder", "overload", "infer", "generic", "reference", "literal", "elvis", "branch", "smart_cast", "functional", "sam_", "unit_", "receiver",
+]
+/// Headers of cases that need more than one compile, or aren't valid.
+priv const LEFT_OUT: [str; 14] = [
+    "REJECT", "UNSUPPORTED", "MESSAGES", "NAMES", "PLUGIN", "OPTIONS", "LIBRARY", "LIBRARY OPTIONS", "LIBRARY PLUGIN", "HIDDEN", "WITH", "JAVA", "KNOWN BUG", "WRONG CLASSES",
+]
+priv const EACH: u64 = 2
+/// How many characters of what a program printed or a crash said are shown.
+priv const SHOWN: u64 = 300
+
+/// Break valid programs of tests/cases in one place each and compare what both compilers say. A difference that tests/generated/broken.tsv doesn't list fails, and so does one that is gone.
+@derive(cli.Command)
+@cli.Command(name: "compare-broken")
+priv struct Options {
+    @cli.Command(positional, value_name: "NAME", help: "Files or single cases to break instead of all about calls")
+    names: Vec<str>
+    @cli.Command(help: "Where the random numbers start")
+    seed: i64 = 1
+    @cli.Command(help: "How many places of a case to break in each way")
+    each: u64 = EACH
+    @cli.Command(value_name: "FILE", help: "Another build of our compiler")
+    compiler: Option<str>
+    @cli.Command(value_name: "FILE", help: "An older build. A difference that it has too doesn't count")
+    base: Option<str>
+    @cli.Command(help: "Run JetBrains' compiler again and keep nothing of it")
+    no_cache: bool
+    @cli.Command(help: "Record the differences of this run as known")
+    update_known: bool
+    @cli.Command(short: "j", help: "How many run at a time")
+    jobs: u64 = 4
+}
+
+priv fn Options.is_default(options: Options) -> bool { options.names.is_empty() && options.base is .None && options.seed == 1 && options.each == EACH }
+
+/// A broken program. It has a package of its own, so that one compile takes many.
+@derive(Eq)
+pub struct Program { name: str, package: str, text: str }
+
+pub fn Program.new(name: str, text: str) -> Program {
+    let package = "p${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name)))[..10]}"
+    Program { name: name.clone(), package, text: "package $package\n$text" }
+}
+
+/// What came of a program: what it printed, the lines and columns of its errors, or how a compiler broke.
+@derive(Eq, Show)
+pub enum Outcome { Printed(str), Refused(Vec<str>), Crashed(str), NoKotlin }
+
+pub fn Outcome.short(outcome: Outcome) -> str {
+    match outcome {
+        .Printed(_) => "accepted"
+        .Refused(places) => "refused ${std.text.join(places, " ")}"
+        .Crashed(_) => "crashed"
+        .NoKotlin => "no Kotlin"
+    }
+}
+
+/// How two compilers differ, or nothing. The same errors with others beside them, or in other columns, are no difference to record.
+pub fn difference(theirs: Outcome, ours: Outcome) -> Option<(str, str)> {
+    match (theirs, ours) {
+        // What each does is a part of the row, so that a worse result of ours is no known one.
+        (.Printed(one), .Printed(other)) => if one == other { .None } else { .Some(("accepted ${digest(one)}", "does something else ${digest(other)}")) }
+        (.Refused(_), .Refused(_)) => if has_fewer(theirs, ours) { .Some((theirs.short(), ours.short())) } else { .None }
+        (.NoKotlin, .NoKotlin) | (.NoKotlin, .Refused(_)) => .None
+        // A crash is never right, even if both do.
+        _ => .Some((theirs.short(), ours.short()))
+    }
+}
+
+/// Whether `ours` has lost the right places of the errors, which the older build had.
+priv fn is_moved(result: Compared) -> bool { result.base is .Some(base) && result.theirs is .Refused(_) && base.short() == result.theirs.short() && result.ours.short() != base.short() }
+
+priv fn digest(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))[..8].clone() }
+
+/// Whether a line has fewer errors with ours than with JetBrains' compiler.
+priv fn has_fewer(theirs: Outcome, ours: Outcome) -> bool {
+    if theirs is .Refused(wanted) && ours is .Refused(found) { return wanted.any({ place => count_in_line(wanted, line_of(place)) > count_in_line(found, line_of(place)) }) }
+    false
+}
+
+priv fn count_in_line(places: Vec<str>, line: str) -> u64 {
+    let count = 0u64
+    for place in places { if line_of(place) == line { count += 1 } }
+    count
+}
+
+priv fn line_of(place: str) -> str { place.split(":")[0].clone() }
+
+/// What a compile of some programs gave: what each printed, by its package, or what the compiler said.
+pub enum Attempt { Ran(Map<str, str>), Said(str), Broke(str) }
+
+/// The errors of a program, by its package.
+priv struct Errors { places: Vec<str>, has_wrong_syntax: bool }
+
+priv fn errors_in(said: str) -> Map<str, Errors> {
+    let found: Map<str, Errors> = Map.new()
+    for message in messages.all(said) {
+        if message.is_warning() || message.line == 0 { continue }
+        let package = message.file[..message.file.len() - ".kt".len()].clone()
+        let errors = found.remove(package) ?? Errors { places: [], has_wrong_syntax: false }
+        // The first line is that of the package.
+        let place = "${message.line - 1}:${message.column}"
+        if !errors.places.contains(place) { errors.places.push(place) }
+        if message.says.starts_with("syntax error") { errors.has_wrong_syntax = true }
+        found.insert(package, move errors)
+    }
+    found
+}
+
+/// What came of each program, by its package. `attempt` compiles some of them together and runs them.
+pub fn outcomes(all: Vec<Program>, attempt: Vec<Program> -> Result<Attempt, work.Refused>) -> Map<str, Outcome> fails { work.Refused } {
+    let found: Map<str, Outcome> = Map.new()
+    let groups: Vec<Vec<Program>> = [all.clone()]
+    let next: u64 = 0
+    while next < groups.len() {
+        let left = groups[next].clone()
+        next += 1
+        while !left.is_empty() {
+            let why = match attempt(left)? {
+                .Ran(printed) => {
+                    for one in left { found.insert(one.package.clone(), .Printed(printed.lookup(one.package) ?? "nothing")) }
+                    break
+                }
+                .Said(said) => {
+                    let errors = errors_in(said)
+                    // Wrong syntax hides the errors of other files.
+                    let is_first = errors.entries().any({ entry => entry.1.has_wrong_syntax })
+                    let done: Set<str> = Set.new()
+                    for one in left {
+                        let .Some(own) = errors.get_view(one.package) else { continue }
+                        if is_first && !own.has_wrong_syntax { continue }
+                        let _ = done.insert(one.package.clone())
+                        found.insert(one.package.clone(), if is_first { .NoKotlin } else { .Refused(own.places.clone()) })
+                    }
+                    left.retain { one => !done.contains(one.package) }
+                    if !done.is_empty() { continue }
+                    said.clone()
+                }
+                .Broke(why) => why.clone()
+            }
+            if left.len() == 1 {
+                found.insert(left[0].package.clone(), .Crashed(why))
+            } else {
+                let half = left.len() / 2
+                groups.push(left.slice(0, half))
+                groups.push(left.slice(half, left.len()))
+            }
+            break
+        }
+    }
+    found
+}
+
+/// Whether the case is a valid program of one Kotlin file about calls.
+priv fn is_taken(name: str, case: case_files.Case, was_named: bool) -> bool {
+    let is_plain = !LEFT_OUT.any({ header => case.has(header) }) && case.library.is_empty() && case.hidden.is_empty() && case.main.len() == 1
+    if !is_plain || !case.main[0].name.ends_with(".kt") { return false }
+    let text = case.main[0].text.clone()
+    !text.contains("@file:") && scan.package_of(text, "") is .None && (was_named || TOPICS.any({ topic => name.split("/")[0].contains(topic) }))
+}
+
+/// The broken programs of each case.
+priv fn programs_of(cases: Vec<(str, str)>, options: Options) -> Vec<Vec<Program>> fails { work.Refused } {
+    let all: Vec<Vec<Program>> = []
+    for (name, source) in cases {
+        let case = case_files.read(source)?
+        if !is_taken(name, case, !options.names.is_empty()) { continue }
+        let text = case.main[0].text.clone()
+        let some = mutations.chosen(mutations.breaks(text), options.each, options.seed)
+        // The program itself too: breaking it says nothing if it's wrong already.
+        let own: Vec<Program> = [Program.new(name, text)]
+        for one in some { own.push(Program.new("$name ${one.kind} ${one.place(text)}", one.apply(text))) }
+        all.push(own)
+    }
+    if all.is_empty() { fail work.refuse("No such case is a valid program of one file") }
+    all
+}
+
+/// Loads every class of some programs, so that a JVM verifies it, and runs their mains. Each prints a line with its package.
+priv const LOADER: str = "
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+
+public class Loader {
+    static final InheritableThreadLocal<ByteArrayOutputStream> OWN = new InheritableThreadLocal<>();
+
+    public static void main(String[] args) throws Exception {
+        PrintStream out = System.out;
+        System.setOut(new PrintStream(new OutputStream() {
+            @Override public void write(int b) {
+                ByteArrayOutputStream own = OWN.get();
+                if (own != null && own.size() < 100000) own.write(b);
+            }
+        }, true));
+        StringBuilder all = new StringBuilder();
+        for (String line : PROGRAMS) {
+            String[] names = line.split(\" \");
+            ByteArrayOutputStream own = new ByteArrayOutputStream();
+            OWN.set(own);
+            Thread thread = new Thread(() -> run(names));
+            thread.setDaemon(true);
+            thread.start();
+            thread.join(5000);
+            String text = thread.isAlive() ? \"slow\" : own.toString(\"UTF-8\");
+            all.append(names[0]).append(' ').append(text.replace(\"\\\\\", \"\\\\\\\\\").replace(\"\\n\", \"\\\\n\").replace(\"\\r\", \"\\\\r\")).append('\\n');
+        }
+        System.setOut(out);
+        out.print(all);
+    }
+
+    static void run(String[] names) {
+        for (int i = 2; i < names.length; i++) {
+            try {
+                Class.forName(names[i]);
+            } catch (ExceptionInInitializerError e) {
+                // The code of the program did that.
+            } catch (Throwable e) {
+                if (!String.valueOf(e.getMessage()).startsWith(\"Could not initialize\")) System.out.println(\"wrong class: \" + e);
+            }
+        }
+        try {
+            Class<?> file = Class.forName(names[1]);
+            try {
+                call(file.getDeclaredMethod(\"main\"));
+            } catch (NoSuchMethodException e) {
+                // A `suspend fun main()` has this one too.
+                call(file.getDeclaredMethod(\"main\", String[].class), (Object) new String[0]);
+            }
+        } catch (InvocationTargetException e) {
+            System.out.println(\"died: \" + e.getCause());
+        } catch (Throwable e) {
+            System.out.println(\"no main: \" + e.getClass());
+        }
+    }
+
+    static void call(Method method, Object... arguments) throws Exception {
+        method.setAccessible(true);
+        method.invoke(null, arguments);
+    }
+
+    static final String[] PROGRAMS = {
+"
+
+/// Compiles programs with one of the builds and runs them.
+priv fn attempt(setup: compilers.Setup, mut worker: compilers.Worker, build: Option<str>, folder: str, some: Vec<Program>) -> Attempt needs { std.sys.Fs, std.sys.Process } fails { work.Refused } {
+    try { compile_and_run(setup, mut worker, build, folder, some)? } catch {
+        std.sys.IoError { path, kind } => { fail work.refuse("$path: ${kind.message()}") }
+        _ => ?
+    }
+}
+
+priv fn compile_and_run(setup: compilers.Setup, mut worker: compilers.Worker, build: Option<str>, folder: str, some: Vec<Program>) -> Attempt needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let (root, out, library) = ("$folder/src", "$folder/out", setup.library())
+    for old in [root.clone(), out.clone()] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? } }
+    std.sys.Fs.make_dir_all(root)?
+    let sources: Vec<str> = []
+    for one in some {
+        let source = "$root/${one.package}.kt"
+        std.sys.Fs.write_atomic(source, one.text)?
+        sources.push(source)
+    }
+    let module = compilers.Module { sources, root: root.clone(), classpath: library.clone(), out: out.clone(), options: ["-nowarn"] }
+    let done = if build is .Some(compiler) {
+        let command = std.sys.command(compiler)
+        command.args = ["-nowarn", "-jvm-target", "17", "-cp", library.clone(), "-d", out.clone()]
+        command.args.append_cloned(module.sources)
+        command.stderr = .MergeStdout
+        command.timeout_ns = 60_000_000_000
+        compilers.ended(command)? ?? { return .Broke("too slow") }
+    } else {
+        worker.compile(setup, .JetBrains, module)?
+    }
+    if done.code == 1 { return .Said(done.text) }
+    if done.code != 0 { return .Broke(done.text) }
+    .Ran(run_all_of(mut worker, some, out, folder, library)?)
+}
+
+/// What each program prints, by its package.
+priv fn run_all_of(mut worker: compilers.Worker, some: Vec<Program>, out: str, folder: str, library: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let made: Vec<str> = []
+    for file in trees.files(out, ".class")? {
+        let name = file[out.len() + 1..file.len() - ".class".len()].clone()
+        made.push(name.replace("/", ".").clone())
+    }
+    let text = LOADER.clone()
+    for one in some {
+        let names: Vec<str> = [one.package.clone(), "${one.package}.P${one.package[1..]}Kt"]
+        for name in made { if name.starts_with("${one.package}.") { names.push(name.clone()) } }
+        text.push("        \"${std.text.join(names, " ")}\",\n")
+    }
+    text.push("    };\n}\n")
+    let loader = "$folder/src/Loader.java"
+    std.sys.Fs.write_atomic(loader, text)?
+    let done = worker.compile_java([loader], library, out)?
+    if done.code != 0 { fail work.refuse("The loader doesn't compile: ${done.text}") }
+    let ran = worker.run_java("$out:$library", "Loader")?
+    let printed: Map<str, str> = Map.new()
+    for line in ran.text.split("\n") {
+        let space = line.find(" ") catch { NotFound => continue }
+        printed.insert(line[..space].clone(), compare_generated.without_numbers(line[space + 1..].clone()).replace("${line[..space]}.", ""))
+    }
+    for one in some { if !printed.contains(one.package) { fail work.refuse("${one.name} wasn't run: ${ran.text}") } }
+    printed
+}
+
+/// What all threads read. JetBrains' compiler is no build of ours.
+priv struct Task { setup: compilers.Setup, builds: Vec<Option<str>>, cases: Vec<Vec<Program>> }
+
+/// What came of a program with JetBrains' compiler, with ours, and with the older build if there is one.
+priv struct Compared { name: str, theirs: Outcome, ours: Outcome, base: Option<Outcome> }
+
+/// What a thread found, by the number of the case, and why it stopped if it did.
+priv struct Part { found: Vec<(u64, Vec<Compared>)>, failure: str }
+
+/// Takes the next case until none is left.
+priv fn work_through(task: Task, next: std.sync.Atomic<u64>) -> Part needs { std.sys.Fs, std.sys.Process } {
+    let part = Part { found: [], failure: "" }
+    let worker = compilers.Worker.new(task.setup)
+    loop {
+        let i = next.fetch_add(1, .SeqCst)
+        if i >= task.cases.len() { break }
+        try { part.found.push((i, compared(task, task.cases[i], mut worker)?)) } catch {
+            work.Refused { why } => { part.failure = "${task.cases[i][0].name}: $why" }
+            std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
+        }
+        if !part.failure.is_empty() {
+            next.store(task.cases.len(), .SeqCst)
+            compilers.Worker.abort(move worker)
+            return part
+        }
+    }
+    compilers.Worker.close(move worker) catch {
+        work.Refused { why } => { part.failure = why }
+        std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
+    }
+    part
+}
+
+priv fn compared(task: Task, own: Vec<Program>, mut worker: compilers.Worker) -> Vec<Compared> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let folder = task.setup.folder_for(own[0].name)?
+    defer compilers.remove(folder)
+    let results: Vec<Map<str, Outcome>> = []
+    for build in task.builds {
+        results.push(outcomes(own) { group => try attempt(task.setup, mut worker, build, folder, group) }?)
+    }
+    let found: Vec<Compared> = []
+    for one in own {
+        let all: Vec<Outcome> = []
+        for some in results { all.push(some.lookup(one.package) ?? fail work.refuse("${one.name} has no result")) }
+        found.push(Compared { name: one.name.clone(), theirs: all[0].clone(), ours: all[1].clone(), base: all.get_cloned(2) })
+    }
+    found
+}
+
+priv fn run_all(task: Task, jobs: u64) -> Vec<Compared> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { work.Refused } {
+    let next = std.sync.Atomic.new(0u64)
+    let found: Vec<(u64, Vec<Compared>)> = []
+    for part in std.tasks.for_n_bounded(jobs, jobs, { _ => work_through(task, next) }) {
+        if !part.failure.is_empty() { fail work.refuse(part.failure) }
+        found.append_cloned(part.found)
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let results: Vec<Compared> = []
+    for (_, some) in found { results.append_cloned(some) }
+    results
+}
+
+pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, work.Refused, cli.Usage } {
+    let options = cli.parse<Options>(args)?
+    if options.jobs == 0 { fail cli.refuse("--jobs has to be at least 1") }
+    if options.update_known && (options.compiler is .Some(_) || !options.is_default()) { fail cli.refuse("--update-known records the default run") }
+    let root = git.root()?
+    let compiler = work.compiler(options.compiler)?
+    let builds: Vec<Option<str>> = [.None, .Some(compiler.clone())]
+    if options.base is .Some(older) { builds.push(.Some(std.sys.Fs.resolve(older)?)) }
+    let cases = programs_of(compare_cases.choose(root, options.names)?, options)?
+    let known = if options.is_default() { compare_generated.read_known(work.read(std.path.join(root, KNOWN))?)? } else { Map.new() }
+    let start = std.sys.Clock.now()
+    let results = {
+        let tmp = work.scratch("broken")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        run_all(Task { setup: compilers.Setup.new(root, compiler, tmp.path(), !options.no_cache, false)?, builds, cases }, options.jobs)?
+    }
+    for result in results { if result.base is .Some(base) && difference(result.theirs, base) is .Some(both) { known.insert(result.name.clone(), both) } }
+    report(results, known, options, (std.sys.Clock.now() - start + 500_000_000) / 1_000_000_000)?
+}
+
+/// What differs, by how bad that is.
+priv struct Counts { refused: u64 = 0, lost: u64 = 0, false_ones: u64 = 0, unlike: u64 = 0, fewer: u64 = 0, elsewhere: u64 = 0, no_kotlin: u64 = 0, new: u64 = 0, changed: u64 = 0 }
+
+/// Shows what isn't as it is known, or everything if cases were named, and records it if asked.
+priv fn report(results: Vec<Compared>, known: Map<str, (str, str)>, options: Options, seconds: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let counts = Counts {}
+    let rows: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for result in results {
+        let _ = seen.insert(result.name.clone())
+        let now = difference(result.theirs, result.ours)
+        let verdict = compare_generated.verdict(now, known.lookup(result.name))
+        if result.theirs is .Refused(_) { counts.refused += 1 }
+        if result.theirs is .NoKotlin { counts.no_kotlin += 1 }
+        if now is .Some((theirs, ours)) {
+            rows.push("${result.name}\t$theirs\t$ours")
+            match (result.theirs, result.ours) {
+                (.Printed(_), .Printed(_)) => { counts.unlike += 1 }
+                (.Refused(_), .Refused(_)) => { counts.fewer += 1 }
+                (.Refused(_) | .NoKotlin, _) => { counts.lost += 1 }
+                _ => { counts.false_ones += 1 }
+            }
+        }
+        if now is .None && result.theirs is .Refused(_) && result.theirs.short() != result.ours.short() { counts.elsewhere += 1 }
+        let is_new = verdict == .New || is_moved(result)
+        let is_wrong = is_new || verdict.counts(options.base.is_some())
+        if is_new { counts.new += 1 } else if is_wrong { counts.changed += 1 }
+        if is_wrong || !options.names.is_empty() && now.is_some() { std.sys.Stdio.write_out("${if is_new { "new" } else { verdict.name() }}: ${result.name}\n  jetbrains ${shown(result.theirs)}\n  ours      ${shown(result.ours)}\n")? }
+    }
+    if options.is_default() {
+        for name in known.keys_view() {
+            if seen.contains(name) { continue }
+            counts.changed += 1
+            std.sys.Stdio.write_out("no longer made: $name\n")?
+        }
+    }
+    let sums = "Refused only by JetBrains': ${counts.lost}, only by ours: ${counts.false_ones}, with other behavior: ${counts.unlike}, with fewer errors in a line: ${counts.fewer}, with errors in other places: ${counts.elsewhere}"
+    std.sys.Stdio.write_out("${results.len()} broken programs in $seconds s, ${counts.refused} refused by JetBrains and ${counts.no_kotlin} no Kotlin. $sums. ${counts.new} of all are new, ${counts.changed} known ones changed.\n")?
+    if options.update_known {
+        rows.sort()
+        std.sys.Fs.write_atomic(std.path.join(git.root()?, KNOWN), "$HEADER\n${std.text.join([ "$row\n" for row in rows ], "")}")?
+        return 0
+    }
+    if counts.new + counts.changed > 0 { 1 } else { 0 }
+}
+
+priv fn shown(outcome: Outcome) -> str {
+    match outcome {
+        .Printed(text) => "printed ${lines.start(text, SHOWN)}"
+        .Crashed(why) => "crashed: ${lines.start(why.trim().clone(), SHOWN)}"
+        _ => outcome.short()
+    }
+}

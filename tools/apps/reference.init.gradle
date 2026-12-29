@@ -27,11 +27,37 @@ def compilerJars = ['kotlin-compiler-embeddable', 'kotlin-build-tools-api', 'kot
                     'kotlin-daemon-embeddable', 'kotlin-script-runtime'].collect { jar(it) }
 compilerJars += [jar('kotlin-reflect', '1.6.10'), jar('annotations', '13.0', 'org.jetbrains'),
                  jar('kotlinx-coroutines-core-jvm', '1.8.0', 'org.jetbrains.kotlinx')]
+// With BK_DAEMON, a folder, Kotlin's daemon compiles, as in most builds. It stays for the next builds that name the
+// same folder. BK_DAEMON_ARGS are the options of its JVM. Kotlin's own Gradle plugin starts it through the same API.
+def daemon = System.getenv('BK_DAEMON')
+if (daemon) {
+    compilerJars += ['kotlin-build-tools-impl', 'kotlin-build-tools-cri-impl', 'kotlin-tooling-core',
+                     'kotlin-compiler-runner', 'kotlin-daemon-client'].collect { jar(it) }
+}
 def loader = new URLClassLoader(compilerJars.collect { it.toURI().toURL() } as URL[],
                                 ClassLoader.platformClassLoader)
 def compiler = loader.loadClass('org.jetbrains.kotlin.cli.jvm.K2JVMCompiler')
 def version = loader.loadClass('org.jetbrains.kotlin.config.KotlinCompilerVersion').getField('VERSION').get(null)
 if (version != '2.5.0') throw new GradleException("Unexpected kotlinc $version")
+
+def api = { name -> loader.loadClass("org.jetbrains.kotlin.buildtools.api.$name") }
+def toolchains = daemon ? api('KotlinToolchains').loadImplementation(loader) : null
+def policy = null
+if (daemon) {
+    def options = api('ExecutionPolicy$WithDaemon')
+    def builder = toolchains.daemonExecutionPolicyBuilder()
+    builder.set(options.JVM_ARGUMENTS, System.getenv('BK_DAEMON_ARGS').tokenize()*.replaceFirst('^-', '')) // the client adds the dash
+    builder.set(options.DAEMON_RUN_DIR_PATH, new File(daemon).toPath())
+    policy = builder.build()
+}
+def inDaemon = { kt, files, dest, args ->
+    def operation = api('jvm.JvmPlatformToolchain').from(toolchains).jvmCompilationOperationBuilder(files*.toPath(), dest.toPath())
+    operation.compilerArguments.applyArgumentStrings(args)
+    def log = { text -> kt.logger.info(text) }
+    def logger = [isDebugEnabled:{ false }, error:{ text, error -> kt.logger.error(text) }, warn:{ Object[] it -> log(it[0]) },
+                  info:log, debug:{}, lifecycle:log].asType(api('KotlinLogger'))
+    toolchains.createBuildSession().withCloseable { it.executeOperation(operation.build(), policy, logger) }
+}
 
 def evidence = new File(System.getenv('BK_EVIDENCE'))
 def compilerHash = verified[compilerJars.first()]
@@ -48,8 +74,10 @@ def plugin = { String file ->
     file
 }
 
+// Tasks to leave to the project's own compiler.
+def skipped = (System.getenv('KC_SKIP') ?: '').tokenize(',')*.trim()
 gradle.taskGraph.whenReady { graph ->
-    graph.allTasks.findAll { it.class.name - '_Decorated' == 'org.jetbrains.kotlin.gradle.tasks.KotlinCompile' }.each { kt ->
+    graph.allTasks.findAll { it.class.name - '_Decorated' == 'org.jetbrains.kotlin.gradle.tasks.KotlinCompile' && !(it.path in skipped) }.each { kt ->
         kt.outputs.upToDateWhen { false }
         kt.doFirst {
             def sources = (kt.sources.files + kt.javaSources.files).findAll { it.name.endsWith('.kt') || it.name.endsWith('.java') }
@@ -58,7 +86,7 @@ gradle.taskGraph.whenReady { graph ->
             def context = cl.loadClass('org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer$CreateCompilerArgumentsContext').Companion.default
             def options = kt.createCompilerArguments(context)
             def dest = kt.destinationDirectory.get().asFile
-            options.destination = dest.path
+            options.destination = daemon ? null : dest.path
             options.classpath = kt.libraries.files.findAll { it.exists() }*.path.join(File.pathSeparator)
             options.pluginClasspaths = (options.pluginClasspaths ?: []).collect(plugin) as String[]
             // Only deduplicate paths. Each plugin option needs its own -P.
@@ -67,21 +95,23 @@ gradle.taskGraph.whenReady { graph ->
             def args = cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(options)
             def thread = Thread.currentThread()
             def previous = thread.contextClassLoader
+            def status
             try {
                 thread.contextClassLoader = loader
                 kt.project.delete(dest)
                 dest.mkdirs()
-                def status = compiler.getConstructor().newInstance().exec(System.err, args as String[])
-                if (status.toString() != 'OK') throw new GradleException("kotlinc failed on $kt.path ($status)")
-                def row = [kind:'compiled', task:kt.path, version:version, sha256:compilerHash,
-                           output:dest.path, files:args.findAll { it.endsWith('.kt') }.sort()]
-                synchronized (evidence.absolutePath.intern()) {
-                    evidence.append(JsonOutput.toJson(row) + '\n', 'UTF-8')
-                }
-                kt.logger.lifecycle("kotlinc $version: $kt.path: ${sources.size()} files")
+                status = daemon ? inDaemon(kt, sources, dest, args - sources*.path)
+                                : compiler.getConstructor().newInstance().exec(System.err, args as String[])
             } finally {
                 thread.contextClassLoader = previous
             }
+            if (!(status.toString() in ['OK', 'COMPILATION_SUCCESS'])) throw new GradleException("kotlinc failed on $kt.path ($status)")
+            def row = [kind:'compiled', task:kt.path, version:version, sha256:compilerHash,
+                       output:dest.path, files:args.findAll { it.endsWith('.kt') }.sort()]
+            synchronized (evidence.absolutePath.intern()) {
+                evidence.append(JsonOutput.toJson(row) + '\n', 'UTF-8')
+            }
+            kt.logger.lifecycle("kotlinc $version: $kt.path: ${sources.size()} files")
             throw new StopExecutionException()
         }
     }

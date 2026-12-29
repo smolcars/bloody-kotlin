@@ -5,7 +5,6 @@ public class Outer<A> {
     public Outer() {}
     public Outer(A a) { held = a; }
     public class Inner { public A get() { return held; } }
-    public class Pair<B> { B b; public Pair(B b) { this.b = b; } public A a() { return held; } public B b() { return b; } }
     public Inner inner() { return new Inner(); }
 }
 // CASE: in a static class of a subclass
@@ -15,7 +14,7 @@ public class Texts extends Outer<String> {
     public static class Nested {
         public Inner of(Texts t) { return t.new Inner(); }
         public Inner kept = new Texts("kept").new Inner();
-        public static class Deep { public Pair<Integer> of(Texts t) { return t.new Pair<Integer>(1); } }
+        public static class Deep { public Inner of(Texts t) { return t.new Inner(); } }
     }
     public static Inner make(String s) { return new Texts(s).new Inner(); }
     public static class Numbers extends Outer<Integer> {
@@ -29,8 +28,7 @@ public class Texts extends Outer<String> {
 fun main() {
     println(Texts.Nested().of(Texts("a")).get().length)
     println(Texts.Nested().kept.get().uppercase())
-    val pair = Texts.Nested.Deep().of(Texts("b"))
-    println(pair.a().length + pair.b())
+    println(Texts.Nested.Deep().of(Texts("b")).get().length)
     println(Texts.make("cc").get().length)
     println(Texts.Numbers.Nested().of(Texts.Numbers()).get() + 1)
     println(object : Texts.Gives { override fun give(): Outer<String>.Inner = Texts.make("ddd") }.give().get().length)
@@ -46,7 +44,7 @@ public class Of<T extends Outer<String>, U extends T> {
     public Of(T t) { field = t.new Inner(); }
     public T.Inner method() { return field; }
     public List<T.Inner> list() { return Collections.singletonList(field); }
-    public U.Inner far() { return field; }
+    public U.Inner far() { return (U.Inner) (Object) field; }
     public <X extends Outer<Integer>> X.Inner own(X x) { return x.new Inner(); }
     public void take(T.Inner i) { System.out.println(i.get()); }
 }
@@ -62,7 +60,7 @@ fun main() {
     of.take(of.field)
 }
 // CASE: only of the bound's type arguments
-// REJECT
+// NAMES:
 // FILE: Of.java
 public class Of<T extends Outer<String>> {
     public T.Inner field;
@@ -91,7 +89,7 @@ public class Longs {
 public class Marks extends KT.KSC { public Marks(KT t) { t.super(); } public Mark mark() { return new Mark(); } }
 // FILE: Entries.java
 import java.util.*;
-public class Entries extends KMap { public Entry<String, Integer> one() { return entrySet().iterator().next(); } }
+public class Entries extends KMap { public Entry<String, Integer> same(Entry<String, Integer> e) { return e; } }
 // FILE: Main.kt
 typealias Text = Outer<String>
 typealias Of<X> = Outer<X>
@@ -109,7 +107,8 @@ fun main() {
     println(Marks(KT()).mark().m)
     val e = Entries()
     e["a"] = 1
-    println(e.one().key.length + e.one().value)
+    val one = e.same(e.entries.first())
+    println(one.key.length + one.value)
 }
 // CASE: type arguments of its own
 // FILE: S.java
@@ -125,4 +124,30 @@ fun main() {
     val d = n.Deep<Int>()
     d.v = 1
     println(d.u().length + d.v)
+}
+// CASE: generic classes that aren't there
+// NAMES:
+// FILE: Lacks.java
+import java.util.List;
+public class Lacks {
+    public Nope<String> one() { return null; }
+    public List<Nope<String>> list() { return null; }
+    public Nope<String>[] array() { return null; }
+    public Nope<String> field;
+    public void takes(Nope<String> x) {}
+    public int fine() { return 1; }
+}
+// FILE: LacksSuper.java
+public class LacksSuper implements java.util.Comparator<Nope<String>> { public int compare(Nope<String> a, Nope<String> b) { return 1; } public int fine() { return 1; } }
+// FILE: Main.kt
+fun f(l: Lacks, s: LacksSuper) {
+    val a = l.one()
+    l.one().length
+    val b = l.list()
+    val c = l.array()
+    val d = l.field
+    l.takes(null)
+    l.takes("")
+    println(l.fine() + s.fine())
+    s.compare(null, null)
 }

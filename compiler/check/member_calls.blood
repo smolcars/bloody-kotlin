@@ -51,7 +51,9 @@ fn CheckerPtr.java_call(c: CheckerPtr, x: syntax.CallPtr, member: syntax.MemberP
     let call = MemberCall { c: c, x: x, member: member, receiver: receiver, class: class, want: want, sink: sink }
     let has_names = names_arguments(x)
     let methods = call.candidates()
-    let others = call.members_of_other_types(methods)
+    let others = call.members_of_other_types(methods, true)
+    // As in K2, all are candidates if none takes the arguments: `t.f(null)` of an `f(x: Int)` and an `f(x: String)` isn't a wrong argument for the first.
+    if others.is_empty() && methods.len() > 0 && !c.any_may_take(methods, x) { others = call.members_of_other_types(methods, false) }
     methods = leaving_out(methods, { f => others.any({ other => c.same_params(receiver, f, other.callee.f) && call.comes_before(other.callee.f, f) }) })
     let t = if methods.len() == 0 && others.is_empty() { call.resolve_without_members() } else { call.resolve_with(methods, others) }
     if has_names { c.ambiguous_named_args(x, class, receiver) }
@@ -145,8 +147,9 @@ priv struct MemberOfType { receiver: types.Type, callee: Callee }
 /// What the call may be of beside `known`, the members of the class: the members of the other types that the value is known to be of by
 /// its bounds or by smart casts, and of the type that it is declared with. As in K2, they are all candidates, and the most specific one is
 /// called: for a `f(x: String)` of the declared type and a `f(x: Any)` of the one of a smart cast, `f("")` is the first. Of two with the same
-/// parameters, one can come before the other. A protected one has to be visible on a value of its type.
-priv fn MemberCall.members_of_other_types(call: MemberCall, known: arena.Row<types.FunSymPtr>) -> Vec<MemberOfType> needs { arena.Memory } {
+/// parameters, one can come before the other. A protected one has to be visible on a value of its type. If `is_taking`, it leaves out those that
+/// can't take the arguments.
+priv fn MemberCall.members_of_other_types(call: MemberCall, known: arena.Row<types.FunSymPtr>, is_taking: bool) -> Vec<MemberOfType> needs { arena.Memory } {
     let (c, x, member, name) = (call.c, call.x, call.member, call.member.get().name)
     let found: Vec<MemberOfType> = []
     let whole = syntax.node(member.get().x).type().non_null()
@@ -162,7 +165,7 @@ priv fn MemberCall.members_of_other_types(call: MemberCall, known: arena.Row<typ
             let is_known = known.any_match({ g => f == g || c.same_params(whole, f, g) && call.gives_way_to(f, g) })
                 || found.any({ other => f == other.callee.f || c.same_params(whole, f, other.callee.f) && call.gives_way_to(f, other.callee.f) })
             let is_unseen = f.get().hidden || f.get().private && !has_private(all_classes, f) && !has_private(declared_classes, f) || c.is_protected_from_code(f, class)
-            is_known || is_unseen || (if c.needed_modifier(x) is .Some(modifier) { !modifier.is_of(f) } else { false }) || !c.may_take(f, x)
+            is_known || is_unseen || (if c.needed_modifier(x) is .Some(modifier) { !modifier.is_of(f) } else { false }) || is_taking && !c.may_take(f, x)
         })
         if functions.len() == 0 { continue }
         found = [other for other in found if !functions.any_match({ f => c.same_params(whole, f, other.callee.f) && call.comes_before(f, other.callee.f) })]
@@ -190,14 +193,28 @@ priv fn MemberCall.gives_way_to(call: MemberCall, f: types.FunSymPtr, g: types.F
 /// the narrower result, but a private function isn't joined with others: one of the type that the value is declared with gives way to one of a smart cast,
 /// and otherwise the call is ambiguous.
 priv fn MemberCall.comes_before(call: MemberCall, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
-    if f.get().private || g.get().private { return call.is_of_declared_type(g) && !call.is_of_declared_type(f) }
-    call.c.has_narrower_result(f, g)
+    let (c, member) = (call.c, call.member)
+    if f.get().private || g.get().private { return c.is_of_declared_type(member, g) && !c.is_of_declared_type(member, f) }
+    c.has_narrower_result(f, g)
 }
 
-/// Whether the type that the value has without its smart cast has `f`. If it can be null, the smart cast gives the value its members.
-priv fn MemberCall.is_of_declared_type(call: MemberCall, f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    let declared = call.c.type_before_cast(call.member)
-    !types.may_be_null(declared) && call.c.classes_of_bounds(declared).any_match({ class => is_or_extends(class, f.get().owner_class()) })
+/// Whether the type that the receiver of `m` has without its smart cast has `f`. If it can be null, the smart cast gives the value its members.
+priv fn CheckerPtr.is_of_declared_type(c: CheckerPtr, m: syntax.MemberPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let owner = f.get().owner ?? { return false }
+    let declared = c.type_before_cast(m)
+    !f.get().ext && !types.may_be_null(declared) && c.classes_of_bounds(declared).any_match({ class => is_or_extends(class, owner) })
+}
+
+/// Those of `candidates` of the call `x`, none of which is the most specific, that K2 goes on to compare: only those that a smart cast gives the receiver, if
+/// there are any. `s.f("")` of an `s: S` that is a `C` is the `f(x: Any)` of `C`, not the `f(x: String?)` of `S`. The functions that `C` inherits from a generic
+/// class are others than those of `S` to K2, so that the call stays ambiguous.
+fn CheckerPtr.preferring_cast<T: std.Copy>(c: CheckerPtr, x: syntax.CallPtr, candidates: arena.Row<T>, called: (T) -> types.FunSymPtr) -> arena.Row<T> needs { arena.Memory } {
+    let .Member(m) = syntax.node(x.get().fun) else { return candidates }
+    preferring(candidates, { candidate =>
+        let f = called(candidate)
+        let is_generic = f.get().owner is .Some(owner) && owner.get().type_params.len() > 0
+        is_generic && !f.get().private || !c.is_of_declared_type(m, f)
+    })
 }
 
 /// Whether the result of `f` is a proper subtype of that of `g`.

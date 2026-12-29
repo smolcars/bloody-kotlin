@@ -428,3 +428,64 @@ open class Node {
     fun h(t: Any) = if (t is Node && t is Hum) t.p("") else ""
     fun i(t: Hum) = if (t is Node) t.run { p("") } + with(t) { p("") } else ""
 }
+// CASE: the function of the smart cast if none is more specific
+// FILE: Main.kt
+fun <T> id(x: T) = x
+interface J { fun k(x: Int?) = "Jk " }
+open class S {
+    private fun k(x: Any) = "Sk "
+    private fun sub(x: String?) = "Ssub "
+    fun pub(x: String?) = "Spub "
+    fun a() = if (this is J) k(1) + k("") + k(id(1)) else "n"
+    fun b() = if (this is J) this.k(1) + this.k("") + this.k(id(1)) else "n"
+    fun c(s: S) = if (s is C) s.sub("") + s.sub(null) + s.sub(1) + s.pub("") + s.pub(null) + s.pub(id("")) else "n"
+    fun d() = if (this is C) sub("") + sub(null) + sub(id("")) + pub("") + this.pub("") else "n"
+}
+class C : S(), J {
+    fun sub(x: Any) = "Csub "
+    fun pub(x: Any) = "Cpub "
+}
+fun e(s: S) = if (s is C) s.pub("") + s.pub(null) else "n"
+fun main() {
+    val c = C()
+    println(c.a() + c.b())
+    println(c.c(c) + c.d() + e(c))
+}
+// CASE: private properties beside those of a smart cast
+// FILE: Main.kt
+interface I {
+    val v get() = "Iv "
+    var w: String
+        get() = "Iw "
+        set(x) { print("set $x, ") }
+    val n get() = 1
+}
+open class S {
+    private var v = "Sv "
+    private val w = "Sw "
+    private var n = "Sn "
+    fun a() = if (this is I) v + this.v + w + this.w else v + this.v
+    fun b(s: S) = if (s is I) s.v + s.w + s.n else s.v + s.w + s.n
+    fun c() { if (this is I) { w = "1"; this.w = "2"; w += "3" } else { v = "own "; n += "4" } }
+    fun d(s: S) { if (s is I) s.w = "5" }
+}
+class C : S(), I
+fun main() {
+    val (c, s) = C() to S()
+    c.c(); s.c(); c.d(c); s.d(s)
+    println()
+    println(c.a() + s.a() + c.b(c) + s.b(s))
+}
+// CASE: arguments that none of the functions takes, and functions of generic classes
+// NAMES:
+// FILE: Main.kt
+interface First { fun o(x: String): String = "first" }
+abstract class Narrow { fun o(x: Int): String = "narrow"; fun only(x: Int) = 1 }
+fun <T> a(t: T) where T : Narrow, T : First = t.o(null)
+fun b(t: Any) = if (t is Narrow && t is First) t.o(null) else ""
+fun c(t: First) = if (t is Narrow) t.o(1.0) else ""
+fun <T> d(t: T) where T : First, T : Narrow = t.only("")
+open class G<T> { fun f(x: T?) = "G"; private fun p(x: T?) = "G"; fun g(s: G<T>) = if (s is H) s.p(null) + s.f(null) else "" }
+class H : G<String>() { fun f(x: Any) = "H"; fun p(x: Any) = "H" }
+fun h(s: G<String>) = if (s is H) s.f("") else ""
+fun i(s: H) = s.f("")

@@ -5,35 +5,110 @@ namespace check
 /// The type of the receiver, `t` or one of the types of an intersection `t`, whose property `x` reads: the first that has it. For an assignment's target it's the first whose property is a `var`, as K2's intersection scope has the `var`: `a.foo = null` for an `a` of `C & B`, C's `foo` a `val String` and B's a `var String?`.
 pub fn CheckerPtr.prop_bound(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> types.Type needs { arena.Memory } {
     let name = x.get().name
-    if c.get().checking.var_target == .Some(x) {
-        c.update { it => it.checking.var_target = .None }
-        let bound = c.bound_with(t, { class => c.has_var_prop(class, name) })
-        if !types.Type.same(bound, t) { return c.unless_hidden(t, bound, name) }
+    let is_assigned = c.get().checking.var_target == .Some(x)
+    if is_assigned { c.update { it => it.checking.var_target = .None } }
+    let with_field = c.bound_with_field(t, name)
+    if !types.Type.same(with_field, t) { return with_field }
+    let (readable, property) = c.readable_bound(x, t)
+    if c.bound_without(x, t, property) is .Some(bound) { return bound }
+    if is_assigned {
+        let before = c.class_before_cast(x)
+        let bound = if !property.is_nil() && property.get().mutable { readable } else { c.bound_with(t, { class => c.has_assignable(class, name, property, before) }) }
+        if !types.Type.same(bound, t) { return c.unless_hidden(t, bound, name, true) }
     }
-    let specific = c.specific_prop_bound(t, name)
+    let specific = c.specific_prop_bound(t, name, readable, property)
     if specific.kind != .Invalid { return specific }
-    c.unless_hidden(t, c.bound_with(t, { class => c.has_prop(class, name) }), name)
+    c.unless_hidden(t, readable, name, false)
+}
+
+/// The bound to read `x` of if it can't read the private `property` that a bound of `t` has: another with a property that it can, or else the first that
+/// extends the class of `property`. As in K2, a subclass doesn't inherit it, even if a later bound has it. After a smart cast the declared
+/// type counts too, but not in a safe call.
+priv fn CheckerPtr.bound_without(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type, property: types.VarSymPtr) -> Option<types.Type> needs { arena.Memory } {
+    if property.is_nil() || property.get().owner.is_nil() { return .None }
+    let owner = property.get().owner
+    let first = c.bound_with(t, { class => is_or_extends(class, owner) })
+    if !prop_not_inherited(property, c.class_of_type(first)) { return .None }
+    let declared = c.type_before_cast(x)
+    let is_declared = declared.kind != .Invalid && !prop_not_inherited(property, c.class_of_type(c.bound_with(declared.non_null(), { class => is_or_extends(class, owner) })))
+    if is_declared { return .None }
+    let name = x.get().name
+    let other = c.bound_with(t, { class =>
+        let own = c.user_prop(class, name)
+        if own.is_nil() { c.has_prop(class, name) } else { own != property && c.sees_property(own, class) }
+    })
+    .Some(if types.Type.same(other, t) { first } else { other })
+}
+
+/// The bound of `t` with a Java field `name` that the code sees, or `t`. It comes before the properties of all other bounds, but not before one that a subclass of the field's class has instead.
+priv fn CheckerPtr.bound_with_field(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> types.Type needs { arena.Memory } {
+    c.bound_with(t, { class =>
+        let field = instance_field(class, name)
+        !field.is_nil() && is_java_class(field.get().owner) && c.user_prop(class, name) == field && c.sees_field_on(field, class) && !bounds_or_self(t).any_match({ bound =>
+            let other = c.class_of_type(bound)
+            let property = if other.is_nil() || !other.is_subclass_of(field.get().owner) { field } else { c.user_prop(other, name) }
+            property != field && !property.is_nil() && c.sees_property(property, other)
+        })
+    })
+}
+
+/// Whether the code sees a `var` with the name in `class`, and `read`, the property that it reads, isn't the one that a subclass has in place of a Java field.
+/// The value is smart cast from the class `before`, or from nil.
+priv fn CheckerPtr.has_assignable(c: check.CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes, read: types.VarSymPtr, before: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    if !c.has_var_prop(class, name) { return false }
+    let own = c.user_prop(class, name)
+    if own.is_nil() { return true }
+    if !is_java_class(own.get().owner) { return c.sees_property_from(own, class, before) }
+    c.sees_field_on(own, class) && (read.is_nil() || !read.get().owner.is_subclass_of(own.get().owner))
+}
+
+/// Whether the code sees the Java field on a value of `class`.
+priv fn CheckerPtr.sees_field_on(c: check.CheckerPtr, field: types.VarSymPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    c.visible_field(field) && (!field.get().protected || c.java_package(field.get().owner) || c.sees_everything() || c.protected_via_class(field.get().owner, types.FunSymPtr {}, class, class))
+}
+
+/// The bound of `t` whose property `x` can read, and the property if it is the program's. If it can read none, it is the first bound with one, or `t`. Reports `x` if it can mean several.
+priv fn CheckerPtr.readable_bound(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> (types.Type, types.VarSymPtr) needs { arena.Memory } {
+    let name = x.get().name
+    let first = c.bound_with(t, { class => c.has_prop(class, name) })
+    if types.Type.same(first, t) { return (t, types.VarSymPtr {}) }
+    let readable = c.readable_properties(t, name)
+    let best = c.most_specific_of(readable)
+    if readable.len() > 1 && best.is_none() { c.refuse(x.get().expr_base.p, checks.ContextArgumentProblem.AmbiguousProperty.error(), [name.to_str()]) }
+    if readable.any({ p => p.contexts.len() > 0 }) {
+        let chosen = readable[best ?? 0]
+        return (chosen.bound, chosen.property)
+    }
+    // Without context parameters they all stand for one property. The class path's can also be a Java getter.
+    for bound in bounds_or_self(t).view() {
+        let class = c.class_of_type(bound)
+        if class.is_nil() { continue }
+        if readable.len() > 0 && types.Type.same(readable[0].bound, bound) { return (bound, readable[0].property) }
+        if c.user_prop(class, name).is_nil() && c.has_prop(class, name) { return (bound, types.VarSymPtr {}) }
+    }
+    (first, c.user_prop(c.class_of_type(first), name))
 }
 
 /// `b`, the bound of `t` with a visible property `name`, unless another has a hidden one. Then, as in a class with these
 /// supertypes, it is the first bound with the property or one that outdoes it. `t` itself if the first bound's hidden one
-/// stands for all, so that an extension of a later bound is found.
-priv fn CheckerPtr.unless_hidden(c: check.CheckerPtr, t: types.Type, b: types.Type, name: arena.Bytes) -> types.Type needs { arena.Memory } {
+/// stands for all. For an assignment, `b` has a `var`, and only a hidden `var` hides it.
+priv fn CheckerPtr.unless_hidden(c: check.CheckerPtr, t: types.Type, b: types.Type, name: arena.Bytes, is_assigned: bool) -> types.Type needs { arena.Memory } {
     if types.Type.same(b, t) { return b }
     let best = types.INVALID_TYPE
     let its = types.INVALID_TYPE
     let is_var = false
     let any_is_hidden = false
+    let best_is_hidden = false
+    let visible = c.user_prop(c.class_of_type(b), name)
     let is_first = true
-    let bounds = t.param().get().bounds
-    for i in 0i64..bounds.len() {
-        let bound = bounds.at(i).non_null()
+    for bound in bounds_or_self(t).view() {
         let cls = c.class_of_type(bound)
         if cls.is_nil() { continue }
         let q = c.user_prop(cls, name)
+        if !q.is_nil() && !c.sees_property(q, cls) { continue }
         let is_hidden = q.is_nil()
         if is_hidden {
-            q = c.member_or_hidden_property(cls, name)
+            q = c.property_like(bound, name, b, visible)
             if q.is_nil() {
                 // The class path's comes first.
                 if is_first && c.has_prop(cls, name) { return b }
@@ -45,12 +120,29 @@ priv fn CheckerPtr.unless_hidden(c: check.CheckerPtr, t: types.Type, b: types.Ty
         let own = if q.get().owner.is_nil() { q.get().type } else { types.subst_apply(c.member_subst(bound, q.get().owner), q.get().type) }
         if is_first || c.is_better(own, q.get().mutable, its, is_var) {
             best = if is_first && is_hidden { t } else { bound }
+            best_is_hidden = is_hidden
             its = own
             is_var = q.get().mutable
         }
         is_first = false
     }
-    if any_is_hidden { best } else { b }
+    if any_is_hidden && (best_is_hidden && is_var || !is_assigned) { best } else { b }
+}
+
+/// The property `name` of `bound` that the code sees, hidden or not, with the context parameters of `visible`, a property of the bound `b`. One with
+/// others is another property. Without `visible`, which is the class path's then, it has none.
+priv fn CheckerPtr.property_like(c: check.CheckerPtr, bound: types.Type, name: arena.Bytes, b: types.Type, visible: types.VarSymPtr) -> types.VarSymPtr needs { arena.Memory } {
+    let property = c.member_or_hidden_property(c.class_of_type(bound), name)
+    if property.is_nil() { return property }
+    for p in properties_beside(property) {
+        let is_same = if visible.is_nil() || visible.get().contexts.len() == 0 {
+            p.get().contexts.len() == 0
+        } else {
+            c.same_contexts_in(visible.get().contexts, c.member_subst(b, visible.get().owner), p.get().contexts, c.member_subst(bound, p.get().owner))
+        }
+        if is_same { return if c.sees_property(p, c.class_of_type(bound)) { p } else { types.VarSymPtr {} } }
+    }
+    types.VarSymPtr {}
 }
 
 /// Whether the class has a `var` property of this name.
@@ -66,26 +158,28 @@ priv fn CheckerPtr.has_var_prop(c: check.CheckerPtr, class: types.ClassSymPtr, n
     is_var
 }
 
-/// The type of the intersection `t` whose property `name`, of a class of the program, has a type that is a subtype of the others', as K2's intersection scope reads the most specific of them: `foo` of an `A & B & C`, `String` for B's `var foo: String` and C's `val foo: String?`. Invalid if none is narrower than the first, which is read anyway.
-priv fn CheckerPtr.specific_prop_bound(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> types.Type needs { arena.Memory } {
-    if t.kind != .TypeParam || !t.is_intersection() { return types.INVALID_TYPE }
-    let bounds = arena.Row<types.Type> {}
-    let ts = arena.Row<types.Type> {}
-    for part in t.param().get().bounds.view() {
-        let bound = part.non_null()
+/// The bound of `t` whose property `name`, of a class of the program, K2's intersection scope has: the most specific one, String for a `var foo: String` beside a `val foo: String?`.
+/// It never has a `val` in place of a `var` of an earlier bound. It is invalid if that is the first one.
+fn CheckerPtr.specific_prop_bound(c: check.CheckerPtr, t: types.Type, name: arena.Bytes, readable: types.Type, visible: types.VarSymPtr) -> types.Type needs { arena.Memory } {
+    let best = types.INVALID_TYPE
+    if types.Type.same(readable, t) { return best }
+    let its = types.INVALID_TYPE
+    let is_var = false
+    let is_first = true
+    for bound in bounds_or_self(t).view() {
         let class = c.class_of_type(bound)
         if class.is_nil() || class.get().external { continue }
-        let property = c.member_or_hidden_property(class, name)
-        if property.is_nil() || property.get().owner.is_nil() { continue }
-        check.ensure_var(property)
-        let its = types.subst_apply(c.member_subst(bound, property.get().owner), property.get().type)
-        if its.kind == .Invalid || its.has_vars() { return types.INVALID_TYPE }
-        bounds.push(bound)
-        ts.push(its)
+        let p = c.property_like(bound, name, readable, visible)
+        if p.is_nil() || p.get().owner.is_nil() { continue }
+        check.ensure_var(p)
+        let own = types.subst_apply(c.member_subst(bound, p.get().owner), p.get().type)
+        if own.kind == .Invalid || own.has_vars() { return types.INVALID_TYPE }
+        if is_first || c.is_better(own, p.get().mutable, its, is_var) {
+            if !is_first { best = bound }
+            its = own
+            is_var = p.get().mutable
+        }
+        is_first = false
     }
-    for i in 1..ts.len() {
-        let its = ts.at(i)
-        if !ts.any_match({ other => !c.subtype(its, other) }) && !c.subtype(ts.at(0), its) { return bounds.at(i) }
-    }
-    types.INVALID_TYPE
+    best
 }

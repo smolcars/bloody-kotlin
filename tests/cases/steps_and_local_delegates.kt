@@ -28,6 +28,7 @@ fun main() { println(up(A()).n) }
 
 // CASE: steps on variables of a type parameter without them
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 open class K { operator fun inc(): K = this }
 interface KT<T : KT<T>> { operator fun inc(): T }
 fun <T : Int> f1(x: T) { var y = x; y++ }

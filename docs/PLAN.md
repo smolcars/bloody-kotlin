@@ -420,10 +420,6 @@ that returns one. None has a fix planned yet.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
-- A `when` on a value of a sealed type in the `else` branch of another `when` on
-  the same value doesn't have to be exhaustive:
-  `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
-  throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
   `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
   between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
@@ -597,7 +593,6 @@ that returns one. None has a fix planned yet.
   initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
-- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - `y.v.q()` after `if (y?.v !is Q?) return` and `if (y?.v != null)`, or after `val n = y?.v` and
   `if (n !is Q) return`: ours keeps what it knows of `y?.v` only if that says that it isn't null.
   JetBrains' also reads `y?.v` as a `Q?` then, but not as an argument, an operand of `?:` or `!!`,
@@ -627,10 +622,6 @@ that returns one. None has a fix planned yet.
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
-- `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
-  the smart cast of those before.
-- `when (x) { is String, !is Int -> 0; else -> x + 1 }`: the later branches don't know
-  that `x` is an `Int`.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
 - `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
 - `::f` where the class has a property `f` and the class around it a function `f`.

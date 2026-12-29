@@ -31,7 +31,7 @@ struct WrittenCall {
 struct CallNotes {
     /// The calls whose type variables may still be open, with the function each one calls
     functions: arena.Table<syntax.CallPtr, check.CandidatePtr>
-    /// The calls and operators that end the branches of an argument and are solved with the call that takes
+    /// The calls, operators and lambdas that end the branches of an argument and are solved with the call that takes
     /// it, or false for those by whose types an overload is chosen
     kept: arena.Table<syntax.Node, bool>
     /// What the inference found for the type variables of such calls
@@ -59,6 +59,21 @@ struct CallNotes {
     numbered: arena.Row<arena.Bytes> = arena.Row {}
     /// The code in the file that a `@Suppress` is for, once a lambda's body had an error
     suppressed: Option<arena.Row<check.SuppressRange>> = .None
+    number_fault: Option<NumberFault> = .None
+    /// Where the lambdas are that the inference checks later
+    waiting_at: arena.Table<syntax.LambdaPtr, WaitingPlace>
+    /// The system of the calls at the end of the lambda whose body the inference checks now
+    open_tail: Option<check.SystemPtr> = .None
+    /// What the checks of branching expressions and of the arguments of calls started from, if they pass lambdas
+    first_trees: arena.Table<syntax.Node, FirstTreeCheck>
+    /// Those that the inference gave up on. The older rules check them, however often that is
+    closed: arena.Table<syntax.Node, bool>
+    /// The right sides of the operators among those. Each check of `a + b` makes another call of it
+    closed_operands: arena.Table<syntax.Node, bool>
+    /// The calls for which it checked the bodies of lambdas in vain. Another check of one leaves it to the older rules at once: if each level of nested lambdas checked its body twice, that would double with each
+    given_up: arena.Table<syntax.CallPtr, bool>
+    /// The lambdas of those calls. The older rules can check one more than once, each time from how it is written
+    given_up_lambdas: arena.Table<syntax.LambdaPtr, bool>
     /// The lambdas of the calls that it solved last
     inferred: arena.Table<syntax.LambdaPtr, InferredLambda>
 }
@@ -67,7 +82,11 @@ struct CallNotes {
 @derive(Copy)
 struct Misfit { call: syntax.CallPtr, ty: types.Type }
 
-fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new() } }
+/// A literal in `call` that is a `found` where a `wanted` is needed
+@derive(Copy)
+struct NumberFault { call: syntax.CallPtr, found: types.Type, wanted: types.Type }
+
+fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new() } }
 
 /// Whether the inference chose the function of `cd` among several for `x`. The arguments were checked before that, without the types of its parameters.
 fn CheckerPtr.is_inferred_choice(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr) -> bool needs { arena.Memory } {
@@ -123,24 +142,38 @@ fn WrittenCall.restore(written: WrittenCall) needs { arena.Memory } {
 }
 
 /// Lets the calls that end the branches in the arguments of `x` stay open, so that they are
-/// solved with `x`. None does if a part needs its type before that, such as a lambda.
+/// solved with `x`. None does if a part needs its type before that, such as a callable reference.
 fn CheckerPtr.keep_branches_open(c: CheckerPtr, x: syntax.CallPtr, want: types.Type) needs { arena.Memory } {
     if c.in_builder() || want.has_vars() || c.hinted(x.as_node()) { return }
     let found: Vec<syntax.CallPtr> = []
-    if !calls_in(x.as_node(), mut found) { return }
+    if !calls_in(x.as_node(), mut found, !c.was_closed(x.as_node())) { return }
+    c.start_tree(x.as_node(), x.get().args)
+    let kept = c.call_notes().get().kept
+    let is_closed = kept.find(x.as_node()) == .Some(false)
     c.keep_open(found, true)
     c.keep_operators_open(operators_in(x.as_node()), true)
+    // The call around it still chooses its overload by the type of `x`.
+    if is_closed { kept.set(x.as_node(), false) }
 }
 
 /// Lets the calls that end the branches at the end of `l`, whose result nothing is known of, stay open. False if there are none.
 fn CheckerPtr.keep_tail_open(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
     let x = check.last_expr(l.get().body) ?? { return false }
     let found: Vec<syntax.CallPtr> = []
-    if !check.own_branches(.Some(x)) || c.in_builder() || c.ends_in_member(x) || !calls_in(x, mut found) || c.chooses_overload(found) { return false }
-    let operators = operators_in(x)
+    let is_lambda = syntax.node(x) is .Lambda(_)
+    if !is_lambda && !takes_branches(x) || c.in_builder() || c.ends_in_member(x) || !calls_in(x, mut found, true) || c.chooses_overload(found) { return false }
+    let operators: Vec<syntax.Node> = if is_lambda { [x] } else { operators_in(x) }
     c.keep_open(found, true)
     c.keep_operators_open(operators, true)
     !found.is_empty() || !operators.is_empty()
+}
+
+/// Whether `x` branches, or is a call with an argument that does.
+priv fn takes_branches(x: syntax.Node) -> bool needs { arena.Memory } {
+    if check.own_branches(.Some(x)) { return true }
+    let .Call(call) = syntax.node(x) else { return false }
+    for argument in call.get().args.view() { if takes_branches(check.uncheck(argument)) { return true } }
+    false
 }
 
 /// Undoes that for the arguments of `x`, by whose types an overload is chosen.
@@ -148,7 +181,7 @@ fn CheckerPtr.close_branches(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Mem
     let found: Vec<syntax.CallPtr> = []
     let args = x.get().args
     for i in 0i64..args.len() {
-        let _ = calls_in(args.at(i), mut found)
+        let _ = argument_calls_in(args.at(i), mut found, true)
     }
     c.keep_open(found, false)
     c.keep_operators_open(operators_in(x.as_node()), false)
@@ -166,7 +199,7 @@ fn CheckerPtr.close_tails(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } 
         }
         let .Some(tail) = check.last_expr(l.get().body) else { continue }
         let found: Vec<syntax.CallPtr> = []
-        let _ = calls_in(tail, mut found)
+        let _ = calls_in(tail, mut found, true)
         c.keep_open(found, false)
         c.keep_operators_open(operators_in(tail), false)
         c.close_tails(tail)
@@ -185,10 +218,11 @@ fn CheckerPtr.chooses_overload(c: CheckerPtr, calls: [syntax.CallPtr]) -> bool n
 fn CheckerPtr.keep_tree_open(c: CheckerPtr, x: syntax.Node) -> Option<check.SystemPtr> needs { arena.Memory } {
     let found: Vec<syntax.CallPtr> = []
     let is_part = c.get().checking.ela_arg == .Some(x) || c.get().checking.unit_last == .Some(x) || c.get().checking.branch_sink.is_some() || c.hinted(x) || c.in_builder()
-    if is_part || !calls_in(x, mut found) { return .None }
+    if is_part || c.was_closed(x) || !calls_in(x, mut found, true) { return .None }
     let operators = operators_in(x)
     let is_choice = c.chooses_overload(found) || operators.any({ operator => c.call_notes().get().kept.find(operator) == .Some(false) })
     if found.is_empty() && operators.is_empty() || is_choice || c.ends_in_member(x) { return .None }
+    c.start_tree(x, arena.Row.of<syntax.Node>([x]))
     c.keep_open(found, true)
     c.keep_operators_open(operators, true)
     let sys = check.new_system(c)
@@ -222,6 +256,9 @@ fn CheckerPtr.give_sink(c: CheckerPtr, x: syntax.Node, sink: Option<check.System
 
 /// Whether `s` has the calls of a branching expression that nothing expects a type of.
 fn SystemPtr.is_tree(s: SystemPtr) -> bool needs { arena.Memory } { s.get().c.call_notes().get().tree == .Some(s) }
+
+/// Whether branches that leave their type variables to `sink` are an argument of a call, and not of an expression that nothing expects a type of.
+fn is_of_call(sink: Option<check.SystemPtr>) -> bool needs { arena.Memory } { sink is .Some(s) && !s.is_tree() }
 
 /// The type of the values of the types `a` and `b`, of which one may be open. In a tree that
 /// nothing expects a type of, the older rules solve each branch alone, so that `a` and `b`
@@ -261,7 +298,7 @@ fn CheckerPtr.keep_operators_open(c: CheckerPtr, operators: [syntax.Node], open:
 /// Whether the value of `x`, which may not be checked yet, comes from a call that stays open.
 fn CheckerPtr.stays_open(c: CheckerPtr, x: Option<syntax.Node>) -> bool needs { arena.Memory } {
     let x = x ?? { return false }
-    if syntax.node(x) is .Call(_) || is_operator_end(x) { return c.call_notes().get().kept.get(x) }
+    if syntax.node(x) is .Call(_) | .Lambda(_) || is_operator_end(x) { return c.call_notes().get().kept.get(x) }
     for operand in operands_of(x) {
         if c.stays_open(.Some(operand)) { return true }
     }
@@ -269,8 +306,8 @@ fn CheckerPtr.stays_open(c: CheckerPtr, x: Option<syntax.Node>) -> bool needs { 
 }
 
 /// Adds the calls that are typed with `x` to `found`. False if there is a part that isn't
-/// typed at once.
-fn calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>) -> bool needs { arena.Memory } {
+/// typed at once. A call `takes_lambdas` if they can be checked with it.
+fn calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>, takes_lambdas: bool) -> bool needs { arena.Memory } {
     match syntax.node(x) {
         .Call(call) => {
             if call.get().cl || call.get().literal { return false }
@@ -278,21 +315,27 @@ fn calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>) -> bool needs { aren
             found.push(call)
             let args = call.get().args
             for i in 0i64..args.len() {
-                if !calls_in(args.at(i), mut found) { return false }
+                if !argument_calls_in(args.at(i), mut found, takes_lambdas) { return false }
             }
             true
         }
-        .Lambda(_) | .CallableRef(_) => false
+        .Lambda(l) => takes_lambdas && is_plainly_written(l)
+        .CallableRef(_) => false
         _ => {
             for operand in operands_of(x) {
-                if !calls_in(operand, mut found) { return false }
+                if !calls_in(operand, mut found, takes_lambdas) { return false }
             }
             true
         }
     }
 }
 
-/// The operators and indices that end the branches of `x`, or those of the arguments of the calls that do. They become calls once they are checked. One with
+/// The same for the argument `x`, which can be a lambda.
+priv fn argument_calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>, takes_lambdas: bool) -> bool needs { arena.Memory } {
+    takes_lambdas && syntax.node(check.uncheck(x)) is .Lambda(l) && is_plainly_written(l) || calls_in(x, mut found, takes_lambdas)
+}
+
+/// The lambdas that end the branches of `x`, and the operators and indices that do or that end those of the arguments of the calls. They become calls once they are checked. One with
 /// a part that isn't typed at once is typed alone.
 fn operators_in(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
     let found: Vec<syntax.Node> = []
@@ -305,6 +348,10 @@ fn operators_in(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
         parts = call.get().args
     }
     for part in parts.view() {
+        if syntax.node(part) is .Lambda(_) {
+            if !is_call { found.push(part) }
+            continue
+        }
         if !is_operator_end(part) { found.append_copy(operators_in(part)) } else if !is_call && is_typed_at_once(part) { found.push(part) }
     }
     found
@@ -332,7 +379,7 @@ priv fn is_typed_at_once(x: syntax.Node) -> bool needs { arena.Memory } {
         _ => arena.Row<syntax.Node> {}
     }
     let calls: Vec<syntax.CallPtr> = []
-    !args.any_match({ arg => !calls_in(arg, mut calls) })
+    !args.any_match({ arg => !argument_calls_in(arg, mut calls, true) })
 }
 
 /// The call that `x` is or that an operator or an index has become.
@@ -420,7 +467,14 @@ priv fn CheckerPtr.is_unknown_alone(c: CheckerPtr, x: syntax.CallPtr, cd: check.
 priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let before = c.before_bodies(sys)
     let found = c.solve_with(x, cd, sys, want)
-    if found.is_none() && before is .Some(before) { c.undo_bodies(sys, before) }
+    if found.is_none() && before is .Some(before) {
+        c.undo_bodies(sys, before)
+        let is_noted = c.call_notes().get().number_fault is .Some(fault) && fault.call == x
+        if !is_noted {
+            c.call_notes().get().given_up.set(x, true)
+            for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
+        }
+    }
     found
 }
 
@@ -446,6 +500,7 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
     // `T : Comparable<Long>` makes no Int of a 1, though each is below both types.
     let is_other = c.is_operand(x) && v.system.types.node(ty) is .Meet { .. }
     if !v.system.faults().is_empty() || is_other {
+        c.note_number_fault(mut v, x)
         if passed { c.note_null_argument(x, cd, want) }
         return .None
     }
@@ -615,7 +670,12 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
         let before = c.before_bodies(sys)
         if c.solve_tree(mut v, x, sys, mut fault) is .Some(found) { return found }
         if before is .Some(before) { c.undo_bodies(sys, before) }
-    } else { c.excuse_joined(x, false) }
+    }
+    if c.call_notes().get().first_trees.find(x) is .Some(first) {
+        c.close_tree(x, first)
+        return c.expr(x, check.NO_WANT)
+    }
+    if c.get().diagnostics.errs.len() > errors { c.excuse_joined(x, false) }
     sys.link_tree()
     sys.finish()
     let t = sys.final(t)
@@ -701,6 +761,25 @@ fn CheckerPtr.with_misfit(c: CheckerPtr, x: syntax.CallPtr, t: types.Type, error
     if misfit.call != x { return t }
     c.call_notes().update({ mut notes => notes.misfit = .None })
     if c.get().diagnostics.errs.len() == errors { misfit.ty } else { t }
+}
+
+/// Notes that the first fault that `v` found in the call `x` is a literal that is an `Int` where a `Long?`, `Short?` or `Byte?` is wanted. The older rules make it one: the `id(0)` of `f(aLong, id(0))` for a `fun <T : Comparable<T>> f(a: T, b: T?)`.
+priv fn CheckerPtr.note_number_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr) needs { arena.Memory } {
+    if v.system.faults().is_empty() { return }
+    let .Mismatch { lower, upper, .. } = v.system.faults()[0] else { return }
+    let .Some(found) = from_infer(c, mut v.system.types, lower) else { return }
+    let .Some(wanted) = from_infer(c, mut v.system.types, upper) else { return }
+    if types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) }) {
+        c.call_notes().update({ mut notes => notes.number_fault = .Some(NumberFault { call: x, found, wanted }) })
+    }
+}
+
+/// Reports what `note_number_fault` found in `x`, unless the older rules have reported something since there were `errors`.
+fn CheckerPtr.report_number_fault(c: CheckerPtr, x: syntax.CallPtr, errors: i64) needs { arena.Memory } {
+    let .Some(fault) = c.call_notes().get().number_fault else { return }
+    if fault.call != x { return }
+    c.call_notes().update({ mut notes => notes.number_fault = .None })
+    if c.get().diagnostics.errs.len() == errors { c.branch_mismatch(x.as_node(), fault.found, fault.wanted) }
 }
 
 /// Whether the inference found a type of `x` that doesn't fit the expected one. It's forgotten.
@@ -986,6 +1065,7 @@ fn CheckerPtr.solution_of(c: CheckerPtr, variable: types.TypeParamSymPtr) -> Opt
 /// checker has no type for one. Checks the references that wait in `sys`, the system of the calls.
 fn CheckerPtr.take_all(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr) -> bool needs { arena.Memory } {
     let .Some(found) = c.solutions_of(mut v, read) else { return false }
+    if !c.add_given_lambdas(mut v, read, sys, mut found) { return false }
     let .Some(references) = c.checked_references(v, read, sys, found) else { return false }
     if !c.take_types(mut v, read.parts) { return false }
     sys.update { it => it.lambdas = references }

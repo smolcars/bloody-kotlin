@@ -788,3 +788,23 @@ fun f(start: String?): Int {
     return s.length
 }
 fun main() { println(f("abc")) }
+// CASE: a value that fits, assigned in a loop, beside a local that hides the variable in the last call of the branch
+// REJECT: nullable
+fun f(start: String?, c: Boolean): Int {
+    var s: String? = start
+    if (s == null) return 0 else {
+        for (i in 1..2) { if (c) s = "a" }
+        if (c) { var s = "x"; run { s = "b" } }
+    }
+    return s.length
+}
+fun main() { println(f("abc", true)) }
+// CASE: a value that fits, assigned in a loop in a later argument, beside a local that hides the variable
+// REJECT: nullable
+fun two(a: Any?, b: Any?) = println("$a $b")
+fun f(start: String?, c: Boolean): Int {
+    var s: String? = start
+    two(if (s == null) return 0 else 1, if (c) { for (i in 1..2) { if (i > 1) s = "a" }; 1 } else { var s = 1; s = 2; s })
+    return s.length
+}
+fun main() { println(f("abc", true)) }

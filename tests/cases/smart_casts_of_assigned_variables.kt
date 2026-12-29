@@ -16,6 +16,7 @@ fun ifByContract(first: Int?) { var i = first; if (yes(i != null && i++ > 0)) pr
 fun unlessByContract(first: Int?) { var i = first; if (!yes(i != null && i++ > 0)) return; println(i + 1) }
 fun byRequire(first: Int?) { var i = first; require(i != null && i++ > 0); println(i + 1) }
 fun assignedOnTheRight(first: String?, c: Boolean) { var s: String? = first; if (s != null || (if (c) { s = "abc"; true } else { s = "x"; true })) println(s.length) }
+fun assignedBesideHidden(first: String?, c: Boolean) { var s: String? = first; two(if (s == null) return else 1, if (c) { s = "a"; 1 } else { var s = 1; s = 2; s }); println(s.length) }
 fun assignedInAnd(first: String?, c: Boolean, b: Boolean) { var s: String? = first; if (s == null && !(if (c) { s = "abc"; true } else { s = "x"; b })) println("none") else println(s.length) }
 fun assignedBeforeReturn(first: String?, c: Boolean, b: Boolean) { var s: String? = first; s != null || ((if (c) { s = "abc"; true } else { s = "x"; b }) && return); println(s.length) }
 fun assignedInLoopCondition(first: String?, c: Boolean) { var s = first; while (s != null || (if (c) { s = "abc"; true } else { s = "x"; true })) { println(s.length); break } }
@@ -122,7 +123,7 @@ fun main() {
     for (b in listOf(true, false)) { requiredOnTheRight("abc", b); requiredInOr("a", b); requiredVariable("abc", b) }
     for (s in listOf(null, "a", "abc")) { elvis(s); equalInSafeCall(s) }
     for (s in listOf(null, "ab")) for (c in listOf(true, false)) {
-        assignedOnTheRight(s, c); assignedInLoopCondition(s, c)
+        assignedOnTheRight(s, c); assignedBesideHidden(s, c); assignedInLoopCondition(s, c)
         for (b in listOf(true, false)) { assignedInAnd(s, c, b); assignedBeforeReturn(s, c, b) }
     }
     castFirst("a", true); castFirst("a", false); castAfter("a", false); requiredAfter("a", false); castAfterInCondition("a", false); requiredAtTheEnd("a", false)

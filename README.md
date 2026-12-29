@@ -30,7 +30,6 @@ We started with [kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-g
 | --- | --- |
 | Target Android apps | ✅ 9 of 9 build, and open on an Android 16 emulator |
 | Unit tests in those apps | ✅ All 15,168 outcomes match JetBrains Kotlin |
-| Compiler tests | ✅ All 6,219 outcomes match the recorded ones |
 | Kotlin conformance reports | ✅ All 8 match the recorded ones |
 | Two other apps we made no fixes for | ❌ Neither builds |
 

@@ -83,6 +83,64 @@ fun <T> g(t: T): Any { val p: T; p = J.id(t); return p }
 class C<T>(t: T) { val a: T; val b: Any; init { a = J.id(t); b = a } }
 fun <T> h(t: T): Any { var p: T? = t; p = J.id(t); return p }
 fun <T> k(t: T & Any): Any { var p: T = t; p = J.id(t); return p }
+// CASE: a variable that gets what Java makes of another value of Java
+// FILE: Main.kt
+fun <T> twice(t: T): Any { var p: T = t; p = J.id(J.id(t)); return p }
+fun <T> up(t: T): Any { val p: T; p = J.up(t); return p }
+fun <T> ofList(t: T): Any { var p: T? = t; p = J.first(J.list(t, t)); return p }
+fun <T> ofElvis(t: T): Any { var p: T = t; p = J.id(t) ?: J.id(J.id(t)); return p }
+fun <T> present(t: T & Any): Any { var p: T = t; p = J.id(J.id(t)); return p }
+fun any(a: Any) = "any $a"
+fun <T> argument(t: T): Any { var p: T = t; p = J.id(J.id(t)); return any(p) }
+fun <T> value(t: T): Any? { var p: T = t; p = J.id(J.id(t)); val x: Any = p; return x }
+fun <T> nullable(t: T): Any? { var p: T? = t; p = J.id(J.id(t)); val x: Any = p; return x }
+fun <T> copy(t: T): Any { var p: T = t; p = J.id(J.id(t)); val q = p; return q }
+fun <T> nullableCopy(t: T): Any { var p: T? = t; p = J.id(J.id(t)); val q = p; return q }
+fun <T> branch(t: T): Any { var p: T = t; p = J.id(J.id(t)); return if (t != null) p else p }
+fun <T> captured(t: T): () -> Any { val p: T; p = J.id(J.id(t)); return { p } }
+fun <T : CharSequence?> length(t: T): Any { var p: T = t; p = J.id(J.id(t)); return p.length }
+class C<T>(t: T) { val a: T; val b: Any; init { a = J.id(J.id(t)); b = a } }
+fun <T : Any> cast(c: Class<T>, a: Any?): Any { var p: T? = null; p = c.cast(a); return p }
+fun <T : Any> same(c: Class<T>, a: Any?): Any { val p: T?; p = J.id(c.cast(a)); return p }
+fun <T : Int> next(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.plus(1) }
+fun shown(name: String, f: () -> Any?) = println("$name: ${try { f() } catch (e: NullPointerException) { "null isn't expected" }}")
+fun main() {
+    for (value in listOf("a", null)) {
+        shown("twice") { twice(value) }
+        shown("up") { up(value) }
+        shown("ofList") { ofList(value) }
+        shown("ofElvis") { ofElvis(value) }
+        shown("C") { C(value).b }
+        shown("argument") { argument(value) }
+        shown("value") { value(value) }
+        shown("nullable") { nullable(value) }
+        shown("copy") { copy(value) }
+        shown("nullableCopy") { nullableCopy(value) }
+        shown("branch") { branch(value) }
+        shown("captured") { captured(value)() }
+        shown("length") { length(value) }
+        shown("cast") { cast(String::class.java, value) }
+        shown("same") { same(String::class.java, value) }
+    }
+    shown("present") { present("a") }
+    val numbers = java.util.ArrayDeque(listOf(1))
+    shown("next") { next(numbers) }
+    shown("next") { next(numbers) }
+}
+// CASE: a variable that gets what Java makes of a value that can be null
+// NAMES:
+// FILE: Main.kt
+fun <T> a(t: T, l: List<T>): Any { var p: T = t; p = J.first(l); return p }
+fun <T> b(t: T, u: T & Any): Any { var p: T = t; p = J.pick(u, t); return p }
+fun <T> c(t: T): Any { var p: T = t; p = J.pick(J.id(t), t); return p }
+fun <T> d(t: T, b: Boolean): Any { var p: T = t; p = if (b) J.id(J.id(t)) else J.id(t); return p }
+fun <T> e(t: T): Any { var p: T = t; p = J.id<T>(J.id(t)); return p }
+fun <T> id(t: T) = t
+fun <T> f(t: T): Any { var p: T = t; p = id(J.id(t)); return p }
+fun <T : CharSequence?> g(t: T): Int { var p: T = t; p = J.last(t, t); return p.length }
+fun <T> h(t: T): Any { var p: T = t; p = J.id(t) ?: J.id(t); return p }
+fun <T> i(t: T, l: List<T>): Any { var p: T = t; p = J.any(l); return p }
+fun <T> j(t: T, m: Map<String, T>): Any { var p: T = t; p = J.value(m); return p }
 // CASE: warnings about a variable that can't be null
 // MESSAGES
 // FILE: Main.kt

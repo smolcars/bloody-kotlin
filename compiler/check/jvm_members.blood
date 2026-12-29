@@ -10,6 +10,8 @@ struct MemberOrigin {
     property: Option<types.VarSymPtr> = .None
     /// The name of the extension property whose accessor it is.
     extension_property: arena.Bytes = arena.Bytes {}
+    /// The declaration of that property, if the class itself has it.
+    extension_declaration: Option<syntax.PropDeclPtr> = .None
     is_setter: bool = false
     /// The Java method that overrides a member of a Kotlin class above it.
     through: Option<types.FunSymPtr> = .None
@@ -63,7 +65,7 @@ priv fn CheckerPtr.add_members(c: check.CheckerPtr, d: syntax.NodeKind, class: O
             let sym = d.get().sym ?? { return }
             if d.get().modifiers.expect { return }
             if d.get().recv.is_some() {
-                if d.get().getter is .Some(getter) && getter.get().sym.is_some() { add_extension_property(d, mut found) }
+                if d.get().getter is .Some(getter) && getter.get().sym.is_some() { add_extension_property(d, accessor_places(d, false), mut found) }
                 return
             }
             let places = accessor_places(d, sym.get().companion_block && class.is_some())
@@ -114,6 +116,7 @@ fn CheckerPtr.members_of_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> V
     if d.get().modifiers.is_enum {
         found.push(added(arena.text("values()[").concat(of_class), name, true))
         found.push(added(arena.text("valueOf(Ljava/lang/String;)").concat(of_class), name, true))
+        found.push(added(arena.text("getEntries()Lkotlin/enums/EnumEntries;"), name, true))
     }
     if d.get().object && !d.get().anonymous && class.get().companion_of.is_none() {
         let instance = added(arena.text("INSTANCE:").concat(of_class), d.get().p, true)
@@ -121,6 +124,66 @@ fn CheckerPtr.members_of_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> V
         found.push(instance)
     }
     found
+}
+
+/// What the members `own` of the value class `class` are in its class file: static methods that take the value, as `f-impl(I)V`. One that overrides another is
+/// an instance method, too, and the getter of the value is only that.
+fn members_of_value_class(class: types.ClassSymPtr, own: [checks.JvmMember<MemberOrigin>]) -> Vec<checks.JvmMember<MemberOrigin>> needs { arena.Memory } {
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    let value = class.get().underlying ?? { return found }
+    let of_value = types.desc(value.get().type)
+    for member in own {
+        let is_value = member.origin.property == .Some(value)
+        if is_value {
+            if !member.is_private { found.push(member.clone()) }
+            continue
+        }
+        if member.is_static {
+            // The members of its companion blocks are named like that, too.
+            let of_block = member.clone()
+            let has_name = member.origin.function.is_some() || member.origin.property.is_some()
+            let start = member.signature.find("(") ?? member.signature.len()
+            if has_name && start < member.signature.len() { of_block.signature = "${member.origin.static_name()}${member.signature[start..]}" }
+            found.push(of_block)
+            continue
+        }
+        if member.origin.place_of_override() is .Some(at) {
+            let of_instance = member.clone()
+            of_instance.origin.position = at
+            found.push(of_instance)
+        }
+        let start = member.signature.find("(") ?? { continue }
+        let of_value = of_value ?? { continue }
+        let of_class = member.clone()
+        of_class.signature = "${member.origin.static_name()}(${of_value.to_str()}${member.signature[start + 1..]}"
+        of_class.is_static = true
+        of_class.has_body = false
+        found.push(of_class)
+    }
+    found
+}
+
+/// The name of the static method that a member of a value class is.
+priv fn MemberOrigin.static_name(o: MemberOrigin) -> str needs { arena.Memory } {
+    let name = if o.property is .Some(p) { if o.is_setter { types.setter_jvm(p) } else { types.getter_jvm(p) } } else if o.function is .Some(f) { f.jvm() } else { arena.Bytes {} }
+    name.to_str().clone()
+}
+
+/// Where kotlinc reports the instance method of a value class that a member declared with `override` is: at its keyword. None for other members.
+priv fn MemberOrigin.place_of_override(o: MemberOrigin) -> Option<syntax.Pos> needs { arena.Memory } {
+    let declaration = o.extension_declaration ?? {
+        let property = o.property ?? {
+            let f = o.function?
+            if !has_override(f) { return .None }
+            let .FunDecl(d) = syntax.node(f.get().decl) else { return .None }
+            d.get().accessor_of ?? { return .Some(d.get().p) }
+        }
+        let .PropDecl(d) = syntax.node(property.get().decl) else { return .None }
+        d
+    }
+    if !declaration.get().modifiers.override { return .None }
+    let places = accessor_places(declaration, true)
+    .Some(if o.is_setter { places.setter } else { places.getter })
 }
 
 /// A method that the delegation of the class `d` implements.
@@ -153,15 +216,23 @@ fn CheckerPtr.static_copies(c: check.CheckerPtr, companion: types.ClassSymPtr) -
         let first = found.len()
         match syntax.node(d.get().members.at(i)) {
             .FunDecl(f) => {
-                if f.get().sym.is_none() || f.get().modifiers.visibility == syntax.PRIVATE || !has_jvm_static(f.modifiers()) { continue }
+                if f.get().sym.is_none() || !has_jvm_static(f.modifiers()) { continue }
                 c.add_function(f, .Some(companion), mut found)
                 // At its fun keyword, as the copy starts there.
                 for k in first..found.len() { found[k].origin.position = f.get().p }
             }
             .PropDecl(p) => {
-                let sym = p.get().sym ?? { continue }
-                if p.get().recv.is_some() || p.get().modifiers.visibility == syntax.PRIVATE || !has_jvm_static(p.modifiers()) { continue }
-                add_property(sym, false, accessor_places(p, true), mut found)
+                let modifiers = p.modifiers()
+                let has_getter = has_jvm_static(modifiers) || modifiers.find(arena.text("get"), arena.text("JvmStatic")).is_some()
+                let has_setter = has_jvm_static(modifiers) || modifiers.find(arena.text("set"), arena.text("JvmStatic")).is_some()
+                if !has_getter && !has_setter || p.get().modifiers.visibility == syntax.PRIVATE { continue }
+                let accessors: Vec<checks.JvmMember<MemberOrigin>> = []
+                if p.get().recv.is_none() {
+                    if p.get().sym is .Some(sym) { add_property(sym, false, accessor_places(p, true), mut accessors) }
+                } else if p.get().getter is .Some(getter) && getter.get().sym.is_some() {
+                    add_extension_property(p, accessor_places(p, true), mut accessors)
+                }
+                for accessor in accessors { if if accessor.origin.is_setter { has_setter } else { has_getter } { found.push(accessor.clone()) } }
             }
             _ => {}
         }
@@ -304,30 +375,29 @@ priv fn add_property(p: types.VarSymPtr, is_private: bool, places: AccessorPlace
     let start = contexts.sub(0, contexts.len() - 1)
     let is_in_companion = if p.get().owner is .Some(owner) { owner.get().companion_of.is_some() } else { true }
     if types.desc(types.getter_type(p)) is .Some(of_getter) && !p.get().getter_private {
-        let signature = types.getter_jvm(p).concat(start).concat(arena.text(")")).concat(of_getter)
+        let signature = types.instance_getter_jvm(p).concat(start).concat(arena.text(")")).concat(of_getter)
         found.push(declared(signature, MemberOrigin { property: .Some(p), position: places.getter }, p.get().static_getter && !is_in_companion, is_private))
     }
     if !p.get().mutable || p.get().setter_private { return }
     if types.param_desc(types.field_type(p)) is .Some(of_value) {
-        let signature = types.setter_jvm(p).concat(start).concat(of_value).concat(arena.text(")V"))
+        let signature = types.instance_setter_jvm(p).concat(start).concat(of_value).concat(arena.text(")V"))
         found.push(declared(signature, MemberOrigin { property: .Some(p), is_setter: true, position: places.setter }, p.get().static_setter && !is_in_companion, is_private))
     }
 }
 
 /// Adds the accessors of the extension property `d`.
-priv fn add_extension_property(d: syntax.PropDeclPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { arena.Memory } {
+priv fn add_extension_property(d: syntax.PropDeclPtr, places: AccessorPlaces, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { arena.Memory } {
     let is_private = d.get().modifiers.visibility == syntax.PRIVATE
     let getter = d.get().own_getter().get().symbol()
     let descriptor = check.jvm_desc(getter)
     if !descriptor.is_empty() {
-        let origin = MemberOrigin { function: .Some(getter), extension_property: d.get().name, position: start_of_accessor(d, d.get().own_getter(), d.get().setter, false) }
+        let origin = MemberOrigin { function: .Some(getter), extension_property: d.get().name, extension_declaration: .Some(d), position: places.getter }
         found.push(declared(types.instance_jvm(getter).concat(descriptor), origin, false, is_private))
     }
     let setter = getter.get().ext_setter ?? { return }
     let descriptor = check.jvm_desc(setter)
     if descriptor.is_empty() { return }
-    let at = if d.get().setter is .Some(written_setter) { start_of_accessor(d, written_setter, d.get().getter, true) } else { d.modifiers().start(d.get().p) }
-    let origin = MemberOrigin { function: .Some(setter), extension_property: d.get().name, is_setter: true, position: at }
+    let origin = MemberOrigin { function: .Some(setter), extension_property: d.get().name, extension_declaration: .Some(d), is_setter: true, position: places.setter }
     found.push(declared(types.instance_jvm(setter).concat(descriptor), origin, false, is_private || d.get().setter_vis == syntax.PRIVATE))
 }
 

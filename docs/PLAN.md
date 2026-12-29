@@ -235,6 +235,9 @@ that returns one. None has a fix planned yet.
 - A Java null for a type argument `Unit` turns into `Unit` in `j.list()[0]` for a
   `List<T> list()`, in the `x` of `J.F<Unit> { x -> println(x) }`, and in
   `val u: Unit = j.get()`. JetBrains' keeps it. `println(j.get())` is right.
+- A property named like a field that the compiler adds, such as `this$0` in an inner class,
+  `$$delegate_0` beside a delegation or `$$delegatedProperties` beside a delegated property,
+  gives a class with two such fields, which can't be loaded. JetBrains' renames one of them.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,

@@ -15,7 +15,7 @@ pub fn CheckerPtr.local_fun(c: check.CheckerPtr, s: syntax.LocalFunPtr) needs { 
     if is_inline_suppressed || problems.is_empty() { d.update { it => it.modifiers.inline = false } }
     c.compose_fun(d, types.ClassSymPtr {})
     if d.get().modifiers.external { c.check_external_local(d) }
-    if c.get().state.local_calls.is_nil() { c.update { it => it.state.local_calls = rt.Ptr.new<arena.Row<check.LocalCall>>(arena.Row<check.LocalCall> {}) } }
+    let _ = c.shared_local_calls()
     let around = c.get().state
     c.update { it => it.state.suppress_local_inline = is_inline_suppressed }
     c.resolve_local_signature(s, around.tparams)
@@ -63,19 +63,19 @@ priv fn CheckerPtr.resolve_local_signature(c: check.CheckerPtr, s: syntax.LocalF
     s.update { it => it.outer = parameters_around }
     c.update { it => it.state.tparams = sym.get().type_params.duplicate().with_all(parameters_around) }
     c.resolve_parameter_bounds(d.get().type_params)
-    if !d.get().recv.is_nil() { c.declare_recv(d) }
+    if d.get().recv.is_some() { c.declare_recv(d) }
     c.declare_contexts(d, sym)
     c.param_clashes(d.get().modifiers.contexts, d.get().params)
     for i in 0..d.get().params.len() {
         let p = d.get().params.at(i)
-        let value = c.param_sym(p, c.resolve_type(p.get().type), p.as_node())
+        let value = c.param_sym(p, c.resolve_type(p.get().declared_type()), p.as_node())
         p.update { it => it.sym = value }
         sym.update { it => it.params = sym.get().params.with(p.get().sym) }
     }
     c.inline_decl(d, true)
     c.check_varargs(d.get().params)
-    let is_inferred = d.get().ret.is_nil() && !d.get().expr_body.is_nil()
-    sym.update { it => it.ret = if is_inferred { types.INVALID_TYPE } else if d.get().ret.is_nil() { types.UNIT_TYPE } else { c.resolve_type(d.get().ret) } }
+    let is_inferred = d.get().ret.is_none() && !d.get().expr_body.is_nil()
+    sym.update { it => it.ret = if is_inferred { types.INVALID_TYPE } else if d.get().ret is .Some(ret) { c.resolve_type(ret) } else { types.UNIT_TYPE } }
     if !is_inferred { sym.update { it => it.resolved = true } }
 }
 
@@ -111,9 +111,8 @@ priv fn CheckerPtr.enter_local_function(c: check.CheckerPtr, s: syntax.LocalFunP
     let sym = d.get().sym
     let frame = syntax.LambdaPtr.new_(syntax.Lambda {})
     frame.update { it => it.expr_base.p = d.get().p }
-    s.update { it => it.frame = frame }
-    if c.get().flow_vars.frame_nodes.is_nil() { c.update { it => it.flow_vars.frame_nodes = arena.Table.new<syntax.LambdaPtr, syntax.Node>() } }
-    c.get().flow_vars.frame_nodes.set(frame, s.as_node())
+    s.update { it => it.frame = .Some(frame) }
+    c.update { it => it.flow_vars.frame_nodes.put(frame, s.as_node()) }
     c.update { it => it.state.lambdas = c.get().state.lambdas.clipped().with(frame) }
     c.update { it => it.state.lrets = c.get().state.lrets.clipped().with(arena.Ref.new(check.LambdaResult {})) }
     let depth = c.get().state.lambdas.len()
@@ -186,7 +185,7 @@ priv fn CheckerPtr.check_local_body(c: check.CheckerPtr, d: syntax.FunDeclPtr) -
 }
 
 /// Whether the return type is written as a placeholder, `fun f(): _`. That's reported and is an error type, but FIR also reports a missing `return`.
-pub fn placeholder_ret(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } { !d.get().ret.is_nil() && d.get().ret.get().placeholder }
+pub fn placeholder_ret(d: syntax.FunDeclPtr) -> bool needs { arena.Memory } { d.get().ret is .Some(ret) && ret.get().placeholder }
 
 /// Checks a call of one of the local functions `fs`, which are declared in a scope at a depth.
 pub fn CheckerPtr.call_local(c: check.CheckerPtr, x: syntax.CallPtr, fs: arena.Row<types.FunSymPtr>, depth: i64, want: types.Type, sink: Option<check.SystemPtr>) -> types.Type needs { arena.Memory } {
@@ -207,7 +206,7 @@ pub fn CheckerPtr.call_local(c: check.CheckerPtr, x: syntax.CallPtr, fs: arena.R
         }
     }
     let t = c.resolve(x, check.method_callees(resolved), want, sink)
-    if !x.get().sym.is_nil() && !c.get().state.local_calls.is_nil() {
+    if !x.get().sym.is_nil() && c.get().state.local_calls.is_some() {
         if syntax.node(x.get().sym.get().decl) is .LocalFun(called) { c.record_local_call(called, depth) }
     }
     t
@@ -224,18 +223,17 @@ pub fn CheckerPtr.local_ext_call(c: check.CheckerPtr, lf: syntax.LocalFunPtr) ne
 /// Records a call of a local function that is declared at a depth. The frames between the declaration and the call capture what the function captures.
 priv fn CheckerPtr.record_local_call(c: check.CheckerPtr, called: syntax.LocalFunPtr, depth: i64) needs { arena.Memory } {
     let frames = c.get().state.lambdas.from(std.num.min(depth, c.get().state.lambdas.len())).duplicate()
-    c.add_local_call(check.LocalCall { frame: called.get().frame, chain: frames, has_this: !c.get().state.cls.is_nil() })
+    c.add_local_call(check.LocalCall { frame: called.get().captures(), chain: frames, has_this: !c.get().state.cls.is_nil() })
 }
 
 /// Has the frames that local functions are called in capture what those capture, until nothing changes. What a function captures can grow after a call of
 /// it, if it calls itself in a lambda or calls another local function that does.
 pub fn CheckerPtr.propagate_captures(c: check.CheckerPtr) needs { arena.Memory } {
-    if c.get().state.local_calls.is_nil() { return }
+    let .Some(calls) = c.get().state.local_calls else { return }
     let is_changed = true
     while is_changed {
         is_changed = false
-        let calls = c.get().state.local_calls.get()
-        for i in 0..calls.len() { if c.capture_for_call(calls.at(i)) { is_changed = true } }
+        for call in calls.get().view() { if c.capture_for_call(call) { is_changed = true } }
     }
 }
 
@@ -267,7 +265,7 @@ priv fn CheckerPtr.capture_for_call(c: check.CheckerPtr, call: check.LocalCall) 
 /// Whether the code of the frame `i` has the `this` of the class that it is in. A lambda in the header of a class doesn't, such as one that an object
 /// expression passes to its superclass. A class in the header has no outer instance then.
 priv fn CheckerPtr.has_this(c: check.CheckerPtr, call: check.LocalCall, i: i64) -> bool needs { arena.Memory } {
-    if c.get().flow_vars.class_frames.is_nil() || c.get().flow_vars.class_frames.has(call.chain.at(i)) { return true }
+    if c.get().flow_vars.class_frames.len() == 0 || c.get().flow_vars.class_frames.has(call.chain.at(i)) { return true }
     for k in i + 1..call.chain.len() {
         let inner = call.chain.at(k)
         if c.get().flow_vars.class_frames.has(inner) { return !inner.get().outer.is_nil() }
@@ -279,7 +277,7 @@ priv fn CheckerPtr.capture_variable(c: check.CheckerPtr, l: syntax.LambdaPtr, v:
     if l.get().captures.any_match({ captured => captured == v }) { return false }
     c.add_capture(l, v)
     // A class that is checked already, as that of an object in a function that calls itself there and captures something after that
-    if !c.get().flow_vars.class_frames.is_nil() && c.get().flow_vars.class_frames.find(l) is .Some(d) && !c.get().state.lambdas.any_match({ frame => frame == l }) {
+    if c.get().flow_vars.class_frames.find(l) is .Some(d) && !c.get().state.lambdas.any_match({ frame => frame == l }) {
         let is_first = d.get().captures.len() == 0 && d.get().outer_this.is_nil()
         d.update { it => it.captures = l.get().captures }
         if v == l.get().outer { d.update { it => it.outer_this = v } }

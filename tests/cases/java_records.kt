@@ -41,3 +41,23 @@ fun main() {
     R.Point(z = 1)
     R.Plain("a", 1).a(p = 1)
 }
+// CASE: names of the parameters of a method in Java
+// NAMES:
+// FILE: J.java
+public class J { public J(int a) {} public static int f(int a) { return a; } public int g(int a, int b) { return a; } }
+// FILE: Main.kt
+class K : J(a = 1) { override fun g(x: Int, y: Int) = x }
+fun main() {
+    J.f(a = 1)
+    J.f(zz = 1)
+    J.f(
+        a = 1
+    )
+    J(a = 1).g(a = 1, b = 2)
+    J(1).g(1, b = 2)
+    J(1).g(1, c = 2)
+    J(1).g(a = 1, a = 2)
+    K().g(a = 1, y = 2)
+    with(J(1)) { g(a = 1, b = 2) }
+    J.f(a = "x")
+}

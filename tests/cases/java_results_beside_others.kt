@@ -172,3 +172,61 @@ fun d(x: JL): Unit = x.h()
 open class Later { open fun f() = later(); open fun g(): String? = null; open fun h() = "" }
 fun later(): String? = null
 fun main() {}
+// CASE: methods that a class's own function doesn't override
+// NAMES:
+// FILE: Above.java
+import org.jetbrains.annotations.*; public interface Above { Above foo(@NotNull String name); }
+// FILE: Below.java
+import org.jetbrains.annotations.*; public interface Below extends Above { @NotNull Below foo(@Nullable String name); }
+// FILE: Not.java
+import org.jetbrains.annotations.*; public interface Not extends Above { Below foo(@NotNull String name); }
+// FILE: Plain.java
+public interface Plain { Below foo(String name); }
+// FILE: Main.kt
+abstract class Kotlins : Above { override fun foo(name: String): Above = this }
+interface Anys { fun foo(name: String): Any }
+interface Strings { fun foo(name: String): String }
+abstract class A : Kotlins(), Plain { abstract override fun foo(name: String?): Below }
+abstract class B : Plain, Kotlins() { abstract override fun foo(name: String?): Below }
+abstract class C : Anys, Plain { abstract override fun foo(name: String?): Below }
+abstract class D : Anys, Below { abstract override fun foo(name: String?): Below }
+abstract class E : Anys, Not { abstract fun foo(name: String?): Any }
+abstract class F : Not, Anys { abstract fun foo(name: String?): Any }
+abstract class G : Kotlins(), Not { abstract fun foo(name: String?): Any }
+abstract class H : Anys, Strings { abstract fun foo(name: String?): Any }
+fun above(x: Above) {}
+fun below(x: Below) {}
+fun string(x: String) {}
+fun a(x: A) { above(x.foo("")); below(x.foo("")); below(x.foo(null)) }
+fun b(x: B) { above(x.foo("")); below(x.foo("")); below(x.foo(null)) }
+fun c(x: C) { above(x.foo("")); below(x.foo(null)) }
+fun d(x: D) { above(x.foo("")); below(x.foo(null)) }
+fun e(x: E) { below(x.foo("")); below(x.foo(null)) }
+fun f(x: F) { below(x.foo("")); below(x.foo(null)) }
+fun g(x: G) { below(x.foo("")); below(x.foo(null)) }
+fun h(x: H) { string(x.foo("")); string(x.foo(null)) }
+fun main() {}
+// CASE: results of other types beside those of Java
+// NAMES:
+// FILE: JS.java
+public class JS { public String s() { return null; } public String t() { return null; } public String u() { return null; } public java.util.List<String> l() { return null; } }
+// FILE: Main.kt
+interface Nullable { fun s(): Any?; fun t(): CharSequence?; fun u(): String?; fun l(): Collection<String>? }
+interface Present { fun s(): Any; fun t(): CharSequence; fun u(): String; fun l(): Collection<String> }
+abstract class A : JS(), Nullable
+abstract class B : JS(), Present
+abstract class C : Nullable, Present
+fun a(a: A) {
+    println(a.s().length)
+    println(a.t().length)
+    println(a.u().length)
+    println(a.l().size)
+}
+fun b(b: B) {
+    println(b.s() ?: 1)
+    println(b.t() ?: 1)
+    println(b.u() ?: 1)
+    println(b.l() ?: 1)
+}
+fun c(c: C) { println(c.s() ?: 1); println(c.u().length) }
+fun main() {}

@@ -152,6 +152,7 @@ open class W { open val String.a: Int get() = 1 }
 class X : W() { fun v() = "".a }
 fun main() { println(T().t()); println(T().u()); with(T()) { println("".a) }; with(U()) { println("".a) }; with(V(U())) { println("".a) }; println(X().v()) }
 // CASE: beside private ones, and by delegation over final members
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // NAMES:
 open class S { val String.a: Int get() = 1; open val String.b: Int get() = 1; fun String.f() = 1; open fun String.g(): Any = 1; private val String.p: Int get() = 1 }
 interface A { val String.a: Int }
@@ -196,3 +197,15 @@ class C8(i: I8) : S(), I8 by i
 class C9(i: I9) : S(), I9 by i
 class C10(i: I10) : S(), I10 by i
 class C11(i: I11) : S(), I11 by i
+// CASE: delegated members that hide implementations
+// NAMES:
+open class S { open val a: Int get() = 1; open val b: Int get() = 1; open fun f() = 1; open fun g() = 1
+  open val String.a: Int get() = 1; open val String.b: Int get() = 1; open fun String.f() = 1; open fun String.g() = 1 }
+interface I1 { val a: Int; val b: Int; fun f(): Int; fun g(): Int }
+interface I2 { val String.a: Int; val String.b: Int }
+interface I3 { fun String.f(): Int; fun String.g(): Int }
+interface I4 { val String.a: Int; fun f(): Int }
+class C1(i: I1) : S(), I1 by i
+class C2(i: I2) : S(), I2 by i
+class C3(i: I3) : S(), I3 by i
+class C4(i: I4) : S(), I4 by i

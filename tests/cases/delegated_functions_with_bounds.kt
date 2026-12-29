@@ -80,3 +80,22 @@ fun main(d: D, f: F, g: G<Int>) {
     g.same("")
     with(d) { "".ext() }
 }
+// CASE: an interface before the one that overrides its functions
+interface W<T> { fun get(x: T): Any = "wide"; fun same(x: T): Any = "wide"; fun Int.e(): Any = "wide"; fun T.t(): Any = "wide"; fun T.s(): Any = "wide" }
+interface N : W<Int> { override fun get(x: Int): String = "narrow"; override fun same(x: Int): Any = "narrow"; override fun Int.e(): String = "narrow"; override fun Int.t(): String = "narrow"; override fun Int.s(): Any = "narrow" }
+class C : W<Int>, N
+fun a(c: C) = c.get(1).length
+fun b(c: C) = c.same(1)
+fun e(c: C) = with(c) { 1.e().length }
+fun t(c: C) = with(c) { 1.t().length }
+fun s(c: C) = with(c) { 1.s() }
+fun main() { val c = C(); println("${a(c)} ${b(c)} ${e(c)} ${t(c)} ${s(c)}") }
+// CASE: an interface before the one that overrides its functions with bounds
+interface W<T> { fun <U : T> get(x: U): Any = "wide"; fun <U : T> same(x: U): Any = "wide"; fun <U : T> U.e(): Any = "wide"; fun <U : T> U.s(): Any = "wide" }
+interface N<Q : Number> : W<Q> { override fun <U : Q> get(x: U): String = "narrow"; override fun <U : Q> same(x: U): Any = "narrow"; override fun <U : Q> U.e(): String = "narrow"; override fun <U : Q> U.s(): Any = "narrow" }
+class C : W<Int>, N<Int>
+fun a(c: C) = c.get(1).length
+fun b(c: C) = c.same(1)
+fun e(c: C) = with(c) { 1.e().length }
+fun s(c: C) = with(c) { 1.s() }
+fun main() { val c = C(); println("${a(c)} ${b(c)} ${e(c)} ${s(c)}") }

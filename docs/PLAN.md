@@ -658,6 +658,8 @@ that returns one. None has a fix planned yet.
   calls `W(1).p(V(""))` of a library that ours compiled fails with a `NoSuchMethodError`.
 - With `-jvm-default=disable`, `abstract class C : S(), J` for an `open class S : Base<V>` that inherits a `val x: Any`
   with a body, and an `interface J : Base<V> { override val x: String }`: refused, as the types don't match.
+- `with(c) { 1.p.length }` for a `class C : W, N` with `interface N : W` that overrides `val Int.p: Any` as a `String`: the
+  first interface's property counts, so that `length` is unresolved. For functions the more specific one does.
 - Errors of calls of a member with a bounded type parameter have other names than JetBrains': `"".held` for a
   `val <U : Int> U.held` says CANNOT_INFER_PARAMETER_TYPE, not UNRESOLVED_REFERENCE_WRONG_RECEIVER, and
   `d.list(listOf(""))` for a `fun <U : List<Int>> list(x: U)` lacks the ARGUMENT_TYPE_MISMATCH at its argument.

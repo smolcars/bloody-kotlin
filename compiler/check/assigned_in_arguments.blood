@@ -29,20 +29,113 @@ fn CheckerPtr.arg_lambda_narrows(c: check.CheckerPtr, x: syntax.CallPtr) -> aren
     before
 }
 
-/// Ends the unstable smart casts of the variables in `before` after the call `x`, which has run its lambdas: after `f(g { x = null }, 1)`, `x.length` is one of a `String?`. A lambda that may run at any time keeps the casts of what it assigns unstable: `run3({ z = null }, {}); z.plus(1)`.
-fn CheckerPtr.end_unstable(c: check.CheckerPtr, x: syntax.CallPtr, before: arena.Table<types.VarSymPtr, types.Type>) needs { arena.Memory } {
-    let kept = arena.Row<types.VarSymPtr> {}
-    for a in x.get().args.view() { if syntax.node(a) is .Lambda(l) && !l.get().in_place && (!l.get().inline || l.get().crossinline) { kept.push_all(c.watched_vars(arena.Row.of<syntax.Node>([syntax.BlockPtr.node_of(l.get().body)]))) } }
-    let walk = before.walk()
-    while walk.next() is .Some((v, _)) {
-        if c.get().state.r#scope.narrowed_unstable(v).kind == .Invalid || kept.any_match({ other => other == v }) { continue }
-        c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true })
+/// The lambdas in the arguments of `x` that run during the call and that K2 goes on from when the call ends, see `add_open_lambdas`.
+fn lambdas_in_arguments(x: syntax.CallPtr) -> arena.Row<syntax.Node> needs { arena.Memory } {
+    let lambdas = arena.Row<syntax.Node> {}
+    for a in x.get().args.view() { add_open_lambdas(a, mut lambdas) }
+    lambdas
+}
+
+/// Adds those lambdas in the argument `x`. A call that gives the argument its value, or that of a branch, ends with the call around it in K2, and so do its lambdas: the
+/// `run` in `f(run { s = null; 1 })`, but not in `f(run { s = null; 1 }.hashCode())`.
+priv fn add_open_lambdas(x: syntax.Node, mut lambdas: arena.Row<syntax.Node>) needs { arena.Memory } {
+    match syntax.node(check.unchecked(x)) {
+        .Lambda(lambda) => if runs_during_call(lambda) { lambdas.push(lambda.as_node()) }
+        .Call(call) => { for a in call.get().args.view() { add_open_lambdas(a, mut lambdas) } }
+        .Index(index) => { for a in index.get().args.view() { add_open_lambdas(a, mut lambdas) } }
+        .Spread(e) => add_open_lambdas(e.get().x, mut lambdas)
+        .NotNull(e) => add_open_lambdas(e.get().x, mut lambdas)
+        .Binary(e) => {
+            let op = e.get().op
+            if (op is syntax.ELVIS | syntax.IN | syntax.NOT_IN) { add_open_lambdas(e.get().x, mut lambdas) }
+            if (op is syntax.ELVIS | syntax.PLUS | syntax.MINUS | syntax.STAR | syntax.SLASH | syntax.PERCENT) || check.is_range_op(op) { add_open_lambdas(e.get().y, mut lambdas) }
+        }
+        .If(e) => {
+            add_open_lambdas(check.last_expr(.Some(e.get().then)), mut lambdas)
+            add_open_lambdas(check.last_expr(e.get().otherwise), mut lambdas)
+        }
+        .When(e) => { for branch in e.get().branches.view() { add_open_lambdas(check.last_expr(.Some(branch.get().body)), mut lambdas) } }
+        .Try(e) => {
+            add_open_lambdas(check.last_expr(.Some(e.get().body)), mut lambdas)
+            for caught in e.get().catches.view() { add_open_lambdas(check.last_expr(.Some(caught.get().body)), mut lambdas) }
+        }
+        _ => {}
     }
 }
 
-/// Counts the variables of `arg_lambda_vars` as assigned by an earlier argument (`arg_assigned`), and adds them to `assigned`.
+/// Whether what a condition said of the variable `name` still holds after `code`, a branch or a later argument of a call, though that assigns values that fit it. After code that may run at any time
+/// each read decides. A branch ends with what its assignments left, so only those that K2 doesn't see there count here: by the lambda of a call that gives the branch its value, which isn't done when
+/// the `if` ends. `if (s == null) return else run { s = "a" }` leaves `s` not null, but `else { run { s = "a" }; f() }` doesn't. An argument may assign it on some of its paths.
+fn CheckerPtr.outlives_fitting(c: check.CheckerPtr, code: syntax.Node, name: arena.Bytes) -> bool needs { arena.Memory } {
+    if has_name(check.escaping_assigns(code), name) { return true }
+    let harmless = arena.Row<syntax.AssignPtr> {}
+    if syntax.node(code) is .Block(branch) {
+        let lambdas = arena.Row<syntax.Node> {}
+        add_open_lambdas(check.last_expr(.Some(branch)), mut lambdas)
+        for lambda in lambdas.view() { harmless.push_all(c.assignments_in(lambda, name)) }
+    } else {
+        syntax.inspect(code, { n =>
+            if syntax.node(n) is .Lambda(_) | .ObjectExpr(_) | .LocalFun(_) | .LocalClass(_) | .While(_) | .For(_) | .Try(_) { return false }
+            if syntax.node(n) is .Assign(assignment) { harmless.push(assignment) }
+            true
+        })
+    }
+    // A local that hides the variable has assignments of its own.
+    !c.assignments_in(code, name).any_match({ assignment => !harmless.any_match({ other => other == assignment }) })
+}
+
+/// Whether `code` assigns the variable `name` itself, and not in a lambda
+priv fn assigns_itself(code: arena.Row<syntax.Node>, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let found = false
+    for x in code.view() {
+        syntax.inspect(x, { n =>
+            if assigned_name(n) is .Some(other) && other.eq(name) { found = true }
+            !found && !(syntax.node(n) is .Lambda(_))
+        })
+    }
+    found
+}
+
+/// Forgets what is known of the variables that the lambdas in the arguments of `x` assign, now that it returns. That is also what the arguments after them said: `f(run { s = null; 1 }, s!!)`
+/// leaves `s` nullable. Not if one of these assigns the variable, too, but for the values that it isn't.
+priv fn CheckerPtr.forget_assigned_in_lambdas(c: check.CheckerPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    if !c.has_vars() { return }
+    let arguments = x.get().args
+    for i in 0..arguments.len() {
+        // Those of the call itself are checked last, and leave what they assign.
+        if syntax.node(arguments.at(i)) is .Lambda(_) { continue }
+        let lambdas = arena.Row<syntax.Node> {}
+        add_open_lambdas(arguments.at(i), mut lambdas)
+        for v in c.assigned_in_place(lambdas).view() {
+            let scope = c.get().state.r#scope
+            if c.has_exclusions(v) { c.add_narrow(check.Narrow { sym: v, t: v.get().type, only_not: true, is_reassigned: true, is_assigned: scope.is_assigned(v) }) }
+            if assigns_itself(arguments.from(i + 1), v.get().name) { continue }
+            if !types.Type.same(scope.narrowed(v), v.get().type) || scope.narrowed_unstable(v).kind != .Invalid { c.add_narrow(check.Narrow { sym: v, t: v.get().type }) }
+            c.drop_members(v)
+        }
+    }
+}
+
+/// Ends the unstable smart casts of the variables in `before` after the call `x`, which has run its lambdas: after `f(g { x = null }, 1)`, `x.length` is one of a `String?`. Of a variable
+/// that only lambdas that may run at any time assign, each read decides whether it holds: `run3({ z = null }, {}); z.plus(1)`.
+fn CheckerPtr.end_unstable(c: check.CheckerPtr, x: syntax.CallPtr, before: arena.Table<types.VarSymPtr, types.Type>) needs { arena.Memory } {
+    c.forget_assigned_in_lambdas(x)
+    if before.len() == 0 { return }
+    let ended = c.assigned_in_place(x.get().args)
+    let walk = before.walk()
+    while walk.next() is .Some((v, _)) {
+        let cast = c.get().state.r#scope.narrowed_unstable(v)
+        if cast.kind == .Invalid { continue }
+        let holds = c.get().flow_vars.nested_assigns.get(v).len() > 0 && !ended.any_match({ other => other == v })
+        c.add_narrow(check.Narrow { sym: v, t: if holds { cast } else { v.get().type }, is_reassigned: !holds })
+    }
+}
+
+/// Counts the variables that lambdas inside of the argument `a` assign as assigned by an earlier argument (`arg_assigned`), and adds them to `assigned`. As with `arg_lambda_vars`, not for a
+/// lambda that is the argument itself. Here it's all of them: a later argument may rule out values of one that nothing is known of yet.
 fn CheckerPtr.mark_arg_assigned(c: check.CheckerPtr, a: syntax.Node, assigned: rt.Ptr<arena.Row<types.VarSymPtr>>) needs { arena.Memory } {
-    for v in c.arg_lambda_vars(a).view() {
+    if syntax.node(a) is .Lambda(_) { return }
+    for v in c.assigned_vars(check.inner_lambdas(a)).view() {
         let value = c.get().flow_vars.arg_assigned.get(v) + 1
         c.update { it => it.flow_vars.arg_assigned.put(v, value) }
         assigned.set(assigned.get().with(v))

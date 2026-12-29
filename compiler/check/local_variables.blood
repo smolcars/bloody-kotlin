@@ -57,7 +57,7 @@ priv fn CheckerPtr.check_variable(c: check.CheckerPtr, s: syntax.VarStmtPtr, sit
     }
     let t = found.t
     let v = types.VarSymPtr.new_(types.VarSym { name: s.get().name, type: t, kind: .Local, mutable: s.get().mutable, decl: s.as_node(), deferred: s.get().init.is_nil() && !s.get().lateinit })
-    s.update { it => it.sym = v }
+    s.update { it => it.sym = .Some(v) }
     if found.is_uninferred {
         c.update { it => it.pcla_state.uninferred.put(v, true) }
     }
@@ -109,7 +109,7 @@ priv fn CheckerPtr.type_of_value(c: check.CheckerPtr, s: syntax.VarStmtPtr) -> V
     // `var x = y` of a `y` that is smart cast is of the declared type of `y`, and smart cast as that is, as with kotlinc. For a `val`, only the box of a primitive or of
     // a value class shows it.
     // shortcut: a copy of a copied enum has the enum's type: here a loop that assigns the variable ends its smart cast. Until loops keep it.
-    let copies_cast = syntax.node(s.get().init) is .Ident(name) && !name.get().sym.is_nil() && name.get().sym.get().cast_from is .Some(_)
+    let copies_cast = syntax.node(s.get().init) is .Ident(name) && name.get().sym is .Some(sym) && sym.get().cast_from is .Some(_)
     if is_cast && !copies_cast && (s.get().mutable || t.is_primitive() || types.unboxed(t)) { found = VariableType { t: declared, narrowed: t, ..found } }
     // As in K2 (KT-79526), `val a = x.foo` is of the getter's type if the getter's condition, which implies `returnsNotNull()`, holds for a variable `x`.
     if c.get().flow_vars.getter_refined.find(s.get().init) is .Some(refined) { found = VariableType { t: refined, ..found } }
@@ -118,7 +118,7 @@ priv fn CheckerPtr.type_of_value(c: check.CheckerPtr, s: syntax.VarStmtPtr) -> V
 
 /// Declares the variable of `s` in the current scope.
 priv fn CheckerPtr.declare_variable(c: check.CheckerPtr, s: syntax.VarStmtPtr) needs { arena.Memory } {
-    let v = s.get().sym
+    let v = s.get().symbol()
     let scope = c.get().state.r#scope
     // A local with the name of an entry of the lambda's destructured parameter shadows it.
     if !c.get().in_param_destructure && c.shadow_param_entry(v) || scope.declare(v) { return }
@@ -136,8 +136,9 @@ priv fn CheckerPtr.declare_variable(c: check.CheckerPtr, s: syntax.VarStmtPtr) n
 
 /// Reports that nothing infers the type parameters of the local variable that `x` reads, if it declares some, as K2 does: `passIt(1)` of a `val <T> passIt`.
 pub fn CheckerPtr.generic_local_read(c: check.CheckerPtr, x: syntax.IdentPtr) needs { arena.Memory } {
-    if x.get().sym.is_nil() || x.get().sym.get().kind != .Local { return }
-    let .VarStmt(s) = syntax.node(x.get().sym.get().decl) else { return }
+    let v = x.get().sym ?? { return }
+    if v.get().kind != .Local { return }
+    let .VarStmt(s) = syntax.node(v.get().decl) else { return }
     // The checks of a delegate read it where it is declared, which isn't a read that the code writes.
     if x.get().expr_base.p.line < s.get().name_p.line || x.get().expr_base.p.line == s.get().name_p.line && x.get().expr_base.p.col <= s.get().name_p.col { return }
     for i in 0..s.get().type_params.len() { c.refuse(x.get().expr_base.p, checks.VariableProblem.UninferredTypeParameter.error(), [s.get().type_params.at(i).get().name.to_str()]) }
@@ -185,9 +186,11 @@ priv fn CheckerPtr.cond_val(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax.N
 priv fn CheckerPtr.lasting_narrows(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let lasting = arena.Row<check.Narrow> {}
     for i in 0..narrows.len() {
-        let narrow = narrows.at(i)
-        let is_constant = !narrow.sym.get().mutable && (narrow.recv.is_nil() || !narrow.recv.get().mutable)
-        let is_variable = narrow.recv.is_nil() && check.is_var(narrow.sym)
+        // That `x` assigns a variable is known here already, and a later read of `v` doesn't assign it again.
+        let narrow = check.Narrow { is_reassigned: false, ..narrows.at(i) }
+        if narrow.only_not && narrow.not.is_none() { continue }
+        let is_constant = !narrow.sym.get().mutable && (if narrow.recv is .Some(recv) { !recv.get().mutable } else { true })
+        let is_variable = narrow.recv.is_none() && check.is_var(narrow.sym)
         // Of a `var` that the lambda it is in assigns too, that it isn't null or is of a type: a read says whether the smart cast is stable.
         let is_positive = is_variable && !narrow.only_not && narrow.not.is_none() && narrow.t.kind != .Invalid && !types.may_be_null(narrow.t)
         if is_constant || is_variable && c.aliasable(narrow) || is_positive && c.var_stable(narrow.sym, types.INVALID_TYPE) { lasting.push(narrow) }
@@ -202,8 +205,8 @@ priv fn CheckerPtr.lasting_narrows(c: check.CheckerPtr, narrows: arena.Row<check
 pub fn CheckerPtr.bind_value(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax.Node, is_typed: bool) needs { arena.Memory } {
     if !is_typed {
         c.note_entry_value(v, x)
-        let (key, is_known) = c.narrow_key_of(x)
-        if is_known && c.aliasable(key) { c.alias(v, key) }
+                // `v = v` and `v = v.next` end what the old value told.
+                if c.narrow_key_of(x) is .Some(key) && c.variable_of(flow_key(key)) != v && c.aliasable(key) { c.alias(v, key) }
     }
     if v.get().mutable || !types.may_be_null(v.get().type) { return }
     let implied = c.aliasable_narrows(joined_narrows(c.safe_receivers(x), c.safe_cast_non_null(x)))
@@ -212,8 +215,7 @@ pub fn CheckerPtr.bind_value(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax.
     if call is .Some(call) { implied = joined_narrows(implied, c.aliasable_narrows(c.contract_narrows(call, 2))) }
     if syntax.node(x) is .Member(m) && m.get().safe {
         // The stable property that it reads: `t != null` after `val t = a?.b` says that `a.b` isn't null, as in K2.
-        let (key, is_known) = c.member_key(m, syntax.node(x).type())
-        if is_known && types.may_be_null(key.t) && c.aliasable(key) { implied = joined_narrows(implied, arena.Row.of([check.Narrow { t: key.t.non_null(), ..key }])) }
+        if c.member_key(m, syntax.node(x).type()) is .Some(key) && types.may_be_null(key.t) && c.aliasable(key) { implied = joined_narrows(implied, arena.Row.of([check.Narrow { t: key.t.non_null(), ..key }])) }
     }
     if implied.len() == 0 { return }
     c.update { it => it.flow_vars.implied.put(v, implied) }
@@ -250,15 +252,15 @@ priv fn CheckerPtr.type_before_casts(c: check.CheckerPtr, x: syntax.Node, t: typ
     match syntax.node(x) {
         .Member(m) => c.declared_property_type(m)
         .Ident(name) => {
-            if !name.get().sym.is_nil() && name.get().sym.get().cast_from is .Some(declared) { return declared.get() }
-            if name.get().member is .Some(member) { c.declared_property_type(member) } else if !name.get().sym.is_nil() && name.get().sym.get().delegate.is_nil() { c.own_prop_type(name.get().sym) } else { types.INVALID_TYPE }
+            if name.get().sym is .Some(sym) && sym.get().cast_from is .Some(declared) { return declared.get() }
+            if name.get().member is .Some(member) { c.declared_property_type(member) } else if name.get().sym is .Some(sym) && sym.get().delegate.is_none() { c.own_prop_type(sym) } else { types.INVALID_TYPE }
         }
         .This(this) => {
-            if !this.get().recv.is_nil() {
-                this.get().recv.get().type
+            if this.get().recv is .Some(recv) {
+                recv.get().type
             } else {
                 let (narrowed, is_narrowed) = c.narrowed_this()
-                if is_narrowed && types.Type.same(narrowed, t) { c.get().state.this.get().type } else { types.INVALID_TYPE }
+                if is_narrowed && types.Type.same(narrowed, t) && c.get().state.this is .Some(this) { this.get().type } else { types.INVALID_TYPE }
             }
         }
         _ => types.INVALID_TYPE
@@ -271,7 +273,9 @@ fn CheckerPtr.note_cast_value(c: check.CheckerPtr, v: types.VarSymPtr, x: syntax
     if declared.kind != .Invalid && c.enum_type(declared) != c.enum_type(v.get().type) { v.update { it => it.cast_from = .Some(types.TypePtr.new_(declared)) } }
 }
 
-priv fn CheckerPtr.declared_property_type(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
-    if m.get().prop.is_nil() || m.get().safe || m.get().x.is_nil() { return types.INVALID_TYPE }
-    types.subst_apply(c.member_subst(syntax.node(m.get().x).type(), m.get().prop.get().owner), m.get().prop.get().type)
+/// The type that the property `m` is declared with, for the receiver's type arguments. It's invalid for a safe call.
+fn CheckerPtr.declared_property_type(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
+    let prop = m.get().prop ?? { return types.INVALID_TYPE }
+    if m.get().safe || m.get().x.is_nil() { return types.INVALID_TYPE }
+    types.subst_apply(c.member_subst(syntax.node(m.get().x).type(), prop.get().owner), prop.get().type)
 }

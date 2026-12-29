@@ -11,22 +11,31 @@ fn QualifiedCall.on_value(q: QualifiedCall) -> types.Type needs { arena.Memory }
     // `requireNotNull(x).let { x.f() }`: the arguments are evaluated once the receiver's call has returned.
     if !callee.get().safe && syntax.node(callee.get().x) is .Call(before) { narrows.push_all(c.return_narrows(before)) }
     if narrows.len() == 0 && !callee.get().safe { return q.on_receiver(receiver, for_nullable) }
-    CheckerPtr.push(c)
-    c.get().state.r#scope.set_narrows(narrows)
-    let start = c.get().state.r#scope.narrows().len()
-    if !callee.get().safe {
-        let t = q.on_receiver(receiver, for_nullable)
-        c.pop_keeping(start)
+    // `a?.f(y!!)`: they are only evaluated if the receiver isn't null.
+    let arguments = c.enter_optional(x.get().args, narrows)
+    if !callee.get().safe { arguments.exits = arena.Row<arena.Ref<BranchExit>> {} }
+    let known = c.get().state.r#scope.narrows().len()
+    let on_present = if callee.get().safe { QualifiedCall { want: q.want_if_present(), ..q } } else { q }
+    let t = on_present.on_receiver(receiver, for_nullable)
+    if !callee.get().safe && !arguments.does_assign {
+        // What the arguments of `requireNotNull(x).f(y!!)` say holds after it.
+        c.pop_keeping(known)
         return t
     }
-    let t = (QualifiedCall { want: q.want_if_present(), ..q }).on_receiver(receiver, for_nullable)
-    // `a?.f(y!!)`: the arguments are only evaluated if the receiver isn't null, so what they say of values, or assign, holds after the call only if it does without it, too.
-    let is_changed = c.get().state.r#scope.narrows().len() > start
-    // After `a?.let { b = f(); return b }` `a` is null, so nothing has been assigned.
-    let end = arena.Ref.new(if is_changed { c.exit_here(if callee.get().nothing { types.NOTHING_TYPE } else { types.UNIT_TYPE }) } else { check.BranchExit {} })
-    CheckerPtr.pop(c)
-    if is_changed { c.merge(arena.Row.of([end, c.start_exit(arena.Row<check.Narrow> {})])) }
+    c.leave_optional(arguments, x.get().args.any_match({ argument => does_argument_jump(argument) }))
     t
+}
+
+/// Whether the call that takes `argument` never returns: it always jumps, or it's a lambda that the call runs and that does.
+priv fn does_argument_jump(argument: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(argument) {
+        .Lambda(lambda) => {
+            // The code after a `return@let` in it is reached. An anonymous function's own `return` isn't noted.
+            if !lambda.get().once && !lambda.get().at_least_once || lambda.get().anon { return false }
+            lambda.get().body is .Some(body) && types.Type.same(body.get().t, types.NOTHING_TYPE) && !check.returns_to(lambda)
+        }
+        _ => never_completes(argument)
+    }
 }
 
 /// The type expected of the receiver: `Long` for an operation on literals where a `Long` is expected, as for `1 + 2`. So for `1 shl 31`,
@@ -52,7 +61,7 @@ priv fn QualifiedCall.on_receiver(q: QualifiedCall, receiver: types.Type, for_nu
     if types.may_be_null(receiver) && !receiver.is_platform && !callee.get().safe && for_nullable.is_nil() {
         return if name.is("plus") { q.plus_on_nullable(receiver) } else { q.to_string_on_nullable(receiver) }
     }
-    let receiver = c.call_bound(receiver, x, name)
+    let receiver = c.call_bound(receiver, x, callee)
     let class = c.class_of_type(receiver)
     if !class.is_nil() && q.of_inner_class(class, receiver) is .Some(t) { return t }
     if !for_nullable.is_nil() { return q.finished(c.resolve(x, for_nullable, q.want, q.sink), receiver) }
@@ -172,7 +181,7 @@ priv fn QualifiedCall.of_extension_property(q: QualifiedCall, class: types.Class
     callee.update { it => it.expr_base.t = new_value }
     let getter = callee.get().getter
     // It takes implicit receivers, as where it's only read.
-    if !getter.is_nil() && getter.get().ext { c.dsl_member(callee.as_node(), callee, true, getter.get().owner, callee.get().name, .Getter(callee, getter)) }
+    if getter is .Some(getter) && getter.get().ext { c.dsl_member(callee.as_node(), callee, true, getter.get().owner, callee.get().name, .Getter(callee, getter)) }
     .Some(c.invoke_value(x, callee.get().expr_base.t, q.want, q.sink))
 }
 
@@ -196,7 +205,9 @@ priv fn QualifiedCall.of_property(q: QualifiedCall, class: types.ClassSymPtr, re
     // As in K2, a property that is invoked is no operator, so an extension that is one comes first: for the `component1` of `val [a] = x` (KT-65760).
     let has_operator = (x.get().operator || c.convention_call(x)) && c.ext_callees_for(name, receiver, .Some(x)).any_match({ other => other.f.get().operator && c.may_take(other.f, x) })
     let property = c.user_prop(class, name)
-    if functions.len() > 0 && !c.prop_takes(property, functions, x) || property.is_nil() || has_operator { return .None }
+    let property = property ?? { return .None }
+    if functions.len() > 0 && !c.prop_takes(property, functions, x) { return .None }
+    if has_operator { return .None }
     let is_misfit = !c.prop_visible(property) || inferring(property) || !c.invoke_fits(property, x)
     if is_misfit && !c.ext_callees(name, receiver).is_nil() { return .None }
     if !callee.get().safe { return .Some(q.invoke_property(property, receiver)) }
@@ -220,19 +231,18 @@ priv fn QualifiedCall.invoke_property(q: QualifiedCall, property: types.VarSymPt
         q.refuse_callee(.NotAFunction, ["'${c.shown(receiver)}'"])
         return c.refused_call(x)
     }
-    callee.update { it => it.prop = property }
+    callee.update { it => it.prop = .Some(property) }
     if !c.prop_visible(property) { c.invisible_prop(callee.get().expr_base.p, property) }
     callee.update { it => it.expr_base.t = types.subst_apply(c.member_subst(receiver, property.get().owner), property.get().type) }
     if c.stable_on(property, receiver) {
         // `a.f()` after `a.f != null` has the smart cast that a read of `a.f` has.
         callee.update { it => it.x = checked(callee.get().x, receiver).as_node() }
-        let (known, is_known) = c.narrow_key_of(callee.as_node())
-        if is_known && known.t.kind != .Invalid && !types.Type.same(known.t, callee.get().expr_base.t) {
+        if c.narrow_key_of(callee.as_node()) is .Some(known) && known.t.kind != .Invalid && !types.Type.same(known.t, callee.get().expr_base.t) {
             callee.update { it => it.cast = needs_cast(callee.get().expr_base.t, known.t) }
             callee.update { it => it.expr_base.t = known.t }
         }
     }
-    if property.get().contexts.len() > 0 || !property.get().alt.is_nil() {
+    if property.get().contexts.len() > 0 || property.get().alt.is_some() {
         callee.update { it => it.x = checked(callee.get().x, receiver).as_node() }
         let value = c.context_read(callee.as_node(), callee.get().expr_base.t, NO_WANT)
         callee.update { it => it.expr_base.t = value }
@@ -244,7 +254,7 @@ priv fn QualifiedCall.invoke_property(q: QualifiedCall, property: types.VarSymPt
 
 /// The type of the call of a function that gives a `t`, once it's checked that it can be called this way.
 priv fn QualifiedCall.finished(q: QualifiedCall, t: types.Type, receiver: types.Type) -> types.Type needs { arena.Memory } {
-    let result = if q.x.get().sym.is_nil() { t } else { q.check_modifiers(t, receiver) }
+    let result = if q.x.get().sym.is_none() { t } else { q.check_modifiers(t, receiver) }
     if q.callee.get().safe {
         if q.sink is .Some(sink) && result.has_vars() { sink.later(.SafeType(q.callee, result)) }
         result = result_or_null(q.callee, result)
@@ -255,7 +265,7 @@ priv fn QualifiedCall.finished(q: QualifiedCall, t: types.Type, receiver: types.
 
 /// Checks that the function has the modifier that an infix or operator call needs, and returns the type of the call.
 priv fn QualifiedCall.check_modifiers(q: QualifiedCall, t: types.Type, receiver: types.Type) -> types.Type needs { arena.Memory } {
-    let (c, x, callee, f) = (q.c, q.x, q.callee, q.x.get().sym)
+    let (c, x, callee, f) = (q.c, q.x, q.callee, q.x.get().function())
     x.update { it => it.builtin = f.get().builtin }
     let lacks_infix = x.get().infix && !f.get().infix
     let lacks_operator = x.get().operator && !f.get().operator

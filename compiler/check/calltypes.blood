@@ -30,9 +30,9 @@ struct WrittenCall {
 struct CallNotes {
     /// The calls whose type variables may still be open, with the function each one calls
     functions: arena.Table<syntax.CallPtr, check.CandidatePtr>
-    /// The calls that end the branches of an argument and are solved with the call that takes
+    /// The calls and operators that end the branches of an argument and are solved with the call that takes
     /// it, or false for those by whose types an overload is chosen
-    kept: arena.Table<syntax.CallPtr, bool>
+    kept: arena.Table<syntax.Node, bool>
     /// What the inference found for the type variables of such calls
     solved: arena.Table<types.TypeParamSymPtr, types.Type>
     /// The functions that the inference chose for calls of several candidates
@@ -116,6 +116,7 @@ fn CheckerPtr.keep_branches_open(c: CheckerPtr, x: syntax.CallPtr, want: types.T
     let found: Vec<syntax.CallPtr> = []
     if !calls_in(x.as_node(), mut found) { return }
     c.keep_open(found, true)
+    c.keep_operators_open(operators_in(x.as_node()), true)
 }
 
 /// Undoes that for the arguments of `x`, by whose types an overload is chosen.
@@ -126,12 +127,13 @@ fn CheckerPtr.close_branches(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Mem
         let _ = calls_in(args.at(i), mut found)
     }
     c.keep_open(found, false)
+    c.keep_operators_open(operators_in(x.as_node()), false)
 }
 
 /// Whether an overload is chosen by the types of `calls`.
 fn CheckerPtr.chooses_overload(c: CheckerPtr, calls: [syntax.CallPtr]) -> bool needs { arena.Memory } {
     calls.any({ call =>
-        c.call_notes().get().kept.find(call) == .Some(false)
+        c.call_notes().get().kept.find(call.as_node()) == .Some(false)
     })
 }
 
@@ -140,10 +142,12 @@ fn CheckerPtr.chooses_overload(c: CheckerPtr, calls: [syntax.CallPtr]) -> bool n
 fn CheckerPtr.keep_tree_open(c: CheckerPtr, x: syntax.Node) -> Option<check.SystemPtr> needs { arena.Memory } {
     let found: Vec<syntax.CallPtr> = []
     let is_part = c.get().checking.ela_arg == x || c.get().checking.unit_last == x || c.get().checking.branch_sink.is_some() || c.hinted(x) || c.in_builder()
-    if is_part || !calls_in(x, mut found) || found.is_empty() || c.chooses_overload(found) || c.ends_in_member(x) {
-        return .None
-    }
+    if is_part || !calls_in(x, mut found) { return .None }
+    let operators = operators_in(x)
+    let is_choice = c.chooses_overload(found) || operators.any({ operator => c.call_notes().get().kept.find(operator) == .Some(false) })
+    if found.is_empty() && operators.is_empty() || is_choice || c.ends_in_member(x) { return .None }
     c.keep_open(found, true)
+    c.keep_operators_open(operators, true)
     let sys = check.new_system(c)
     let _ = c.enter_tree(.Some(sys))
     if check.own_branches(x) { c.update { it => it.checking.branch_sink = .Some(sys) } }
@@ -199,19 +203,22 @@ fn SystemPtr.open_join(s: SystemPtr, a: types.Type, b: types.Type, at: syntax.Po
 /// Forgets whether `calls` stay open.
 fn CheckerPtr.release(c: CheckerPtr, calls: [syntax.CallPtr]) needs { arena.Memory } {
     let kept = c.call_notes().get().kept
-    for call in calls { kept.remove(call) }
+    for call in calls { kept.remove(call.as_node()) }
 }
 
 fn CheckerPtr.keep_open(c: CheckerPtr, calls: [syntax.CallPtr], open: bool) needs { arena.Memory } {
     let kept = c.call_notes().get().kept
-    for call in calls { kept.set(call, open) }
+    for call in calls { kept.set(call.as_node(), open) }
+}
+
+fn CheckerPtr.keep_operators_open(c: CheckerPtr, operators: [syntax.Node], open: bool) needs { arena.Memory } {
+    let kept = c.call_notes().get().kept
+    for x in operators { kept.set(x, open) }
 }
 
 /// Whether the value of `x`, which may not be checked yet, comes from a call that stays open.
 fn CheckerPtr.stays_open(c: CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
-    if syntax.node(x) is .Call(call) {
-        return c.call_notes().get().kept.get(call)
-    }
+    if syntax.node(x) is .Call(_) || is_operator_end(x) { return c.call_notes().get().kept.get(x) }
     for operand in operands_of(x) {
         if c.stays_open(operand) { return true }
     }
@@ -239,6 +246,60 @@ fn calls_in(x: syntax.Node, mut found: Vec<syntax.CallPtr>) -> bool needs { aren
             }
             true
         }
+    }
+}
+
+/// The operators and indices that end the branches of `x`, or those of the arguments of the calls that do. They become calls once they are checked. One with
+/// a part that isn't typed at once is typed alone.
+fn operators_in(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
+    let found: Vec<syntax.Node> = []
+    let is_call = false
+    let parts = arena.Row.of(operands_of(x))
+    if syntax.node(x) is .Call(call) {
+        // The parameters of `f<String>(…)` have their types.
+        if call.get().type_args.len() > 0 { return found }
+        is_call = true
+        parts = call.get().args
+    }
+    for part in parts.view() {
+        if !is_operator_end(part) { found.append_copy(operators_in(part)) } else if !is_call && is_typed_at_once(part) { found.push(part) }
+    }
+    found
+}
+
+/// Whether `x` is an index or an operator other than one of literals, which can call a generic function.
+fn is_operator_end(x: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(x) {
+        .Index(_) => true
+        .Unary(operator) => [syntax.MINUS, syntax.PLUS, syntax.NOT].any({ op => op == operator.get().op }) && !is_open_literal(x)
+        .Binary(operator) => gives_call(operator) && !is_open_literal(x)
+        _ => false
+    }
+}
+
+/// Whether the operator `x` calls a function that decides its type.
+fn gives_call(x: syntax.BinaryPtr) -> bool needs { arena.Memory } {
+    [syntax.PLUS, syntax.MINUS, syntax.STAR, syntax.SLASH, syntax.PERCENT, syntax.RANGE, syntax.RANGE_LT, syntax.UNTIL, syntax.DOWN_TO].any({ op => op == x.get().op })
+}
+
+priv fn is_typed_at_once(x: syntax.Node) -> bool needs { arena.Memory } {
+    let args = match syntax.node(x) {
+        .Index(index) => index.get().args
+        .Binary(operator) => arena.Row.of<syntax.Node>([operator.get().y])
+        _ => arena.Row<syntax.Node> {}
+    }
+    let calls: Vec<syntax.CallPtr> = []
+    !args.any_match({ arg => !calls_in(arg, mut calls) })
+}
+
+/// The call that `x` is or that an operator or an index has become.
+fn call_behind(x: syntax.Node) -> Option<syntax.CallPtr> needs { arena.Memory } {
+    match syntax.node(x) {
+        .Call(call) => .Some(call)
+        .Index(index) => index.get().call
+        .Unary(operator) => operator.get().call
+        .Binary(operator) => operator.get().call
+        _ => .None
     }
 }
 
@@ -427,7 +488,7 @@ priv fn CheckerPtr.is_error(c: CheckerPtr, x: syntax.Node) -> bool needs { arena
 priv struct OpenEnd { cd: check.CandidatePtr, call: syntax.CallPtr }
 
 priv fn CheckerPtr.open_end(c: CheckerPtr, x: syntax.Node) -> Option<OpenEnd> needs { arena.Memory } {
-    let .Call(call) = syntax.node(x) else { return .None }
+    let .Some(call) = call_behind(x) else { return .None }
     let .Some(cd) = c.call_notes().get().functions.find(call) else { return .None }
     .Some(OpenEnd { cd, call })
 }

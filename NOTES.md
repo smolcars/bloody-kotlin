@@ -1,27 +1,20 @@
-# From nil handles to Option by script (work in progress)
+# From nil handles to Option by script
 
-`uses.py TYPE`, run in a checkout, prints every use of a handle type and counts them.
-`go_names.py` reads the types. The converter `nil_to_option.py` is not written yet.
+    python3 nil_to_option.py syntax.BlockPtr [-v] [--dry] [--real syntax.While.body]...
 
-Trial type: `syntax.BlockPtr` (get 253, as_node 195, is_nil 188, update 27, h 5).
+Run it in a clean checkout, one type at a time (15 to 30 seconds), then commit what it did and work through the list it prints.
+`-v` also says which fields, parameters and results may be nil and why, and which of them the listed places come from.
+`--real FIELD` says that a field is always there. The handle becomes `std.NonZeroU32`, so making one from nothing stops at once.
 
-## Design
-- Site: an expression of type T. Slot: the field, parameter, result, local or payload it comes from.
-- A slot can be nil when it is built as `T {}`, given a nil slot or tested with `is_nil` (until nothing changes).
-  Receivers of methods and elements of lists stay T; tests on them are listed.
-- Such a slot becomes `Option<T>` / `= .None`; a T that goes in becomes `.Some(e)`, `T {}` becomes `.None`.
-- `!E.is_nil() && ...` -> `E is .Some(v) && ...`, with v used in what follows and in the block.
-- `if E.is_nil() { leaves }` -> `let v = E ?? { leaves }`, joined with a `let v = E` right before it.
-- `if P || E.is_nil() || R { leaves }` -> `if P {..}`, `let v = E ?? {..}`, `if R {..}`.
-- `if E.is_nil() { A } else { B }` -> `if E is .Some(v) { B } else { A }`.
-- Not needed afterwards: `is_none()` / `is_some()`.
+It changes what is nil somewhere: given `T {}`, left out where a record is made, or tested while a value that may be nil goes there.
+A field that is only left out while its record is made keeps T and loses its default: give it when the record is made.
+A parameter that is only passed on takes an Option, one that never gets a nil keeps T.
 
-## Listed for a person, never guessed
-- `.get()` or `.update()` on an Option without a check in sight.
-- E set again, or a call that may set it, between the check and the use (loops and closures count whole).
-- `a.is_nil() || f(a)` as a value; guards of match arms; a bound name that is assigned later.
-- `as_node()` on an Option: today a nil gives a Node of kind Block with h 0. Check what readers do with it first.
-- Tables, `narrow`, `rt.Key` and rows made of zeros.
+It lists and never changes: `.get()` and `.update()` without a check in sight, a value that is set between its check and its use,
+an Option where the handle is wanted, tests of list elements. The checker refuses all of these, as `Option.get` fails with
+`NotFound`, so none of them can read zeros. It shows one or a few errors per function, so go by the printed list.
 
-## Then
-Handle becomes `std.NonZeroU32`, `is_nil` goes; `blood check` in Actions; compare the outputs.
+`T.as_node()` of an Option becomes `T.node_of(...)`: no node, where it used to be a node of that kind without a record.
+
+Not seen by the script: branches of a different type after a guard, `.Some` with no type to go by, results of closures.
+`python3 test_nil_to_option.py` checks it.

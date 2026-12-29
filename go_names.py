@@ -509,6 +509,7 @@ class Function:
         return k
     def arm(s,x,top):
         k=s.match[top]+1; T=s.T
+        if k in s.nl and T[k][1]!='|': return False
         while T[k][1]=='|' or T[k][1]=='.' or T[k][0]=='id' and T[k][1][0].isupper() or k in s.match and s.match[k]>k and T[k-1][0]=='id' and T[k-1][1][0].isupper():
             k=s.match[k]+1 if k in s.match else k+1
         return T[k][1] in('=>','if')
@@ -703,7 +704,7 @@ class Function:
             else:
                 # a path of a package or type
                 path=[t[1]]; k=i+1; best=None
-                while k+1<=stop:
+                while k<=stop:
                     p='.'.join(path)
                     fullp=w.full(p,s.ns)
                     if fullp in w.types: best=('ty',fullp,k)

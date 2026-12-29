@@ -13,8 +13,9 @@ STDLIB = os.environ["KOTLIN_HOME"] + "/lib/kotlin-stdlib.jar"
 JARS = sorted({p for k, v in os.environ.items() if re.fullmatch(r"KC_\w+_CP", k) for p in v.split(":") if p.endswith(".jar")}
               | {os.environ["KOTLIN_HOME"] + "/lib/kotlin-compiler.jar"})
 sha = lambda c: subprocess.check_output(["git", "rev-parse", "--short=12", c], cwd=ROOT, text=True).strip()
-OLD, NEW = KC / f"kc-{sha('e0537ff46')}", KC / f"kc-{sha('d77d43722')}"
-BETWEEN = [KC / f"kc-{sha(c)}" for c in ("97c79fa52", "4604ba060~1", "5cd81afab", "36af75642")]
+# The base first, then what is compared with it.
+BINARIES = [KC / f"kc-{sha(c)}" for c in (ROOT / "bench/commits").read_text().split()]
+OLD, NEW = BINARIES[0], BINARIES[-1]
 
 
 def run(binary, args, keep=False, limit=300):
@@ -56,7 +57,7 @@ def accepted(name, header, lines, per_file, cp):
         parts = [lines[i:i + per_file] for i in range(0, len(lines), per_file)]
         sources = write(name, {f"F{n:04}.kt": header(n) + "\n".join(part) + "\n" for n, part in enumerate(parts)})
         bad = set()
-        for binary in (OLD, NEW):
+        for binary in BINARIES:
             _, _, _, code, text, *_ = run(binary, ["-cp", cp, *sources])
             if code == 0:
                 continue
@@ -183,7 +184,7 @@ def serve(records, count, rounds):
     folder.mkdir(parents=True)
     sources = check_server.program(folder, count)
     args = ["-j", "4", "-classpath", STDLIB, "-jvm-target", "17", *sources]
-    servers = {b: check_server.Server(b, folder) for b in (OLD, NEW)}
+    servers = {b: check_server.Server(b, folder) for b in BINARIES}
     rows = {b: [] for b in servers}
     for r in range(rounds):
         for b in list(servers)[::-1] if r % 2 else servers:
@@ -201,24 +202,24 @@ def serve(records, count, rounds):
 
 def main():
     OUT.mkdir(exist_ok=True)
-    shutil.rmtree(SRC, ignore_errors=True)
     SRC.mkdir()
     records = []
     found = workloads()
+    (SRC / "shape").mkdir()
+    for shape in ("overloads", "extensions of a name"):
+        name = shape.split()[0]
+        (SRC / f"shape/{name}.kt").write_text(shapes(4000)[shape])
+        found[f"1000 {name}"] = (["-cp", STDLIB], [f"shape/{name}.kt"])
     (OUT / "workloads.json").write_text(json.dumps(found))
+    if sys.argv[1:] == ["programs"]:
+        return
     print("\nmedians of 7 alternating runs: wall, CPU, peak")
     for name, (options, sources) in found.items():
-        compare(name, [OLD, NEW], options + sources, 7, records)
-    big = next(k for k in found if k.startswith("large 1001"))
-    compare(big + " -j 1", [OLD, NEW], ["-j", "1", *sum(found[big], [])], 5, records)
-    between = [OLD, *(b for b in BETWEEN if b.is_file()), NEW]
-    print("\nalong the way, medians of 3")
-    for name in ("small", "generic 100", "statements", "large 1001", next(k for k in found if re.fullmatch(r"java \d+", k))):
-        compare(name, between, sum(found[name], []), 3, records)
+        if name not in ("generic 25", "large 31", "java quarter", "java small"):
+            compare(name, BINARIES, options + sources, 7, records)
     print()
     serve(records, 30, 30)
     serve(records, 1, 40)
-    growth(records)
     (OUT / "records.json").write_text(json.dumps(records))
 
 

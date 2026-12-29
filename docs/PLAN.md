@@ -453,6 +453,9 @@ that returns one. None has a fix planned yet.
   should go once calls and variables take their types from it.
 - `"$t"` for a `t: T` with `T : Size`, a value class over a number, gives
   `Size(value=1.0)` with `-jvm-target 9` or newer, where JetBrains' gives `1.0`.
+- `x.bar("")` in a class that inherits `fun bar(s: String?): CharSequence` from Kotlin and
+  `Named bar(@NotNull String s)` from an unrelated Java interface takes the first, a
+  `CharSequence`. JetBrains' takes the second, so an overload for a `Named` can be called.
 - `Any1<Size>().take(j.size())` for a Java method annotated to return no `null`
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
@@ -473,6 +476,10 @@ that returns one. None has a fix planned yet.
 - `abstract override fun foo(name: String?)` in a class that inherits a `foo(@NotNull String)`
   from Kotlin's class, `foo(@Nullable String)` from Java's interface and
   `foo(name: String)` from a Kotlin one: NOTHING_TO_OVERRIDE.
+- `interface Both : Own, MutableList<String>`, where `Own` has an `operator fun iterator(): ListIterator<String>`:
+  RETURN_TYPE_MISMATCH_ON_INHERITANCE.
+- `x.a().size` for an `x` of a class that inherits `String[] a()` from Java and `fun a(): Array<out String?>?`
+  from a Kotlin interface.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.

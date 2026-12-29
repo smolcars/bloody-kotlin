@@ -234,3 +234,56 @@ fun b(b: B) {
 }
 fun c(c: C) { println(c.s() ?: 1); println(c.u().length) }
 fun main() {}
+// CASE: a Java method that overrides the best of the others
+// NAMES:
+// FILE: All.java
+public interface All extends Some { String v(); java.util.List<String> l(); java.util.Iterator<String> it(); java.util.Map<String, String> m(); Integer n(); }
+// FILE: Base.java
+public abstract class Base implements Some { public String v() { return null; } public java.util.List<String> l() { return null; } public java.util.Iterator<String> it() { return null; } public java.util.Map<String, String> m() { return null; } public Integer n() { return null; } }
+// FILE: Generic.java
+public abstract class Generic { public <T> T g() { return null; } }
+// FILE: Main.kt
+interface Some { fun v(): String; fun l(): MutableList<String>; fun it(): MutableIterator<String>; fun m(): MutableMap<String, String>; fun n(): Int }
+interface Less { fun v(): String?; fun l(): List<String>?; fun it(): Iterator<String>?; fun m(): Map<String, String>?; fun n(): Int? }
+interface OrNull { fun <T> g(): T? }
+interface A : Less, All
+interface B : All, Less
+abstract class C : Base(), Less
+abstract class D : Generic(), OrNull
+fun a(x: A) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
+fun b(x: B) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
+fun c(x: C) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
+fun d(x: D) = x.g<String>().length
+fun main() {}
+// CASE: the one of the inherited methods that a call takes
+// FILE: Above.java
+import org.jetbrains.annotations.*; public interface Above { Above foo(@NotNull String name); }
+// FILE: Below.java
+import org.jetbrains.annotations.*; public interface Below extends Above { @NotNull Below foo(@NotNull String name); }
+// FILE: Made.java
+public class Made extends Both { public Below foo(String name) { return this; } }
+// FILE: Main.kt
+interface Names { operator fun iterator(): Iterator<String> }
+class NameList : AbstractMutableList<String>(), Names {
+    private val all = arrayListOf("a", "b")
+    override val size: Int get() = all.size
+    override fun get(index: Int): String = all[index]
+    override fun set(index: Int, element: String): String = all.set(index, element)
+    override fun removeAt(index: Int): String = all.removeAt(index)
+    override fun add(index: Int, element: String) { all.add(index, element) }
+}
+abstract class Wide : Above { abstract fun foo(name: String?): Any }
+abstract class Both : Wide(), Below
+fun which(x: Any) = println("Any")
+fun which(x: Above) = println("Above")
+fun which(x: Below) = println("Below")
+fun main() {
+    val names = NameList()
+    val i = names.iterator()
+    i.next()
+    i.remove()
+    println(names)
+    val both: Both = Made()
+    which(both.foo(""))
+    which(both.foo(null))
+}

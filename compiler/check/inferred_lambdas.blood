@@ -42,11 +42,9 @@ struct BeforeBodies {
 }
 
 /// Whether the inference can take the waiting lambda.
-// shortcut: anonymous functions with a receiver are left to the older rules, and so are interfaces with a composable method and those with a `*`.
+// shortcut: interfaces with a composable method are left to the older rules.
 fn CheckerPtr.is_plain_lambda(c: CheckerPtr, pending: check.PendingLambda) -> bool needs { arena.Memory } {
     if !is_plainly_written(pending.l) || c.is_no_infer_lambda(pending.l) || c.get().lambda_notes.projected.get(pending.l) { return false }
-    // shortcut: the older rules know that the parameter for the `*` of a receiver is an `Any?`, until the inference has captured types there.
-    if check.has_star(pending.p.flex()) { return false }
     // The older rules also know what kotlinc says of `fun(x: Any) = 1` for a `T : Function1<*, Any>`, which takes a lambda like that.
     if pending.l.get().anon && pending.p.kind == .TypeVar && pending.p.param().get().origin is .Some(declared) && declared.get().bounds.any_match({ bound => check.has_star(bound.flex()) }) { return false }
     let (method, function) = c.converted_to(pending, pending.p)
@@ -67,11 +65,8 @@ fn can_wait(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { l.get().ref.is
 
 /// Whether `l` is no reference, anonymous function with a receiver, `suspend { }` or lambda with annotations, and gives no lambda but plain ones at its end.
 fn is_plainly_written(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
-    l.get().ref.is_none() && !(l.get().anon && has_more_than_parameters(l)) && !l.get().suspend_mod && !l.get().annotated && !returns_lambda(l)
+    l.get().ref.is_none() && !l.get().anon_named && !l.get().suspend_mod && !l.get().annotated && !returns_lambda(l)
 }
-
-/// Whether the anonymous function `l` declares a receiver, context parameters or a name.
-priv fn has_more_than_parameters(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { l.get().anon_recv.is_some() || l.get().anon_ctx.len() > 0 || l.get().anon_named }
 
 /// The result that the anonymous function `l` declares, or none.
 priv fn CheckerPtr.declared_result_of(c: CheckerPtr, l: syntax.LambdaPtr) -> Option<types.Type> needs { arena.Memory } {
@@ -136,18 +131,22 @@ priv fn note_declared(found: arena.Table<types.VarSymPtr, bool>, v: Option<types
 /// The lambda `l` as an operand, or None if the inference can't take it.
 fn CheckerPtr.lambda_operand(c: CheckerPtr, mut v: infer.Solver, l: syntax.LambdaPtr, mut read: BranchReading) -> Option<infer.Operand> needs { arena.Memory } {
     let sys = read.sys ?? { return .None }
-    if l.get().ref.is_some() || l.get().anon && has_more_than_parameters(l) || sys.get().lambdas.any_match({ pending => pending.l == l && !c.is_plain_lambda(pending) }) || gives_literal(l) { return .None }
+    if l.get().ref.is_some() || l.get().anon_named || sys.get().lambdas.any_match({ pending => pending.l == l && !c.is_plain_lambda(pending) }) || gives_literal(l) { return .None }
     let functions = c.get().u.get().library.classes.functions()
     let params: Option<Vec<Option<infer.TypeId>>> = .None
     if l.get().arrow || l.get().anon {
         let listed: Vec<Option<infer.TypeId>> = []
+        for p in l.get().anon_ctx.view() { listed.push(.Some(to_infer(mut v.system.types, c.type_without_errors(.Some(p.get().declared_type())), mut read.odd))) }
+        if l.get().anon_recv is .Some(recv) { listed.push(.Some(to_infer(mut v.system.types, c.type_without_errors(.Some(recv)), mut read.odd))) }
         for p in l.get().params.view() {
             listed.push(if p.get().type.is_none() { Option<infer.TypeId>.None } else { .Some(to_infer(mut v.system.types, c.type_without_errors(p.get().type), mut read.odd)) })
         }
         params = .Some(listed)
     }
     let result: Option<infer.TypeId> = if c.declared_result_of(l) is .Some(declared) { .Some(to_infer(mut v.system.types, declared, mut read.odd)) } else { .None }
-    let shape = infer.LambdaShape { params, result, is_anonymous: l.get().anon, class: infer_class(functions.class(l.get().params.len())), with_it: infer_class(functions.class(1)) }
+    let receivers = infer.Receivers { contexts: l.get().anon_ctx.len().to_u8(), extension: l.get().anon_recv.is_some() }
+    let count = l.get().params.len() + l.get().anon_ctx.len() + if l.get().anon_recv.is_some() { 1 } else { 0 }
+    let shape = infer.LambdaShape { params, result, is_anonymous: l.get().anon, receivers, class: infer_class(functions.class(count)), with_it: infer_class(functions.class(1)) }
     let lambda = v.lambda(move shape)
     c.declare_missing(mut v.system.types, mut read.odd)
     read.lambdas.push(OpenLambda { l, lambda })
@@ -199,11 +198,14 @@ fn CheckerPtr.answer_bodies(c: CheckerPtr, mut v: infer.Solver, call: infer.Call
 priv fn CheckerPtr.read_body(c: CheckerPtr, mut v: infer.Solver, lambda: infer.LambdaId, mut read: BranchReading) -> Option<infer.Body> needs { arena.Memory } {
     let l = (read.lambdas.find({ open => open.lambda == lambda }) ?? { return .None }).l
     let inputs = arena.Row<types.Type> {}
-    for ty in v.inputs(lambda).to_vec() { inputs.push(from_infer(c, mut v.system.types, ty) ?? { return .None }) }
+    let given = v.inputs(lambda).to_vec()
     let mode = v.result_mode(lambda, true)
+    if mode is .Expected { ty, .. } { given.push(ty) }
+    for ty in given { c.name_captures(mut v, l, ty) }
+    for ty in v.inputs(lambda).to_vec() { inputs.push(from_infer(c, mut v.system.types, ty) ?? { return .None }) }
     let wanted = check.NO_WANT
     if mode is .Expected { ty, .. } { wanted = from_infer(c, mut v.system.types, ty) ?? { return .None } }
-    if !c.has_body(v, lambda, l, inputs, wanted, read) { return .None }
+    if !c.has_body(v, lambda, l, inputs, wanted, mut read) { return .None }
     if c.declared_result_of(l).is_some() { return .Some(infer.Body { returned: [], last: .Some(.Value { ty: v.output(lambda) }), returns_unit: false }) }
     let returned: Vec<infer.Operand> = []
     let returns_unit = false
@@ -221,6 +223,23 @@ priv fn CheckerPtr.read_body(c: CheckerPtr, mut v: infer.Solver, lambda: infer.L
     if read.odd { .None } else { .Some(infer.Body { returned, last, returns_unit }) }
 }
 
+/// Gives the captured types in `ty`, which the lambda `l` takes or gives, a type parameter of the checker: the same one each time the call is solved, as its body is checked once.
+priv fn CheckerPtr.name_captures(c: CheckerPtr, mut v: infer.Solver, l: syntax.LambdaPtr, ty: infer.TypeId) needs { arena.Memory } {
+    for captured in v.new_captures(ty) {
+        let .Some(seen) = from_infer(c, mut v.system.types, captured.seen) else { continue }
+        let projection = types.Arg { variance: .Star }
+        if captured.projection is .Of { variance, ty: bound } { projection = if variance == .In { types.Arg { variance: .In, t: from_infer(c, mut v.system.types, bound) ?? { continue } } } else { types.Arg { variance: .Out, t: seen } } }
+        let known = c.call_notes().get().captured.get(l)
+        let own = known.find({ parameter =>
+            let is_taken = v.system.types.captures_of_host.any({ used => used.1.raw == parameter.h })
+            !is_taken && types.Arg.same(parameter.get().projection, projection) && types.Type.same(parameter.bound(), seen)
+        })
+        let parameter = own ?? capture_of(projection, seen).param()
+        if own.is_none() { c.call_notes().get().captured.set(l, known.with(parameter)) }
+        v.system.types.captures_of_host.push((captured.ty, infer.ParamId { raw: parameter.h }))
+    }
+}
+
 /// What the body of a lambda gives with `x`.
 priv fn CheckerPtr.body_operand(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, mode: infer.Mode, mut read: BranchReading) -> infer.Operand needs { arena.Memory } {
     // `try { 1 } finally { return 9 }` gives nothing.
@@ -229,7 +248,7 @@ priv fn CheckerPtr.body_operand(c: CheckerPtr, mut v: infer.Solver, x: syntax.No
 }
 
 /// Checks the body of `l`, which takes `inputs`, unless that is done. Returns whether its value has a type.
-priv fn CheckerPtr.has_body(c: CheckerPtr, v: infer.Solver, lambda: infer.LambdaId, l: syntax.LambdaPtr, inputs: arena.Row<types.Type>, wanted: types.Type, read: BranchReading) -> bool needs { arena.Memory } {
+priv fn CheckerPtr.has_body(c: CheckerPtr, v: infer.Solver, lambda: infer.LambdaId, l: syntax.LambdaPtr, inputs: arena.Row<types.Type>, wanted: types.Type, mut read: BranchReading) -> bool needs { arena.Memory } {
     let sys = read.sys ?? { return false }
     let place = if c.get().checked_lambdas.has(l) { Option<i64>.None } else { sys.get().lambdas.find_index({ pending => pending.l == l }) }
     let .Some(i) = place else { return takes(l, inputs) && c.is_still_open(sys, l, wanted) }
@@ -238,14 +257,17 @@ priv fn CheckerPtr.has_body(c: CheckerPtr, v: infer.Solver, lambda: infer.Lambda
     let result = if check.func_parts(function) is .Some((_, result)) { result } else { types.INVALID_TYPE }
     let is_known = wanted.kind != .Invalid
     let (is_suspend, is_composable) = if v.function_class(lambda) is .Some(class) { special_kinds(class) } else { (false, false) }
-    let receivers = v.receivers(lambda)
+    // An anonymous function has the receivers that it declares.
+    let receivers = if l.get().anon { v.declared_receivers(lambda) } else { v.receivers(lambda) }
     let want = check.LambdaWant { params: inputs, known: true, ctx: receivers.contexts.to_i64(), recv: receivers.extension, suspend: is_suspend, composable: is_composable, ret: wanted, check: is_known, stars: check.star_params(function), var_ret: is_known && (pending.var_ret || result.kind == .TypeVar), bound_ret: is_known && pending.p.kind == .TypeVar }
     if method.is_some() { want.sam_class = pending.p.flex().class }
     if check.func_parts(function) is .Some((params, _)) { c.note_open_lambda(sys, l, params) }
     let errors = c.get().diagnostics.errs.len()
     let value = c.check_lambda_once(sys, pending, want, result)
     if sys.unfixed_var(result).is_none() { c.note_built(sys, l, result) }
-    value.kind != .Invalid && c.are_suppressed(errors)
+    if value.kind != .Invalid && c.are_suppressed(errors) { return true }
+    if wanted.has({ part => part.is_capture() }) || inputs.any_match({ input => input.has({ part => part.is_capture() }) }) { read.errors = c.get().diagnostics.errs.from(errors).duplicate() }
+    false
 }
 
 /// Whether the inference can take `l` as the older rules have checked it before they read the call around it, or to choose the function. If its value isn't still to be compared, it has its type for good, whatever is wanted now.
@@ -374,7 +396,7 @@ fn CheckerPtr.never_returns(c: CheckerPtr, sys: check.SystemPtr, result: types.T
 fn CheckerPtr.gave_lambda(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } { c.call_notes().get().bodies.find(l) is .Some(body) && body.gives_lambda }
 
 /// Adds the types of the lambdas and references in `read` that another one gives to `found`. False if the checker has none for one.
-fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr, mut found: Vec<(types.TypeParamSymPtr, types.Type)>) -> bool needs { arena.Memory } {
+fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr, mut found: Vec<(types.TypeParamSymPtr, types.Arg)>) -> bool needs { arena.Memory } {
     let waiting: Vec<(syntax.LambdaPtr, infer.Operand)> = [(open.l, infer.Operand.Lambda(open.lambda)) for open in read.lambdas]
     for open in read.references { waiting.push((open.l, .Reference(open.reference))) }
     for (l, operand) in waiting {
@@ -383,7 +405,7 @@ fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: Branch
         let variable = pending.p.param()
         if found.any({ solution => solution.0 == variable }) { continue }
         let ty = v.type_of(operand)
-        found.push((variable, from_infer(c, mut v.system.types, ty) ?? { return false }))
+        found.push((variable, types.Arg { t: from_infer(c, mut v.system.types, ty) ?? { return false } }))
     }
     true
 }

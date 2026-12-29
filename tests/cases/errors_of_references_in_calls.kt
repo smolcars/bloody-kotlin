@@ -189,3 +189,22 @@ fun a9() = same({ x: Int -> println(x) }, ::over)
 fun a10(c: Boolean) = if (c) same({ x: Int -> println(x + 1) }, ::text) else Unit
 fun a11() { val f: () -> Unit = { same({ x: Int -> println(x + 1) }, ::text) } }
 fun a13() { listOf(1).forEach { same({ x: Int -> println(x + it) }, ::text) } }
+// CASE: references to extensions behind members
+fun <R> run2(f: () -> R) = f()
+fun <T, R> on(t: T, f: (T) -> R) = f(t)
+class X {
+    fun f(i: Int) = "member $i"
+    fun g(i: Int) = 1
+}
+fun X.f(s: String) = "extension $s"
+val X.g: Int get() = 1
+fun text(f: () -> String) = f()
+fun a(x: X, y: X?) {
+    run2(x::f)
+    on(x, X::f)
+    text(x::g)
+    on(y, X::g)
+    run2(y::g)
+    listOf(1L).map(x::f)
+    listOf("s", null).map(x::f)
+}

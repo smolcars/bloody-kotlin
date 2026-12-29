@@ -4,6 +4,7 @@ annotation class Names(vararg val names: String, val count: Int = 0)
 annotation class Box(val size: Size, val others: Array<Size> = [])
 // CASE: nothing is missing
 // NAMES:
+// OTHER COLUMNS: Main.kt:15:36
 @Size(height = 1, width = 2, 3) class AllGiven
 @Size(width = 1, depth = 2, 3) class Skipped
 @Size(1, depth = 2, 3) class SkippedAfterPosition

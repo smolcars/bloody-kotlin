@@ -39,7 +39,7 @@ fun test(s: size_t, p: plain_t) {
 }
 // CASE: reflection in a contract description
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:40
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.contracts.*
 @OptIn(ExperimentalContracts::class, ExperimentalExtendedContracts::class)
 inline fun test(block: () -> Unit) {
@@ -82,7 +82,7 @@ class C(@get:JvmOverloads val v: Int) {
 fun use() = old
 // CASE: spreads and array comparisons in annotations' arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @Retention(AnnotationRetention.SOURCE)
 @Target(AnnotationTarget.EXPRESSION)
 annotation class Ann(vararg val s: String, val x: Int)

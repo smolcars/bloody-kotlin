@@ -57,3 +57,16 @@ open class Base { private companion object : V() }
 @Suppress("INVISIBLE_REFERENCE")
 class Sub : Base() { fun all() = f() + p }
 fun main() = println(Sub().all())
+// CASE: in the arguments for a superclass
+open class V { val p = "V"; fun q() = "Vq" }
+open class Base(val s: String) { private companion object : V() }
+class Outer { val p = "outer"; fun q() = "outerq"; inner class Sub : Base(p); inner class Sub2 : Base(q()) }
+fun main() { println(Outer().Sub().s); println(Outer().Sub2().s) }
+// CASE: and to static members of Java
+// FILE: Main.kt
+open class V { fun f() = "V" }
+open class Base : J() { private companion object : V() }
+class Sub : Base() { fun a() = f() }
+fun main() = println(Sub().a())
+// FILE: J.java
+public class J { public static String f() { return "J"; } }

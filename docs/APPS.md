@@ -130,8 +130,10 @@ CPU time and peak memory are those of the compiler alone: Kotlin's daemon, or
 all our processes that run at the same time. Before each run, other programs
 have to use less than one of the computer's cores, or than `--others` says for
 a computer where one is always busy. A run during which they use half a core
-more than that is repeated. The command prints each run and the medians, and
-keeps the runs in `runs.jsonl` in its folder under `results`.
+more than that is repeated. With `--within 10` the two take more turns, up to
+twice as many, until the last five or three runs of each differ by at most 10%.
+The medians are those of the last ones. The command prints each run and the
+medians, and keeps the runs in `runs.jsonl` in its folder under `results`.
 
 ## What the runner does
 

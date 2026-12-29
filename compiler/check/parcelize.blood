@@ -140,20 +140,21 @@ priv fn CheckerPtr.add_parcel_members(c: check.CheckerPtr, class: syntax.ClassDe
 }
 
 /// Writes the body of a function that the plugin declared in `cls`, or in its `Creator`.
-pub fn CheckerPtr.parcelize_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { arena.Memory } {
-    if !f.get().plugin || cls.is_nil() { return }
+pub fn CheckerPtr.parcelize_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: Option<types.ClassSymPtr>) needs { arena.Memory } {
+    if !f.get().plugin { return }
+    let cls = cls ?? { return }
     let name = f.get().name
     if name.is("describeContents") { c.describe_parcel(f, cls) }
     else if name.is("writeToParcel") { c.parcel_body(f, cls, true) ?? () }
-    else if cls.get().outer.is_nil() { return }
-    else if name.is("createFromParcel") { c.parcel_body(f, cls.get().outer, false) ?? () }
-    else if name.is("newArray") { c.parcel_array(f, cls.get().outer) }
+    else if cls.get().outer is .Some(outer) {
+        if name.is("createFromParcel") { c.parcel_body(f, outer, false) ?? () } else if name.is("newArray") { c.parcel_array(f, outer) }
+    }
 }
 
 priv fn CheckerPtr.parcel_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr, write: bool) needs { arena.Memory } fails { Reported } {
     let class = parcel_class(cls)
     let companion = c.parceler_companion(class, cls, write)?
-    let for_class = if companion.is_nil() { c.type_parcelers(class.get().modifiers.annotations)? } else { [] }
+    let for_class = if companion.is_none() { c.type_parcelers(class.get().modifiers.annotations)? } else { [] }
     let type_args: Vec<plugins.parcelize.Written> = []
     let params = class.get().type_params
     for i in 0i64..params.len() { type_args.push(parcel_type(erased_bound(params.at(i).symbol()))) }
@@ -162,7 +163,7 @@ priv fn CheckerPtr.parcel_body(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: t
     for i in 0i64..stored.len() { properties.push(plugins.parcelize.Property { name: stored.at(i).get().param.name.to_str() }) }
     let reader = ParcelReader { c, for_class, for_property: [], stored, sources: [], parcelers: [], target: plugins.parcelize.Target {
         name: check.qualified_name(cls), kind: if class.get().modifiers.is_enum { .Enum } else if class.get().object { .Object } else { .Class }, type_args,
-        parceler: if companion.is_nil() { .None } else { .Some(check.qualified_name(companion)) },
+        parceler: if companion is .Some(companion) { .Some(check.qualified_name(companion)) } else { .None },
         properties, has_ignored: stored.len() != class.get().ctor_params.len(),
     } }
     let body = loop {
@@ -235,7 +236,7 @@ priv fn CheckerPtr.describe_parcel(c: check.CheckerPtr, f: syntax.FunDeclPtr, cl
 
 priv fn has_file_descriptor(t: types.Type) -> bool needs { arena.Memory } {
     if t.kind != .Class { return false }
-    if t.class.get().name.is("java/io/FileDescriptor") { return true }
+    if t.class_symbol().get().name.is("java/io/FileDescriptor") { return true }
     if t.args.is_empty() { return false }
     let args = t.args.list()
     for i in 0i64..args.len() {
@@ -248,8 +249,7 @@ priv fn has_file_descriptor(t: types.Type) -> bool needs { arena.Memory } {
 /// object is a `Parceler` with a `newArray` of its own.
 priv fn CheckerPtr.parcel_array(c: check.CheckerPtr, f: syntax.FunDeclPtr, cls: types.ClassSymPtr) needs { arena.Memory } {
     let class = parcel_class(cls)
-    let companion = c.parceler_companion(class, cls, false) catch { Reported {} => return }
-    if companion.is_nil() { return }
+    let companion = c.parceler_companion(class, cls, false) catch { Reported {} => return } ?? { return }
     let .ClassDecl(declared) = syntax.node(companion.get().decl) else { return }
     let own = false
     let members = declared.get().members
@@ -276,17 +276,16 @@ priv fn CheckerPtr.parcel_properties(c: check.CheckerPtr, class: syntax.ClassDec
     stored
 }
 
-priv fn CheckerPtr.parceler_interface(c: check.CheckerPtr) -> types.ClassSymPtr needs { arena.Memory } {
+priv fn CheckerPtr.parceler_interface(c: check.CheckerPtr) -> Option<types.ClassSymPtr> needs { arena.Memory } {
     c.get().u.get().ext.class(arena.text("kotlinx/parcelize/Parceler"))
 }
 
 /// The companion object if it is a `Parceler`, which writes and reads the class. Without
 /// one, the constructor may only take properties. `report` is for one of the class's
 /// functions, so that an error isn't repeated.
-priv fn CheckerPtr.parceler_companion(c: check.CheckerPtr, class: syntax.ClassDeclPtr, cls: types.ClassSymPtr, report: bool) -> types.ClassSymPtr needs { arena.Memory } fails { Reported } {
+priv fn CheckerPtr.parceler_companion(c: check.CheckerPtr, class: syntax.ClassDeclPtr, cls: types.ClassSymPtr, report: bool) -> Option<types.ClassSymPtr> needs { arena.Memory } fails { Reported } {
     let parceler = c.parceler_interface()
-    let companion = cls.get().companion
-    if companion.is_nil() || parceler.is_nil() || !companion.is_subclass_of(parceler) {
+    let companion = cls.get().companion ?? {
         let file = c.parcelize_file()
         let params = class.get().ctor_params
         for i in 0i64..params.len() {
@@ -300,16 +299,48 @@ priv fn CheckerPtr.parceler_companion(c: check.CheckerPtr, class: syntax.ClassDe
                 fail Reported {}
             }
         }
-        return types.ClassSymPtr {}
+        return .None
     }
-    let (found, ok) = c.as_super(types.class_type(companion), parceler)
+    let parceler = parceler ?? {
+        let file = c.parcelize_file()
+        let params = class.get().ctor_params
+        for i in 0i64..params.len() {
+            let p = params.at(i)
+            if p.get().param.default.is_none() && file.is_ignored(parcelize_annotations(p.get().modifiers.annotations)) {
+                if report { c.unsupported(p.get().param.p, "parcelize", "an ignored parcel property needs a default value") }
+                fail Reported {}
+            }
+            if !p.get().is_prop && !class.get().modifiers.is_enum {
+                if report { c.report(p.get().param.p, "PARCELABLE_CONSTRUCTOR_PARAMETER_SHOULD_BE_VAL_OR_VAR", "'Parcelable' constructor parameter should be 'val' or 'var'") }
+                fail Reported {}
+            }
+        }
+        return .None
+    }
+    if !companion.is_subclass_of(parceler) {
+        let file = c.parcelize_file()
+        let params = class.get().ctor_params
+        for i in 0i64..params.len() {
+            let p = params.at(i)
+            if p.get().param.default.is_none() && file.is_ignored(parcelize_annotations(p.get().modifiers.annotations)) {
+                if report { c.unsupported(p.get().param.p, "parcelize", "an ignored parcel property needs a default value") }
+                fail Reported {}
+            }
+            if !p.get().is_prop && !class.get().modifiers.is_enum {
+                if report { c.report(p.get().param.p, "PARCELABLE_CONSTRUCTOR_PARAMETER_SHOULD_BE_VAL_OR_VAR", "'Parcelable' constructor parameter should be 'val' or 'var'") }
+                fail Reported {}
+            }
+        }
+        return .None
+    }
+    let (found, ok) = c.as_super(types.class_type(.Some(companion)), .Some(parceler))
     if ok {
-        let own = types.class_type(cls)
+        let own = types.class_type(.Some(cls))
         let count = cls.get().type_params.len()
         if count > 0 {
             let stars = arena.Row.zeros<types.Arg>(count)
             for i in 0i64..count { stars.set(i, types.Arg { variance: .Star }) }
-            own = types.generic_type(cls, stars)
+            own = types.generic_type(.Some(cls), stars)
         }
         let written = readable_arg(found, 0)
         if !c.subtype(own, written) {
@@ -317,7 +348,7 @@ priv fn CheckerPtr.parceler_companion(c: check.CheckerPtr, class: syntax.ClassDe
             fail Reported {}
         }
     }
-    companion
+    .Some(companion)
 }
 
 /// A `@TypeParceler`: the `Parceler` that writes the values of a type.
@@ -340,7 +371,7 @@ priv fn CheckerPtr.type_parcelers(c: check.CheckerPtr, annotations: arena.Row<sy
         }
         let of = c.resolve_type(args.at(0).get().argument_type())
         let parceler = c.parceler_named(a, c.resolve_type(args.at(1).get().argument_type()), true)?
-        let own = types.class_type(parceler)
+        let own = types.class_type(.Some(parceler))
         let bound = types.generic_type(c.parceler_interface(), arena.Row.of<types.Arg>([types.Arg { t: of, variance: .In }]))
         if of.kind != .Invalid && !c.subtype(own, bound) {
             c.report(args.at(1).get().p, "UPPER_BOUND_VIOLATED", "type argument is not within its bounds: type parameter 'P' must be subtype of '${c.shown(bound)}', but actual: '${c.shown(own)}'")
@@ -362,7 +393,7 @@ priv fn CheckerPtr.type_parcelers(c: check.CheckerPtr, annotations: arena.Row<sy
 /// shortcut: no generic class, when code has one.
 priv fn CheckerPtr.parceler_named(c: check.CheckerPtr, a: syntax.AnnotationPtr, t: types.Type, any_class: bool) -> types.ClassSymPtr needs { arena.Memory } fails { Reported } {
     let parceler = c.parceler_interface()
-    if t.kind == .Class && !parceler.is_nil() && (t.class.get().object || (any_class && t.class.get().type_params.len() == 0)) && t.class.is_subclass_of(parceler) { return t.class }
+    if t.kind == .Class && parceler is .Some(parceler) && (t.class_symbol().get().object || (any_class && t.class_symbol().get().type_params.len() == 0)) && t.class_symbol().is_subclass_of(parceler) { return t.class_symbol() }
     c.unsupported(a.get().p, "parcelize", "the Parceler of @${a.get().name.to_str()} must be an object")
     fail Reported {}
 }
@@ -413,7 +444,7 @@ priv fn ParcelReader.describe(mut r: ParcelReader, needed: plugins.parcelize.Nee
         }
         .Field { of, index } => {
             let t = r.sources[of.index.to_u64()].ty.non_null()
-            let p = rt.known(data_properties(t.class)[index], "property of a data class")
+            let p = rt.known(data_properties(t.class_symbol())[index], "property of a data class")
             let value = r.add(ParcelType { ty: types.subst_apply(r.c.member_subst(t, t.class), p.get().property().get().type), ref: p.get().param.type, in_data: true })
             r.target.values[of.index.to_u64()].fields[index].ty = .As(value)
         }
@@ -456,7 +487,7 @@ priv fn ParcelReader.kind(r: ParcelReader, mut parts: Vec<plugins.parcelize.Part
         _ => return .Other
     }
     if t.is_func() { return if t.is_suspend_func() || t.is_composable_func() || t.contexts() > 0 { .Other } else { .Function } }
-    let cls = t.class
+    let cls = t.class_symbol()
     cls.ensure()
     let class = plugins.parcelize.Class {
         kotlin_name: cls.get().kotlin_name.to_str(), java_name: cls.get().name.to_str(), qualified: check.qualified_name(cls),
@@ -486,7 +517,7 @@ priv fn ParcelReader.kind(r: ParcelReader, mut parts: Vec<plugins.parcelize.Part
 
 /// One of the types in a type that the plugin's `parts_of` lists.
 priv fn parcel_part(t: types.Type, i: i64) -> types.Type needs { arena.Memory } {
-    match plugins.parcelize.parts_of(t.class.get().kotlin_name.to_str(), t.class.get().name.to_str()) ?? .None {
+    match plugins.parcelize.parts_of(t.class_symbol().get().kotlin_name.to_str(), t.class_symbol().get().name.to_str()) ?? .None {
         .Element => types.array_elem(t)
         .Primitive { primitive } => primitive_type(primitive)
         .Arguments { .. } | .None => readable_arg(t, i)
@@ -497,21 +528,21 @@ priv fn parcel_part(t: types.Type, i: i64) -> types.Type needs { arena.Memory } 
 /// class is written by its properties.
 priv fn CheckerPtr.parcel_nature(c: check.CheckerPtr, cls: types.ClassSymPtr, by_properties: bool) -> plugins.parcelize.Nature needs { arena.Memory } {
     let parcelable = c.get().u.get().ext.class(arena.text("android/os/Parcelable"))
-    if !parcelable.is_nil() && cls.is_subclass_of(parcelable) { return .Parcelable(has_creator(cls)) }
+    if parcelable is .Some(parcelable) && cls.is_subclass_of(parcelable) { return .Parcelable(has_creator(cls)) }
     let binder = c.get().u.get().ext.class(arena.text("android/os/IBinder"))
-    if !binder.is_nil() && cls.is_subclass_of(binder) { return .Binder(cls != binder) }
+    if binder is .Some(binder) && cls.is_subclass_of(binder) { return .Binder(cls != binder) }
     if cls.get().object { return .Object }
     if !cls.get().entries.is_nil() { return .Enum }
     if cls.get().data && by_properties { return .Data }
     let serializable = c.get().u.get().ext.class(arena.text("java/io/Serializable"))
-    if !serializable.is_nil() && cls.is_subclass_of(serializable) { return .Serializable(cls.get().value) }
+    if serializable is .Some(serializable) && cls.is_subclass_of(serializable) { return .Serializable(cls.get().value) }
     .Unknown
 }
 
 /// Whether the plugin reads a Parcelable class with its `CREATOR`: a final class of the
 /// module that the plugin made Parcelable, or whose companion object has one.
 priv fn has_creator(cls: types.ClassSymPtr) -> bool needs { arena.Memory } {
-    syntax.node(cls.get().decl) is .ClassDecl(class) && cls.get().final && (class.get().parcelize || (!cls.get().companion.is_nil() && cls.get().companion.prop(arena.text("CREATOR")).is_some()))
+    syntax.node(cls.get().decl) is .ClassDecl(class) && cls.get().final && (class.get().parcelize || (cls.get().companion is .Some(companion) && companion.prop(arena.text("CREATOR")).is_some()))
 }
 
 /// The properties of a data class's constructor. kotlinc reports an error for one that the
@@ -533,23 +564,23 @@ priv fn is_hidden(visibility: u8) -> bool { visibility == syntax.PRIVATE || visi
 /// it, or for a nullable type one for the type without null.
 priv fn ParcelReader.custom(mut r: ParcelReader, t: types.Type, ref: Option<syntax.TypeRefPtr>) -> plugins.parcelize.Custom needs { arena.Memory } {
     let c = r.c
-    let parceler = types.ClassSymPtr {}
+    let parceler: Option<types.ClassSymPtr> = .None
     let marker = false
     let a = parcel_annotation(ref, "WriteWith")
     if a is .Some(a) {
         if a.get().type_args.len() != 1 { return .Wrong }
         let type = a.get().type_args.at(0).get().type ?? { return .Wrong }
-        parceler = c.parceler_named(a, c.resolve_type(type), false) catch { Reported {} => return .Wrong }
+        parceler = .Some(c.parceler_named(a, c.resolve_type(type), false) catch { Reported {} => return .Wrong })
         marker = t.is_nullable && !types.may_be_null(c.type_of_parceler(parceler))
     } else {
         parceler = r.type_parceler(t)
-        if parceler.is_nil() && t.is_nullable {
+        if parceler.is_none() && t.is_nullable {
             parceler = r.type_parceler(t.non_null())
             marker = true
         }
     }
-    if parceler.is_nil() { return .None }
-    let writes = c.type_of_parceler(parceler)
+    let parceler = parceler ?? { return .None }
+    let writes = c.type_of_parceler(.Some(parceler))
     let value = if marker { t.non_null() } else { t }
     if !c.subtype(value, writes) { return .Wrong }
     let named: plugins.parcelize.Parceler = if parceler.get().object { .Object(check.qualified_name(parceler)) } else {
@@ -559,14 +590,14 @@ priv fn ParcelReader.custom(mut r: ParcelReader, t: types.Type, ref: Option<synt
     .By { parceler: named, marker, cast: !c.subtype(writes, value) }
 }
 
-priv fn ParcelReader.type_parceler(r: ParcelReader, t: types.Type) -> types.ClassSymPtr needs { arena.Memory } {
-    for p in r.for_class { if r.c.same_type(p.of, t) { return p.parceler } }
-    for p in r.for_property { if r.c.same_type(p.of, t) { return p.parceler } }
-    types.ClassSymPtr {}
+priv fn ParcelReader.type_parceler(r: ParcelReader, t: types.Type) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+    for p in r.for_class { if r.c.same_type(p.of, t) { return .Some(p.parceler) } }
+    for p in r.for_property { if r.c.same_type(p.of, t) { return .Some(p.parceler) } }
+    .None
 }
 
 /// The type that a `Parceler` writes.
-priv fn CheckerPtr.type_of_parceler(c: check.CheckerPtr, parceler: types.ClassSymPtr) -> types.Type needs { arena.Memory } {
+priv fn CheckerPtr.type_of_parceler(c: check.CheckerPtr, parceler: Option<types.ClassSymPtr>) -> types.Type needs { arena.Memory } {
     let (found, ok) = c.as_super(types.class_type(parceler), c.parceler_interface())
     if ok { readable_arg(found, 0) } else { types.Type.nullable(types.ANY_TYPE) }
 }
@@ -604,7 +635,7 @@ priv fn CheckerPtr.is_raw(c: check.CheckerPtr, ref: Option<syntax.TypeRefPtr>) -
     let annotations = ref.get().annotations
     for i in 0i64..annotations.len() {
         let cls = c.lookup_class(annotations.at(i).name)
-        if !cls.is_nil() && (cls.get().name.is("kotlinx/parcelize/RawValue") || cls.get().name.is("kotlinx/android/parcel/RawValue")) { raw = true }
+        if cls is .Some(cls) && (cls.get().name.is("kotlinx/parcelize/RawValue") || cls.get().name.is("kotlinx/android/parcel/RawValue")) { raw = true }
     }
     raw
 }
@@ -704,7 +735,7 @@ priv fn names_type_param(t: types.Type) -> bool needs { arena.Memory } {
 /// Whether the plugin writes values of a type by its type arguments.
 priv fn has_written_args(t: types.Type) -> bool needs { arena.Memory } {
     if t.kind != .Class { return false }
-    match plugins.parcelize.parts_of(t.class.get().kotlin_name.to_str(), t.class.get().name.to_str()) ?? .None {
+    match plugins.parcelize.parts_of(t.class_symbol().get().kotlin_name.to_str(), t.class_symbol().get().name.to_str()) ?? .None {
         .Arguments { .. } | .Element => true
         _ => false
     }

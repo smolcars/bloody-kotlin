@@ -20,9 +20,9 @@ that made the first version are only in the history.
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
 | Syntax trees with all tokens | [psi](../compiler/psi) keeps a file as kotlinc's parser sees it. lower makes the tree for check from it. |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. |
-| Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters are printable. |
+| Quotes in messages | [display](../compiler/display) puts text in quotes and knows which characters a message can show. |
 | Value-class method names | [types](../compiler/types/mangled.blood) hashes the signature and encodes five bytes of the hash. |
-| Unicode and text I/O | [text](../compiler/text) owns writers. [Unicode](../compiler/text/unicode) defines identifier categories, whitespace and case mapping. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
+| Unicode and text I/O | [text](../compiler/text) changes and trims texts. [Unicode](../compiler/text/unicode) answers like `java.lang.Character` of Java 21, which kotlinc asks, and knows the letters of its lexer, which has Unicode 12.1. [`proof unicode-tables`](../tools/proof/unicode_tables.blood) makes the tables from Unicode's data. [Byte operations](../rt/arena/text.blood) work on texts in the arena. |
 | Input | [UTF-8](../rt/utf8.blood) is read from borrowed bytes. |
 | Errors | A [Failure](../compiler/failures/failure.blood) has a text, and a kind for what callers ask. |
 | Files | [disk](../compiler/disk) reads, writes and lists files, and works on paths. It gives an error with the operation, the path and the reason. It also reads environment variables. |

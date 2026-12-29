@@ -12,10 +12,12 @@ HOME = os.environ["KOTLIN_HOME"]
 STDLIB, JAR = HOME + "/lib/kotlin-stdlib.jar", HOME + "/lib/kotlin-compiler.jar"
 sha = subprocess.check_output(["git", "rev-parse", "--short=12", (ROOT / "bench/commits").read_text().split()[-1]], cwd=ROOT, text=True).strip()
 OURS, THEIRS = "Blood", "JetBrains"
-# The heap limit of JetBrains' compiler, and whether this only tries what that does.
-HEAP, TRIAL = os.environ.get("HEAP", "2g"), os.environ.get("TRIAL")
+# The heap limit of JetBrains' compiler. 4 GiB make it no faster.
+HEAP = "2g"
 FRESH = {OURS: [str(KC / f"kc-{sha}"), "-j", "4"], THEIRS: [HOME + "/bin/kotlinc", "-Xbackend-threads=4"]}
-KEPT = {OURS: [str(KC / f"kc-{sha}"), "-serve"], THEIRS: ["java", f"-Xmx{HEAP}", "-Dkotlin.environment.keepalive=true", *os.environ.get("JVM", "").split(), "-cp", f"{WORK}/kept:{JAR}", "Kept"]}
+KEPT = {OURS: [str(KC / f"kc-{sha}"), "-serve"], THEIRS: ["java", f"-Xmx{HEAP}", "-Dkotlin.environment.keepalive=true",
+                             # By default the JVM drops compiled code again and again, and 301 files then take 68 s and not 42.
+                             "-XX:ReservedCodeCacheSize=600m", "-cp", f"{WORK}/kept:{JAR}", "Kept"]}
 OPTIONS = {OURS: ["-j", "4"], THEIRS: ["-Xbackend-threads=4"]}
 EXPECTED = {30: "checksum: 83958", 300: "checksum: 1158257"}
 
@@ -36,7 +38,7 @@ def main():
     (WORK / "kept").mkdir(exist_ok=True)
     subprocess.run(["javac", "-cp", JAR, "-d", str(WORK / "kept"), str(ROOT / "bench/Kept.java")], check=True)
     records = []
-    for count, fresh_rounds, kept_rounds in ((300, 0, 9),) if TRIAL else ((30, 10, 20), (300, 6, 12)):
+    for count, fresh_rounds, kept_rounds in ((30, 10, 20), (300, 5, 10)):
         folder = Path(tempfile.mkdtemp(dir=WORK / "tmp"))
         sources = check_server.program(folder, count)
         args = ["-classpath", STDLIB, "-jvm-target", "17", *sources]
@@ -53,8 +55,6 @@ def main():
                 note("started fresh", name, fresh(FRESH[name], ["-d", "out", *args], folder), "out")
         servers = {}
         for name, command in KEPT.items():
-            if TRIAL and name == OURS:
-                continue
             servers[name] = check_server.Server(command[0], folder)
             servers[name].command = command
         for i in range(kept_rounds):

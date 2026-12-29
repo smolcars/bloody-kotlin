@@ -493,14 +493,13 @@ open class S {
     fun b(i: I) { if (i is S) { i.w = "1"; i.w += "2 " } else i.w = "3" }
     fun c(s: S) = if (s is I) s.f.invoke() + s.v + s.w else s.f.invoke()
     fun <T : S> d(t: T) = if (t is I) t.v + t.w else t.v + t.w
-    fun e(s: S?) = if (s is C) s.v + s.w else ""
-    fun g() = if (this is I) f.invoke() + v else f.invoke()
+    fun e() = if (this is I) f.invoke() + v else f.invoke()
 }
 class C : S(), I
 class D : I
 fun main() {
     val (c, s) = C() to S()
-    println(c.a(c) + c.a(D()) + c.c(c) + c.c(s) + c.d(c) + c.d(s) + c.e(c) + c.g() + s.g())
+    println(c.a(c) + c.a(D()) + c.c(c) + c.c(s) + c.d(c) + c.d(s) + c.e() + s.e())
     c.b(c); c.b(D())
     println(c.a(c) + c.c(c))
 }
@@ -512,11 +511,18 @@ open class S {
     fun a() = if (this is I) f() + this.f() else f()
     fun b(s: S) = if (s is I) s.f() else s.f()
     fun c(i: I) = if (i is S) i.f() else i.f()
+    fun <T> d(t: T) where T : S, T : I = t.f()
+    fun e(s: S) = if (s is Own) s.f() + s.f.invoke() else ""
+    fun f(s: S) = if (s is C) s.f() + s.f.invoke() else ""
+    fun g(s: S) = if (s is Other) s.f(1) + s.f() else ""
 }
 class C : S(), I
+class Own : S() { val f: () -> String = { "Of " } }
+interface Other { val f: (Int) -> String get() = { "O$it " } }
+class Both : S(), Other
 fun main() {
     val (c, s) = C() to S()
-    println(c.a() + s.a() + c.b(c) + c.b(s) + c.c(c))
+    println(c.a() + s.a() + c.b(c) + c.b(s) + c.c(c) + c.d(c) + c.e(Own()) + c.f(c) + c.g(Both()))
 }
 // CASE: private properties that are ambiguous beside those of another type
 // NAMES:
@@ -531,7 +537,10 @@ open class S {
     fun <T> d(t: T) where T : S, T : I = t.v
     fun <T> e(t: T) where T : I, T : S { t.w = "" }
     fun f(s: S) = if (s is I) s.run { v } else ""
+    fun g(s: S?) = if (s is C) s.v.length else 0
+    fun h(s: S?) { if (s is C) s.w = "" }
 }
+class C : S(), I
 // CASE: a private property that is ambiguous in a safe call
 // NAMES:
 // FILE: Main.kt

@@ -227,6 +227,9 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A Java null for a type argument `Unit` turns into `Unit` in `j.list()[0]` for a
+  `List<T> list()`, in the `x` of `J.F<Unit> { x -> println(x) }`, and in
+  `val u: Unit = j.get()`. JetBrains' keeps it. `println(j.get())` is right.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
@@ -340,7 +343,6 @@ that returns one. None has a fix planned yet.
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
-- `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
 - `@Suppress("NOT_YET_SUPPORTED_LOCAL_INLINE_FUNCTION")` has an effect only on the
   local function itself and on those in it, not on a function or file around it.

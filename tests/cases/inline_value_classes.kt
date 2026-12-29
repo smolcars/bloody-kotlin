@@ -1,6 +1,5 @@
 // CASE: refused
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:14 Main.kt:3:14 Main.kt:4:23 Main.kt:9:14
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 inline value class A(val x: Int)
 value inline class B(val x: String)

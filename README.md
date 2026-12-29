@@ -30,13 +30,12 @@ We started with [kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-g
 | --- | --- |
 | Target Android apps | ✅ 9 of 9 build, and open on an Android 16 emulator |
 | Unit tests in those apps | ✅ All 15,168 outcomes match JetBrains Kotlin |
-| Compiler tests | ✅ All 6,219 outcomes match the Go compiler |
-| Kotlin conformance reports | ✅ All 8 match the Go compiler |
+| Kotlin conformance reports | ✅ All 8 match the recorded ones |
 | Two other apps we made no fixes for | ❌ Neither builds |
 
-"Match" includes tests that are skipped or fail on both sides. The Go compiler,
-with our fixes, has a few [known differences from JetBrains Kotlin](docs/BASELINES.md#jetbrains-test-data),
-and this one shares them.
+"Match" includes tests that are skipped or fail on both sides. The recorded
+outcomes are those of `kc` with our fixes, just before the move to Blood. They have a few
+[known differences from JetBrains Kotlin](docs/BASELINES.md#jetbrains-test-data).
 
 ## Tested apps
 

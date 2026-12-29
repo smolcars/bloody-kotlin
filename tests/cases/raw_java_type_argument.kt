@@ -1,4 +1,4 @@
-// REJECT: Main.kt:10:10: cannot infer type for type parameter 'U'
+// REJECT: Main.kt:10:7: cannot infer type for type parameter 'U'
 // A raw type's generic method keeps its type parameter, but none of its
 // types has it. On a raw receiver it is its bound, on one that inherits
 // from a raw type only a written type argument gives it.

@@ -1,6 +1,6 @@
 // CASE: is checks after an erroneous bare type
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:9
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun foo(a: Any) {
     when (a) {
         is Map -> {}

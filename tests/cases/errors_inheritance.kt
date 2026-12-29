@@ -1,6 +1,5 @@
 // CASE: builder out capture arg
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:30 Main.kt:8:30
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Inv<T>
 interface TI<R> { fun emit(r: R); fun getOut(): Inv<out R> }
@@ -34,7 +33,6 @@ class B : A() {
 }
 // CASE: accidental override
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 interface B1<T> { fun foo(t: T): T }
 interface B2<K> { fun foo(t: K): K }
 class T4(val a: B1<Int>, val b: B2<Any>): B1<Int> by a, B2<Any> by b
@@ -53,7 +51,6 @@ class H { companion object : K(o) }
 object P : K(this.o)
 // CASE: intersection overrides' visibilities
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:10
 interface J1 { internal val x: Int }
 interface J2 { protected val x: Int }
 abstract class C1 : J1, J2
@@ -131,7 +128,6 @@ fun f() = object : D() {
 }
 // CASE: overrides of a suspend function and one that isn't
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:34 Main.kt:5:26 Main.kt:6:30 Main.kt:7:38 Main.kt:8:42
 interface A1 { fun foo() }
 interface A2 { suspend fun foo() {} }
 interface A3 { suspend fun foo() }
@@ -142,7 +138,7 @@ class B5 : A1, A2 { override suspend fun foo() {} }
 class B9 : A1, A2, A3 { override suspend fun foo() {} }
 // CASE: constructor calls and supertypes through a typealias with projections
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:13 Main.kt:11:20 Main.kt:8:20 Main.kt:9:18
+// OTHER COLUMNS: Main.kt:10:13 Main.kt:11:15
 open class C<T>
 typealias CStar = C<*>
 typealias CIn = C<in Int>
@@ -156,7 +152,6 @@ val test4 = CT<*>()
 class Test5 : CT<*>()
 // CASE: variance conflicts in a typealias's expansion
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:28 Main.kt:11:28 Main.kt:6:19 Main.kt:7:28 Main.kt:8:27 Main.kt:9:28
 interface I1<S>
 interface Out<out T>
 typealias A1<S> = I1<S>
@@ -212,7 +207,6 @@ class F { class G : Base(), @Suppress(DIAG) I<String> { companion object { const
   companion object { const val DIAG = "UPPER_BOUND_VIOLATED" } }
 // CASE: exposed invisible
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:5 Main.kt:4:5
 import kotlin.sequences.IndexingSequence
 interface I {
     val v: IndexingSequence<String>
@@ -223,7 +217,6 @@ private fun h(): IndexingSequence<Int>? = null
 internal fun i(): IndexingSequence<Int>? = null
 // CASE: override setter visibility
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:18
 abstract class A {
     protected open var p: Int
         get() = 1
@@ -249,7 +242,7 @@ fun f() {
 // NAMES:
 // ONLY OURS: Main.kt:10:14: WRONG_MODIFIER_TARGET
 // ONLY OURS: Main.kt:3:14: WRONG_MODIFIER_TARGET
-// OTHER COLUMNS: Main.kt:3:14 Main.kt:5:16
+// OTHER COLUMNS: Main.kt:3:14
 fun <T> foo() {
     class L {
         enum class F { A }
@@ -292,7 +285,6 @@ fun main() {
 }
 // CASE: declared lambda parameters of a fun interface
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:9
 fun interface One<R, P> { fun execute(p: P): R }
 fun interface Two<R, P1, P2> { fun execute(p1: P1, p2: P2): R }
 fun foo(h: One<*, *>) {}
@@ -312,7 +304,6 @@ class C {
 }
 // CASE: override of an enum's name
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:14 Main.kt:4:14
 enum class E {
     A;
     override val name: String = ""
@@ -361,8 +352,7 @@ class D : A("") {
 }
 // CASE: a private override
 // NAMES:
-// ONLY OURS: Main.kt:8:22: CANNOT_WEAKEN_ACCESS_PRIVILEGE
-// OTHER COLUMNS: Main.kt:8:22
+// ONLY OURS: Main.kt:8:5: CANNOT_WEAKEN_ACCESS_PRIVILEGE
 open class C {
     internal open fun foo() {}
 }

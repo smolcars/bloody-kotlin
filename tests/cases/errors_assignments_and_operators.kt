@@ -1,6 +1,5 @@
 // CASE: function assign target
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:7 Main.kt:6:7
 class C { fun f() {}; fun g(i: Int) = i }
 fun h(s: String?, t: String, c: C?, d: C) {
     t.trim = 1
@@ -68,7 +67,6 @@ fun foo(i: Int) {
 }
 // CASE: component functions that don't resolve
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:27 Main.kt:12:16
 class MyClass
 class SomeClass
 class X
@@ -85,7 +83,6 @@ fun test(mc2: MyClass2) {
 }
 // CASE: lambdas and anonymous functions that don't fit their expected types
 // NAMES:
-// OTHER COLUMNS: Main.kt:13:9 Main.kt:8:21
 fun produceSuspend(f: () -> suspend () -> Unit) {}
 fun produce(): suspend () -> Unit = fun () {}
 fun foo1(f: (Int) -> String) {}
@@ -106,7 +103,6 @@ fun t() {
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:5: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:3:5: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:2:17 Main.kt:3:17 Main.kt:6:20
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun t(x: Int?, s: String, b: Byte?) {
     with(s) { x.inc() }
@@ -118,7 +114,7 @@ fun t(x: Int?, s: String, b: Byte?) {
 }
 // CASE: nullable value invoked
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:8
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class O { operator fun invoke() {} }
 class Cls { fun m() { q() } }
 val Cls.p: O get() = O()
@@ -158,7 +154,6 @@ class A {
 }
 // CASE: operators of types without them, and calls on nullable receivers
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A {
     fun f(x: Boolean): Int = 0
@@ -244,7 +239,6 @@ fun f(d: D?, e: E?, l: List<D?>) {
 }
 // CASE: an ambiguous componentN
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:21
 class A {
     operator fun component1() = 1
     operator fun component1() = 1
@@ -256,7 +250,7 @@ fun test() {
 }
 // CASE: inc and dec that return another type, and of constants
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:17 Main.kt:2:14 Main.kt:3:14
+// OTHER COLUMNS: Main.kt:11:17
 class WrongIncDec() {
     operator fun inc(): Int = 1
     operator fun dec(): Int = 1
@@ -271,7 +265,6 @@ const val i1 = 1++
 const val i2 = --1
 // CASE: var after a mismatched assignment
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun f() {
     var x: Int? = 1
@@ -293,7 +286,6 @@ fun f() {
 }
 // CASE: for loop names
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:5
 class MyList { operator fun iterator(): MyIterator = TODO() }
 interface One
 interface Two
@@ -342,7 +334,7 @@ fun t(c: C, d: Coll) {
 }
 // CASE: local and recursive inline functions
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:12
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 inline fun topLevelInlineFun() {
     inline fun localInlineFun() {}
     localInlineFun()
@@ -359,7 +351,6 @@ fun t() {
 }
 // CASE: for loop iterator operators
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:17 Main.kt:13:17 Main.kt:14:17 Main.kt:15:16
 class It { operator fun hasNext() = false; operator fun next() = 1 }
 class C1 { operator fun iterator(): It? = null }
 class It2 { operator fun hasNext() = false }
@@ -402,7 +393,7 @@ fun <T : Enum<out MyI>> f(arg: T) {}
 class C<T : Enum<out MyI>>(val arg: T)
 // CASE: uninferred value set through a star projection
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:18 Main.kt:5:7
+// OTHER COLUMNS: Main.kt:5:7
 class Inv<T>
 fun <T> invOf(): Inv<T> = Inv()
 abstract class Base<T> { var foo: Inv<T>? = null }
@@ -412,7 +403,7 @@ fun test(x: Base<*>) {
 }
 // CASE: values assigned to expressions that aren't variables
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:8 Main.kt:4:19 Main.kt:5:9
+// OTHER COLUMNS: Main.kt:4:5 Main.kt:5:9
 fun foo(): Int = 1
 fun test() {
     foo() = 1
@@ -466,13 +457,11 @@ object O {
 }
 // CASE: operator on a recursive local call
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:43
 fun f() {
     fun fact(n: Int) = { if (n > 0) { fact(n - 1) * n } else 1 }
 }
 // CASE: operator returning an unresolved type
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:14 Main.kt:3:14
 interface E {
     operator fun compareTo(other: Any): Unknown
     operator fun contains(other: Any): Unknown

@@ -42,48 +42,72 @@ priv const ERRORS_AT_NAME: [str; 38] = [
     "UNRESOLVED_REFERENCE", "UNRESOLVED_REFERENCE_WRONG_RECEIVER", "UNSAFE_CALLABLE_REFERENCE", "UNSUPPORTED", "UNSUPPORTED_FEATURE",
 ]
 
-/// Moves the errors at `::`, where the checks report those about references: to the name after it, or to the start of the expression.
-pub fn CheckerPtr.place_errors_of_references(c: CheckerPtr) needs { arena.Memory } {
+/// Whether kotlinc has an error about a reference at the name after `::`.
+fn is_at_name_of_reference(error: str) -> bool { ERRORS_AT_NAME.any({ name => name == error }) }
+
+/// Moves the errors that the checks report at a part of an expression or a declaration to where kotlinc has them: see `error_places.blood`. Those at `::` are about references, and go to the name after it or to the start of the expression.
+pub fn CheckerPtr.place_errors(c: CheckerPtr) needs { arena.Memory } {
     let errors = arena.Row.joined<syntax.ErrorPtr>([c.get().diagnostics.errs, c.get().diagnostics.warns])
     if errors.len() == 0 { return }
+    let placed = placed_errors(errors)
     let seen = arena.Table.new<u32, bool>()
-    syntax.file_parts(c.get().file, { part => c.place_errors_in(part, errors, seen) })
+    syntax.file_parts(c.get().file, { part => c.place_errors_in(part, placed, seen) })
 }
 
 /// Also enters annotations and `companion { }` blocks, which the walks over a file's code leave out.
-priv fn CheckerPtr.place_errors_in(c: CheckerPtr, part: syntax.Part, errors: arena.Row<syntax.ErrorPtr>, seen: arena.Table<u32, bool>) needs { arena.Memory } {
-    if part is .Node(slot) {
-        match syntax.node(slot.get()) {
-            .VarStmt(s) => place_mismatch(s.get().init, s.get().eq_p, errors)
-            .PropDecl(d) => place_mismatch(d.get().init, d.get().eq_p, errors)
-            .Assign(s) => place_mismatch(s.get().value, s.get().p, errors)
-            .Lambda(x) => place_errors_of(x, errors)
-            // `::f.name`, whose value has replaced the reference.
-            .Member(x) => place_errors_of(c.get().ref_names.get(x), errors)
-            _ => {}
-        }
+priv fn CheckerPtr.place_errors_in(c: CheckerPtr, part: syntax.Part, errors: PlacedErrors, seen: arena.Table<u32, bool>) needs { arena.Memory } {
+    let x = match part {
+        .Node(slot) | .Loop(slot) => slot.get()
+        .Record(kind, slot) | .Around(kind, slot) => syntax.Node { kind: kind, h: slot.get() }
+        _ => syntax.Node {}
     }
+    if !x.is_nil() && x.h != 0 && !seen.get(x.h) { c.place_errors_at(x, errors) }
     part.enter(seen, { inner => c.place_errors_below(inner, errors, seen) })
 }
 
-/// Moves the mismatch of `value`, an initializer or an assigned value, to the `=` at `equals` if it's a reference in parentheses, see `init_mismatch_pos`.
-priv fn place_mismatch(value: syntax.Node, equals: syntax.Pos, errors: arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+priv fn CheckerPtr.place_errors_at(c: CheckerPtr, x: syntax.Node, errors: PlacedErrors) needs { arena.Memory } {
+    match syntax.node(x) {
+        .VarStmt(s) => {
+            place_mismatch(s.get().init, s.get().eq_p, errors)
+            errors.place_at_declaration(s.get().p, s.get().name_p, s.get().name_p, s.get().mods, s.get().type)
+        }
+        .PropDecl(d) => {
+            place_mismatch(d.get().init, d.get().eq_p, errors)
+            errors.place_at_declaration(d.get().p, d.get().name_p, d.get().name_p, d.get().modifiers.written, d.get().type)
+        }
+        .FunDecl(d) => errors.place_at_declaration(d.get().p, d.get().name_p, d.get().name_p, d.get().modifiers.written, d.get().ret)
+        .TypeAliasDecl(d) => errors.place_at_declaration(d.get().p, d.get().name_p, d.get().name_p, d.get().modifiers.written, syntax.TypeRefPtr {})
+        .ClassDecl(d) => errors.place_at_class(d)
+        .Assign(s) => place_mismatch(s.get().value, s.get().p, errors)
+        // The call of an accessor is at the property's name.
+        .Call(x) => if c.get().accessed.is_nil() || !c.get().accessed.has(x) { errors.place_at_call(x) }
+        .Index(x) => errors.place_at_index(x)
+        .Binary(x) => errors.place_at_equality(x)
+        .Lambda(x) => place_errors_of(x, errors)
+        // `::f.name`, whose value has replaced the reference.
+        .Member(x) => {
+            place_errors_of(c.get().ref_names.get(x), errors)
+            errors.place_at_access(x)
+        }
+        _ => {}
+    }
+}
+
+/// Moves the mismatch of `value`, an initializer or an assigned value, to the `=` at `equals` if it's a lambda or a reference in parentheses, see `init_mismatch_pos`.
+priv fn place_mismatch(value: syntax.Node, equals: syntax.Pos, errors: PlacedErrors) needs { arena.Memory } {
     let .Lambda(x) = syntax.node(check.unchecked(value)) else { return }
-    if x.is_nil() || x.get().ref.is_nil() || equals.line == 0 || !syntax.in_parens(x.as_node()) { return }
-    for i in 0..errors.len() {
-        let error = errors.at(i)
+    if x.is_nil() || equals.line == 0 || !x.get().ref.is_nil() && !syntax.in_parens(x.as_node()) { return }
+    for error in errors.at(x.get().expr_base.p) {
         let is_mismatch = error.get().name.is("INITIALIZER_TYPE_MISMATCH") || error.get().name.is("ASSIGNMENT_TYPE_MISMATCH")
-        if is_mismatch && syntax.Pos.same(error.get().pos, x.get().expr_base.p) { error.update { it => it.pos = equals } }
+        if is_mismatch { error.update { it => it.pos = equals } }
     }
 }
 
 /// Moves the errors at the `::` of `x`, which can be nil or a lambda.
-priv fn place_errors_of(x: syntax.LambdaPtr, errors: arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+priv fn place_errors_of(x: syntax.LambdaPtr, errors: PlacedErrors) needs { arena.Memory } {
     if x.is_nil() || x.get().ref.is_nil() { return }
-    for i in 0..errors.len() {
-        let error = errors.at(i)
-        if !syntax.Pos.same(error.get().pos, x.get().expr_base.p) { continue }
-        error.update { it => it.pos = if ERRORS_AT_NAME.any({ name => error.get().name.is(name) }) { x.get().ref.get().name_p } else { start_of_reference(x) } }
+    for error in errors.at(x.get().expr_base.p) {
+        error.update { it => it.pos = if is_at_name_of_reference(error.get().name.to_str()) { x.get().ref.get().name_p } else { start_of_reference(x) } }
     }
 }
 
@@ -96,7 +120,7 @@ priv fn start_of_reference(x: syntax.LambdaPtr) -> syntax.Pos needs { arena.Memo
 }
 
 /// `place_errors_in` for its closure, which can't call it directly (see docs/RUNTIME.md).
-priv fn CheckerPtr.place_errors_below(c: CheckerPtr, part: syntax.Part, errors: arena.Row<syntax.ErrorPtr>, seen: arena.Table<u32, bool>) needs { arena.Memory } { c.place_errors_in(part, errors, seen) }
+priv fn CheckerPtr.place_errors_below(c: CheckerPtr, part: syntax.Part, errors: PlacedErrors, seen: arena.Table<u32, bool>) needs { arena.Memory } { c.place_errors_in(part, errors, seen) }
 
 pub fn CheckerPtr.report_java_sam(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) needs { arena.Memory } {
     c.report(at, "JAVA_SAM_INTERFACE_CONSTRUCTOR_REFERENCE", "Java SAM interface constructor references are prohibited: ${ref_string(r).to_str()}")
@@ -217,7 +241,7 @@ pub fn CheckerPtr.bare_alias_lhs(c: CheckerPtr, name: arena.Bytes, r: syntax.Cal
 /// Whether the left side of a reference is a generic class written without type arguments, which K2 resolves as a type that needs
 /// them, and reports it: `G::foo`, `List::size` and `Comparable::compareTo`, whatever the expected type. Not `Inner::f` in the outer
 /// class's code of an inner class without type parameters of its own, nor a companion block's member or a companion extension,
-/// `C::f`, which takes no receiver (see staticLHS for the other static-like ones).
+/// `C::f`, which takes no receiver (see `StaticLHS` for the other static-like ones).
 pub fn CheckerPtr.bare_class_lhs(c: CheckerPtr, name: arena.Bytes, r: syntax.CallableRefPtr) -> bool needs { arena.Memory } {
     if c.lookup_alias(name).is_some() { return false }
     let class = c.lookup_class(name)

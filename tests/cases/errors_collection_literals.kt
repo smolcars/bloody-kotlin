@@ -16,7 +16,6 @@ fun test() {
 }
 // CASE: CL no candidate
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:14:15 Main.kt:15:15 Main.kt:16:15 Main.kt:17:15 Main.kt:18:15 Main.kt:19:15
 class MyList<T> {
     companion object {
         operator fun <T1> of(vararg vals: T1): MyList<T1> = MyList<T1>()
@@ -53,7 +52,6 @@ fun test() {
 }
 // CASE: a generic reference in literals of overloads
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:15:21
 class A {
     fun interface Sam { fun foo(): String }
     companion object { operator fun of(vararg sams: Sam): A = A() }
@@ -82,7 +80,6 @@ fun t() {
 }
 // CASE: branches of a generic call and a literal for another class
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:9:24
 fun cond() = true
 fun t() {
     val a: Set<*> = when {
@@ -157,7 +154,6 @@ fun foo() {
 }
 // CASE: a builder's variable with a declared bound
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:10:15
 interface Box<T> {
     var x: T
 }
@@ -225,7 +221,6 @@ fun test() {
 }
 // CASE: an if's literals passed to overloads
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:12:6 Main.kt:6:6 Main.kt:9:6
 fun f(a: Set<Int>): Int = 1
 fun f(a: String): String = ""
 fun k(a: Set<Int>): Int = 1
@@ -243,7 +238,6 @@ fun t(c: Boolean, s: Set<Int>) {
 }
 // CASE: a lambda's literal among a generic call's arguments
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:6:18 Main.kt:6:23
 fun <T> id(t: T): T = t
 fun <X> select(vararg x: X): X = x[0]
 class Generic<T>
@@ -259,7 +253,6 @@ fun test() {
 }
 // CASE: a reference in a literal for a variable bounded by a function type
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:14:6
 interface X
 interface Y
 object Z : X, Y
@@ -307,7 +300,6 @@ fun test(x: Any, y: Any) {
 }
 // CASE: a call compared with a collection literal
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:2:32 Main.kt:3:24
 fun test(l: List<Int>) {
     val a = [1, 2, 3] == listOf()
     val b = l == listOf()

@@ -591,6 +591,9 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
+- `abstract class C : J, K` with Java's `List<String> m()` that overrides Kotlin's
+  `fun m(): MutableList<String?>`, and a `fun m(): MutableList<String>` of `K`:
+  RETURN_TYPE_MISMATCH_ON_INHERITANCE. The same for `class C(x: J) : J by x, K`.
 
 **Crashes on invalid code**
 
@@ -722,6 +725,13 @@ that returns one. None has a fix planned yet.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `x.names[0]` as a `String?` for Java's `List<String> getNames()` that overrides Kotlin's
+  `val names: List<String?>`: a `String!` to ours. A method takes it from Kotlin's.
+- `class R : LinkedHashMap<String, String>(), MutableMap<String, String?>`: `values` and `entries` have a
+  `String!` for JetBrains', and a `String?` for ours.
+- `override fun a(): Array<String?>` over Java's `String[] a()` that overrides Kotlin's `fun a(): Array<String?>`.
+- `x.q()` for `interface C : Q2, P2` with empty `Q2 : Q` and `P2 : P`, where `P` declares
+  `fun q(n: Int = 2): Any` and `Q` a `fun q(n: Int): String`. With `C : Q, P` it works.
 - `x.g.length` for an `x: Both`, where `interface Both extends J, K` is Java's, `J` has a
   `String getG()` and Kotlin's `K` a `val g: String?`. JetBrains' takes the getter of `J`,
   a `String!`, ours the property.

@@ -50,3 +50,21 @@ fun a8(x: Int?): Int = when (x) { null -> 1; is Number -> 2; else -> 3 }
 fun a9(x: I?): Int { when (x) { null -> return 1; is I -> return 2; else -> return 3 } }
 fun a10(x: I?): Int = when (x) { null -> 1; is I -> 2 }
 fun main() {}
+// CASE: a type parameter that is null, and Unit
+// NAMES:
+object C
+fun a1(u: Unit?): Int = when (u) { null -> 1; Unit -> 2; else -> 3 }
+fun a2(u: Unit?): Int = when (u) { null -> 1; is Unit -> 2; else -> 3 }
+fun a3(u: C?): Int = when (u) { null -> 1; C -> 2; else -> 3 }
+fun a4(u: Unit): Int = when (u) { Unit -> 2; else -> 3 }
+fun <T> a5(x: T): Int { if (x == null) return when (x) { "a" -> 6; else -> 2 }; return 3 }
+fun <T> a6(x: T): Int { if (x == null) { if (x == null) return 1; if (x != null) return 2 }; return 3 }
+fun <T : Any> a7(x: T?): Int { if (x == null) return when (x) { null -> 6; else -> 2 }; return 3 }
+fun <T : Any> a8(x: T?): Int { if (x == null) return when (x) { "a" -> 6; else -> 2 }; return 3 }
+fun <T : Any> a9(x: T?): Int { if (x == null) { if (x == null) return 1; if (x != null) return 2 }; return 3 }
+fun <T : String?> a10(x: T): Int { if (x == null) return when (x) { null -> 6; else -> 2 }; return 3 }
+fun <T> a11(x: T): Int = when (x) { null -> when (x) { null -> 6; else -> 2 }; else -> 3 }
+fun <T> a12(x: T): Int { if (x == null) return when (val y = x) { null -> 6; else -> 2 }; return 3 }
+class B<T>(val x: T) { fun a13(): Int { if (x == null) return when (x) { null -> 6; "" -> 1; else -> 2 }; return 3 } }
+fun <T> a14(x: T): Int = when (x) { is Any -> 1; null -> 2; "" -> 3; else -> 3 }
+fun main() {}

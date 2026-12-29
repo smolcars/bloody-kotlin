@@ -50,13 +50,17 @@ struct CallNotes {
     joins: arena.Row<TreeJoin> = arena.Row {}
     /// The last call whose type doesn't fit the expected one, though it may to the older rules
     misfit: Option<Misfit> = Option.None
+    /// The bodies of lambdas that the inference had checked before it gave their calls up
+    bodies: arena.Table<syntax.LambdaPtr, CheckedBody>
+    /// The lambdas of the calls that it solved last
+    inferred: arena.Table<syntax.LambdaPtr, InferredLambda>
 }
 
 /// A call and the type that the inference found for it
 @derive(Copy)
 struct Misfit { call: syntax.CallPtr, ty: types.Type }
 
-fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new() } }
+fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), inferred: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new() } }
 
 /// Whether the inference chose the function of `cd` among several for `x`. The arguments were checked before that, without the types of its parameters.
 fn CheckerPtr.is_inferred_choice(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr) -> bool needs { arena.Memory } {
@@ -121,6 +125,17 @@ fn CheckerPtr.keep_branches_open(c: CheckerPtr, x: syntax.CallPtr, want: types.T
     c.keep_operators_open(operators_in(x.as_node()), true)
 }
 
+/// Lets the calls that end the branches at the end of `l`, whose result nothing is known of, stay open. False if there are none.
+fn CheckerPtr.keep_tail_open(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    let x = check.last_expr(l.get().body) ?? { return false }
+    let found: Vec<syntax.CallPtr> = []
+    if !check.own_branches(.Some(x)) || c.in_builder() || c.ends_in_member(x) || !calls_in(x, mut found) || c.chooses_overload(found) { return false }
+    let operators = operators_in(x)
+    c.keep_open(found, true)
+    c.keep_operators_open(operators, true)
+    !found.is_empty() || !operators.is_empty()
+}
+
 /// Undoes that for the arguments of `x`, by whose types an overload is chosen.
 fn CheckerPtr.close_branches(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Memory } {
     let found: Vec<syntax.CallPtr> = []
@@ -130,6 +145,25 @@ fn CheckerPtr.close_branches(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Mem
     }
     c.keep_open(found, false)
     c.keep_operators_open(operators_in(x.as_node()), false)
+    for arg in args.view() { c.close_tails(arg) }
+}
+
+/// Does so for the ends of the lambdas that are passed to the calls behind `x`: `if (c) it else log(1)` in `f(a?.let { if (c) it else log(1) } ?: 0)`.
+fn CheckerPtr.close_tails(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
+    for operand in operands_of(x) { c.close_tails(operand) }
+    let .Call(call) = syntax.node(x) else { return }
+    for arg in call.get().args.view() {
+        let .Lambda(l) = syntax.node(check.uncheck(arg)) else {
+            c.close_tails(arg)
+            continue
+        }
+        let .Some(tail) = check.last_expr(l.get().body) else { continue }
+        let found: Vec<syntax.CallPtr> = []
+        let _ = calls_in(tail, mut found)
+        c.keep_open(found, false)
+        c.keep_operators_open(operators_in(tail), false)
+        c.close_tails(tail)
+    }
 }
 
 /// Whether an overload is chosen by the types of `calls`.
@@ -327,9 +361,9 @@ priv fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
 /// finishes it. None if it has a part that the inference can't type yet or if it finds
 /// something wrong. The older rules then solve it, or report what is wrong.
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
-    let waits = sys.get().lambdas.any_match({ pending => !c.is_listed_reference(pending.l) }) || sys.get().cl_atoms.len() > 0 || sys.get().csr_atoms.len() > 0
+    let waits = sys.get().lambdas.any_match({ pending => !c.is_listed_reference(pending.l) && !c.is_plain_lambda(pending) }) || sys.get().cl_atoms.len() > 0 || sys.get().csr_atoms.len() > 0
     let builds = c.in_builder() || want.has_vars()
-    if waits || builds || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.becomes_unit(x, cd) && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) {
+    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.becomes_unit(x, cd) && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) {
         return .None
     }
     if c.becomes_unit(x, cd) {
@@ -356,6 +390,12 @@ fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePt
     c.solve_for(x, cd, sys, if want.kind != .Invalid && c.takes_hint(x, sys, open_result(cd)) { want } else { check.NO_WANT })
 }
 
+/// Whether an overload that takes a `Long` can be chosen by a lambda of `x` that ends in branches: `f(a?.let { if (c) it else log(1) } ?: 0)`.
+// shortcut: the older rules check the lambda with a hint of that `Long` (see `lambda_wants`), until the inference chooses the overload.
+priv fn CheckerPtr.may_give_long(c: CheckerPtr, x: syntax.CallPtr, sys: check.SystemPtr) -> bool needs { arena.Memory } {
+    check.has_long(c.want_of(.Some(x.as_node())).t) && sys.get().lambdas.any_match({ pending => check.passes_branches(check.last_expr(pending.l.get().body)) })
+}
+
 /// Whether `x` ends a lambda that returns `Unit` and the result of the function of `cd` is still open, so that it can be a `Unit` (see `with_unit`).
 fn CheckerPtr.becomes_unit(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr) -> bool needs { arena.Memory } { c.get().checking.unit_last == .Some(x.as_node()) && open_result(cd).has_vars() }
 
@@ -371,12 +411,20 @@ priv fn CheckerPtr.is_unknown_alone(c: CheckerPtr, x: syntax.CallPtr, cd: check.
 
 /// The same in a place that expects a `want`, if that is a type.
 priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let before = c.before_bodies(sys)
+    let found = c.solve_with(x, cd, sys, want)
+    if found.is_none() && before is .Some(before) { c.undo_bodies(sys, before) }
+    found
+}
+
+priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let v = infer.Solver.new()
-    let read = BranchReading {}
+    let read = BranchReading { sys: .Some(sys) }
     let expects = want.kind != .Invalid
     let wanted = if expects { to_infer(mut v.system.types, want, mut read.odd) } else { v.system.types.nullable_any() }
     c.declare_missing(mut v.system.types, mut read.odd)
-    let passed = expects && c.get().checking.ela_arg == .Some(x.as_node())
+    // The lambdas of an operand are checked before the operator says what it takes.
+    let passed = expects && (c.get().checking.ela_arg == .Some(x.as_node()) || c.is_operand(x) && sys.get().lambdas.len() > 0)
     let mode: infer.Mode = if passed { .Dependent } else if expects { .Expected { ty: wanted } } else { .Independent }
     let made = c.open_call(mut v, x, cd, mode, mut read, false)
     if read.odd {
@@ -384,6 +432,8 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     }
     if passed {
         made = v.pass_to(made, wanted)
+        if made is .Call { call } { c.answer_bodies(mut v, call, mut read) }
+        if read.odd { return .None }
     }
     let ty = v.declared_type_of(made)
     // `T : Comparable<Long>` makes no Int of a 1, though each is below both types.
@@ -393,7 +443,7 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
         return .None
     }
     if expects && !v.system.is_subtype(.Strict, ty, wanted) {
-        if !c.is_operand(x) && from_infer(c, mut v.system.types, ty) is .Some(found) {
+        if !c.is_operand(x) && read.lambdas.is_empty() && from_infer(c, mut v.system.types, ty) is .Some(found) {
             // The `J<String?>` of `id(J(null))` can fit a `J<String>`, but no String? fits a String.
             let is_null = types.may_be_null(found) && !types.may_be_null(want)
             // The `String?` of `J.id(J.id(s))` doesn't become a `String!`, though that is a call of Java.
@@ -555,7 +605,9 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
     let fault: Option<infer.Fault> = .None
     let v = infer.Solver.new()
     if c.get().diagnostics.errs.len() == errors {
+        let before = c.before_bodies(sys)
         if c.solve_tree(mut v, x, sys, mut fault) is .Some(found) { return found }
+        if before is .Some(before) { c.undo_bodies(sys, before) }
     } else { c.excuse_joined(x, false) }
     sys.link_tree()
     sys.finish()
@@ -628,7 +680,7 @@ priv fn CheckerPtr.is_excused(c: CheckerPtr, t: types.Type) -> bool needs { aren
 }
 
 /// Adds the expressions that end the branches of `x`, or `x` itself.
-priv fn collect_ends(x: syntax.Node, mut found: Vec<syntax.Node>) needs { arena.Memory } {
+fn collect_ends(x: syntax.Node, mut found: Vec<syntax.Node>) needs { arena.Memory } {
     let operands = operands_of(x)
     if operands.is_empty() { found.push(x) }
     for operand in operands { collect_ends(operand, mut found) }
@@ -661,7 +713,7 @@ fn CheckerPtr.move_joins(c: CheckerPtr, from: check.SystemPtr, to: check.SystemP
 }
 
 priv fn CheckerPtr.solve_tree(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, sys: check.SystemPtr, mut fault: Option<infer.Fault>) -> Option<types.Type> needs { arena.Memory } {
-    let read = BranchReading {}
+    let read = BranchReading { sys: .Some(sys) }
     c.declare_missing(mut v.system.types, mut read.odd)
     let made = c.branch_operand(mut v, BranchValue { x: .Some(x) }, .Independent, mut read)
     if read.odd || !v.system.faults().is_empty() {
@@ -746,12 +798,27 @@ fn SystemPtr.settle(s: SystemPtr) needs { arena.Memory } {
         it.forks = arena.Row<check.Fork> {}
         it.ok = true
     }
+    s.take_solutions()
     if s.get().lambdas.len() > 0 {
         // The callable references that are passed for a function are checked with the types that the inference found for its parameters.
         s.complete()
+        let lambdas = s.get().lambdas
         s.get().c.run_lambdas(s, false)
+        s.get().c.forget_inferred(lambdas)
     }
     s.finish()
+}
+
+/// Gives the variables of `s` the types that the inference found for them. That comes before the variable for the branches of
+/// `run { if (c) emptyList() else emptyList() }`, which the inference doesn't have, gets its type from theirs.
+priv fn SystemPtr.take_solutions(s: SystemPtr) needs { arena.Memory } {
+    let variables = s.get().vars
+    for i in 0..variables.len() {
+        let v = variables.at(i)
+        // An intersection is compared with the bounds, and one for `@OnlyInputTypes` with the arguments. Others may still have to give those their types.
+        if v.get().fixed || v.get().v.get().origin is .Some(declared) && declared.get().only_input { continue }
+        if s.get().c.solution_of(v.get().v) is .Some(found) && !found.is_intersection() { let _ = s.take_solution(v) }
+    }
 }
 
 /// The result of the function of `cd` with the type variables of the call.
@@ -774,11 +841,13 @@ fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, c
     }
     if cd.get().callee.ext.kind != .Invalid {
         let given = c.platform_recv(x, cd.get().callee.ext)
-        let wanted = types.subst_apply_in(cd.get().sub, f.get().recv)
+        let wanted = cd.get().sys.apply(types.subst_apply_in(cd.get().sub, f.get().recv))
         if wanted.has_vars() {
             is_extension = true
             params.push(to_infer(mut v.system.types, wanted, mut read.odd))
-            operands.push(.Value(to_infer(mut v.system.types, given, mut read.odd)))
+            let ty = to_infer(mut v.system.types, given, mut read.odd)
+            note_intersection(ty, given, mut read)
+            operands.push(.Value(ty))
         } else if !c.subtype(given, wanted) {
             read.odd = true
         }
@@ -787,9 +856,10 @@ fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, c
     let is_choice = c.is_inferred_choice(x, cd)
     let args = x.get().args
     for i in 0i64..args.len() {
-        let wanted = cd.get().params.at(i)
+        let wanted = cd.get().sys.apply(cd.get().params.at(i))
         let arg = args.at(i)
-        if !wanted.has_vars() && !is_choice {
+        let has_waited = cd.get().params.at(i).has_vars() && syntax.node(check.uncheck(arg)) is .Lambda(_)
+        if !wanted.has_vars() && !is_choice && !has_waited {
             // It was checked with this type expected.
             if !c.subtype(syntax.node(arg).type(), wanted) {
                 read.odd = true
@@ -800,6 +870,8 @@ fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, c
         if param.get().no_infer || param.get().exact || c.is_converted(cd, i) {
             read.odd = true
         }
+        // shortcut: the older rules know that the `Unit` of an empty lambda is no input for `@OnlyInputTypes`, until the inference checks that annotation.
+        if syntax.node(check.uncheck(arg)) is .Lambda(l) && l.get().ref.is_none() && cd.get().callee.tparams.any_match({ p => p.get().only_input }) { read.odd = true }
         params.push(to_infer(mut v.system.types, wanted, mut read.odd))
         c.declare_missing(mut v.system.types, mut read.odd)
         operands.push(c.branch_operand(mut v, BranchValue { x: .Some(arg) }, .Dependent, mut read))
@@ -807,7 +879,7 @@ fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, c
             literals.push((BranchValue { x: .Some(arg) }, operands.len() - 1))
         }
     }
-    let result = to_infer(mut v.system.types, open_result(cd), mut read.odd)
+    let result = to_infer(mut v.system.types, cd.get().sys.apply(open_result(cd)), mut read.odd)
     if is_safe { result = v.system.types.nullable(result) }
     c.declare_missing(mut v.system.types, mut read.odd)
     if read.odd {
@@ -815,6 +887,7 @@ fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, c
     }
     let function = infer.Function { type_params, params, result, is_extension, reified: c.reified_of(cd) }
     let call = v.invoke(function, [], operands, mode)
+    c.answer_bodies(mut v, call, mut read)
     for (value, i) in literals {
         read.parts.push(BranchPart { value, result: .Literal { call, i } })
     }
@@ -846,6 +919,8 @@ fn CheckerPtr.variables_of(c: CheckerPtr, mut arena: infer.Types, cd: check.Cand
         if given.kind != .TypeVar {
             continue
         }
+        // It was fixed before a lambda of the call was checked: the `T` of `x.run { … }`, which ends a lambda.
+        if cd.get().sys.fixed_type(given.param()) is .Some(_) { continue }
         let is_plain = cd.get().sys.var_of(given) is .Some(v) && !v.get().fixed && !v.get().star && !v.get().capt_bound && !v.get().strict_flex && !v.get().synth
         if !is_plain {
             read.odd = true
@@ -903,10 +978,11 @@ fn CheckerPtr.solution_of(c: CheckerPtr, variable: types.TypeParamSymPtr) -> Opt
 /// Keeps what `v` found for the calls and the branches that were read, or nothing if the
 /// checker has no type for one. Checks the references that wait in `sys`, the system of the calls.
 fn CheckerPtr.take_all(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr) -> bool needs { arena.Memory } {
-    let .Some(found) = c.solutions_of(mut v, read.calls) else { return false }
+    let .Some(found) = c.solutions_of(mut v, read) else { return false }
     let .Some(references) = c.checked_references(v, read, sys, found) else { return false }
     if !c.take_types(mut v, read.parts) { return false }
     sys.update { it => it.lambdas = references }
+    c.note_inferred(sys, read)
     let solved = c.call_notes().get().solved
     for (variable, ty) in found { solved.set(variable, ty) }
     for open in read.calls { if c.is_inferred_choice(open.x, open.cd) { c.call_notes().get().settled.set(open.x, open.cd) } }
@@ -914,9 +990,9 @@ fn CheckerPtr.take_all(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, 
 }
 
 /// What `v` found for the type variables of `calls`.
-priv fn CheckerPtr.solutions_of(c: CheckerPtr, mut v: infer.Solver, calls: [OpenCall]) -> Option<Vec<(types.TypeParamSymPtr, types.Type)>> needs { arena.Memory } {
+priv fn CheckerPtr.solutions_of(c: CheckerPtr, mut v: infer.Solver, read: BranchReading) -> Option<Vec<(types.TypeParamSymPtr, types.Type)>> needs { arena.Memory } {
     let found: Vec<(types.TypeParamSymPtr, types.Type)> = []
-    for open in calls {
+    for open in read.calls {
         // shortcut: the older rules know the captured types of the checker, until one can stand
         // for that of the inference.
         if v.captures(open.call) { return .None }
@@ -928,7 +1004,12 @@ priv fn CheckerPtr.solutions_of(c: CheckerPtr, mut v: infer.Solver, calls: [Open
             if given.kind != .TypeVar {
                 continue
             }
+            if open.cd.get().sys.fixed_type(given.param()) is .Some(known) {
+                found.push((given.param(), known.t))
+                continue
+            }
             let .Some(ty) = from_infer(c, mut v.system.types, args[next]) else { return .None }
+            if read.intersections.find({ value => value.0 == args[next] }) is .Some(value) { ty = value.1 }
             next += 1
             // The older rules know which intersection is an error for a reified parameter, and
             // that a T! of a Java function is of the class that bounds the T.

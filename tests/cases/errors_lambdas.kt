@@ -542,3 +542,27 @@ fun t2(s: String?) {
     id(if (s != null) ({ "" }) else f(null) { "" })
     s.length
 }
+// CASE: a lambda's parameter for a star
+// NAMES:
+class Sm<T>(val v: T) {
+    fun <R> mp(f: (T) -> R): R = f(v)
+}
+fun test(a: Sm<*>) {
+    val r: Int = a.mp { it }
+    a.mp { it.length }
+}
+// CASE: a nullable receiver in a lambda whose call doesn't fit
+// NAMES:
+class Box(val n: Int) {
+    fun twice() = n * 2
+}
+fun test(b: Box?) {
+    val s: Int = run { b.twice() }
+    val t: String = run { b.twice() }
+}
+// CASE: a reified literal at the end of an operand's lambda
+// NAMES:
+inline fun <reified T> log(x: T): T = x
+fun test(long: Long, longs: List<Long>) {
+    println(long + longs.getOrElse(9) { log(1) })
+}

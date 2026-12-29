@@ -129,10 +129,11 @@ finish the call and report the error. They solve each branch of a tree alone, as
 `open_join` puts off what the branches have in common until each has its type. These calls
 are left to them:
 
-- calls with a collection literal or a name that only its type explains in an argument, and calls
-  inside a builder's lambda
+- calls with a collection literal or a name that only its type explains in an argument
+- calls in a builder's lambda whose function a lambda or a reference decides, and all others in that
+  lambda then, see "Builder inference"
 - calls with a lambda that gives a collection literal or, with `return@label`, a lambda, is for a
-  `@NoInfer` type, a builder or a functional interface with a composable method, and calls with an
+  `@NoInfer` type or a functional interface with a composable method, and calls with an
   anonymous function that has a name or is a `suspend fun`
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
   `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
@@ -174,61 +175,37 @@ These trees keep the old rules alive, such as `own_lits` and `unhint_lits` in
 `literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
-## Plan for builder inference
+## Builder inference
 
 A lambda such as the one of `buildList { add(1) }` is checked while a type variable in its
-parameters or receiver isn't solved yet. K2 calls this PCLA. It is not in the engine yet.
-This is how it should fit in. The K2 names are in `ConstraintSystemCompleter.kt` and
-`FirPCLAInferenceSession.kt`.
+parameters or receiver isn't solved yet. K2 calls this PCLA (`ConstraintSystemCompleter.kt`,
+`FirPCLAInferenceSession.kt`).
 
-**In `completion.blood`**
+**In `compiler/infer`:** `System.complete` hands out such a lambda when nothing else can go on, and
+`Solver.in_builder` says that its types are open. The call waits then. The calls in the body are
+opened in the same solver. One that mentions an outer variable stays unsolved and is finished with
+the waiting call, and any other is solved on its own. A member of a value whose type is a variable
+needs a type at once: `Solver.receiver_type` ([early.blood](../compiler/infer/early.blood)) takes what
+is known so far and makes the variable equal to it.
 
-- `Step` gets a case for it, say `Builder { i }`. `System.complete` returns it where its loop
-  now breaks because no variable is ready (K2's stage 7, `tryToCompleteWithPCLA`): for the
-  first waiting lambda, not a reference, whose `inputs` still mention an unsolved variable.
-  That is after `next_known`, `revise`, `next_input`, `next_open` and `next_ready` and before
-  `fail_unknown`. A partial completion never returns it.
-- `Extent` gets a third case for a call in such a body that uses a variable from outside
-  (`PCLA_POSTPONED_CALL`). Like `Full` it asks for the body of every lambda. Unlike `Full` it
-  settles no fork and reports no variable as unknown. `extent == .Full` is compared in several
-  places, so each needs a decision. A `match` finds them.
+**In `compiler/check`:** [shared_solver.blood](../compiler/check/shared_solver.blood) keeps the solver
+while the body is checked, in a `StubRun`. The checker sees the variables as type parameters,
+*stubs*. What it says of a stub (`T <: String` for an argument) goes to the solver as a constraint. An integer
+literal goes there with its open type, so that the 2 of `buildList { add(3L); add(2) }` is a Long.
+Branches with a stub are joined by a variable of their own. At the end the stubs in the tree are
+replaced by their types.
 
-**In `lambdas.blood`**
+If the solver has no answer or finds something wrong, the run is *lost*: all of the builder's
+call is undone, and the older rules check it from the start and report the errors. They are
+`pcla*.blood` and the other `builder_*.blood`. `KC_PCLA_DEBUG=1` prints why. Of JetBrains' LOST_ALL files with
+builders LOST_FEW lose the run. The valid ones do in these places:
 
-- `Solver.next_stop` in `calls.blood` hands the lambda to `Solver.pause`, as it does for a
-  `Body`. `settle_inputs` must then leave the unsolved variables in place, and
-  `check_unwritten` must not refuse them. The comment of `Solver.inputs` promises final types,
-  which no longer holds.
-- `Solver.next_body` stays the only way to ask for a body. The caller has to know that the
-  types are open, so it needs a question such as `Solver.is_builder(lambda)`.
-- A call in the body that uses an outer variable stays unsolved. The paused call keeps a list
-  of them, and `Solver.add_unsolved` has to visit it, so that their variables and lambdas take
-  part when `Solver.answer` goes on. `Solver.finish_lambda` finishes them.
-- A call that uses no outer variable is solved on its own as today
-  (`mightBeAnalyzedAndCompletedIndependently`).
-- `System.set_aside` hides the faults and forks of the outer call from the body. Check whether
-  that is still right for forks when the body adds to the outer variables.
-- Member access on a value whose type is a variable needs a type at once. K2 solves the
-  variable then with what it knows and adds that as an equality
-  (`getAndSemiFixCurrentResultIfTypeVariable`). This needs a function of its own that can also
-  answer that nothing is known.
-
-**What doesn't change**
-
-- A body is checked once. Its types may mention variables until the outer call is done, and
-  are then replaced, not inferred again.
-- A trial undoes everything, also what a body added to the outer variables.
-- Until the checker asks for it, the engine alone uses this. The checker keeps its own builder
-  inference (`stub_inference` in `compiler/check`) and never sees an open type. The step that
-  connects it converts such types in `infertypes.blood`.
-
-The tests belong in `lambdas_tests.blood`, in the notation used there. kotlinc 2.5.0 decides
-what is right, not its source, which can be of another version.
+- a call in the body whose function a lambda or a reference decides, `flatMap { x }` or `implement(Name, ::name)`
+- a lambda in a builder's body whose value is an intersection, or that a smart cast gives several types
 
 ## Left out for now
 
-Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-They are refused. Also raw and dynamic types,
+Raw and dynamic types,
 solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
 about empty intersections. Comments marked `shortcut:` name the places in the
 code.

@@ -80,7 +80,7 @@ fun unary(s: Int?): Int { return run { -s } }
 fun initializer(s: String?): Int { return run { val x: Int = s; x } }
 fun unassigned(): Int { return run { val x: Int; x } }
 fun reassigned(): Int { return run { val x = 1; x = 2; x } }
-fun noElse(s: Any): Int { return run { when (s) { is String -> 1 } } }
+fun noElse(s: Any): Int { return run { val n = when (s) { is String -> 1 }; n } }
 fun unknownFunction(s: Any): Int { return run { foo(s); 1 } }
 fun unknownMember(s: Any): Int { return run { s.foo } }
 fun wrongResult(): Int { return run { "" } }

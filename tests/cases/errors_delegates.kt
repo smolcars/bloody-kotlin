@@ -1,6 +1,6 @@
 // CASE: a delegate call with an unresolved type argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:27
+// OTHER COLUMNS: Main.kt:7:14
 import kotlin.reflect.KProperty
 class Delegate<F> {
     operator fun getValue(thisRef: Any?, property: KProperty<*>): String = ""
@@ -27,7 +27,6 @@ class B : CNumber(), IVarAny
 class D : CNumber(), IVarNumber
 // CASE: defaults inherited by a hiding member
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:5
 interface I {
     fun g(x: Int = 1)
 }
@@ -39,7 +38,6 @@ abstract class K : I, J {
 }
 // CASE: same erasure
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:1
 interface Foo<T> {
     fun foo(l: List<T>)
 }
@@ -49,7 +47,6 @@ interface Bar<T> {
 class Baz(f: Foo<String>, b: Bar<Int>) : Foo<String> by f, Bar<Int> by b
 // CASE: bridges
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 interface B1<T> { fun foo(t: T): T }
 interface B2<K> { fun foo(t: K): K }
 class T3(val a: B1<Int>, val b: B2<Number>): B1<Int> by a, B2<Number> by b
@@ -65,7 +62,7 @@ class T6<T>(val a: B1<T>, val b: B2<T>): B1<T> by a, B2<T> by b {
 // NAMES:
 // ONLY OURS: Main.kt:10:25: DELEGATE_SPECIAL_FUNCTION_MISSING
 // ONLY JETBRAINS: Main.kt:10:25: DELEGATE_SPECIAL_FUNCTION_AMBIGUITY
-// OTHER COLUMNS: Main.kt:10:14 Main.kt:13:13
+// OTHER COLUMNS: Main.kt:10:14 Main.kt:13:10
 import kotlin.reflect.KProperty
 class D { operator fun getValue(t: Any?, p: KProperty<*>): Int = 1 }
 class E { operator fun getValue(t: String, p: KProperty<*>): Int = 1 }
@@ -121,7 +118,6 @@ val u: Int
 fun f() { u = 1 }
 // CASE: inapplicable candidates by their declared parameter types
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:25
 class In<in T> {
     fun f(t: T) {}
     fun f(t: Int) = t
@@ -188,7 +184,6 @@ fun test(m: Mapper.Impl<String, *>, out: Out<*>, s: Out<String>) {
 }
 // CASE: override of a member delegation implements
 // NAMES:
-// OTHER COLUMNS: Main.kt:15:14 Main.kt:18:14
 interface IA {
     fun foo(): Number
 }
@@ -223,7 +218,7 @@ fun main() {
 }
 // CASE: implicit delegation that can't be called
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:30 Main.kt:6:32
+// OTHER COLUMNS: Main.kt:14:30
 open class B3 {
     private constructor()
 }
@@ -242,7 +237,7 @@ class A {
 }
 // CASE: variable out of its bound by another's fixation
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:9 Main.kt:7:10 Main.kt:8:25
+// OTHER COLUMNS: Main.kt:6:9 Main.kt:7:10
 interface Out<out E>
 fun <S : Out<T>, T : CharSequence> foo(x: (S) -> Unit) {}
 fun <S : List<T>, T : CharSequence> foo6(x: (S) -> Unit) {}
@@ -255,7 +250,6 @@ fun bar() {
 }
 // CASE: inapplicable candidates by their defaults
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:11
 fun o(arg: String, vararg args: String) = 1
 fun o(arg: String, vararg args: String, flag: Boolean = true) = 2
 fun f(a: Int) = 1
@@ -267,7 +261,6 @@ val t2 = f("")
 val t3 = h("")
 // CASE: const val with a delegate
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:22
 import kotlin.reflect.KProperty
 class D { operator fun getValue(t: Any?, p: KProperty<*>): Int = 1 }
 const val x: Int by D()
@@ -294,7 +287,6 @@ fun Buildee<TargetType>.consumeBuildeeReceiver() {}
 fun <PTV> build(instructions: Buildee<PTV>.() -> Unit): Buildee<PTV> = Buildee<PTV>().apply(instructions)
 // CASE: infix call of a member hidden by an extension
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:1
 class A { fun div(x: Int) = 1 }
 fun A.div(x: Int) = 2
 fun t(a: A, l: List<Int>) {
@@ -303,7 +295,6 @@ fun t(a: A, l: List<Int>) {
 }
 // CASE: member of a projected receiver bounded by its capture
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:10 Main.kt:6:10 Main.kt:7:10 Main.kt:8:10
 interface Foo<B : Foo<B>> { fun <T : B> bar(t: T) }
 interface Box<X> { fun <T : X> put(t: T) }
 fun t(f1: Foo<*>, f2: Foo<*>, b: Box<out Number>, n: Int, s: Box<*>) {
@@ -315,7 +306,6 @@ fun t(f1: Foo<*>, f2: Foo<*>, b: Box<out Number>, n: Int, s: Box<*>) {
 }
 // CASE: lambda of an error result among overloads by its result
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:25
 fun f(seq: Sequence<String>) {
     val x = seq.flatMap { it.length2 }
 }

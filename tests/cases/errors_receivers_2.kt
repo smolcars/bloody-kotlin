@@ -121,7 +121,6 @@ fun usage() {
 // CASE: receiver passed to a function value without one
 // NAMES:
 // ONLY JETBRAINS: Main.kt:2:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:2:10
 fun f(g: (Int) -> Int) {
     2.(g)(2)
 }
@@ -149,7 +148,6 @@ fun test2() { val b = foo2(42) }
 // CASE: explicit context arguments need ExplicitContextArguments
 // NAMES:
 // ONLY JETBRAINS: Main.kt:9:5: NO_CONTEXT_ARGUMENT
-// OTHER COLUMNS: Main.kt:6:17 Main.kt:7:20 Main.kt:7:29 Main.kt:8:32 Main.kt:9:17
 class A
 class B
 context(a: A) fun needsA() {}
@@ -165,7 +163,6 @@ fun explicit() {
 // ONLY OURS: Main.kt:14:5: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:15:51: CANNOT_INFER_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:11:22: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:14:14 Main.kt:17:35 Main.kt:4:14 Main.kt:8:14
 fun String.foo(): Int = 1
 fun <T> g1(r: T) { r.foo() }
 fun <T> g2(r: T): Int {

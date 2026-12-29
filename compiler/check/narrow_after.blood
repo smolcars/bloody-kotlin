@@ -25,7 +25,23 @@ pub fn CheckerPtr.narrow_after(c: check.CheckerPtr, s: syntax.Node) needs { aren
 
 /// Applies what the casts and calls say that evaluating `x` always evaluates: `f(requireNotNull(x).y)`, `val s: String = cast(x)`.
 priv fn CheckerPtr.narrow_by_evaluated(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
-    check.always_evaluated(x, { cast => c.narrow_by_cast(cast) }, { call => c.add_narrows(c.return_narrows(call)) })
+    let start = c.get().state.r#scope.narrows().len()
+    check.always_evaluated(x, { part =>
+        match part {
+            .Cast(cast) => c.narrow_by_cast(cast)
+            .Call(call) => c.add_narrows(c.return_narrows(call))
+            .Next(next) => c.end_assigned(start, next)
+        }
+    })
+}
+
+/// Drops the smart casts that the scope got since it had `start` of them if they are of a variable that `next` assigns, code that runs after what they come from: in
+/// `f(requireNotNull(x), run { x = null })` `x` is null after all. What the check of `next` found out of the variable stays.
+fn CheckerPtr.end_assigned(c: check.CheckerPtr, start: i64, next: syntax.Node) needs { arena.Memory } {
+    let narrows = c.get().state.r#scope.narrows()
+    if start >= narrows.len() { return }
+    let lasting = c.without_assigned(narrows.from(start), next)
+    if lasting.len() < narrows.len() - start { c.get().state.r#scope.set_narrows(joined_narrows(narrows.clipped_part(0, start), lasting)) }
 }
 
 /// Applies what `cast` says of its operand, and of the values that hold the same: after `val a = d.any; a as A`, `d.any` is an `A` too, as in K2.
@@ -47,15 +63,15 @@ priv fn CheckerPtr.narrow_by_not_null(c: check.CheckerPtr, x: syntax.Node) -> bo
 }
 
 priv fn CheckerPtr.narrow_after_assignment(c: check.CheckerPtr, s: syntax.AssignPtr) needs { arena.Memory } {
-    // What the calls say of the target, `v = f(v)`, was of its old value.
+    let before = c.get().state.r#scope.narrows()
+    c.narrow_by_evaluated(s.get().value)
+    // What that says of the target, `v = f(v)`, or of its properties was of its old value.
     let (target, is_key) = c.narrow_key_of(s.get().target)
-    check.always_evaluated(s.get().value, { cast => c.narrow_by_cast(cast) }, { call =>
-        let known = c.return_narrows(call)
-        for i in 0..known.len() {
-            let narrow = known.at(i)
-            if !is_key || narrow.recv != target.recv || narrow.sym != target.sym { c.add_narrows(arena.Row.of([narrow])) }
-        }
-    })
+    let added = c.get().state.r#scope.narrows().from(before.len())
+    if is_key && added.len() > 0 {
+        let lasting = added.duplicate().remove_matching({ n => n.recv == target.recv && n.sym == target.sym || target.recv.is_nil() && c.variable_of(flow_key(n)) == target.sym })
+        c.get().state.r#scope.set_narrows(joined_narrows(before, lasting))
+    }
     if syntax.node(check.unchecked(s.get().value)) is .Call(call) && s.get().op == syntax.ASSIGN { c.cond_returns_assigned(s.get().target, call) }
     // The contract of the setter: `returns() implies (value != null)`
     let setter = check.setter_call(s)
@@ -96,7 +112,9 @@ priv fn CheckerPtr.narrow_by_arguments(c: check.CheckerPtr, call: syntax.CallPtr
     let arguments = call.get().args
     // A lambda may assign what the condition smart casts.
     for i in 0..arguments.len() { if syntax.node(check.unchecked(arguments.at(i))) is .Lambda(lambda) && lambda.get().ref.is_none() { return } }
+    let start = c.get().state.r#scope.narrows().len()
     for i in 0..arguments.len() {
+        c.end_assigned(start, arguments.at(i))
         match syntax.node(check.unchecked(arguments.at(i))) {
             .If(branches) => c.narrow_after_if(branches)
             .Call(inner) => c.narrow_by_arguments(inner)
@@ -105,12 +123,26 @@ priv fn CheckerPtr.narrow_by_arguments(c: check.CheckerPtr, call: syntax.CallPtr
     }
 }
 
-/// Applies the smart casts after an `if` of which one branch always jumps: those of its condition being false if that is the first branch, true if it is the `else`.
+/// Applies the smart casts after an `if` of which one branch always jumps: those of its condition being false if that is the first branch, true if it is the `else`. The assignments of the other
+/// branch end some: `if (x == null) return else x = f()`.
 ///
 /// A branch jumps if its type is Nothing, or that of its last call, inferred after it: `smartCast(null)` for a `<E> smartCast(arg: E?): E`.
 priv fn CheckerPtr.narrow_after_if(c: check.CheckerPtr, branches: syntax.IfPtr) needs { arena.Memory } {
     let then_jumps = check.inferred_jump(branches.get().then.get().t, branches.get().then).kind == .Nothing
     let else_jumps = !branches.get().otherwise.is_nil() && check.inferred_jump(branches.get().otherwise.get().t, branches.get().otherwise).kind == .Nothing
     let (if_true, if_false) = c.narrowing(branches.get().cond)
-    if then_jumps && !else_jumps { c.add_narrows(if_false) } else if else_jumps && !then_jumps { c.add_narrows(if_true) }
+    if then_jumps && !else_jumps {
+        c.add_missing(if branches.get().otherwise.is_nil() { if_false } else { c.without_assigned(if_false, branches.get().otherwise.as_node()) })
+    } else if else_jumps && !then_jumps { c.add_missing(c.without_assigned(if_true, branches.get().then.as_node())) }
+}
+
+/// Adds those of `narrows`, what the condition of an `if` says, that say more than what is known after it. The branch that doesn't jump may have found out more, and what the condition itself
+/// assigned is known there: `if (x != null && run { x = f(); true }) { if (x == null) return } else return`.
+priv fn CheckerPtr.add_missing(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>) needs { arena.Memory } {
+    for n in narrows.view() {
+        if n.is_reassigned { continue }
+        let now = c.get().state.r#scope.narrowed_member(n.recv, n.sym, n.sym.get().type)
+        let is_known = !n.only_not && !(now.kind is .Invalid) && c.subtype(now, n.t) && !c.subtype(n.t, now)
+        if !is_known { c.add_narrow(n) } else if n.not.is_some() { c.add_narrow(check.Narrow { only_not: true, ..n }) }
+    }
 }

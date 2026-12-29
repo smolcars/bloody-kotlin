@@ -339,10 +339,10 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- A library function with `java.lang.String` or `java.lang.Object` in its signature: our
-  metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
 - A member of a library's value class with parameters of function types of different
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
+- `java.lang.Throwable("x")` is Kotlin's `Throwable` for ours, also in the metadata of a
+  library's `val x = java.lang.Throwable("x")`.
 - JetBrains' library has a `suspend inline fun f(): V = g() ?: h()`, with `V` a value class
   over a reference type and `g` a `suspend` function that returns a `V?`: the call of `f`
   ends in a `ClassCastException`.
@@ -429,6 +429,7 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -608,8 +609,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
-- `IntArray(3) { x: String -> 5 }` with a star import's `class IntArray(n: Int, f: (String) -> Int)`:
-  the type that the lambda declares doesn't tell that the built-in class doesn't fit.
+- `!r.let { R(2) }` with a class `R` that has its own `operator fun not()`: the lambda is
+  expected to give a `Boolean`.
+- `l += run { 1 }` for a `val l: MutableList<Any>`: "ambiguous".
 - `x.length` for a `var x: String?` after `if (x == null) return` and
   `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
   lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
@@ -647,6 +649,8 @@ that returns one. None has a fix planned yet.
   smart cast before.
 - `when (s) { is B -> 1; is C -> 2 }` for a sealed type of the objects A, B and C where
   `c && (if (b) { s = B; true } else { s = B; true })` is true.
+- `val l: MutableList<java.lang.Object> = mutableListOf("a" as java.lang.Object)`, and a call of
+  a `fun <T> MutableList<T>.f()` on such a list: "MutableList<Any> but MutableList<Object> was expected".
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

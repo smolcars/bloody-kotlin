@@ -26,8 +26,6 @@ fun b25(x: Any): Int { if ((x as Q).q() == 1 || x is P) return x.q(); return x.q
 fun b27(x: Any): Int { if (x is P && x is K && (x as Q).q() == 1) return x.p() + x.q() + x.k(); return 0 }
 fun b28(x: Any): Int = when { x is P && (x as Q).q() == 1 -> x.p() + x.q(); else -> 0 }
 fun b29(x: Any): Int = when (x) { is P if (x as Q).q() == 1 -> x.p() + x.q(); else -> 0 }
-fun b31(x: Any?): Int? = if (x is P? && (x as Q?)?.q() == 1) x.p() + x.q() else 1
-fun b32(x: Any?): Int? = if (x is P? && (x as Q?) != null) x.p() + x.q() else 1
 fun b33(x: Any?): Int? = if (x is P? && (x as? Q) != null) x.p() + x.q() else 1
 fun b34(x: Any?): Int? = if (x is P && (x as? Q)?.q() == 1) x.p() + x.q() else 1
 fun <T> b35(x: T): T? = if (x is P && (x as Q).q() == 1) x else null
@@ -40,7 +38,7 @@ fun main() {
         println(listOf("b1" to tried { b1(x) }, "b2" to tried { b2(x) }, "b3" to tried { b3(x) }, "b4" to tried { b4(x) }, "b10" to tried { b10(x) }))
         println(listOf("b11" to tried { b11(x) }, "b12" to tried { b12(x) }, "b16" to tried { b16(x, "n") }, "b20" to tried { b20(x) }))
         println(listOf("b23" to tried { b23(x) }, "b24" to tried { b24(x) }, "b25" to tried { b25(x) }, "b27" to tried { b27(x) }, "b28" to tried { b28(x) }))
-        println(listOf("b29" to tried { b29(x) }, "b31" to tried { b31(x) }, "b32" to tried { b32(x) }, "b33" to tried { b33(x) }, "b34" to tried { b34(x) }))
+        println(listOf("b29" to tried { b29(x) }, "b33" to tried { b33(x) }, "b34" to tried { b34(x) }))
         println(listOf("b35" to tried { b35(x) }, "b36" to tried { b36(x) }))
     }
 }

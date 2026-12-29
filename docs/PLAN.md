@@ -258,6 +258,11 @@ that returns one. None has a fix planned yet.
   object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
+- A public `suspend inline` function whose own lambda calls its `crossinline` one, passed
+  on by another inline function of a library: `suspend inline fun f(crossinline a: suspend
+  () -> Int): Any? { val g: suspend () -> Any? = { "g${a()}" }; return g() }` and `suspend
+  inline fun h(crossinline a: suspend () -> Int) = f(a)`. If we compiled that library, a
+  caller of `h` that JetBrains' compiled ends in a `VerifyError`.
 - In the lambda of a builder such as `buildList`, the arguments of a call can't be
   tried on a function. A library's function can then be called in place of the
   program's of the same name, `with(make(null)) { }` or `with([1, 2]) { }`, if the
@@ -327,9 +332,6 @@ that returns one. None has a fix planned yet.
 - A member of a library's value class with parameters of function types of different
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
-- A copy of a library's inline `suspend` function that calls its lambda among the
-  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
-  result is `COROUTINE_SUSPENDED`, or the program fails.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.

@@ -130,10 +130,10 @@ finish the call and report the error. They solve each branch of a tree alone, as
 are left to them:
 
 - calls with a collection literal in an argument, and calls inside a builder's lambda
-- calls with a lambda that is an anonymous function, gives a collection literal or, with
-  `return@label`, a lambda, has annotations, takes a parameter from a `*`, is passed to a
-  function with `@OnlyInputTypes`, or is for a builder, a functional interface or a suspend or
-  composable function
+- calls with a lambda that gives a collection literal or, with `return@label`, a lambda, has
+  annotations, takes a parameter from a `*`, is passed to a function with `@OnlyInputTypes`, or
+  is for a builder or a composable function, and calls with an anonymous function that has a
+  receiver, context parameters or a name
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
   `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
 - calls with a callable reference that can mean something the checker knows no type of, as a
@@ -374,7 +374,7 @@ written against the rules.
 | `if (c) h[{ 1 }] else long()` or `h / { 1 }`, for a `T` that the lambda gives | gives a `Long` | an `Any` with an `Int` | The step for lambdas |
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
 | `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
-| `same({ x: Int -> println(x + 1) }, { "a" })` for a `same(f: (T) -> Unit, g: () -> T)` | refuses it | accepted, fails when it runs | The step for lambdas: the inference finds the fault, but the older rules, which report it, don't |
+| `same({ x: List<String> -> println(x) }, { listOf(1) })` or `same({ x: Int -> println(x) }, ::text)` for a `same(f: (T) -> Unit, g: () -> T)` | refuses them | accepted, fails when it runs | The step that reports the inference's errors. Until then only those between classes without type arguments are reported, as for `{ "a" }` instead of `::text` |
 | `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: captured types |
 | `println(with(::a) { name })` | prints `a` | refused | The step for lambdas: a reference beside a lambda has the type of a function, not of a `KFunction` |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |

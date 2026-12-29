@@ -85,6 +85,12 @@ private operator fun Any.plus(i: Int) = if ((this as Any?) == null) "null got in
 private operator fun Any.get(i: Int) = if ((this as Any?) == null) "null got in" else "get"
 private fun <T> (T & Any).definite() = "definite"
 @JvmInline value class V(val n: Int)
+@JvmInline value class Name(val s: String)
+@JvmInline value class Maybe(val s: String?)
+private fun Name.own() = "own ${this as Any?}"
+private val Name.property get() = "property ${this as Any?}"
+private operator fun Name.plus(i: Int) = "plus ${this as Any?}"
+private fun Maybe.own() = "own ${this as Any?}"
 private fun String.text() = "text"
 object O { private fun C.member() = "member"; private val C.value get() = "value"; fun f() = J.none().member(); fun g() = J.none().value }
 fun shown(name: String, f: () -> Any?) = println("$name: ${try { f() } catch (e: Exception) { "${e.javaClass.simpleName} ${e.message?.takeIf { "must not be" in it }}" }}")
@@ -127,6 +133,13 @@ fun main() {
     shown("anyone of Boolean") { J.nul<Boolean>().anyone() }
     shown("anyone of a variable") { val i = J.number(); i.anyone() }
     shown("definite") { J.none().definite() }
+    val name = J.nul<Name>()
+    shown("value class") { name.own() }
+    shown("property of a value class") { name.property }
+    shown("plus of a value class") { name + 1 }
+    shown("value class of a local") { val own = J.nul<Name>(); own.own() }
+    shown("value class with a value") { val own = J.same(Name("a")); own.own() + own.property + (own + 1) }
+    shown("value class that can hold null") { val own = J.same(Maybe(null)); own.own() }
     shown("not null") { J.notNull().own() }
     shown("not null, copied") { J.notNull().copied() }
     println("${J.same(4).anyone()} ${J.same(V(4)).anyone()} ${J.same(4u) + 1} ${J.same(V(4))[1]} ${J.same(4).numeric()} ${J.same('a').compared()}")

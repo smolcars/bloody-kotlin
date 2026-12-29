@@ -27,12 +27,17 @@ class C {
     val a = maybe(object { })
     val b = In(object { })
     val c = taking(object { })
+    private val o = object { }
+    val d = In(o)
+    val e = In(In(o))
 }
 fun main() {
     val c = C()
     c.a.set(Any())
     c.b.put(Any())
     c.c(Any())
+    c.e.put(In(Any()))
+    c.e.put(c.d)
 }
 // CASE: of a library have no members of the class
 // REJECT: unresolved reference: own

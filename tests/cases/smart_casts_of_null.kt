@@ -1,7 +1,7 @@
 // A variable that is known to be null has the members of all types that smart casts give it.
 interface P { fun p(): Int; val v: Int }
 interface Q { fun q(): Int }
-open class K { fun k(): Int = 1; var w: K? = null }
+open class K { fun k(): Int = 1; var w: K? = null; override fun toString() = "K" }
 class Both : K(), P, Q { override fun p() = 10; override fun q() = 1; override val v = 30; override fun toString() = "Both" }
 class OnlyP : P { override fun p() = 11; override val v = 31 }
 class OnlyQ : Q { override fun q() = 1 }

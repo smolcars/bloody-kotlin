@@ -78,6 +78,10 @@ Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
 
+For later, not needed for a release: about 95 small records in
+`compiler/check/types.blood`, such as `RvClass`, still have short names. Give them
+clear ones and move each to the file that it belongs to.
+
 For the speed pass: `p.get().name` is a single load, but where the field goes
 straight into a function that isn't inlined, as in `f(p.get().type)`, that
 function gets its address, and the whole record is copied. The compiler has

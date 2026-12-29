@@ -103,3 +103,96 @@ fun main() {
     tried { (unused as suspend (Any?) -> String)("x") }
     tried { (nullable as suspend (Any?) -> String)("x") }
 }
+
+// CASE: fun interfaces whose type parameter has a bound, or that say what it is
+import kotlin.coroutines.*
+
+fun <T> go(f: suspend () -> T): T {
+    var r: Result<T>? = null
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { r = it })
+    return r!!.getOrThrow()
+}
+suspend fun s(n: Any?): String = suspendCoroutine { it.resume("s$n") }
+
+fun interface Text<T : CharSequence?> { suspend fun take(x: T): String }
+fun interface Num<T : Number?> { suspend fun take(x: T, y: T): String }
+fun interface TakerOf<T> { suspend fun take(x: T): String }
+fun interface Same : TakerOf<Nothing?>
+fun interface Own : TakerOf<Nothing?> { override suspend fun take(x: Nothing?): String }
+fun interface Function : suspend (Nothing?) -> String
+suspend fun nothing(x: Nothing?) = s(x) + x
+suspend fun text(x: String) = s(x) + x
+fun <T> use(t: TakerOf<T>, x: T) = go { t.take(x) }
+
+fun main() {
+    println(go { Text<Nothing?> { x -> s(x) + x }.take(null) })
+    println(go { Text<Nothing?>(::nothing).take(null) })
+    println(go { Text<String> { x -> s(x) + x.length }.take("abc") })
+    println(go { Text<String>(::text).take("abc") })
+    println(go { Num<Int> { x, y -> s(x) + (x + y) }.take(1, 2) })
+    println(go { Num<Int?> { x, y -> s(x) + y }.take(1, null) })
+    println(go { Num<Nothing?> { x, y -> s(x) + y }.take(null, null) })
+    println(use(Same { x -> s(x) + x }, null))
+    println(use(Own { x -> s(x) + x }, null))
+    println(use(Own(::nothing), null))
+    val f: suspend (Nothing?) -> String = Function { x -> s(x) + x }
+    println(go { f(null) })
+}
+
+// CASE: more parameters than a function interface has
+import kotlin.coroutines.*
+
+fun <T> go(f: suspend () -> T): T {
+    var r: Result<T>? = null
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { r = it })
+    return r!!.getOrThrow()
+}
+suspend fun s(n: Any?): String = suspendCoroutine { it.resume("s$n") }
+
+suspend fun many(f: suspend (Nothing?, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Nothing?, String) -> String) = f(null, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, null, "z")
+
+fun main() {
+    println(go { many { a, b, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, x, y -> s(a) + b + s(x) + y } })
+    println(go { many { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, y -> y } })
+}
+
+// CASE: copies of lambdas in inline functions of a library
+// FILE: lib/Lib.kt
+package lib
+
+import kotlin.coroutines.*
+
+fun <T> go(f: suspend () -> T): T {
+    var r: Result<T>? = null
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { r = it })
+    return r!!.getOrThrow()
+}
+suspend fun s(n: Any?): String = suspendCoroutine { it.resume("s$n") }
+
+fun interface TakerOf<T> { suspend fun take(x: T): String }
+suspend inline fun twice(crossinline f: suspend (Nothing?) -> String): String {
+    val g: suspend (Nothing?) -> String = { x -> f(x) + f(null) }
+    return g(null)
+}
+suspend inline fun second(crossinline f: suspend (Int, Nothing?) -> String): String {
+    val g: suspend (Int, Nothing?) -> String = { n, x -> f(n, x) + n }
+    return g(1, null)
+}
+inline fun receiver(crossinline f: suspend Nothing?.(Int) -> String): suspend Nothing?.(Int) -> String = { n -> f(this, n) + n }
+inline fun <T> later(x: T, crossinline f: suspend (T) -> String): suspend () -> String {
+    val g: suspend (T) -> String = { y -> f(y) + s(y) }
+    return { g(x) }
+}
+inline fun taker(crossinline f: suspend (Nothing?) -> String) = TakerOf<Nothing?> { x -> f(x) + s(x) }
+inline fun <reified T> isOne(): suspend (T) -> String = { y -> s(y) + (y is T) }
+// FILE: Main.kt
+import lib.*
+
+fun main() {
+    println(go { twice { x -> s(x) + x } })
+    println(go { second { n, x -> s(x) + n } })
+    println(go { receiver { n -> s(this) + n }(null, 3) })
+    println(go(later(null) { x: Nothing? -> s(x) + x }))
+    println(go { taker { x -> s(x) + x }.take(null) })
+    println(go { isOne<Nothing?>()(null) })
+}

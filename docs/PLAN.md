@@ -581,6 +581,15 @@ that returns one. None has a fix planned yet.
 - A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
   Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
   function casts most objects that it loads.
+- `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
+  what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `s.length` for `var s: String? = first` after the statement
+  `s != null || (if (c) { s = "a"; true } else { s = "b"; true })`. In a condition it works.
+- `s.length` after `c || (try { s = "a"; b } catch (e: Exception) { return })`, if `s` had a
+  smart cast before.
+- `when (s) { is B -> 1; is C -> 2 }` for a sealed type of the objects A, B and C where
+  `c && (if (b) { s = B; true } else { s = B; true })` is true.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

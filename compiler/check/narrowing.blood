@@ -109,10 +109,20 @@ pub struct RightSide {
     /// Those that are an alias of another value there (see `alias`). As in K2 they have no smart cast after the whole, even if they're checked after the assignment: `line` in
     /// `b && (run { line = next; true } && line != null)`.
     aliased: arena.Row<types.VarSymPtr>
+    /// Those that were an alias before. What the condition on the left says of one, K2 knows of the other value only: after `var s = x`, `s` has no smart cast where
+    /// `s != null || (if (c) { s = "a"; true } else { s = "b"; true })` is true. After `var s: String? = x` it has.
+    were_aliases: arena.Row<types.VarSymPtr>
 }
 
-/// What `y` leaves of the variables that it assigns, if it does. It has just been checked in the current scope.
-fn CheckerPtr.end_of_right_side(c: check.CheckerPtr, y: syntax.Node) -> Option<check.RightSide> needs { arena.Memory } {
+/// The variables that the code `y` assigns and that are an alias of another value before it.
+fn CheckerPtr.aliases_assigned_in(c: check.CheckerPtr, y: syntax.Node) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    // Most code has none, and needn't be walked.
+    if c.get().flow_vars.alias_vars.len() == 0 { return arena.Row<types.VarSymPtr> {} }
+    c.assigned_vars(arena.Row.of([y])).remove_matching({ v => !c.get().flow_vars.alias_vars.get(v) })
+}
+
+/// What `y` leaves of the variables that it assigns, if it does. It has just been checked in the current scope. `were_aliases` are those of `aliases_assigned_in` before that.
+fn CheckerPtr.end_of_right_side(c: check.CheckerPtr, y: syntax.Node, were_aliases: arena.Row<types.VarSymPtr>) -> Option<check.RightSide> needs { arena.Memory } {
     if !c.has_vars() { return .None }
     let assigned = c.assigned_vars(arena.Row.of([y]))
     if assigned.len() == 0 { return .None }
@@ -130,8 +140,13 @@ fn CheckerPtr.end_of_right_side(c: check.CheckerPtr, y: syntax.Node) -> Option<c
     // That one has no smart cast isn't said here: a check after the assignment may have given it one since.
     let narrows = last.remove_matching({ n => c.is_narrow_of(n, aliased) || n.unstable.kind == .Invalid && types.Type.same(n.t, without_cast(flow_key(n))) })
     let excluded = arena.Row<check.Narrow> {}
-    for v in assigned.view() { excluded.push(check.Narrow { sym: v, t: v.get().type, not: scope.excluded(types.VarSymPtr {}, v), only_not: true, is_reassigned: true, is_assigned: scope.is_assigned(v) }) }
-    .Some(check.RightSide { narrows, excluded, aliased })
+    for v in assigned.view() {
+        let known = scope.excluded(types.VarSymPtr {}, v)
+        // K2 knows a variable that was assigned an entry as an alias of it, which it isn't after the whole.
+        let not: Option<arena.Ref<check.Coverage>> = if known is .Some(values) && values.get().assigned.len() > 0 { .None } else { known }
+        excluded.push(check.Narrow { sym: v, t: v.get().type, not, only_not: true, is_reassigned: true, is_assigned: scope.is_assigned(v) })
+    }
+    .Some(check.RightSide { narrows, excluded, aliased, were_aliases })
 }
 
 /// Those of `narrows`, what the value of code says, that hold where it ends as `end`.
@@ -160,13 +175,15 @@ priv fn CheckerPtr.right_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr, known
     narrows
 }
 
-/// The smart casts where one side decides the `&&` or `||` x: its left side, which says `first` then, or its right side, which runs with `known` and whose value is `value` then.
-/// `right` is what the right side says at its end. As in K2 only what the two values say counts, and nothing that the right side does: `s` has no smart cast after
-/// `s != null || run { s = "a"; true }`.
-priv fn CheckerPtr.narrows_of_either(c: check.CheckerPtr, x: syntax.BinaryPtr, first: arena.Row<check.Narrow>, known: arena.Row<check.Narrow>, right: (arena.Row<check.Narrow>, arena.Row<check.Narrow>), value: bool) -> arena.Row<check.Narrow> needs { arena.Memory } {
-    let known = c.without_assigned(known, x.get().y)
-    let (if_true, if_false) = if c.get().flow_vars.right_sides.has(x) { c.right_narrows(x, known) } else { right }
-    c.either_narrows(first, known, if value { if_true } else { if_false })
+/// The smart casts where one side decides an `&&` or `||` whose right side ends as `end`: its left side, whose value says `first` then, or its right side, at whose end `known` holds and whose
+/// value says `second` then.
+fn CheckerPtr.narrows_of_either(c: check.CheckerPtr, end: Option<check.RightSide>, first: arena.Row<check.Narrow>, known: arena.Row<check.Narrow>, second: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    c.either_narrows(c.without_aliases(end, first), known, c.narrows_at_end(end, second))
+}
+
+/// Those of `narrows`, what the left side of an `&&` or `||` says, that K2 still knows where the right side, which ends as `end`, may have run (see `RightSide.were_aliases`).
+priv fn CheckerPtr.without_aliases(c: check.CheckerPtr, end: Option<check.RightSide>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if end is .Some(end) { c.narrows_not_of(end.were_aliases, narrows) } else { narrows }
 }
 
 /// What `known`, the smart casts with which the right side of the `&&` or `||` x runs, is once that has run.
@@ -183,7 +200,7 @@ priv fn CheckerPtr.and_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (are
     if check.never_completes(x.get().y) { return (none, left_false) }
     let known = c.after_right_side(x, left_true)
     let right = c.right_narrows(x, known)
-    let if_false = c.narrows_of_either(x, left_false, left_true, right, false)
+    let if_false = c.narrows_of_either(c.get().flow_vars.right_sides.find(x), left_false, known, right.1)
     // `a && (b || throw E()) && false`: never true either.
     if check.ends_false(x.get().y) { return (none, if_false) }
     if check.is_true_literal(x.get().y) { return (left_true, left_false) }
@@ -202,7 +219,8 @@ priv fn CheckerPtr.or_narrows(c: check.CheckerPtr, x: syntax.BinaryPtr) -> (aren
     let known = c.after_right_side(x, left_false)
     let right = c.right_narrows(x, known)
     // `a || (b && throw E())` is true only where `a` is.
-    let if_true = if check.ends_false(x.get().y) { left_true } else { c.narrows_of_either(x, left_true, left_false, right, true) }
+    let end = c.get().flow_vars.right_sides.find(x)
+    let if_true = if check.ends_false(x.get().y) { c.without_aliases(end, left_true) } else { c.narrows_of_either(end, left_true, known, right.0) }
     (if_true, joined_narrows(known, c.right_side_narrows(x, right.1)))
 }
 

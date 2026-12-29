@@ -663,3 +663,34 @@ fun f(start: Boolean, end: Boolean) {
     two(run { b = end; 1 }, if (b != true) (when (b) { false -> "false" }) else "true")
 }
 fun main() { f(true, false) }
+// CASE: another name of a value, assigned on the right of an operator whose left side decides or that returns
+// REJECT: nullable
+fun f(first: String?, c: Boolean): Int {
+    var s = first
+    s != null || ((if (c) { s = "abc"; true } else { s = "x"; true }) && return 0)
+    return s.length
+}
+fun main() { println(f("a", true)) }
+// CASE: another name of a value, assigned and checked again on the right
+// REJECT: nullable
+fun f(first: String?, next: String?): Int {
+    var s = first
+    return if (s != null || run { s = next; true } && s != null) s.length else 0
+}
+fun main() { println(f("a", null)) }
+// CASE: another name of an enum's value, assigned and checked again on the right
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(first: E, next: E): String {
+    var e = first
+    return if (e != E.X || run { e = next; true } && e != E.X) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
+}
+fun main() { println(f(E.X, E.Y)) }
+// CASE: an entry that both branches on the right assign
+// REJECT: exhaustive
+enum class E { X, Y, Z }
+fun f(first: E, c: Boolean): String {
+    var e: E = first
+    return if (c && (if (first == E.Z) { e = E.Y; true } else { e = E.Y; true })) when (e) { E.Y -> "y"; E.Z -> "z" } else "x"
+}
+fun main() { println(f(E.X, true)) }

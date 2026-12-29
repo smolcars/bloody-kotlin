@@ -15,6 +15,10 @@ fun readByContract(next: () -> String?) { var line: String? = null; myRequire(ne
 fun ifByContract(first: Int?) { var i = first; if (yes(i != null && i++ > 0)) println(i + 1) }
 fun unlessByContract(first: Int?) { var i = first; if (!yes(i != null && i++ > 0)) return; println(i + 1) }
 fun byRequire(first: Int?) { var i = first; require(i != null && i++ > 0); println(i + 1) }
+fun assignedOnTheRight(first: String?, c: Boolean) { var s: String? = first; if (s != null || (if (c) { s = "abc"; true } else { s = "x"; true })) println(s.length) }
+fun assignedInAnd(first: String?, c: Boolean, b: Boolean) { var s: String? = first; if (s == null && !(if (c) { s = "abc"; true } else { s = "x"; b })) println("none") else println(s.length) }
+fun assignedBeforeReturn(first: String?, c: Boolean, b: Boolean) { var s: String? = first; s != null || ((if (c) { s = "abc"; true } else { s = "x"; b }) && return); println(s.length) }
+fun assignedInLoopCondition(first: String?, c: Boolean) { var s = first; while (s != null || (if (c) { s = "abc"; true } else { s = "x"; true })) { println(s.length); break } }
 fun ofOldValue(first: Node) { var n = first; val a = n; n = requireNotNull(n.next); println(a.next.value + n.value) }
 fun requiredOnTheRight(first: String?, b: Boolean) { if (b && requireNotNull(first).length > 0) println(first.length) }
 fun requiredInOr(first: String?, b: Boolean) { if (b || requireNotNull(first).length > 1) println("or") else println(first.length) }
@@ -117,6 +121,10 @@ fun main() {
     readByContract { "line" }; ofOldValue(Node(1, Node(2, null)))
     for (b in listOf(true, false)) { requiredOnTheRight("abc", b); requiredInOr("a", b); requiredVariable("abc", b) }
     for (s in listOf(null, "a", "abc")) { elvis(s); equalInSafeCall(s) }
+    for (s in listOf(null, "ab")) for (c in listOf(true, false)) {
+        assignedOnTheRight(s, c); assignedInLoopCondition(s, c)
+        for (b in listOf(true, false)) { assignedInAnd(s, c, b); assignedBeforeReturn(s, c, b) }
+    }
     castFirst("a", true); castFirst("a", false); castAfter("a", false); requiredAfter("a", false); castAfterInCondition("a", false); requiredAtTheEnd("a", false)
     assertedAfter("a", true, false); assertedAfter(null, false, true); lengthOf("a"); lengthOf("abc")
     for (s in listOf("a", "abc")) { lengthOfRequired(s); requiredInCondition(s); requiredInSum(s, false); requiredInWhen(s); println(required(s)) }

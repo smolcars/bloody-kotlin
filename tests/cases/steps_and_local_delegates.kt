@@ -39,7 +39,7 @@ fun <T : KT<T>> f6(x: T?) { var y = x; y++ }
 fun <T : KT<T>> f7(x: T) { var y = x; y--; --y }
 fun <T : Comparable<T>> f8(x: T) { var y = x; ++y }
 fun <T> f9(x: T) where T : K, T : Comparable<T> { var y = x; ++y }
-fun <T : String> f10(x: T) { var y = x; ++y }
+fun <T : Double> f10(x: T) { var y = x; ++y }
 fun <T : Char> f11(x: T) { var y = x; val z = ++y }
 
 // CASE: steps whose result has a type parameter of its own

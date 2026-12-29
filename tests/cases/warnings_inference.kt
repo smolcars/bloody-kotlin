@@ -151,7 +151,6 @@ fun f() {
 }
 // CASE: unchecked bounds
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:5
 import kotlin.reflect.KProperty
 class Box<V>
 fun <T : CharSequence> materialize(): Box<T> = TODO()

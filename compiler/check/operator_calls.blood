@@ -34,8 +34,8 @@ fn probe_call(arguments: arena.Row<syntax.Node>) -> syntax.CallPtr needs { arena
 /// Checks the operator call `recv.name(args)` at `p`, where `recv` is checked already.
 pub fn CheckerPtr.op_call(c: check.CheckerPtr, p: syntax.Pos, recv: syntax.Node, name: arena.Bytes, args: arena.Row<syntax.Node>, want: types.Type) -> (syntax.CallPtr, types.Type) needs { arena.Memory } {
     let base = syntax.ExprBase { p: p }
-    let function = syntax.MemberPtr.new_(syntax.Member { expr_base: base, x: recv, name: name })
-    let call = syntax.CallPtr.new_(syntax.Call { expr_base: base, fun: function.as_node(), args: args, operator: true })
+    let function = syntax.MemberPtr.new_(syntax.Member { expr_base: base, x: .Some(recv), name: name })
+    let call = syntax.CallPtr.new_(syntax.Call { expr_base: base, fun: .Some(function.as_node()), args: args, operator: true })
     let before = c.get().diagnostics.errs.len()
     let t = c.expr(call.as_node(), want)
     if syntax.node(recv) is .Checked(receiver) && c.get().warn_notes.class_values.get(receiver.get().x) { c.report_operator_of_class(receiver.get().x, p, name, before) }
@@ -89,7 +89,7 @@ pub fn CheckerPtr.op_property(c: check.CheckerPtr, recv: syntax.Node, rt_: types
     if rt_.kind == .Invalid { return false }
     let class = c.class_of_type(rt_.non_null())
     if !class.is_nil() && c.has_prop(class, name) { return false }
-    let property = syntax.MemberPtr.new_(syntax.Member { expr_base: syntax.ExprBase { p: syntax.node(recv).pos() }, x: check.checked(recv, rt_).as_node(), name: name })
+    let property = syntax.MemberPtr.new_(syntax.Member { expr_base: syntax.ExprBase { p: syntax.node(recv).pos() }, x: .Some(check.checked(recv, rt_).as_node()), name: name })
     let errors = c.get().diagnostics.errs.len()
     let (t, is_found) = c.ext_prop(property, rt_)
     c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, errors) }
@@ -127,7 +127,7 @@ pub fn CheckerPtr.binary_op(c: check.CheckerPtr, x: syntax.BinaryPtr, xt: types.
     if is_comparison(x.get().op) {
         let (call, t) = c.op_call(x.get().expr_base.p, receiver, arena.text("compareTo"), arguments, check.NO_WANT)
         x.update { it => it.call = .Some(call) }
-        if t.kind != .Invalid && !types.Type.same(t.flex(), types.INT_TYPE) { c.report(x.get().expr_base.p, "COMPARE_TO_TYPE_MISMATCH", "'compareTo' must return Int, not ${c.shown(t)}") }
+        if t.kind != .Invalid && !types.Type.same(t, types.INT_TYPE) { c.report(x.get().expr_base.p, "COMPARE_TO_TYPE_MISMATCH", "'compareTo' must return Int, not ${c.shown(t)}") }
         return types.BOOL_TYPE
     }
     c.in_operator_sink(x.as_node(), { =>
@@ -177,7 +177,10 @@ pub fn CheckerPtr.contains_op(c: check.CheckerPtr, x: syntax.BinaryPtr) -> types
         let returns_boolean = c.java_methods(c.nested_of(class, name), arena.text("invoke")).any_match({ f => f.get().operator && types.Type.same(check.ensured_ret(f).flex().non_null(), types.BOOL_TYPE) })
         if !returns_boolean { c.report(x.get().expr_base.p, "UNRESOLVED_REFERENCE", "unresolved reference: not") }
     }
-    if t.kind != .Invalid && !types.Type.same(t.flex(), types.BOOL_TYPE) { c.report(x.get().expr_base.p, "RESULT_TYPE_MISMATCH", "'contains' must return Boolean, not ${c.shown(t)}") }
+    let is_mismatch = t.kind != .Invalid && !types.Type.same(t.flex(), types.BOOL_TYPE)
+    if is_mismatch && x.get().op == syntax.NOT_IN { let _ = c.result_of_not(x.get().expr_base.p, t) }
+    // kotlinc doesn't look at the result of a function that isn't an operator.
+    else if is_mismatch && call.get().sym is .Some(called) && called.get().operator { c.report(x.get().expr_base.p, "RESULT_TYPE_MISMATCH", "'contains' must return Boolean, not ${c.shown(t)}") }
     if is_contains_of_any(call.get().sym) {
         let map = c.class_of_type(container.flex().non_null())
         if !map.is_nil() && c.is_subclass_of(map, arena.text("java/util/concurrent/ConcurrentHashMap")) {
@@ -187,9 +190,26 @@ pub fn CheckerPtr.contains_op(c: check.CheckerPtr, x: syntax.BinaryPtr) -> types
     types.BOOL_TYPE
 }
 
+/// The type of `x !in y` where `contains` returned a `t` and not a `Boolean`: that of its `not`, which K2 calls. Reports a value that has none.
+fn CheckerPtr.result_of_not(c: check.CheckerPtr, at: syntax.Pos, t: types.Type) -> types.Type needs { arena.Memory } {
+    if types.Type.same(t.flex().non_null(), types.BOOL_TYPE) {
+        c.refuse(at, checks.MemberProblem.OnNullable.error(), [c.shown(t)])
+        return types.INVALID_TYPE
+    }
+    let class = c.class_of_type(t)
+    if !class.is_nil() {
+        for f in c.java_methods(class, arena.text("not")).view() { if f.get().operator { return check.ensured_ret(f) } }
+    }
+    // The error about this `contains` is reported already, so what an extension returns doesn't matter.
+    if c.ext_callees(arena.text("not"), t).any_match({ callee => callee.f.get().operator }) { return types.INVALID_TYPE }
+    c.refuse(at, checks.MemberCallProblem.Unresolved.error(), ["not"])
+    types.INVALID_TYPE
+}
+
 /// Whether `f` is a `contains(Any?)`. That of a `ConcurrentHashMap` looks for a value and not for a key.
-priv fn is_contains_of_any(f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    if f.is_nil() || !f.get().name.is("contains") || f.get().params.len() != 1 { return false }
+priv fn is_contains_of_any(f: Option<types.FunSymPtr>) -> bool needs { arena.Memory } {
+    let f = f ?? { return false }
+    if !f.get().name.is("contains") || f.get().params.len() != 1 { return false }
     let t = f.get().params.at(0).get().type
     types.may_be_null(t) && types.Type.same(t.flex().non_null(), types.ANY_TYPE)
 }
@@ -207,11 +227,11 @@ pub fn CheckerPtr.invoke_op(c: check.CheckerPtr, x: syntax.CallPtr, ft: types.Ty
         let _ = c.args(x, .None)
         return (types.INVALID_TYPE, true)
     }
-    let function = syntax.MemberPtr.new_(syntax.Member { expr_base: syntax.ExprBase { p: at }, x: check.checked(x.get().fun, ft).as_node(), name: invoke })
+    let function = syntax.MemberPtr.new_(syntax.Member { expr_base: syntax.ExprBase { p: at }, x: .Some(check.checked(x.get().callee(), ft).as_node()), name: invoke })
     // `x.invoke()` needs no `operator`.
     let value = !check.is_explicit_invoke(x)
     x.update { it => it.operator = value }
-    x.update { it => it.fun = function.as_node() }
+    x.update { it => it.fun = .Some(function.as_node()) }
     (c.call(x, want, sink), true)
 }
 

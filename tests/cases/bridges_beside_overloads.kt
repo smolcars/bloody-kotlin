@@ -593,20 +593,23 @@ interface Base<T> {
     val <U : T> U.p: U get() = this
     fun <U : T?> n(x: U, y: U?) = "Bn"
     fun all(vararg x: T) = "Ba"
+    fun plain(x: T): T = x
 }
 interface J : Base<Number>
+interface JT<T : Int> : Base<T>
 interface JI : Base<Int>
 interface JL<A> : Base<List<A>>
 open class S : Base<Number>
 open class SI : Base<Int>
 open class SL<A> : Base<List<A>>
+abstract class ST<T : Int> : Base<T>
 class SJ : J
 class SJL : JL<String>
 fun main() {
-    val names = listOf("J", "JI", "JL", "J\$DefaultImpls", "JI\$DefaultImpls", "JL\$DefaultImpls", "S", "SI", "SL", "SJ", "SJL")
+    val names = listOf("J", "JI", "JL", "JT", "J\$DefaultImpls", "JI\$DefaultImpls", "JL\$DefaultImpls", "JT\$DefaultImpls", "S", "SI", "SL", "ST", "SJ", "SJL")
     for (c in names.map { Class.forName(it) }) {
         println(c.name)
-        for (m in c.declaredMethods.map { Integer.toHexString(it.modifiers) + " " + it.toGenericString().substringAfter(' ') }.sorted()) println("   $m")
+        for (m in c.declaredMethods.map { Integer.toHexString(it.modifiers) + " " + it.returnType.name + " " + it.toGenericString().substringAfter(' ') }.sorted()) println("   $m")
     }
     with(SI()) { println(listOf(g(1, 2), h(1, 2, 3), l(listOf(4)), 5.p, n(6, null), all(9))) }
     with(SJ()) { println(listOf(g(1, 2), h(1, 2, 3), l(listOf(4)), 5.p, n(6, null), all(9))) }

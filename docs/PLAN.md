@@ -652,8 +652,16 @@ that returns one. None has a fix planned yet.
 - The type of an `override val` that is an extension property isn't compared with that of the overridden one:
   `override val String.e get() = 7` for a `val String.e get() = ""`. A call through the supertype then fails with
   a `ClassCastException`.
-- `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`:
-  JetBrains' reports a "platform declaration clash". Ours calls the `p` of `I` for both.
+- `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`,
+  and the same with `Base<String?>` and `fun p(x: String)`: JetBrains' reports a "platform declaration clash", as both
+  need an `access$p$jd`. Ours calls the `p` of `I` for both.
+- `class C : S<Number>(), K<Number>` for an `open class S<T> : Base<T>` and an
+  `interface K<U> : Base<U> { fun p(x: Number) = "K" }`: `C` has to override `p`, says JetBrains'.
+- With `interface M : MutableMap<Int, String> { override fun remove(key: Int): String? = null }` and a class
+  `C(m: MutableMap<Int, String>) : M, MutableMap<Int, String> by m` whose `remove` calls `super<M>.remove(key)`,
+  `(c as MutableMap<Int, String>).remove(1)` fails with a `NoSuchMethodError`.
+- "Type parameter cannot have any other bounds if it's bounded by another type parameter" is reported at the name before
+  the bound (`U: Comparable<U>`), and by JetBrains' at the bound.
 - `abstract class C : J, K` with Java's `List<String> m()` that overrides Kotlin's
   `fun m(): MutableList<String?>`, and a `fun m(): MutableList<String>` of `K`:
   RETURN_TYPE_MISMATCH_ON_INHERITANCE. The same for `class C(x: J) : J by x, K`.

@@ -260,6 +260,9 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- `println(f())` for a `suspend inline fun f(): String` that ends in `caught { while (true) { … } }`, where `caught` has a
+  contract and catches the lambda's exception: ours throws a `ClassCastException` and JetBrains' prints `kotlin.Unit`.
+  Both throw if the code needs a `String`. See the `shortcut` in `compiler/codegen/function_copies.blood`.
 - A star import's function with the name and parameters of a built-in one or of
   a built-in class's constructor is called: kotlinc calls its own `List(2) { it }`,
   `Char(65)`, `Throwable("t")` and `Any()`.
@@ -482,6 +485,8 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- With a contract that says `here` calls its lambda in place: `try { here { while (true) { } } } finally { }`
+  as the last statement of a function with a result, and `fun(): String { here { while (true) { } } }`.
 - `copyOf(listOf(1))` with `import java.util.List.*` and `import java.util.Set.*`, which is
   ambiguous, as are the static methods that two star imports of other Java classes give.
 - `K.valueOf(K::class.java, "A")` for a Java enum `K`.
@@ -824,7 +829,7 @@ that returns one. None has a fix planned yet.
 - `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
   "ambiguous call". Tables of the Exposed library have such overloads.
 - `type.kotlin` as an argument for a `KClass<T>`, where `type` is a
-  `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
+  `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`, as with OkHttp's `tag`.
 - `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
   `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
 - `buildList { this += J.same(4u) }` for a Java `static <T> T same(T t)`: "ambiguous call".

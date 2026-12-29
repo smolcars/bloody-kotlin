@@ -1,3 +1,4 @@
+// CASE: values and lambdas among the arguments of other calls
 // FILE: lib/Lib.kt
 package lib
 
@@ -95,3 +96,51 @@ fun main() {
 suspend fun two() = later(2)
 suspend fun returned(g: suspend () -> Int): Int = one(g)
 suspend inline fun passed(crossinline g: suspend () -> Int): Int = one(g) + one { g() }
+
+// CASE: results and exceptions of parameters that suspend
+// FILE: lib/Lib.kt
+package lib
+
+import kotlin.coroutines.*
+
+val waiting = ArrayDeque<() -> Unit>()
+suspend fun <T> later(v: T): T = suspendCoroutine { c -> waiting.addLast { c.resume(v) } }
+suspend fun <T> fails(s: String): T = suspendCoroutine { c -> waiting.addLast { c.resumeWithException(IllegalStateException(s)) } }
+suspend inline fun before(a: suspend () -> Unit): String { a(); return later("after") }
+suspend inline fun g4(a: suspend () -> Boolean): String { if (a()) return later("yes"); return later("no") }
+suspend inline fun g5(l: List<Int>, a: suspend (Int) -> Unit): Any? { for (i in l) a(i); return later("end") }
+suspend inline fun caught(a: suspend () -> Any?): Any? { try { return a() } catch (e: Exception) { return "caught" } }
+suspend inline fun caught2(s: String): String { try { return fails<String>(s) } catch (e: Exception) { return "caught" } }
+suspend inline fun last(a: suspend () -> Any?): Any? { println("first"); return a() }
+class R(val n: Int) { suspend inline fun m(a: suspend (Int) -> Any?): Any? { if (n > 1) a(n); return later(n) } }
+
+// FILE: Main.kt
+import kotlin.coroutines.*
+import lib.*
+
+fun go(name: String, f: suspend () -> Any?) {
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { println("$name: ${it.getOrElse { e -> e.toString() }}") })
+    while (waiting.isNotEmpty()) waiting.removeFirst()()
+}
+
+suspend fun t1(g: suspend () -> Unit): String = before(g)
+suspend fun t4(g: suspend () -> Boolean): String = g4(g)
+suspend fun t5(g: suspend (Int) -> Unit): Any? = g5(listOf(1, 2, 3), g)
+suspend fun t6(g: suspend () -> Any?): Any? = caught(g)
+suspend fun t7(): String = caught2("x")
+suspend fun t8(g: suspend () -> Any?): Any? = last(g)
+suspend fun t9(g: suspend (Int) -> Any?): Any? = R(2).m(g)
+suspend fun t10(): Any? = caught { later(1); throw Exception("one") }
+suspend fun t11(): String = before { println(later("lambda")) }
+
+fun main() {
+    go("t1") { t1 { later(1); println("a") } }
+    go("t4") { t4 { later(true) } + t4 { later(false) } }
+    go("t5") { t5 { println("item ${later(it)}") } }
+    go("t6") { t6 { later(1); throw Exception("one") } }
+    go("t7") { t7() }
+    go("t8") { t8 { later(8) } }
+    go("t9") { t9 { println("m ${later(it)}") } }
+    go("t10") { t10() }
+    go("t11") { t11() }
+}

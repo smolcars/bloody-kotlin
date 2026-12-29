@@ -412,9 +412,15 @@ that returns one. None has a fix planned yet.
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
   throws. So do a parameter of `T : Named?` and a list's `add`.
+- `println(b.fold { it?.length })` for a Java `<R> R fold(Function<T, R> f)`: JetBrains'
+  chooses `println(Int)` and throws for null, ours prints `null`.
 
 **Accepted, but refused by JetBrains'**
 
+- `J.same(t).length` for a `t: T` with `T : CharSequence?` and a Java
+  `static <T> T same(T t)`, where the bound is an interface. With `T : String?` ours
+  refuses it, too.
+- `c::isOpen.get()` for a Java method `isOpen()`, whose property has no reference in Kotlin.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
@@ -677,7 +683,7 @@ that returns one. None has a fix planned yet.
   `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
 - `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
   `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
-- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
+- `buildList { this += J.same(4u) }` for a Java `static <T> T same(T t)`: "ambiguous call".
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.

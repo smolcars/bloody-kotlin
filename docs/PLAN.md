@@ -458,6 +458,9 @@ that returns one. None has a fix planned yet.
   should go once calls and variables take their types from it.
 - `"$t"` for a `t: T` with `T : Size`, a value class over a number, gives
   `Size(value=1.0)` with `-jvm-target 9` or newer, where JetBrains' gives `1.0`.
+- `x.bar("")` in a class that inherits `fun bar(s: String?): CharSequence` from Kotlin and
+  `Named bar(@NotNull String s)` from an unrelated Java interface takes the first, a
+  `CharSequence`. JetBrains' takes the second, so an overload for a `Named` can be called.
 - `Any1<Size>().take(j.size())` for a Java method annotated to return no `null`
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
@@ -479,6 +482,22 @@ that returns one. None has a fix planned yet.
 - Reading an imported static field `n` of a Java class that needs an opt-in. `n = 1` and
   `J.n` are reported.
 - `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
+- `c.q(null)` for a Java class `C extends J implements K` that doesn't declare `q`, where
+  `J` has a `void q(String x)` and Kotlin's `K` a `fun q(x: String)`.
+- The same for a Java class whose superclass and interface, both Java's, annotate the
+  parameter differently, and for one that overrides such a method.
+- `abstract override fun foo(name: String?)` in a class that inherits a `foo(@NotNull String)`
+  from Kotlin's class, `foo(@Nullable String)` from Java's interface and
+  `foo(name: String)` from a Kotlin one: NOTHING_TO_OVERRIDE.
+- `interface Both : Own, MutableList<String>`, where `Own` has an `operator fun iterator(): ListIterator<String>`:
+  RETURN_TYPE_MISMATCH_ON_INHERITANCE.
+- `x.a().size` for an `x` of a class that inherits `String[] a()` from Java and `fun a(): Array<out String?>?`
+  from a Kotlin interface.
+- `C()::two` for a class `C : K(), J<String>`, where Kotlin's `K` and Java's `J<X>` both override
+  `Object two(Map<String, ? extends T> a, T b)` of a Java `interface A<T>`: ambiguous.
+- `class R : K(), J<Int>`, where `K` implements `ClosedRange<Int>` and Java's
+  `J<T> extends ClosedRange<T>` declares `boolean contains(T value)`. JetBrains' says that `R`
+  doesn't implement it.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -572,6 +591,9 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
+- `abstract class C : J, K` with Java's `List<String> m()` that overrides Kotlin's
+  `fun m(): MutableList<String?>`, and a `fun m(): MutableList<String>` of `K`:
+  RETURN_TYPE_MISMATCH_ON_INHERITANCE. The same for `class C(x: J) : J by x, K`.
 - `val y = run { if (x is A?) x else return x }; return y` for an `x: T` in a function that returns a
   `T`, and `val y = x ?: if (x is A?) x else return x`: `y` is an `A? & T?` or a `T?` for JetBrains', as
   the other branch gives no value. It is sound, and refused without the `run` and the `?:`.
@@ -628,6 +650,8 @@ that returns one. None has a fix planned yet.
   refused, where JetBrains' plugin writes it.
 - For `class A : Unit()` ours says SUPERTYPE_NOT_A_CLASS_OR_INTERFACE, and
   JetBrains' SINGLETON_IN_SUPERTYPE and UNRESOLVED_REFERENCE.
+- A value class that overrides a `val a: Unit`, itself or with `by i`, compiles,
+  where JetBrains' says ACCIDENTAL_OVERRIDE.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {
   @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
   JetBrains' also refuses the name `a>`.
@@ -706,6 +730,19 @@ that returns one. None has a fix planned yet.
 - `if (x == null) { val z = x; return z }` for an `x: T` in a function that returns a `T`, and
   `listOf(x)` for a `List<T>` there: "Nothing? but T was expected". `return x` works.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `x.names[0]` as a `String?` for Java's `List<String> getNames()` that overrides Kotlin's
+  `val names: List<String?>`: a `String!` to ours. A method takes it from Kotlin's.
+- `class R : LinkedHashMap<String, String>(), MutableMap<String, String?>`: `values` and `entries` have a
+  `String!` for JetBrains', and a `String?` for ours.
+- `override fun a(): Array<String?>` over Java's `String[] a()` that overrides Kotlin's `fun a(): Array<String?>`.
+- `x.q()` for `interface C : Q2, P2` with empty `Q2 : Q` and `P2 : P`, where `P` declares
+  `fun q(n: Int = 2): Any` and `Q` a `fun q(n: Int): String`. With `C : Q, P` it works.
+- `x.g.length` for an `x: Both`, where `interface Both extends J, K` is Java's, `J` has a
+  `String getG()` and Kotlin's `K` a `val g: String?`. JetBrains' takes the getter of `J`,
+  a `String!`, ours the property.
+- A Java class `D extends K` with a `@Nullable String f()`, where Kotlin's `K` implements a
+  Java interface with a `@NotNull String f()`: `D().f()` is a `String!` to JetBrains', and
+  a `String?` to ours, as if `K` weren't between them.
 - `s.length` for `var s: String? = first` after the statement
   `s != null || (if (c) { s = "a"; true } else { s = "b"; true })`. In a condition it works.
 - `s.length` after `c || (try { s = "a"; b } catch (e: Exception) { return })`, if `s` had a

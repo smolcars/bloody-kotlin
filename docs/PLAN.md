@@ -422,6 +422,8 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `c.q(null)` for a Java class `C extends J implements K` that doesn't declare `q`, where
+  `J` has a `void q(String x)` and Kotlin's `K` a `fun q(x: String)`.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.

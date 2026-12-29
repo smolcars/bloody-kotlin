@@ -111,3 +111,13 @@ fun <T, S> star29(x: T): Any = if (x is P) x as Map<String, S> else ""
 fun <T : P, S> star30(x: T): Any = if (x is Collection<*>) x as List<S> else ""
 fun <T : Collection<S>, S> star31(x: T): Any = if (x is P) x as List<S> else ""
 fun <T : Collection<S>, S> star32(x: T): Any = x as List<S>
+class AnySub<A : Any, B> : Two<A, B>()
+class NumberSub<A : Number, B> : Two<A, B>()
+fun bounded1(x: Two<*, String>): Any = x as AnySub<out Any, String>
+fun bounded2(x: Two<*, String>): Any = x as NumberSub<out Number, String>
+fun bounded3(x: Two<*, String>): Any = x as Sub<out Any?, String>
+fun bounded4(x: Two<*, String>): Any = x as Sub<out Any, String>
+fun bounded6(x: Two<*, String>): Any = x as NumberSub<*, String>
+fun bounded7(x: Any): Any = x as AnySub<out Any, *>
+fun bounded8(x: Any): Any = x as NumberSub<out Number, *>
+fun bounded9(x: Two<*, *>): Any = x as NumberSub<out Number, *>

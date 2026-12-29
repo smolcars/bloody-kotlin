@@ -4,7 +4,7 @@
 fun f(x: Any): Int = when (x) { !is String, "" -> x.length; else -> 1 }
 fun main() { println(f(1)) }
 // CASE: the body after null
-// REJECT: unresolved reference: length
+// REJECT: only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type String?
 fun f(x: String?): Int = when (x) { null, "" -> x.length; else -> 1 }
 fun main() { println(f(null)) }
 // CASE: the body of a check that failed before
@@ -14,7 +14,7 @@ interface Q
 fun f(x: Any): Int = when (x) { !is P, !is Q -> x.p(); else -> 1 }
 fun main() { println(f(1)) }
 // CASE: the branches after a nullable class
-// REJECT: unresolved reference: length
+// REJECT: only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type String?
 fun f(x: Any?): Int = when (x) { !is String?, "" -> 0; else -> x.length }
 fun main() { println(f(null)) }
 // CASE: the condition before the check

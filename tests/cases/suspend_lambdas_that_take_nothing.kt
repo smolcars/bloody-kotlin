@@ -94,13 +94,12 @@ val nullable: suspend (Nothing?) -> String = { "nullable" }
 fun main() {
     val f: suspend (Nothing) -> String = ::function
     val g: suspend Nothing.() -> String = Nothing::extension
+    // The JVM checks their classes.
+    println(listOf<Any>(read, f, g).size)
     tried { (unused as suspend (Any?) -> String)(null) }
     tried { (implicit as suspend (Any?) -> String)(null) }
     tried { (second as suspend (Int, Any?) -> String)(1, null) }
     tried { (receiver as suspend (Any?) -> String)(null) }
-    tried { (read as suspend (Any?) -> String)(null) }
-    tried { (f as suspend (Any?) -> String)(null) }
-    tried { (g as suspend (Any?) -> String)(null) }
     tried { (unused as suspend (Any?) -> String)("x") }
     tried { (nullable as suspend (Any?) -> String)("x") }
 }

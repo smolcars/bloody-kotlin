@@ -485,6 +485,9 @@ that returns one. None has a fix planned yet.
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
   throws. So do a parameter of `T : Named?` and a list's `add`.
+- Reading a variable `x` of the type `Nothing`, which only an unchecked cast or reflection can
+  give a value: ours throws a `KotlinNothingValueException`, and JetBrains' uses the value, as
+  in `h(x)` for a `fun h(x: Any?)`.
 
 **Accepted, but refused by JetBrains'**
 

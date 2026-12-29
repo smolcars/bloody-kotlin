@@ -394,8 +394,6 @@ that returns one. None has a fix planned yet.
 - `print(try { mutableListOf("a") } catch ...)` beside a function of the program
   `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
   inferred together with a type parameter's bound.
-- A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
-  class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
   `id(J.nn())`, `listOf(J.nn())[0]` or `J.nn().also { }`, nor where a lambda
   returns it, as in `withLock { J.nn() }` or `run { return@run J.nn() }`.

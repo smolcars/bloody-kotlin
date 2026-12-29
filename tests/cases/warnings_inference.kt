@@ -24,7 +24,6 @@ fun test() {
 }
 // CASE: object type param bounds
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:24
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class F
 class Box<X : Number>
@@ -57,7 +56,6 @@ fun test() {
 }
 // CASE: an empty intersection of a call whose other type argument isn't inferred
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:26
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class In<in K>()
 fun <T, R : Comparable<R>, K> Iterable<T>.maxOf(selector: (T) -> R, vararg x: In<K>) {}
@@ -84,7 +82,6 @@ fun <E> foo(y: Any) {
 }
 // CASE: useless elvis on error type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:12
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class P<A>(val a: A)
 fun f() = P(unresolved)!!
@@ -142,7 +139,6 @@ fun <T> f(t: T, v: T, u: List<T>) {
 }
 // CASE: nested bounds
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:16
 fun <T> select(x: T, y: T): T = x
 open class Inv<K>
 class SubInv<V> : Inv<V>()
@@ -155,7 +151,7 @@ fun f() {
 }
 // CASE: unchecked bounds
 // NAMES:
-// OTHER COLUMNS: Main.kt:13:16 Main.kt:8:5
+// OTHER COLUMNS: Main.kt:8:5
 import kotlin.reflect.KProperty
 class Box<V>
 fun <T : CharSequence> materialize(): Box<T> = TODO()

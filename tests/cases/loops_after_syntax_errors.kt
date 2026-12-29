@@ -1,7 +1,5 @@
 // CASE: where an expression is expected
 // NAMES:
-// ONLY OURS: Main.kt:1:25: ITERATOR_MISSING
-// ONLY JETBRAINS: Main.kt:1:24: ITERATOR_MISSING
 fun foo2() = for (i in A()) {}
 val s: String = for (i in 1..2) {}
 fun foo3() = while ("") { x }

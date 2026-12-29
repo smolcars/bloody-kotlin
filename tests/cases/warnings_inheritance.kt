@@ -5,7 +5,6 @@ interface I {
 }
 // CASE: type arguments of a super qualifier that isn't a supertype
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:15
 interface G<T> { fun foo() {} }
 class CG : G<Int> {
     fun test() {

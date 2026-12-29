@@ -13,28 +13,41 @@ fn InlinerPtr.write_template_copy(r: codegen.InlinerPtr, g: codegen.GenPtr, copy
     let super = if class.super.is_empty() { arena.text("java/lang/Object") } else { class.super }
     let file = g.newClass(jvm.ACC_PUBLIC | jvm.ACC_FINAL | jvm.ACC_SUPER, copy.get().name, super)
     // Copies have no names of parameters, as with kotlinc, also with `-java-parameters`.
-    file.set_ParamNames(false)
-    file.set_Interfaces(arena.Row.of<arena.Bytes>([name for name in class.interfaces.view()]))
+    file.update { it => it.parameter_names = false }
+    file.update { it => it.interfaces = arena.Row.of<arena.Bytes>([name for name in class.interfaces.view()]) }
     let arguments = g.seen_arguments(r, template)
-    file.set_Signature(with_arguments(class.signature, arguments))
+    file.update { it => it.signature = with_arguments(class.signature, arguments) }
     for f in class.fields.view() {
         if template.lambda_field(f.name) { continue }
-        file.AddField(f.access, f.name, f.descriptor)
-        if !f.signature.is_empty() { file.LastField().SetSignature(with_arguments(f.signature, arguments)) }
+        file.update { it => let _ = it.add_field(f.access, f.name, f.descriptor, 0) }
+        if !f.signature.is_empty() { file.get().last_field().update { it => it.signature = with_arguments(f.signature, arguments) } }
     }
     let own = g.generator_for(file)
     let outer: Option<arena.Bytes> = if copy.get().this { .Some(g.this_descriptor()) } else { .None }
     if outer is .Some(descriptor) { own.add_field(jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, "this$0", descriptor.view()) }
     for f in capture_fields(copy) { own.add_field(jvm.ACC_FINAL | jvm.ACC_SYNTHETIC, f.name.view(), f.descriptor.view()) }
     own.write_template_constructor(copy, outer)
-    file.set_SourceFile(g.source_name())
+    g.keep_source_of(file, template)
     let around = g.start_noting(false)
     for method in template.get().methods.view() { g.write_template_method(file, copy, method, outer, arguments) }
     let noted = g.stop_noting(around)
-    let line = if r.get().x.is_nil() { 0i64 } else { (syntax.ExprBasePtr { h: r.get().x.h }).pos().line }
+    // That of the constructor.
+    let line = if file.get().is_copy { template.get().line } else if r.get().x.is_nil() { 0i64 } else { (syntax.ExprBasePtr { h: r.get().x.h }).pos().line }
     let (method, descriptor) = g.method_around()
-    g.localClass(file, g.get().cls, method, descriptor, line, 0, synthetic_class(PLAIN_CLASS))
+    g.localClass(file, g.class(), method, descriptor, line, 0, synthetic_class(PLAIN_CLASS))
     r.finish_library_copy(g, file, copy, noted)
+}
+
+/// As with kotlinc, the copy is still from the library's file, or from the one that the library's class is itself a copy from. A library without line numbers doesn't say which one that is.
+priv fn GenPtr.keep_source_of(g: codegen.GenPtr, file: arena.Ref<classfile.ClassDraft>, template: inline.RegenPtr) needs { arena.Memory } {
+    let source = codegen.LineMap {}
+    for method in template.get().methods.view() {
+        let m = method.body.get().method
+        if m.get().source.is_empty() { continue }
+        source.file = file_of_method(m)
+        if m.line_map() is .Some(map) { source.count = map.get().lines() } else { for line in m.get().lines.view() { source.count = std.num.max(source.count, line[1]) } }
+    }
+    let _ = g.lines_of_class(file, if source.count == 0 { .None } else { .Some(codegen.LineMapPtr.new_(source)) }, source.file.path)
 }
 
 priv fn InlinerPtr.next_copy_name(r: codegen.InlinerPtr, g: codegen.GenPtr) -> arena.Bytes needs { arena.Memory } {
@@ -61,19 +74,19 @@ priv fn capture_fields(copy: arena.Ref<codegen.RegenUse>) -> Vec<CapturedField> 
 /// library's call of the superclass's constructor and what follows it, such as the initial values of fields.
 priv fn GenPtr.write_template_constructor(own: codegen.GenPtr, copy: arena.Ref<codegen.RegenUse>, outer: Option<arena.Bytes>) needs { arena.Memory } {
     let (template, name) = (copy.get().r, copy.get().name.view())
-    let _ = own.begin_in(own.get().cls, jvm.ACC_PUBLIC, "<init>", copy.get().ctor.view())
+    let _ = own.begin_in(own.class(), jvm.ACC_PUBLIC, "<init>", copy.get().ctor.view())
     let this = own.this_local()
     // The new locals of the library's parameters, by their number and by the local that they had.
     let (by_number, by_local) = (arena.Table.new<i64, i64>(), arena.Table.new<i64, i64>())
     let old = 1i64
-    let params = classfile.DescParams(template.get().ctor)
+    let params = classfile.parameters_of(template.get().ctor)
     for k in 0i64..params.len() {
         if !template.get().args.has(k) {
             let slot = own.new_local(params.at(k).view())
             by_number.set(k, slot)
             by_local.set(old, slot)
         }
-        old += classfile.KindOf(params.at(k)).Size()
+        old += classfile.Kind.of(params.at(k).view()).slots()
     }
     let outer_slot = if outer is .Some(descriptor) { own.new_local(descriptor.view()) } else { -1i64 }
     let fields = capture_fields(copy)
@@ -97,34 +110,35 @@ priv fn GenPtr.store_in_copy(own: codegen.GenPtr, class: [u8], this: i64, field:
 
 /// Copies an instruction of the constructor from the library's class. `locals` has the new local of each parameter's old one.
 priv fn GenPtr.copy_constructor_instruction(own: codegen.GenPtr, class: [u8], i: classfile.Insn, locals: arena.Table<i64, i64>) needs { arena.Memory } {
-    let op = i.Op
+    let op = i.opcode
     if op == jvm.INVOKESPECIAL {
-        own.call_constructor(i.Owner.view(), i.Desc.view())
+        own.call_constructor(i.owner.view(), i.descriptor.view())
     } else if op == jvm.PUTFIELD {
-        own.put_field(class, i.Name.view(), i.Desc.view())
+        own.put_field(class, i.name.view(), i.descriptor.view())
     } else if jvm.ILOAD <= op && op <= jvm.ALOAD {
-        own.local(op, if op == jvm.ALOAD && i.Local == 0 { 0 } else { locals.get(i.Local) })
+        own.local(op, if op == jvm.ALOAD && i.local == 0 { 0 } else { locals.get(i.local) })
     } else if op == jvm.ACONST_NULL {
         own.op(op)
     } else {
-        own.int(i.Int.to_i32())
+        own.int(i.whole.to_i32())
     }
 }
 
 /// Writes a method of the copy: the library's, copied like the body of an inline function whose parameters are the fields with the lambdas. The lambdas
 /// find their captures in locals. Its generic signature gets the type `arguments` of the call.
-priv fn GenPtr.write_template_method(g: codegen.GenPtr, file: classfile.ClassPtr, copy: arena.Ref<codegen.RegenUse>, method: inline.RegenMethod, outer: Option<arena.Bytes>, arguments: [inline.NamedSignature]) needs { arena.Memory } {
+priv fn GenPtr.write_template_method(g: codegen.GenPtr, file: arena.Ref<classfile.ClassDraft>, copy: arena.Ref<codegen.RegenUse>, method: inline.RegenMethod, outer: Option<arena.Bytes>, arguments: [inline.NamedSignature]) needs { arena.Memory } {
     let (member, class) = (method.member, copy.get().name.view())
     let frame = arena.Ref.new(codegen.LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), class: true })
     let own = codegen.GenPtr.new_(codegen.Gen {
-        file: g.get().file, cls: file, owner: g.thisClass(), shared: g.get().shared, copied: g.copyStack(), prefix: lasting([member.name.view(), "$$lambda"]), lam: .Some(frame),
-        no_lines: g.get().no_lines, lines: g.lines_in_lambda(), lambda_reified: g.reifiedSubst(), lib_line: g.get().lib_line, lib_fn: g.get().lib_fn,
+        file: g.get().file, cls: .Some(file), owner: g.thisClass(), shared: g.get().shared, copied: g.copyStack(), prefix: lasting([member.name.view(), "$$lambda"]), lam: .Some(frame),
+        no_lines: g.get().no_lines, lines: lines_inside(.Some(file), g.get().lines, g.place_of_caller()), lambda_reified: g.reifiedSubst(),
+        lib_line: if file.get().is_copy { 0 } else { g.get().lib_line }, lib_fn: g.get().lib_fn, in_copy: g.copiedByOthers(),
     })
     let written = own.begin_in(file, member.access, member.name.view(), member.descriptor.view())
-    if !member.signature.is_empty() { written.SetSignature(with_arguments(member.signature, arguments)) }
+    if !member.signature.is_empty() { written.update { it => it.signature = with_arguments(member.signature, arguments) } }
     let is_static = (member.access & jvm.ACC_STATIC) != 0
     if !is_static { let _ = own.this_local() }
-    let params = classfile.DescParams(member.descriptor)
+    let params = classfile.parameters_of(member.descriptor)
     let slots = [own.new_local(param.view()) for param in params.view()]
     if outer is .Some(descriptor) {
         frame.update { it => it.this = own.new_local(descriptor.view()) }
@@ -143,7 +157,7 @@ priv fn GenPtr.write_template_method(g: codegen.GenPtr, file: classfile.ClassPtr
     if !is_static { own.local(jvm.ALOAD, 0) }
     for k in 0..slots.len() { own.load_as(params.view()[k].view(), slots[k]) }
     own.inlineWith(method.body, syntax.CallPtr {}, { r => r.take_field_lambdas(copy, method.body) })
-    let result = classfile.RetDesc(member.descriptor)
+    let result = classfile.result_of(member.descriptor)
     if result.is("V") { own.op(jvm.RETURN) } else { own.return_as(result.view()) }
     own.check()
 }

@@ -11,7 +11,7 @@ priv struct CheckedRef {
     /// What is expected of it.
     want: arena.Ref<LambdaWant>
     side: LeftSide
-    /// Whether it's `::name` of a function that comes before each property of the name (see `is_function_nearer`).
+    /// Whether the name is a function's that comes before each property of the name (see `is_function_nearer`).
     is_nearer_function: bool = false
     /// Whether it names a Java class's static field or an enum's entries, a property without a receiver: `JavaClass::staticField` is a
     /// KProperty0, as `Some::entries`.
@@ -100,7 +100,8 @@ pub fn CheckerPtr.check_ref1(c: CheckerPtr, x: syntax.LambdaPtr, wanted: LambdaW
     let scopes = c.get().state.r#scope
     defer { c.update { it => it.state.r#scope = scopes } }
     let ref = CheckedRef { x: x, r: r, at: at, want: want, side: side }
-    if is_unqualified { ref.is_nearer_function = c.enter_scope_of_name(r, at) ?? { return nothing } }
+    if is_unqualified && !c.enters_scope_of_name(r, at) { return nothing }
+    ref.is_nearer_function = if is_unqualified { c.is_function_nearer(r.get().name) } else { c.is_function_of_receiver_nearer(r, side) }
     r.update { it => it.recv = side.receiver }
     let (is_reported, has_context) = c.contextual_ref(x, r, wanted, side.receiver, side.static, side.bound)
     if is_reported || c.reports_member_extensions(r, side, at) { return nothing }
@@ -324,15 +325,14 @@ priv fn CheckerPtr.undo_reference(c: CheckerPtr, r: syntax.CallableRefPtr, error
 
 // What it can name
 
-/// Enters the scope that the name of `::name` is looked up in, and says whether that finds a function first. Nothing if the reference
-/// can't be to what the name finds, which is reported.
-priv fn CheckerPtr.enter_scope_of_name(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) -> Option<bool> needs { arena.Memory } {
+/// Enters the scope that the name of `::name` is looked up in. It reports a reference that can't be to what the name finds.
+priv fn CheckerPtr.enters_scope_of_name(c: CheckerPtr, r: syntax.CallableRefPtr, at: syntax.Pos) -> bool needs { arena.Memory } {
     let name = r.get().name
     let variables = "references to variables aren't supported yet"
     let found = c.get().state.r#scope.find(name)
     if found is .Some((variable, _)) && c.variable_ref(variable, r) {
         c.report(at, "UNSUPPORTED", variables)
-        return .None
+        return false
     }
     if found is .Some((variable, _)) && ref_local(variable, name) {
         // `::name` can't denote a local variable or a parameter. They are hidden while both the synthetic getter and the call are
@@ -342,43 +342,56 @@ priv fn CheckerPtr.enter_scope_of_name(c: CheckerPtr, r: syntax.CallableRefPtr, 
     if c.get().state.uninitialized_parameters.any_match({ p => p.get().name.eq(name) && p.get().sym.is_some() }) && c.unqualified_ref_cands(r, 0) == 0 {
         // `fun f(g: () -> Unit = ::g)`: as K2, a parameter, in scope in its own default value, of no function of its name.
         c.report(at, "UNSUPPORTED", variables)
-        return .None
+        return false
     }
     // Only a Kotlin fun interface has a constructor to refer to.
     let class = c.referred_class(name)
     if c.java_sam_iface(class) {
         c.report_java_sam(r, at)
-        return .None
+        return false
     }
     if class is .Some(class) && class.get().external && !class.kotlin_annotation() && is_annotation_class(class) {
         // A Java annotation's, which has no constructor either.
         c.report(at, "CALLABLE_REFERENCE_TO_ANNOTATION_CONSTRUCTOR", "annotation class cannot be instantiated")
-        return .None
+        return false
     }
-    .Some(c.is_function_nearer(name))
+    true
 }
 
 /// Whether what `::name` finds first is a function, a local one or one of an implicit receiver or an object in scope, and not a property of the name that is as near or nearer. As in K2 one that doesn't fit the expected type gives way.
 priv fn CheckerPtr.is_function_nearer(c: CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
-    if c.any_fits_reference(c.get().state.r#scope.find_funs(name).0) { return true }
+    if c.any_fits_reference(c.get().state.r#scope.find_funs(name).0, 0) { return true }
     for t in c.implicit_receiver_types() {
-        let class = c.class_of_type(t.non_null()) ?? { continue }
-        if c.has_visible_prop(class, name) { return false }
-        if c.any_fits_reference(c.accessible(.Some(class), c.methods_on(t, class, name), arena.Row<types.ClassSymPtr> {})) { return true }
+        if c.nearer_member(t, name, 0) is .Some(is_function) { return is_function }
     }
     for object in c.objects_beside_class().view() {
-        if c.has_visible_prop(object, name) { return false }
-        if c.any_fits_reference(c.accessible(.Some(object), c.java_methods(object, name), arena.Row<types.ClassSymPtr> {})) { return true }
+        if c.nearer_member(object.this(), name, 0) is .Some(is_function) { return is_function }
     }
     false
 }
 
-priv fn CheckerPtr.has_visible_prop(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } { c.has_prop(class, name) && !(c.member_prop(.Some(class), name) is .Some(property) && !c.prop_visible(property)) }
+/// The same for `x::name` and `C::name`: a member function comes before the extensions, and a local extension function before other ones.
+priv fn CheckerPtr.is_function_of_receiver_nearer(c: CheckerPtr, r: syntax.CallableRefPtr, side: LeftSide) -> bool needs { arena.Memory } {
+    if !side.bound && !side.unbound { return false }
+    let (receiver, receivers) = if side.bound { (r.get().receiver_variable().get().type, 0i64) } else { (side.receiver, 1i64) }
+    if c.nearer_member(receiver, r.get().name, receivers) is .Some(is_function) { return is_function }
+    let extensions = c.get().state.r#scope.find_funs(r.get().name).0.duplicate().remove_matching({ f => !f.get().ext || !f.get().recv.has_params() && !c.subtype(receiver, f.get().recv) })
+    c.any_fits_reference(extensions, receivers)
+}
 
-/// Whether one of the functions, called without naming a receiver, may fit the type that is expected of the reference.
-priv fn CheckerPtr.any_fits_reference(c: CheckerPtr, functions: arena.Row<types.FunSymPtr>) -> bool needs { arena.Memory } {
+/// Whether the member `name` that a value of type `t` has is a function. None if it has none that may fit. A property comes before functions of the class.
+priv fn CheckerPtr.nearer_member(c: CheckerPtr, t: types.Type, name: arena.Bytes, receivers: i64) -> Option<bool> needs { arena.Memory } {
+    let class = c.class_of_type(t.non_null()) ?? { return .None }
+    let is_property = c.has_kotlin_prop(class, name) && !(c.member_prop(.Some(class), name) is .Some(property) && !c.prop_visible(property)) || c.visible_field(instance_field(class, name))
+    if is_property { return .Some(false) }
+    let functions = c.accessible(.Some(class), c.methods_on(t, class, name), arena.Row<types.ClassSymPtr> {}).duplicate().remove_matching({ f => f.get().static && !object_static(f) })
+    if c.any_fits_reference(functions, receivers) { .Some(true) } else { .None }
+}
+
+/// Whether one of the functions may fit the type that is expected of the reference, whose first `receivers` parameters are for their receiver.
+priv fn CheckerPtr.any_fits_reference(c: CheckerPtr, functions: arena.Row<types.FunSymPtr>, receivers: i64) -> bool needs { arena.Memory } {
     let .Some(wanted) = c.get().wanted_of_reference else { return functions.len() > 0 }
-    functions.any_match({ f => c.may_fit_bound(f, wanted.get()) })
+    functions.any_match({ f => c.may_fit_past_receivers(f, wanted.get(), receivers) })
 }
 
 /// A copy of a chain of scopes as they are now, without the local variables and parameters of a name. Later declarations aren't in it.
@@ -514,7 +527,7 @@ priv fn CheckerPtr.wanted_forms(c: CheckerPtr, mut ref: CheckedRef) -> RefStep n
             own = params.duplicate()
             own.set(0, receiver)
         }
-        if own.len() == 1 && !c.names_java_getter(ref) { forms.push(RefForm { params: own, body: .Property }) }
+        if own.len() == 1 && !ref.is_nearer_function && !c.names_java_getter(ref) { forms.push(RefForm { params: own, body: .Property }) }
         forms.push(RefForm { params: own, body: .Function })
     } else if params.len() == 0 && ref.is_static_property {
         forms.push(static_property)
@@ -553,6 +566,7 @@ priv fn CheckerPtr.bind_to_companion(c: CheckerPtr, mut ref: CheckedRef) needs {
     let _ = c.bind_to(r, r.get().left_side())
     ref.side.bound = true
     ref.side.unbound = false
+    ref.is_nearer_function = c.is_function_of_receiver_nearer(r, ref.side)
 }
 
 /// Reports a reference to a class's member of a receiver that the expected function type, of parameters `params`, doesn't take. As K2,
@@ -599,7 +613,7 @@ priv fn CheckerPtr.unwanted_forms(c: CheckerPtr, ref: CheckedRef) -> RefStep nee
     let side = ref.side
     let params = receiver_param(side)
     let forms: Vec<RefForm> = []
-    if ref.is_static_property || !ref.is_nearer_function && !c.names_class(r, side.bound) && !c.local_ext_wins(r, side.receiver) && !c.names_java_getter(ref) {
+    if ref.is_static_property || !ref.is_nearer_function && !c.names_class(r, side.bound) && !c.names_java_getter(ref) {
         let form = if ref.is_static_property { RefForm { body: .StaticProperty } } else { RefForm { params: params, body: .Property } }
         if ref.want.get().kprop {
             // A property's reference is a KProperty object, as in Kotlin, if one can be made, and otherwise a function.

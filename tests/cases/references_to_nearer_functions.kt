@@ -106,3 +106,57 @@ object O {
     fun a() = run2(::two) + 1
 }
 fun main() { println("${C().a()}, ${C.N().a()}, ${O.a()}") }
+// CASE: with a receiver
+fun text(f: () -> String) = f()
+fun <R> run2(f: () -> R) = f()
+fun <T, R> on(t: T, f: (T) -> R) = f(t)
+class X {
+    fun f() = "member"
+    fun g(i: Int) = "member $i"
+    val p = "property"
+    fun c(i: Int) = "member $i"
+    private fun h() = "private"
+    private val k = "private"
+    companion object { fun c() = "of the companion"; val d = "property of the companion" }
+}
+val X.f: String get() = "extension property"
+val X.g: String get() = "extension property"
+val X.h: String get() = "extension property"
+val X.v: String get() = "extension property"
+val X.Companion.c: String get() = "extension property"
+fun X.Companion.d() = "extension"
+fun X.p() = "extension"
+fun X.k() = "extension"
+fun X.a() = text(::f) + ", " + run2(::f) + ", " + text(::g) + ", " + text(::p) + ", " + run(::f)
+val List<Int>.first: String get() = "extension property"
+fun main() {
+    val x = X()
+    println("${text(x::f)}, ${run2(x::f)}, ${on(x, X::f)}, ${(x::f)()}, ${(X::f)(x)}, ${listOf(X::f).map { it(x) }}")
+    println("${text(x::g)}, ${run2(x::g)}, ${on(x, X::g)}, ${text(x::p)}, ${on(x, X::p)}")
+    println("${text(x::h)}, ${on(x, X::h)}, ${text(x::k)}, ${on(x, X::k)}")
+    println("${text(X::c)}, ${text(X::d)}, ${run2(X::c)}, ${run2(X::d)}")
+    println(x.a() + ", " + with(x) { text(::f) + ", " + text(::g) + ", " + text(::k) } + ", " + on(listOf(1), List<Int>::first))
+    fun X.v() = "local extension"
+    fun X.f() = "local extension"
+    println("${text(x::v)}, ${on(x, X::v)}, ${run2(x::v)}, ${text(x::f)}, ${with(x) { text(::v) }}")
+}
+// CASE: of a Java class
+// FILE: J.java
+public class J {
+    public String name() { return "name()"; }
+    public String getName() { return "getName()"; }
+    public int size() { return 1; }
+    public static String of() { return "static"; }
+}
+// FILE: Main.kt
+fun text(f: () -> String) = f()
+fun <R> run2(f: () -> R) = f()
+fun <T, R> on(t: T, f: (T) -> R) = f(t)
+class K : J() { fun a() = text(::name) + ", " + run2(::name) + ", " + text(::of) }
+val J.size: Int get() = 9
+val J.of: String get() = "extension property"
+fun main() {
+    val j = J()
+    println("${text(j::name)}, ${run2(j::name)}, ${on(j, J::name)}, ${run2(j::size)}, ${on(j, J::size)}")
+    println("${text(J::of)}, ${text(j::of)}, ${K().a()}")
+}

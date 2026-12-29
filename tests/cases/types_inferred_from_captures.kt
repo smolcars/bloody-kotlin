@@ -25,6 +25,7 @@ fun g4(v: Inv<in String>) = v.of { listOf(it) }
 fun g5(v: Inv<out CharSequence>) = v.list { it }
 fun <T> g6(x: Inv<out T>) = x.map { inv(it) }
 fun <T : CharSequence> g7(x: Inv<out T>) = x.map { a -> class L { val b = a; fun c() = inv(a) }; L().c() }
+fun g8(v: Inv<out Number?>) = v.map { it }
 class C(x: Inv<out CharSequence>, y: Optional<*>, z: Optional<in String>) {
     val a = x.map { it }
     val b = x.map { inv(it) }
@@ -55,6 +56,7 @@ fun main() {
     val w: Inv<Any?> = f8(Inv(null)); println(w.e)
     println(f9(Inv("f9")).e.e); println(g1(Inv("g1")).e().length); println(g2(Inv("g2")).e.length); println(g3(Inv(3)).e); println(g4(Inv("g4"))[0].e)
     println(g5(Inv("g5"))[0].length); println(g6(Inv("g6")).e.e.length); println(g7(Inv("g7")).e.e.length)
+    val n: Inv<Number?> = g8(Inv(8)); println(n.e)
     val d = C(Inv("abc"), Optional.of(1), Optional.of("z"))
     println(d.a.e.length); println(d.b.e.e.length); println(d.c.e().length); println(d.d.get()); println(d.f.get().e); println(d.g.e.length); println(d.h.e.second.length); println(d.i.e.e.length)
 }

@@ -14,7 +14,6 @@ and evidence are in the [archived docs](https://github.com/smolcars/bloody-kotli
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 | [kc](https://github.com/barteo/kotlin-compiler-go), the original compiler | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc), used for the translation | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
-| [Go](https://go.dev/), source of the adapted library code | 1.27.2 |
 
 Keep pins stable within a phase. Review upstream changes separately. The
 [patch list](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches)

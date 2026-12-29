@@ -33,6 +33,13 @@ fun receiver(): List<(String) -> Int> = with("abc") { val n = length; listOf({ i
 
 fun longElements(): Long = run { val xs = longArrayOf(1, 2); xs[0] += 5; xs[1]--; if (xs[0] > 100) 1 else xs[0] + xs[1] }
 
+inline fun <T> ending(end: () -> Unit, block: () -> T): T = try { block() } finally { end() }
+
+// The `return` leads to the function around both lambdas.
+fun returnsFromSecond(x: Int): String = ending({ println("end ${x + 1}") }) { if (x < 3) return "block"; "last" }
+
+fun returnsFromBoth(x: Int): String = try { ending({ println("end $x"); if (x == 1) return "end" }) { if (x < 3) return "block"; "last" } } catch (e: IllegalStateException) { "$e" }
+
 fun main() {
     println(pairOfLambdas("ab").map { it[0](3) })
     println(jumpsOutOfLoop(listOf("a", "b", "c", "d"))[0](1))
@@ -51,4 +58,5 @@ fun main() {
     println(parametersOfBoth()[0](1))
     println(receiver()[0]("a"))
     println(longElements())
+    println((1..3).map { returnsFromSecond(it) + returnsFromBoth(it) })
 }

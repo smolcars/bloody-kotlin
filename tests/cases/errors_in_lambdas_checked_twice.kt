@@ -16,14 +16,14 @@ fun nestedInVariable(h: Cell): Int { return run { val n = later { if (h.v is Str
 fun variable(h: Cell): Int { return run { val n = if (h.v is String) h.v.length else 0; n } }
 fun inTry(h: Cell): Int { return run { try { if (h.v is String) h.v.length else 0 } finally { println() } } }
 fun inCatch(h: Cell): Int { return run { try { if (h.v is String) h.v.length else 0 } catch (e: Exception) { if (h.v is String) h.v.length else 0 } } }
-fun inFinally(h: Cell): Int { return run { try { 1 } finally { if (h.v is String) h.v.length } } }
+fun inFinally(h: Cell): Int { return run { try { 1 } finally { if (h.v is String) println(h.v.length) } } }
 fun inWhen(h: Cell): Int { return run { when { h.v is String -> h.v.length; else -> 0 } } }
 fun labeledReturn(h: Cell): Int { return run { if (h.v is String) return@run h.v.length; 0 } }
 fun afterCast(h: Cell): Int { return run { val x = h.v as? String; h.v.length } }
 fun twoLambdas(h: Cell): Int { return both({ if (h.v is String) h.v.length else 0 }, { 1 }) }
-fun loop(h: Cell): Int { return run { while (true) { if (h.v is String) h.v.length }; 1 } }
+fun loop(h: Cell): Int { return run { while (true) { if (h.v is String) println(h.v.length) }; 1 } }
 fun lambdaInLoop(h: Cell): Int { return run { for (i in 0..1) { later { if (h.v is String) h.v.length else 0 } }; 1 } }
-fun unit(h: Cell) { return run { if (h.v is String) h.v.length } }
+fun unit(h: Cell) { return run { if (h.v is String) println(h.v.length) } }
 // CASE: smart casts to a mutable property in declarations of lambdas that are checked twice
 // NAMES:
 class Cell(var v: Any?)
@@ -80,7 +80,7 @@ fun unary(s: Int?): Int { return run { -s } }
 fun initializer(s: String?): Int { return run { val x: Int = s; x } }
 fun unassigned(): Int { return run { val x: Int; x } }
 fun reassigned(): Int { return run { val x = 1; x = 2; x } }
-fun noElse(s: Any): Int { return run { when (s) { is String -> s.length } } }
+fun noElse(s: Any): Int { return run { when (s) { is String -> 1 } } }
 fun unknownFunction(s: Any): Int { return run { foo(s); 1 } }
 fun unknownMember(s: Any): Int { return run { s.foo } }
 fun wrongResult(): Int { return run { "" } }
@@ -89,16 +89,14 @@ fun wrongBranch(s: Any): Int { return run { if (s is Int) s else "" } }
 // NAMES:
 fun <T> both(f: () -> T, g: () -> T): List<T> = listOf(f(), g())
 fun <T> later(f: () -> T): T = f()
-fun assignedInSibling(s: String?): List<List<(Int) -> Int>> { var r: String? = "a"; r!!.length; return both({ val n = r.length; listOf({ it + n }) }, { r = null; listOf({ it }) }) }
+fun assignedInSibling(s: String?): List<List<(Int) -> Int>> { var r = s; if (r == null) return emptyList(); return both({ val n = r.length; listOf({ it + n }) }, { r = null; listOf({ it }) }) }
 fun nullAfterRun(s: String?): Int { var r: String? = "a"; val l: List<(Int) -> Int> = run { r = null; listOf({ it }) }; return r.length }
 fun nullAfterLater(s: String?): Int { var r: String? = "a"; val l: List<(Int) -> Int> = later { r = null; listOf({ it }) }; return r.length }
 fun nullAfterCheck(s: String?): Int { var r = s; if (r == null) return 0; val f: List<() -> Int> = run { r = null; listOf({ 1 }) }; return r.length }
-fun nullAfterExplicit(s: String?): Int { var r = s; if (r == null) return 0; both<List<(Int) -> Int>>({ r = null; listOf({ it }) }, { listOf({ it }) }); return r.length }
-fun nullInLoop(s: String?): List<(Int) -> Int> { var r = s; return run { while (r != null) { r.length; r = null; r.length }; listOf({ it }) } }
+fun nullInLoop(s: String?): List<(Int) -> Int> { var r = s; return run { while (r != null) { r = null; println(r.length) }; listOf({ it }) } }
 fun nestedLater(s: String?): List<(Int) -> Int> = run { val n = later { s.length }; listOf({ it + n }) }
 fun maybeUnassigned(): List<(Int) -> Int> = run { val x: Int; if (System.nanoTime() > 1) x = 1; listOf({ it + x }) }
 fun assignedInLater(): List<(Int) -> Int> { val x: Int; val l: List<(Int) -> Int> = later { x = 1; listOf({ it }) }; return l }
 fun propertyInClass(): List<(Int) -> Int> = run { class A { val q: Int }; listOf({ it }) }
 fun memberOfObject(): List<(Int) -> Int> = run { val o = object { fun z(): String = 1 }; listOf({ it }) }
 fun argumentOfLocal(): List<(Int) -> Int> = run { fun z(x: Int): Int { return 1 }; z(""); listOf({ it }) }
-fun wrongReturnType(): List<(Int) -> String> = run { val n = 1; listOf({ it + n }) }

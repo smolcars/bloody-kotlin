@@ -16,6 +16,8 @@ pub enum MemberSource {
 @derive(Copy)
 pub struct Member {
     name: arena.Bytes
+    /// The name without a hash: a member and the one that it overrides have the same.
+    plain_name: arena.Bytes = arena.Bytes {}
     descriptor: arena.Bytes
     /// Without the context parameters and the receiver.
     params: arena.Row<types.VarSymPtr> = arena.Row {}
@@ -33,13 +35,17 @@ pub struct Member {
 pub fn Member.function(v: Member) -> types.FunSymPtr needs { arena.Memory } { v.f ?? rt.known(v.f, "f of Member ${v.name.to_str()}") }
 
 priv fn Member.new(owner: types.ClassSymPtr, f: types.FunSymPtr) -> Member needs { arena.Memory } {
+    let name = f.jvm()
+    let plain_name = if has_hash(name, f) { lasting_text(without_hash(name.view())) } else { name }
     Member {
-        name: f.jvm(), descriptor: fun_desc(f), params: arena.Row.of(f.get().params.view()), result: f.get().ret,
+        name, plain_name, descriptor: fun_desc(f), params: arena.Row.of(f.get().params.view()), result: f.get().ret,
         is_abstract: f.get().abstract, is_hidden: f.get().hidden, owner: .Some(owner), f: .Some(f),
     }
 }
 
 fn Member.synthetic(m: Member) -> u16 { if m.is_hidden { 4096 } else { 0 } }
+priv fn Member.varargs(m: Member) -> u16 needs { arena.Memory } { if m.f is .Some(f) { varargs_flag_of(f) } else { 0 } }
+fn Member.is_hashed(m: Member) -> bool needs { arena.Memory } { !m.plain_name.eq(m.name) }
 priv fn Member.is_suspend(m: Member) -> bool needs { arena.Memory } { m.f is .Some(f) && f.get().suspend }
 priv fn Member.is_same_method(m: Member, other: Member) -> bool needs { arena.Memory } { m.name.eq(other.name) && m.descriptor.eq(other.descriptor) }
 priv fn Member.key(m: Member) -> Vec<u8> needs { arena.Memory } { joined([m.name.view(), m.descriptor.view()]) }
@@ -60,6 +66,52 @@ priv fn Member.parameter_types(m: Member) -> Vec<types.Type> needs { arena.Memor
     // The continuation.
     if m.is_suspend() { all.push(types.ANY_TYPE) }
     all
+}
+
+/// Whether the member overrides `other`, one with the same plain name from an interface that its own extends: it does if both take the same types as `class` sees
+/// them. So a `p(x: String)` overrides the `p(x: T)` of a `Base<String>`, but a `p(x: Number)` is another function, and so is a `p(x: Int)` for a `Base<Int?>`.
+priv fn Member.overrides_in(m: Member, other: Member, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let (f, g) = (m.function(), other.function())
+    let (own, others) = (f.get().type_params.view(), g.get().type_params.view())
+    if own.len() != others.len() || f.get().ext != g.get().ext || f.get().contexts.len() != g.get().contexts.len() { return false }
+    // The functions' own type parameters are the same if they have the same bounds, in any order. Those of Java aren't what Kotlin sees.
+    let (copies, known) = supertype_arguments(class, m.owner).over(own)
+    let known_there = supertype_arguments(class, other.owner).with(Substitution.of(others, [types.Arg { t: types.param_type(p) } for p in copies]))
+    if !(other.owner is .Some(owner) && check.is_java_class(owner)) {
+        for i in 0..own.len() {
+            let bounds = copies[i].get().bounds.view()
+            let bounds_there = [known_there.apply(b) for b in others[i].get().bounds.view()]
+            if !are_bounds_among(bounds, bounds_there) || !are_bounds_among(bounds_there, bounds) { return false }
+        }
+    }
+    let (taken, taken_there) = (bridge_params(f), bridge_params(g))
+    if taken.len() != taken_there.len() { return false }
+    for i in 0..taken.len() {
+        if !is_same_parameter(known.apply(taken.at(i).get().type), known_there.apply(taken_there.at(i).get().type)) { return false }
+    }
+    true
+}
+
+/// Whether each of the bounds is one of the `others`. `Any` is no bound.
+priv fn are_bounds_among(bounds: [types.Type], others: [types.Type]) -> bool needs { arena.Memory } {
+    for b in bounds { if b.kind != .Any && !others.any({ other => is_same_parameter(b, other) }) { return false } }
+    true
+}
+
+/// Whether parameters of these types are the same for an override. JetBrains' compiler refuses functions that differ only in what the JVM doesn't see, such as
+/// the `T` of a `List<T>`. But it keeps apart the types that have one descriptor beside others: a type parameter and its bound, a value class and what it
+/// holds, and arrays of these. Java's `T` of an `Int` is both an `Int` and an `Int?`.
+priv fn is_same_parameter(a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
+    if a.is_platform || b.is_platform { return is_same_parameter(a.non_null(), b.non_null()) }
+    if a.is_param() || b.is_param() { return a.is_param() && b.is_param() && a.param() == b.param() && a.is_nullable == b.is_nullable }
+    if (types.is_value(a) || types.is_value(b)) && (a.class != b.class || a.is_nullable != b.is_nullable) { return false }
+    if a.is_array() && b.is_array() {
+        let (items, others) = (arguments(a), arguments(b))
+        if items.len() == 1 && others.len() == 1 { return is_same_parameter(items[0].t.non_null(), others[0].t.non_null()) }
+    }
+    let one = parameter_descriptor(a) ?? { return true }
+    let other = parameter_descriptor(b) ?? { return true }
+    one.eq(other)
 }
 
 /// Whether a function has a body.
@@ -85,12 +137,14 @@ priv fn own_members(class: types.ClassSymPtr) -> Vec<Member> needs { arena.Memor
                     if d.get().modifiers.visibility == syntax.PRIVATE { continue }
                     found.push(accessor_member(class, d, d.get().getter, .Get) ?? {
                         let t = types.getter_type(p)
-                        Member { name: types.getter_jvm(p), descriptor: lasting(["()", desc(t).view()]), result: t, is_abstract: true }
+                        let plain_name = types.getter_name(p.get().name).concat(p.get().module)
+                        Member { name: types.getter_jvm(p), plain_name, descriptor: lasting(["()", desc(t).view()]), result: t, is_abstract: true }
                     })
                     if !p.get().mutable { continue }
                     found.push(accessor_member(class, d, d.get().setter, .Set) ?? {
                         let descriptor = lasting(["(", desc(types.field_type(p)).view(), ")V"])
-                        Member { name: types.setter_jvm(p), descriptor, result: types.UNIT_TYPE, is_abstract: true }
+                        let plain_name = types.setter_name(p.get().name).concat(types.setter_suffix(p))
+                        Member { name: types.setter_jvm(p), plain_name, descriptor, result: types.UNIT_TYPE, is_abstract: true }
                     })
                 }
                 _ => {}
@@ -132,9 +186,16 @@ priv fn add_default_interfaces(mut found: Vec<types.ClassSymPtr>, class: types.C
     }
 }
 
-/// The names and descriptors of the members, abstract or not, that an interface and those it inherits declare.
-priv fn add_declared(mut declared: Set<Vec<u8>>, class: types.ClassSymPtr) needs { arena.Memory } {
-    for i in with_default_interfaces(class) { for m in own_members(i) { let _ = declared.insert(m.key()) } }
+/// Adds the members, abstract or not, that an interface and those it inherits declare, by their plain names.
+priv fn add_declared(mut declared: Map<Vec<u8>, Vec<Member>>, class: types.ClassSymPtr) needs { arena.Memory } {
+    for i in with_default_interfaces(class) {
+        for m in own_members(i) {
+            let name = m.plain_name.view().to_vec()
+            let known = declared.get(name) ?? []
+            known.push(m)
+            declared.insert(name, known)
+        }
+    }
 }
 
 /// The members with bodies that an interface has as default methods: its own first, then those that it inherits and doesn't override.
@@ -156,13 +217,15 @@ priv fn has_other_result(own: [Member], m: Member) -> bool needs { arena.Memory 
     false
 }
 
-/// Whether an inherited member has, as `class` sees it, the descriptor of a declared one, which overrides it with the type arguments
-/// in place: `test(String)` in a subinterface of `Foo<String>` overrides `test(T)` of `Foo<T>`.
-priv fn is_overridden(declared: Set<Vec<u8>>, class: types.ClassSymPtr, m: Member) -> bool needs { arena.Memory } {
-    let f = m.f ?? { return false }
-    let owner = m.owner ?? { return false }
-    let descriptor = inherited_descriptor(class, owner, f, true)
-    !descriptor.eq(m.descriptor) && declared.contains(joined([m.name.view(), descriptor.view()]))
+/// The declared members that override the inherited `m` with another name or descriptor, as `class` sees them: `test(String)` in a subinterface of `Foo<String>`
+/// overrides `test(T)` of `Foo<T>`.
+priv fn overrides_of(m: Member, declared: Map<Vec<u8>, Vec<Member>>, class: types.ClassSymPtr) -> Vec<Member> needs { arena.Memory } {
+    let owner = m.owner ?? { return [] }
+    if m.f.is_none() { return [] }
+    [o for o in declared.get(m.plain_name.view().to_vec()) ?? [] if !o.is_same_method(m) && (
+        // An abstract property has neither a function nor an owner here.
+        if o.owner is .Some(by) { by != owner && by.is_subclass_of(owner) && o.overrides_in(m, class) } else { o.descriptor.eq(m.descriptor_in(class, true)) }
+    )]
 }
 
 /// The descriptor of a member as a class that inherits it sees it.
@@ -200,9 +263,9 @@ pub fn GenPtr.compatible_default_impls(g: codegen.GenPtr, d: syntax.ClassDeclPtr
     if written.is_some() && !class.get().jvm_compat { return written }
     if !d.get().interface || !class.get().jvm_compat { return .None }
     let own = own_members(class)
-    let declared: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let declared = Map.new<Vec<u8>, Vec<Member>>()
     add_declared(mut declared, class)
-    let inherited = [m for m in members_with_bodies(class) if m.owner != .Some(class) && !has_other_result(own, m) && !is_overridden(declared, class, m)]
+    let inherited = [m for m in members_with_bodies(class) if m.owner != .Some(class) && !has_other_result(own, m) && overrides_of(m, declared, class).is_empty()]
     let has_bodies = !inherited.is_empty()
     let with_defaults = false
     for m in own {
@@ -260,7 +323,7 @@ priv fn GenPtr.default_impls_method(g: codegen.GenPtr, all: DefaultImpls, m: Mem
     }
     let accessor = joined(["access$", m.name.view(), "$$jd"])
     let accessor_descriptor = with_first_param(called.view(), this.view())
-    let _ = g.begin_in(all.interface, 4105, accessor, accessor_descriptor)
+    let _ = g.begin_in(all.interface, 4105 | m.varargs(), accessor, accessor_descriptor)
     g.local(jvm.ALOAD, g.new_local(this.view()))
     g.inherited_arguments(called.view(), m.descriptor.view())
     g.call_special_interface(interface, m.name.view(), m.descriptor.view())
@@ -268,7 +331,7 @@ priv fn GenPtr.default_impls_method(g: codegen.GenPtr, all: DefaultImpls, m: Mem
     g.return_as(jvm_result(called.view()))
     g.check()
     let with_this = with_first_param(descriptor.view(), this.view())
-    let method = g.begin_in(all.impls, 9 | m.synthetic(), m.name.view(), with_this)
+    let method = g.begin_in(all.impls, 9 | m.synthetic() | m.varargs(), m.name.view(), with_this)
     name_params(method, [this_parameter()])
     if !m.is_hidden && m.f is .Some(f) { g.sign_inherited(method, all.class, m.owner, f, descriptor.view()) }
     if m.line > 0 { g.start_line(m.line) }
@@ -342,7 +405,7 @@ pub fn GenPtr.write_default_impls(g: codegen.GenPtr, d: syntax.ClassDeclPtr, bod
         let own = fun_desc(f).view()
         let of = forwarder.of.get().name.view()
         let descriptor = inherited_descriptor(class, forwarder.of, f, true)
-        let method = g.begin_in(impls, 9, f.jvm().view(), with_first_param(descriptor.view(), this.view()))
+        let method = g.begin_in(impls, 9 | varargs_flag_of(f), f.jvm().view(), with_first_param(descriptor.view(), this.view()))
         g.sign_inherited(method, class, .Some(forwarder.of), f, descriptor.view())
         composable_mark(method, f)
         g.local(jvm.ALOAD, g.new_local(this.view()))
@@ -362,6 +425,9 @@ pub fn GenPtr.write_default_impls(g: codegen.GenPtr, d: syntax.ClassDeclPtr, bod
 priv struct Bridged { class: types.ClassSymPtr, file: arena.Ref<classfile.ClassDraft> }
 
 priv fn Bridged.has(b: Bridged, name: arena.Bytes, descriptor: arena.Bytes) -> bool needs { arena.Memory } { b.file.get().method(name, descriptor).is_some() }
+priv fn Bridged.has_method(b: Bridged, method: arena.Bytes) -> bool needs { arena.Memory } {
+    jvm.descriptor_start(method.view()) is .Some(start) && b.has(method.sub(0, start.to_i64()), method.from(start.to_i64()))
+}
 
 /// Gives a class that is compiled with `-jvm-default=enable` a bridge for each member that it inherits from the default method of a
 /// Kotlin interface, unless it or its superclass implements or inherits the member. Gives these members as the class sees them.
@@ -370,11 +436,11 @@ pub fn GenPtr.default_bridges(g: codegen.GenPtr, d: syntax.ClassDeclPtr, file: a
     let bridged = Bridged { class, file }
     let super = class.get().super
     let interfaces = [i for i in class.get().interfaces.view() if i.get().jvm_default]
-    let declared: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let declared = Map.new<Vec<u8>, Vec<Member>>()
     for i in interfaces { add_declared(mut declared, i) }
     let bodies = [members_with_bodies(i) for i in interfaces]
     let inherited: Vec<Member> = []
-    let overridden: Vec<Member> = []
+    let overridden: Vec<(Member, Member)> = []
     for i in 0..interfaces.len() {
         if super is .Some(super) && super.is_subclass_of(interfaces[i]) { continue }
         for m in bodies[i] {
@@ -382,8 +448,9 @@ pub fn GenPtr.default_bridges(g: codegen.GenPtr, d: syntax.ClassDeclPtr, file: a
             let is_hidden_by = false
             for j in 0..interfaces.len() { is_hidden_by = is_hidden_by || interfaces[j] != interfaces[i] && has_override(bodies[j], m) }
             if is_hidden_by { continue }
-            if is_overridden(declared, class, m) {
-                overridden.push(m)
+            let overrides = overrides_of(m, declared, class)
+            if !overrides.is_empty() {
+                for o in overrides { overridden.push((m, o)) }
                 continue
             }
             let descriptor = m.descriptor_in(class, true)
@@ -392,13 +459,13 @@ pub fn GenPtr.default_bridges(g: codegen.GenPtr, d: syntax.ClassDeclPtr, file: a
             g.default_bridge(bridged, d.get().p.line, interfaces[i], m, descriptor)
             g.replaced_bridges(bridged, m, descriptor)
             if !descriptor.eq(m.descriptor) { g.erased_bridge(bridged, m.name, m.descriptor, descriptor) }
-            for bridge in erased_bridges(m) { g.inherited_bridge(bridged, m, descriptor, bridge) }
+            for (bridge, overridden) in erased_bridges(m) { g.inherited_bridge(bridged, m, descriptor, bridge, overridden) }
         }
     }
     // Callers through the interface use the erased descriptor of an overridden member.
-    for m in overridden {
-        let descriptor = inherited_descriptor(class, rt.known(m.owner, "interface of an inherited member"), m.function(), true)
-        if bridged.has(m.name, descriptor) && !bridged.has(m.name, m.descriptor) { g.erased_bridge(bridged, m.name, m.descriptor, descriptor) }
+    for (m, o) in overridden {
+        let descriptor = o.descriptor_in(class, true)
+        if bridged.has(o.name, descriptor) { g.bridge_to(bridged, o, descriptor, m.key(), m.f) }
     }
     inherited
 }
@@ -413,13 +480,14 @@ priv fn has_override(bodies: [Member], m: Member) -> bool needs { arena.Memory }
 
 /// Writes a bridge that calls an interface's default method.
 priv fn GenPtr.default_bridge(g: codegen.GenPtr, b: Bridged, line: i64, interface: types.ClassSymPtr, m: Member, descriptor: arena.Bytes) needs { arena.Memory } {
-    let method = g.begin_in(b.file, 65 | m.synthetic(), m.name.view(), descriptor.view())
+    let method = g.begin_in(b.file, 65 | m.synthetic() | m.varargs(), m.name.view(), descriptor.view())
     let known = if m.owner is .Some(owner) { supertype_arguments(b.class, .Some(owner)) } else { Substitution {} }
     if !m.is_hidden && m.f is .Some(f) && m.owner.is_some() {
         g.sign_with(method, f, function_declaration(f), descriptor.view(), types.INVALID_TYPE, f.get().params.view(), known)
     }
     g.copy_member_annotations(method, m, 0)
     if !m.is_hidden {
+        if m.f is .Some(f) { known = known.over(f.get().type_params.view()).1 }
         write_nullness(.Member(method), if m.is_suspend() { types.Type.nullable(types.ANY_TYPE) } else { known.apply(m.result) })
         let all = m.parameter_types()
         for i in 0..all.len() { write_nullness(.Parameter(method, i), known.apply(all[i])) }
@@ -463,10 +531,9 @@ priv fn GenPtr.erased_bridge(g: codegen.GenPtr, b: Bridged, name: arena.Bytes, d
 }
 
 /// Writes a bridge for each member with a body that `m` overrides with another descriptor and that a superclass implements or has a
-/// bridge for: the class's override replaces it there, too.
+/// bridge for: the class's override replaces it there, too. An overload stays as the superclass has it.
 priv fn GenPtr.replaced_bridges(g: codegen.GenPtr, b: Bridged, m: Member, descriptor: arena.Bytes) needs { arena.Memory } {
     let owner = m.owner ?? { return }
-    let count = jvm_parameters(descriptor.view()).len()
     let seen: Vec<types.ClassSymPtr> = []
     let super = b.class.get().super
     while super is .Some(current) {
@@ -474,12 +541,13 @@ priv fn GenPtr.replaced_bridges(g: codegen.GenPtr, b: Bridged, m: Member, descri
             if !i.get().jvm_default || seen.contains(i) { continue }
             seen.push(i)
             for other in members_with_bodies(i) {
-                if !other.name.eq(m.name) { continue }
+                if !other.plain_name.eq(m.plain_name) { continue }
                 let written_owner = other.owner ?? { continue }
                 if written_owner == owner || !owner.is_subclass_of(written_owner) { continue }
-                if jvm_parameters(other.descriptor.view()).len() != count { continue }
+                if !m.overrides_in(other, b.class) { continue }
                 for erased in [other.descriptor, inherited_descriptor(b.class, written_owner, other.function(), true)] {
-                    if !erased.eq(descriptor) && !erased.eq(m.descriptor) && !b.has(m.name, erased) { g.erased_bridge(b, m.name, erased, descriptor) }
+                    if other.name.eq(m.name) && (erased.eq(descriptor) || erased.eq(m.descriptor)) { continue }
+                    g.bridge_to(b, m, descriptor, joined([other.name.view(), erased.view()]), other.f)
                 }
             }
         }
@@ -487,12 +555,9 @@ priv fn GenPtr.replaced_bridges(g: codegen.GenPtr, b: Bridged, m: Member, descri
     }
 }
 
-/// Writes a bridge, given by its name and descriptor, that the interface has for a member that `m` overrides.
-priv fn GenPtr.inherited_bridge(g: codegen.GenPtr, b: Bridged, m: Member, descriptor: arena.Bytes, bridge: arena.Bytes) needs { arena.Memory } {
-    let start = jvm.descriptor_start(bridge.view()) ?? { return }
-    let name = bridge.sub(0, start.to_i64())
-    let erased = bridge.from(start.to_i64())
-    if b.has(name, erased) || g.cache().collection_bridge(b.class, bridge) { return }
+/// Writes a bridge, given by its name and descriptor, that the interface has for the member `overridden`, if that is known.
+priv fn GenPtr.inherited_bridge(g: codegen.GenPtr, b: Bridged, m: Member, descriptor: arena.Bytes, bridge: arena.Bytes, overridden: Option<types.FunSymPtr>) needs { arena.Memory } {
+    if b.has_method(bridge) || g.cache().collection_bridge(b.class, bridge) { return }
     if descriptor.eq(m.descriptor) && !(m.owner is .Some(owner) && owner.get().external) {
         // As the interface's own.
         let own = m.name
@@ -507,35 +572,69 @@ priv fn GenPtr.inherited_bridge(g: codegen.GenPtr, b: Bridged, m: Member, descri
         let method = b.file.get().last_method()
         g.copy_member_annotations(method, m, 0)
         method.update { it => it.own_deprecation() }
-    } else if name.eq(m.name) && !types.unboxed(m.function().get().ret) {
+    } else {
+        g.bridge_to(b, m, descriptor, bridge.view(), overridden)
+    }
+}
+
+/// Writes a bridge, given by its name and descriptor, to the method that the class has for `m` with the descriptor `to`, unless the class has it.
+/// One with another name than the method's, for a member with value classes, calls the method with the descriptor of `m` itself.
+priv fn GenPtr.bridge_to(g: codegen.GenPtr, b: Bridged, m: Member, to: arena.Bytes, bridge: [u8], overridden: Option<types.FunSymPtr>) needs { arena.Memory } {
+    let bridge = lasting([bridge])
+    let start = jvm.descriptor_start(bridge.view()) ?? { return }
+    if b.has_method(bridge) { return }
+    let has_same_name = bridge.sub(0, start.to_i64()).eq(m.name)
+    let f = m.f ?? {
+        if has_same_name { g.erased_bridge(b, m.name, bridge.from(start.to_i64()), to) }
+        return
+    }
+    if has_same_name && !types.unboxed(f.get().ret) {
+        g.erased_bridge(b, m.name, bridge.from(start.to_i64()), to)
+    } else if overridden is .Some(over) {
         // One whose name depends on a value class converts more than types.
-        g.erased_bridge(b, m.name, erased, descriptor)
+        let is_boxing = types.unboxed(f.get().ret) && !types.unboxed(over.get().ret) && !f.get().suspend
+        g.write_bridge(Bridge { method: bridge, target: m.name, params: bridge_params(f), result: types.jvm_ret(f), is_boxing, over: overridden, by: m.f })
     }
 }
 
 /// The bridges, by name and descriptor, that an interface has for the members that its default method overrides, `take(Object)` for a
-/// `take(int)`. A class that inherits it has them, too.
-priv fn erased_bridges(m: Member) -> Vec<arena.Bytes> needs { arena.Memory } {
+/// `take(int)`, with these members if they're known. A class that inherits it has them, too.
+priv fn erased_bridges(m: Member) -> Vec<(arena.Bytes, Option<types.FunSymPtr>)> needs { arena.Memory } {
     let owner = m.owner ?? { return [] }
     let f = m.f ?? { return [] }
     if !owner.get().external {
-        let bridges = match m.plain_property() {
-            .Some((property, .Get)) => property.get().symbol().get().bridges
-            .Some((property, _)) => property.get().symbol().get().setter_bridges
-            .None => f.get().bridges
+        let (bridges, over) = match m.plain_property() {
+            .Some((property, .Get)) => (property.get().symbol().get().bridges, property.get().symbol().get().bridge_of)
+            .Some((property, _)) => (property.get().symbol().get().setter_bridges, property.get().symbol().get().bridge_of)
+            .None => (f.get().bridges, f.get().bridge_of)
         }
-        return [b for b in bridges.view()]
+        return [(b, over.find(b)) for b in bridges.view()]
     }
     let count = jvm_parameters(m.descriptor.view()).len()
-    let found: Vec<arena.Bytes> = []
+    let found: Vec<(arena.Bytes, Option<types.FunSymPtr>)> = []
     for (method, access) in library_methods(owner) {
         // `ACC_BRIDGE`, and not static.
         if access & (jvm.ACC_STATIC | jvm.ACC_BRIDGE) != 64 { continue }
         let start = jvm.descriptor_start(method.view()) ?? { continue }
-        let descriptor = method.from(start.to_i64())
-        if method.sub(0, start.to_i64()).eq(m.name) && !descriptor.eq(m.descriptor) && jvm_parameters(descriptor.view()).len() == count { found.push(method) }
+        let (name, descriptor) = (method.sub(0, start.to_i64()), method.from(start.to_i64()))
+        if without_hash(name.view()) != without_hash(m.name.view()) || name.eq(m.name) && descriptor.eq(m.descriptor) { continue }
+        if jvm_parameters(descriptor.view()).len() != count { continue }
+        let bridged = [other for other in members_with(owner, name, descriptor) if other.plain_name.eq(m.plain_name)]
+        let overridden = [other.f for other in bridged if m.overrides_in(other, owner)]
+        // A bridge to an overload isn't one to `m`. If no member has its descriptor, only the name says so.
+        if !overridden.is_empty() { found.push((method, overridden[0])) } else if bridged.is_empty() && name.eq(m.name) { found.push((method, .None)) }
     }
-    found.sort_by({ a, b => a.view().cmp(b.view()) })
+    found.sort_by({ a, b => a.0.view().cmp(b.0.view()) })
+    found
+}
+
+/// The members with this name and descriptor that the interfaces above a library's interface declare.
+priv fn members_with(class: types.ClassSymPtr, name: arena.Bytes, descriptor: arena.Bytes) -> Vec<Member> needs { arena.Memory } {
+    let found: Vec<Member> = []
+    class.supertypes({ s =>
+        if s != class { for m in own_members(s) { if m.name.eq(name) && m.descriptor.eq(descriptor) { found.push(m) } } }
+        true
+    })
     found
 }
 

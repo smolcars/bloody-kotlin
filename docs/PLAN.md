@@ -433,6 +433,13 @@ that returns one. None has a fix planned yet.
 - Reading an imported static field `n` of a Java class that needs an opt-in. `n = 1` and
   `J.n` are reported.
 - `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
+- `c.q(null)` for a Java class `C extends J implements K` that doesn't declare `q`, where
+  `J` has a `void q(String x)` and Kotlin's `K` a `fun q(x: String)`.
+- The same for a Java class whose superclass and interface, both Java's, annotate the
+  parameter differently, and for one that overrides such a method.
+- `abstract override fun foo(name: String?)` in a class that inherits a `foo(@NotNull String)`
+  from Kotlin's class, `foo(@Nullable String)` from Java's interface and
+  `foo(name: String)` from a Kotlin one: NOTHING_TO_OVERRIDE.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -651,6 +658,12 @@ that returns one. None has a fix planned yet.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `x.g.length` for an `x: Both`, where `interface Both extends J, K` is Java's, `J` has a
+  `String getG()` and Kotlin's `K` a `val g: String?`. JetBrains' takes the getter of `J`,
+  a `String!`, ours the property.
+- A Java class `D extends K` with a `@Nullable String f()`, where Kotlin's `K` implements a
+  Java interface with a `@NotNull String f()`: `D().f()` is a `String!` to JetBrains', and
+  a `String?` to ours, as if `K` weren't between them.
 - `s.length` for `var s: String? = first` after the statement
   `s != null || (if (c) { s = "a"; true } else { s = "b"; true })`. In a condition it works.
 - `s.length` after `c || (try { s = "a"; b } catch (e: Exception) { return })`, if `s` had a

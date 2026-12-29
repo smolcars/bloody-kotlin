@@ -293,6 +293,10 @@ that returns one. None has a fix planned yet.
 - `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
   one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
   in the object.
+- With `interface Base { fun p(x: String?) = "B" }`, `interface I : Base { fun p(x: Number) = "I" }`,
+  `open class S : Base` and `class C : S(), I`, `C().p("")` fails with a `ClassCastException`, as `C` gets a
+  method that passes the `String` to `p(x: Number)`. For a `p(x: Any)`, `C().p(null)` calls that one. It's
+  right without `S`.
 - `if (this is Collection<*>) size` in a class with a `private val size` of the same type reads the private
   one, and JetBrains' that of the collection. `s.size` is right.
 - `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with

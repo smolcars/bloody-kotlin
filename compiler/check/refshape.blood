@@ -9,10 +9,9 @@ priv fn CheckerPtr.reference_shapes(c: check.CheckerPtr, l: syntax.LambdaPtr) ->
     let r = l.get().ref ?? { return [] }
     if r.get().bound.is_some() { return [] }
     let (_, companion) = c.builtin_companion_lhs(r)
-    if !companion.is_nil() { return c.builtin_companion_shapes(companion, r) }
+    if companion is .Some(companion) { return c.builtin_companion_shapes(companion, r) }
     if r.get().type.is_some() { return [] }
-    let (known, is_known) = c.eager_ref_type(l)
-    if is_known { return [known] }
+    if c.eager_ref_type(l) is .Some(known) { return [known] }
     if c.peeked_receiver(r) is .Some(receiver) && !receiver.has_vars() && (receiver.kind == .Class || is_settled(receiver)) { return c.bound_shapes(receiver, r.get().name) }
     let x = r.get().x ?? {
         let constructors = c.constructor_shapes(r.get().name, false)
@@ -21,8 +20,8 @@ priv fn CheckerPtr.reference_shapes(c: check.CheckerPtr, l: syntax.LambdaPtr) ->
     let .Ident(name) = syntax.node(x) else { return [] }
     if c.is_var(name.get().name) { return [] }
     if c.builtin_on_the_left(r) is .Some(t) { return c.builtin_shapes(t, r.get().name) }
-    let class = c.lookup_class(name.get().name)
-    if class.is_nil() || class.get().type_params.len() > 0 { return [] }
+    let class = c.lookup_class(name.get().name) ?? { return [] }
+    if class.get().type_params.len() > 0 { return [] }
     // K2 binds a reference to an object whatever is expected of it.
     if class.get().object { c.bound_shapes(class.this(), r.get().name) } else { c.member_shapes(class, r.get().name) }
 }
@@ -30,22 +29,21 @@ priv fn CheckerPtr.reference_shapes(c: check.CheckerPtr, l: syntax.LambdaPtr) ->
 /// The types of a reference that leave out parameters with defaults, as K2 adapts it to a function type with fewer. Only for one to a constructor.
 pub fn CheckerPtr.adapted_ref_shapes(c: check.CheckerPtr, l: syntax.LambdaPtr) -> arena.Row<types.Type> needs { arena.Memory } {
     let r = l.get().ref ?? { return arena.Row<types.Type> {} }
-    if !is_only_a_name(r) || c.eager_ref_type(l).1 { return arena.Row<types.Type> {} }
+    if !is_only_a_name(r) || c.eager_ref_type(l).is_some() { return arena.Row<types.Type> {} }
     arena.Row.of<types.Type>(c.constructor_shapes(r.get().name, true))
 }
 
-/// The type of the reference `::f` to a local or top-level function, and whether it's known. It is if nothing else has the name, no member of `this` either, and the function is a plain one: not generic, `suspend` or an extension, without a vararg and with a known result type.
-pub fn CheckerPtr.eager_ref_type(c: check.CheckerPtr, l: syntax.LambdaPtr) -> (types.Type, bool) needs { arena.Memory } {
-    let unknown = (types.INVALID_TYPE, false)
-    let r = l.get().ref ?? { return unknown }
-    if !is_only_a_name(r) || c.is_var(r.get().name) || !c.lookup_class(r.get().name).is_nil() { return unknown }
+/// The type of the reference `::f` to a local or top-level function, if it's known. It is if nothing else has the name, no member of `this` either, and the function is a plain one: not generic, `suspend` or an extension, without a vararg and with a known result type.
+pub fn CheckerPtr.eager_ref_type(c: check.CheckerPtr, l: syntax.LambdaPtr) -> Option<types.Type> needs { arena.Memory } {
+    let r = l.get().ref ?? { return .None }
+    if !is_only_a_name(r) || c.is_var(r.get().name) || c.lookup_class(r.get().name).is_some() { return .None }
     let functions = c.get().state.r#scope.find_funs(r.get().name).0
     if functions.len() == 0 { functions = c.top_funs(r.get().name) }
-    if functions.len() != 1 || !c.get().state.cls.is_nil() && c.has_callable(c.get().state.cls, r.get().name) { return unknown }
+    if functions.len() != 1 || c.get().state.cls is .Some(cls) && c.has_callable(cls, r.get().name) { return .None }
     let f = functions.at(0)
     check.ensure_fun(f)
-    if f.get().ext || f.get().suspend || f.get().type_params.len() > 0 || f.get().ret.kind == .Invalid || f.get().params.any_match({ p => p.get().vararg }) { return unknown }
-    (c.ref_fun_type(f, arena.Row.of<types.Type>([p.get().type for p in f.get().params.view()]), f.get().ret), true)
+    if f.get().ext || f.get().suspend || f.get().type_params.len() > 0 || f.get().ret.kind == .Invalid || f.get().params.any_match({ p => p.get().vararg }) { return .None }
+    .Some(c.ref_fun_type(f, arena.Row.of<types.Type>([p.get().type for p in f.get().params.view()]), f.get().ret))
 }
 
 /// Whether the reference is `::name`.
@@ -55,68 +53,72 @@ priv fn is_settled(t: types.Type) -> bool needs { arena.Memory } { t.kind != .In
 
 // What is on the left
 
-/// Whether the reference names a function and whether it names a property, and whether kc can tell that without checking it. One that only names properties is
+/// What a reference names, which can be both
+@derive(Copy)
+struct RefKinds {
+    is_function: bool = false,
+    is_property: bool = false,
+}
+
+/// What the reference names, if kc can tell that without checking it. One that only names properties is
 /// no `KFunction`: `property(Price::cents)` calls the `property` with a `KProperty1`.
-pub fn CheckerPtr.ref_kinds(c: check.CheckerPtr, l: syntax.LambdaPtr) -> (bool, bool, bool) needs { arena.Memory } {
-    let unknown = (false, false, false)
-    let r = l.get().ref ?? { return unknown }
-    if r.get().type.is_some() || r.get().bound.is_some() { return unknown }
+pub fn CheckerPtr.ref_kinds(c: check.CheckerPtr, l: syntax.LambdaPtr) -> Option<check.RefKinds> needs { arena.Memory } {
+    let r = l.get().ref ?? { return .None }
+    if r.get().type.is_some() || r.get().bound.is_some() { return .None }
     let name = r.get().name
     let written_x = r.get().x ?? {
-        if c.get().state.r#scope.find(name).is_some() || !c.lookup_class(name).is_nil() { return unknown }
-        return (c.get().state.r#scope.find_funs(name).0.len() > 0 || c.top_funs(name).len() > 0, c.top_var(name).is_some(), true)
+        if c.get().state.r#scope.find(name).is_some() || c.lookup_class(name).is_some() { return .None }
+        return .Some(RefKinds { is_function: c.get().state.r#scope.find_funs(name).0.len() > 0 || c.top_funs(name).len() > 0, is_property: c.top_var(name).is_some() })
     }
     if c.builtin_on_the_left(r) is .Some(t) {
-        if types.Type.same(t, types.STRING_TYPE) && name.is("length") { return (false, true, true) }
+        if types.Type.same(t, types.STRING_TYPE) && name.is("length") { return .Some(RefKinds { is_property: true }) }
         let is_function = [0i64, 1, 2].any({ count => check.builtin_fun(t, name, count) }) || c.ext_callees(name, t).len() > 0
-        return (is_function, false, is_function)
+        return if is_function { .Some(RefKinds { is_function: true }) } else { .None }
     }
-    let class = match syntax.node(written_x) {
-        .Ident(x) => if c.is_var(x.get().name) { types.ClassSymPtr {} } else { c.lookup_class(x.get().name) }
+    let class: Option<types.ClassSymPtr> = match syntax.node(written_x) {
+        .Ident(x) => if c.is_var(x.get().name) { .None } else { c.lookup_class(x.get().name) }
         .Member(x) => c.class_ref(x.as_node())
-        _ => types.ClassSymPtr {}
+        _ => .None
     }
-    if class.is_nil() { return unknown }
+    let class = class ?? { return .None }
     class.ensure()
     // Kotlin's properties for Java's methods
-    if name.is("length") && c.is_char_sequence(class) || name.is("size") && c.has_size(class) { return (false, true, true) }
-    let property = rt.Ptr.new<bool>(c.member_prop(class, name).is_some() || class.get().static_props.get(name).len() > 0 || c.companion_vars_of(class, name).len() > 0)
+    if name.is("length") && c.is_char_sequence(class) || name.is("size") && c.has_size(class) { return .Some(RefKinds { is_property: true }) }
+    let property = rt.Ptr.new<bool>(c.member_prop(.Some(class), name).is_some() || class.get().static_props.get(name).len() > 0 || c.companion_vars_of(class, name).len() > 0)
     let function = rt.Ptr.new<bool>(c.companion_exts_of(class, name).len() > 0)
     class.supertypes({ s =>
         if s.get().kprops.has(name) { property.set(true) }
         if s.get().statics.get(name).len() > 0 { function.set(true) }
         true
     })
-    (function.get() || c.java_methods(class, name).len() > 0 || c.ext_callees(name, class.this()).len() > 0, property.get(), true)
+    .Some(RefKinds { is_function: function.get() || c.java_methods(class, name).len() > 0 || c.ext_callees(name, class.this()).len() > 0, is_property: property.get() })
 }
 
 /// The primitive type or `String` that is on the left of a reference: `String::toInt`.
 priv fn CheckerPtr.builtin_on_the_left(c: check.CheckerPtr, r: syntax.CallableRefPtr) -> Option<types.Type> needs { arena.Memory } {
     let .Ident(name) = syntax.node(r.get().x) else { return .None }
     if c.is_var(name.get().name) { return .None }
-    let (t, is_type) = c.ref_recv_type(r)
-    if is_type && (t.is_primitive() || types.Type.same(t, types.STRING_TYPE)) { .Some(t) } else { .None }
+    if c.ref_recv_type(r) is .Some(t) && (t.is_primitive() || types.Type.same(t, types.STRING_TYPE)) { .Some(t) } else { .None }
 }
 
 /// The type of the value on the left of a reference, `x::f`, if that is a simple expression or a call of a constructor, `A()::f`, that can't be another call.
 priv fn CheckerPtr.peeked_receiver(c: check.CheckerPtr, r: syntax.CallableRefPtr) -> Option<types.Type> needs { arena.Memory } {
     let x = r.get().x ?? { return .None }
     if r.get().type.is_some() || syntax.node(x) is .Ident(name) && !c.is_var(name.get().name) { return .None }
-    let (t, is_simple) = c.peek_type(x)
-    if is_simple { return .Some(t) }
+    if c.peek_type(x) is .Some(t) { return .Some(t) }
     let .Call(call) = syntax.node(x) else { return .None }
-    if call.get().type_args.len() > 0 || check.passes_lambda(call.get().args) { return .None }
+    if call.type_arguments().len() > 0 || check.passes_lambda(call.get().args) { return .None }
     let .Ident(called) = syntax.node(call.get().fun) else { return .None }
     let name = called.get().name
     if c.is_var(name) { return .None }
-    let class = c.lookup_class(name)
-    if class.is_nil() || class.get().type_params.len() > 0 || class.get().interface || class.get().object || class.get().abstract || class.get().inner { return .None }
+    let class = c.lookup_class(name) ?? { return .None }
+    if class.get().type_params.len() > 0 || class.get().interface || class.get().object || class.get().abstract || class.get().inner { return .None }
     if c.get().state.r#scope.find_funs(name).0.len() > 0 || c.top_funs(name).len() > 0 || c.has_own_callable(name) { return .None }
     .Some(class.this())
 }
 
 /// Whether the class around the code has a function or a property with the name.
-priv fn CheckerPtr.has_own_callable(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } { !c.get().state.cls.is_nil() && c.has_callable(c.get().state.cls, name) }
+priv fn CheckerPtr.has_own_callable(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } { c.get().state.cls is .Some(cls) && c.has_callable(cls, name) }
 
 // The types of functions and properties
 
@@ -126,7 +128,7 @@ priv fn CheckerPtr.property_shape(c: check.CheckerPtr, is_mutable: bool, receive
     let args: arena.Row<types.Arg> = arena.Row<types.Arg> {}
     if receiver is .Some(r) { args.push(types.Arg { t: r }) }
     let class = c.get().u.get().ext.class(arena.Bytes.of("$name${args.len()}"))
-    if class.is_nil() { .None } else { .Some(types.generic_type(class, args.with(types.Arg { t: t }))) }
+    if class is .Some(class) { .Some(types.generic_type(.Some(class), args.with(types.Arg { t: t }))) } else { .None }
 }
 
 /// The same for a declared property, if its type is known and isn't generic.
@@ -141,12 +143,12 @@ priv fn CheckerPtr.variable_shape(c: check.CheckerPtr, v: types.VarSymPtr, recei
 priv fn CheckerPtr.function_shape(c: check.CheckerPtr, f: types.FunSymPtr, receiver: Option<types.Type>, args: arena.Table<types.TypeParamSymPtr, types.Arg>) -> Option<types.Type> needs { arena.Memory } {
     check.peek_fun(f)
     if f.get().type_params.len() > 0 || f.get().contexts.len() > 0 || f.get().hidden || f.get().unsupported { return .None }
-    let result = if args.is_nil() { f.get().ret } else { types.subst_apply(args, f.get().ret) }
+    let result = types.subst_apply(args, f.get().ret)
     if result.kind == .Invalid || result.has_params() { return .None }
     let params: arena.Row<types.Type> = arena.Row<types.Type> {}
     if receiver is .Some(r) { params.push(r) }
     for i in 0..f.get().params.len() {
-        let t = if args.is_nil() { f.get().params.at(i).get().type } else { types.subst_apply(args, f.get().params.at(i).get().type) }
+        let t = types.subst_apply(args, f.get().params.at(i).get().type)
         if f.get().params.at(i).get().vararg || t.has_params() { return .None }
         params.push(t)
     }
@@ -192,9 +194,9 @@ priv fn CheckerPtr.function_type(c: check.CheckerPtr, params: arena.Row<types.Ty
 
 /// Those of `x::name` for an `x` of the type `t`: of the member functions of its class, or else of its extensions, if it has no property with the name.
 priv fn CheckerPtr.bound_shapes(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> Vec<types.Type> needs { arena.Memory } {
-    let class = c.class_of_type(t.non_null())
-    if class.is_nil() || c.member_prop(class, name).is_some() { return [] }
-    let members = c.accessible(class, c.methods_on(t, class, name), arena.Row<types.ClassSymPtr> {})
+    let class = c.class_of_type(t.non_null()) ?? { return [] }
+    if c.member_prop(.Some(class), name).is_some() { return [] }
+    let members = c.accessible(.Some(class), c.methods_on(t, class, name), arena.Row<types.ClassSymPtr> {})
     if members.len() == 0 { return c.extension_shapes(t, name, false) ?? [] }
     let shapes: Vec<types.Type> = []
     for i in 0..members.len() {
@@ -211,8 +213,7 @@ priv fn CheckerPtr.bound_shapes(c: check.CheckerPtr, t: types.Type, name: arena.
 /// Those of `X?::name` for a built-in type X whose companion object has a `name`. `toString` and `hashCode` are also functions of the values, and of null.
 priv fn CheckerPtr.builtin_companion_shapes(c: check.CheckerPtr, companion: types.ClassSymPtr, r: syntax.CallableRefPtr) -> Vec<types.Type> needs { arena.Memory } {
     if !r.get().name.is("toString") && !r.get().name.is("hashCode") { return c.bound_shapes(companion.this(), r.get().name) }
-    let (t, is_type) = c.ref_recv_type(r)
-    if !is_type { return [] }
+    let t = c.ref_recv_type(r) ?? { return [] }
     let result = builtin_result(t, r.get().name) ?? types.INVALID_TYPE
     [c.function_type(arena.Row<types.Type> {}, result, false, false), c.function_type(arena.Row.of<types.Type>([t]), result, false, false)]
 }
@@ -253,8 +254,7 @@ priv fn builtin_result(t: types.Type, name: arena.Bytes) -> Option<types.Type> n
 
 /// Those of `::name` for a class without type parameters: of its constructors, or with `are_adapted` those that leave out the last parameters with defaults.
 priv fn CheckerPtr.constructor_shapes(c: check.CheckerPtr, name: arena.Bytes, are_adapted: bool) -> Vec<types.Type> needs { arena.Memory } {
-    let class = c.lookup_class(name)
-    if class.is_nil() { return [] }
+    let class = c.lookup_class(name) ?? { return [] }
     if class.get().external { class.ensure() }
     if class.get().inner || class.get().interface || class.get().object || class.get().type_params.len() > 0 || c.is_var(name) || c.has_own_callable(name) { return [] }
     if c.get().state.r#scope.find_funs(name).0.len() > 0 || c.top_funs(name).len() > 0 { return [] }
@@ -285,12 +285,12 @@ priv fn CheckerPtr.constructor_shapes(c: check.CheckerPtr, name: arena.Bytes, ar
 
 /// Those of `::name` for members of the implicit receivers, functions or a property of a file. K2 takes the first function that fits, so the innermost receiver comes first.
 priv fn CheckerPtr.unqualified_shapes(c: check.CheckerPtr, name: arena.Bytes) -> Vec<types.Type> needs { arena.Memory } {
-    if !c.lookup_class(name).is_nil() || c.get().state.r#scope.find(name).is_some() { return [] }
+    if c.lookup_class(name).is_some() || c.get().state.r#scope.find(name).is_some() { return [] }
     let functions = c.get().state.r#scope.find_funs(name).0
     let shapes: Vec<types.Type> = []
     for t in c.implicit_receiver_types() {
-        let class = c.class_of_type(t.non_null())
-        if class.is_nil() || !c.has_callable(class, name) { continue }
+        let class = c.class_of_type(t.non_null()) ?? { continue }
+        if !c.has_callable(class, name) { continue }
         let members = c.bound_shapes(t, name)
         if members.is_empty() || functions.len() > 0 { return [] }
         shapes.append_copy(members)
@@ -307,18 +307,18 @@ priv fn CheckerPtr.unqualified_shapes(c: check.CheckerPtr, name: arena.Bytes) ->
 /// The types of the implicit receivers, the innermost first. The class around the code comes before those that are outside of it.
 priv fn CheckerPtr.implicit_receiver_types(c: check.CheckerPtr) -> Vec<types.Type> needs { arena.Memory } {
     let found: Vec<types.Type> = []
-    let is_class_left = !c.get().state.cls.is_nil()
+    let own = c.get().state.cls
     let i = c.get().state.recvs.len() - 1
     while i >= 0 {
         let receiver = c.get().state.recvs.at(i)
-        if is_class_left && receiver.outer {
-            found.push(c.get().state.cls.this())
-            is_class_left = false
+        if own is .Some(class) && receiver.outer {
+            found.push(class.this())
+            own = .None
         }
         found.push(c.get().state.r#scope.narrowed(receiver.sym))
         i -= 1
     }
-    if is_class_left { found.push(c.get().state.cls.this()) }
+    if own is .Some(class) { found.push(class.this()) }
     found
 }
 
@@ -326,7 +326,7 @@ priv fn CheckerPtr.implicit_receiver_types(c: check.CheckerPtr) -> Vec<types.Typ
 priv fn CheckerPtr.member_shapes(c: check.CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> Vec<types.Type> needs { arena.Memory } {
     let receiver: Option<types.Type> = .Some(class.this())
     let functions = c.java_methods(class, name)
-    let property = c.member_prop(class, name)
+    let property = c.member_prop(.Some(class), name)
     let shapes: Vec<types.Type> = []
     if property is .Some(property) { shapes.push(c.variable_shape(property, receiver) ?? { return [] }) }
     if functions.len() == 0 && property.is_none() {
@@ -335,7 +335,7 @@ priv fn CheckerPtr.member_shapes(c: check.CheckerPtr, class: types.ClassSymPtr, 
     }
     shapes.append_copy(c.function_shapes(functions, receiver) ?? { return [] })
     // What needs no instance: members of a companion block and companion extensions, and static methods of a Java class.
-    let has_statics = c.companion_static_named(class, name)
+    let has_statics = c.companion_static_named(.Some(class), name)
     if has_statics {
         let is_block_seen = c.block_static_seen(class, name)
         let properties = if is_block_seen { class.get().static_props.get(name).duplicate() } else { arena.Row<types.VarSymPtr> {} }
@@ -351,7 +351,7 @@ priv fn CheckerPtr.member_shapes(c: check.CheckerPtr, class: types.ClassSymPtr, 
     }
     // K2 also finds the functions of the companion object, bound to it, if nothing above shadows them.
     let companion = class.get().companion
-    if !companion.is_nil() && property.is_none() && !has_statics && c.member_prop(companion, name).is_none() {
+    if companion is .Some(companion) && property.is_none() && !has_statics && c.member_prop(.Some(companion), name).is_none() {
         shapes.append_copy(c.function_shapes(c.java_methods(companion, name), .None) ?? { return [] })
     }
     shapes
@@ -367,8 +367,7 @@ pub fn CheckerPtr.ref_fits1(c: check.CheckerPtr, s: check.SystemPtr, ft: types.T
     let trial = s.clone_()
     let wanted = trial.apply(p)
     let function = ft.flex()
-    let (of_reference, is_reference_type) = c.kfun_want(wanted)
-    if is_reference_type && function.is_func() {
+    if c.kfun_want(wanted) is .Some(of_reference) && function.is_func() {
         wanted = of_reference
     } else if function.is_func() && !wanted.flex().is_func() {
         // A fun interface: `Callable<V>` takes a `() -> V`.
@@ -434,9 +433,11 @@ pub fn CheckerPtr.only_ref_fit(c: check.CheckerPtr, s: check.SystemPtr, l: synta
 /// The same for a `::name` that is a member function of the class around the code, which has no type parameters.
 pub fn CheckerPtr.this_ref_fit(c: check.CheckerPtr, s: check.SystemPtr, l: syntax.LambdaPtr, p: types.Type) -> Option<check.SystemPtr> needs { arena.Memory } {
     let r = l.get().ref ?? { return .None }
-    if !is_only_a_name(r) || c.get().state.cls.is_nil() || c.own_cls().is_nil() || c.get().state.cls.get().type_params.len() > 0 { return .None }
+    if !is_only_a_name(r) { return .None }
+    let cls = c.get().state.cls ?? { return .None }
+    if c.own_cls().is_none() || cls.get().type_params.len() > 0 { return .None }
     if c.get().state.r#scope.find(r.get().name).is_some() || c.get().state.r#scope.find_funs(r.get().name).0.len() > 0 { return .None }
-    c.only_fit(s, c.bound_shapes(c.get().state.cls.this(), r.get().name), p)
+    c.only_fit(s, c.bound_shapes(cls.this(), r.get().name), p)
 }
 
 priv fn CheckerPtr.only_fit(c: check.CheckerPtr, s: check.SystemPtr, shapes: [types.Type], p: types.Type) -> Option<check.SystemPtr> needs { arena.Memory } {
@@ -454,7 +455,7 @@ priv fn CheckerPtr.only_fit(c: check.CheckerPtr, s: check.SystemPtr, shapes: [ty
 /// Whether the call `x` has references whose types kc can tell and none of the candidates takes them all. As in K2, extensions are tried then: the `baz(KProperty1<T, *>)` of a
 /// `Baz<String?>` doesn't take `String::length`.
 pub fn CheckerPtr.refs_miss_all(c: check.CheckerPtr, cands: arena.Row<check.Callee>, x: syntax.CallPtr) -> bool needs { arena.Memory } {
-    if !x.get().type_args.is_nil() || cands.len() == 0 { return false }
+    if x.get().type_args.is_some() || cands.len() == 0 { return false }
     let references: Vec<(i64, Vec<types.Type>)> = []
     for i in 0..x.get().args.len() {
         let .Lambda(l) = syntax.node(x.get().args.at(i)) else { continue }
@@ -491,8 +492,7 @@ priv fn CheckerPtr.takes_references(c: check.CheckerPtr, candidate: check.Callee
 priv fn CheckerPtr.library_property_shape(c: check.CheckerPtr, r: syntax.CallableRefPtr) -> Option<types.Type> needs { arena.Memory } {
     let .Ident(name) = syntax.node(r.get().x) else { return .None }
     if r.get().type.is_some() || r.get().bound.is_some() || c.is_var(name.get().name) { return .None }
-    let class = c.lookup_class(name.get().name)
-    if class.is_nil() { return if name.get().name.is("String") && r.get().name.is("length") { c.property_shape(false, .Some(types.STRING_TYPE), types.INT_TYPE) } else { .None } }
+    let class = c.lookup_class(name.get().name) ?? { return if name.get().name.is("String") && r.get().name.is("length") { c.property_shape(false, .Some(types.STRING_TYPE), types.INT_TYPE) } else { .None } }
     if class.get().type_params.len() > 0 || class.get().object || c.java_methods(class, r.get().name).len() > 0 { return .None }
     let .Some(property) = class.get().kprops.find(r.get().name) else { return .None }
     if !class.get().external { return .None }
@@ -504,21 +504,20 @@ priv fn CheckerPtr.library_property_shape(c: check.CheckerPtr, r: syntax.Callabl
 
 /// The functions of a file or of the code around that `::name` means, if it can't mean anything else.
 priv fn CheckerPtr.free_functions(c: check.CheckerPtr, name: arena.Bytes) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
-    if !c.lookup_class(name).is_nil() || c.has_own_callable(name) || c.top_var(name).is_some() || c.get().state.r#scope.find(name).is_some() { return arena.Row<types.FunSymPtr> {} }
+    if c.lookup_class(name).is_some() || c.has_own_callable(name) || c.top_var(name).is_some() || c.get().state.r#scope.find(name).is_some() { return arena.Row<types.FunSymPtr> {} }
     let local = c.get().state.r#scope.find_funs(name).0
     if local.len() > 0 { local } else { c.top_funs(name) }
 }
 
-/// The place of the vararg of the only function that `::name` means, how many parameters come after it, and whether there is one.
-pub fn CheckerPtr.ref_vararg(c: check.CheckerPtr, r: syntax.CallableRefPtr) -> (i64, i64, bool) needs { arena.Memory } {
-    let no = (0i64, 0i64, false)
-    if !is_only_a_name(r) { return no }
+/// The place of the vararg of the only function that `::name` means, and how many parameters come after it, if there is one.
+pub fn CheckerPtr.ref_vararg(c: check.CheckerPtr, r: syntax.CallableRefPtr) -> Option<(i64, i64)> needs { arena.Memory } {
+    if !is_only_a_name(r) { return .None }
     let functions = c.free_functions(r.get().name)
-    if functions.len() != 1 { return no }
+    if functions.len() != 1 { return .None }
     let f = functions.at(0)
     check.peek_fun(f)
     let at = f.get().params.find_index({ p => p.get().vararg })
-    if f.get().ext || at < 0 { no } else { (at, f.get().params.len() - 1 - at, true) }
+    if f.get().ext || at < 0 { .None } else { .Some((at, f.get().params.len() - 1 - at)) }
 }
 
 /// The type of `::name` for a function type with `count` parameters if the only function has a vararg. That takes all that the other parameters leave over, or its array if that is one:
@@ -560,7 +559,7 @@ pub fn CheckerPtr.generic_ref_misses(c: check.CheckerPtr, s: Option<check.System
 
 priv fn CheckerPtr.is_jvm_class(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
     let class = c.jvm_class(t)
-    !class.is_nil() && !class.get().interface
+    class is .Some(class) && !class.get().interface
 }
 
 /// Whether `f` has `count` parameters and returns a type parameter of its own with a class as a bound that is neither above nor below `wanted`.
@@ -583,8 +582,7 @@ pub fn CheckerPtr.ref_arg_fit(c: check.CheckerPtr, s: check.SystemPtr, l: syntax
     let r = l.get().ref ?? { return none }
     if r.get().bound.is_some() { return none }
     let wanted = s.apply(p)
-    let (of_reference, is_reference_type) = c.kfun_want(wanted)
-    if is_reference_type { wanted = of_reference }
+    if c.kfun_want(wanted) is .Some(of_reference) { wanted = of_reference }
     let (params, _, is_function) = check.func_parts(wanted)
     if !is_function || !wanted.has_vars() || wanted.flex().contexts() > 0 { return none }
     let side = c.left_of_generic(r) ?? { return none }
@@ -593,9 +591,9 @@ pub fn CheckerPtr.ref_arg_fit(c: check.CheckerPtr, s: check.SystemPtr, l: syntax
     let is_constructor = f.get().name.is("<init>")
     let type_params = f.get().type_params
     if is_constructor {
-        if f.get().owner.get().inner || f.get().owner.get().abstract || f.get().owner.get().interface { return none }
-        type_params = f.get().owner.get().type_params.duplicate().with_all(type_params)
-    } else if side is .Nothing && (f.get().ext || !f.get().owner.is_nil() && f.get().owner.get().type_params.len() > 0) {
+        if f.get().owner_class().get().inner || f.get().owner_class().get().abstract || f.get().owner_class().get().interface { return none }
+        type_params = f.get().owner_class().get().type_params.duplicate().with_all(type_params)
+    } else if side is .Nothing && (f.get().ext || f.get().owner is .Some(owner) && owner.get().type_params.len() > 0) {
         return none
     }
     for i in 0..f.get().params.len() {
@@ -610,7 +608,7 @@ pub fn CheckerPtr.ref_arg_fit(c: check.CheckerPtr, s: check.SystemPtr, l: syntax
     if side is .Unbound(t) { taken.push(t) }
     if receiver is .Some(t) && f.get().ext { trial.sub(t, types.subst_apply(args, f.get().recv)) }
     for i in 0..f.get().params.len() { taken.push(types.subst_apply_in(args, f.get().params.at(i).get().type)) }
-    let shape = c.ref_fun_type(f, taken, types.subst_apply(args, if is_constructor { f.get().owner.this() } else { f.get().ret }))
+    let shape = c.ref_fun_type(f, taken, types.subst_apply(args, if is_constructor { f.get().owner_class().this() } else { f.get().ret }))
     if trial.get().ok { c.ref_fits(trial, shape, p) } else { none }
 }
 
@@ -638,20 +636,20 @@ priv fn CheckerPtr.left_of_generic(c: check.CheckerPtr, r: syntax.CallableRefPtr
     if r.get().x.is_none() && r.get().type.is_none() {
         if c.is_var(name) || c.top_var(name).is_some() || c.get().state.r#scope.find(name).is_some() { return .None }
         // `ref_funs` takes the functions of a file first, and the class's own ones after them.
-        if c.get().state.r#scope.find_funs(name).0.len() == 0 && !c.own_cls().is_nil() && c.has_own_callable(name) && c.top_funs(name).len() > 0 { return .None }
+        if c.get().state.r#scope.find_funs(name).0.len() == 0 && c.own_cls().is_some() && c.has_own_callable(name) && c.top_funs(name).len() > 0 { return .None }
         return .Some(.Nothing)
     }
-    let (t, is_type) = c.ref_recv_type(r)
-    if !is_type || t.has_params() || t.has_vars() { return .None }
-    let class = c.class_of_type(t.non_null())
-    if class.is_nil() || c.member_prop(class, name).is_some() || !class.get().entries.is_nil() || class.get().external && check.java_statics(class, name).len() > 0 { return .None }
+    let t = c.ref_recv_type(r) ?? { return .None }
+    if t.has_params() || t.has_vars() { return .None }
+    let class = c.class_of_type(t.non_null()) ?? { return .None }
+    if c.member_prop(.Some(class), name).is_some() || class.get().is_enum || class.get().external && check.java_statics(class, name).len() > 0 { return .None }
     .Some(.Unbound(t))
 }
 
 /// The only function of the reference with `count` parameters that is a suspend function if `is_suspend` is set, and isn't one otherwise.
 priv fn CheckerPtr.only_function_with(c: check.CheckerPtr, r: syntax.CallableRefPtr, side: GenericSide, count: i64, is_suspend: bool) -> Option<types.FunSymPtr> needs { arena.Memory } {
     let only: Option<types.FunSymPtr> = .None
-    let functions = c.ref_funs(r, side.receiver() ?? types.Type {}, types.ClassSymPtr {}, false)
+    let functions = c.ref_funs(r, side.receiver() ?? types.Type {}, .None, false)
     for i in 0..functions.len() {
         let f = functions.at(i)
         check.peek_fun(f)

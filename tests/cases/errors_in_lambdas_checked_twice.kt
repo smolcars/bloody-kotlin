@@ -100,3 +100,25 @@ fun assignedInLater(): List<(Int) -> Int> { val x: Int; val l: List<(Int) -> Int
 fun propertyInClass(): List<(Int) -> Int> = run { class A { val q: Int }; listOf({ it }) }
 fun memberOfObject(): List<(Int) -> Int> = run { val o = object { fun z(): String = 1 }; listOf({ it }) }
 fun argumentOfLocal(): List<(Int) -> Int> = run { fun z(x: Int): Int { return 1 }; z(""); listOf({ it }) }
+// CASE: errors that are reported once, and smart casts that a later assignment forbids, in lambdas that are checked twice
+// NAMES:
+fun <T> later(f: () -> T): T = f()
+@Target(AnnotationTarget.TYPE) annotation class Mark
+typealias Marked = @Mark Int
+interface Names { fun name(): Int }
+fun assignedInLambda(): Long = run { var r: Any? = 1; val f = { if (r is String) { println(r.length) } else println("no"); r = "x" }; f(); f(); 1 }
+fun assignedAfterLambda(): Int { return later { var r: Any = "a"; if (r is String) { later { r.length }; r = "b" }; 1 } }
+fun assignedInLoop(): Long { var r: String? = "a"; return run { for (i in 0..1) { if (r != null) { later { r.length } }; r = "b" }; 1 } }
+fun assignedAfterObject(): Long { return run { var r: String? = "a"; if (r != null) { val x = object { fun z() = r.length }; println(x); r = "b" }; 1 } }
+fun repeatedParameter(): Long = run { val f: (a: Int, a: Int) -> Int = { x, y -> x + y }; println(f); 1L }
+fun repeatedInArgument(): List<(Int) -> Int> = run { val x = listOf<(a: Int, a: Int) -> Int>(); println(x); listOf({ it }) }
+fun arrayOfNothing(): Int { return later { val z: Array<Nothing>? = null; 1 } }
+fun repeatedAnnotation(): Long = run { val x: @Mark Marked = 1; println(x); 1L }
+fun conflicting(): Long = run { class L { constructor(a: Int); constructor(a: Int) }; println(L::class); 1L }
+fun conflictingFunctions(): Long = run {
+    fun a(x: Int) = x
+    fun a(x: Int) = x + 1
+    1L
+}
+fun missingMember(): Long = run { val o = object : Names { }; println(o); 1L }
+fun wrongInitializer(): Long = run { class L { val y: Int = "" }; println(L()); 1L }

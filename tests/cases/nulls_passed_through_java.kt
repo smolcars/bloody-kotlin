@@ -18,7 +18,7 @@ public class J {
     public static String text() { return "text"; }
 }
 // CASE: null isn't a String after two calls
-// REJECT
+// NAMES:
 // FILE: Main.kt
 fun str(s: String) {}
 fun <T> id(t: T) = t
@@ -48,6 +48,7 @@ fun g(s: String?, b: Boolean) {
     str(J.pick(id(s), "a"))
     str(J.pick(J.id(s), "a"))
     str(J.pick(J.up(s), J.up("a")))
+    listOf<String>(J.id(J.id(s)))
 }
 fun h1(s: String?): String = J.up(s)
 fun h2(s: String?): String { return J.id(J.id(s)) }
@@ -76,7 +77,7 @@ fun main() {
     println(n)
 }
 // CASE: a variable stays what it is declared as
-// REJECT
+// NAMES:
 // FILE: Main.kt
 fun <T> f(t: T): Any { var p: T = t; p = J.id(t); return p }
 fun <T> g(t: T): Any { val p: T; p = J.id(t); return p }
@@ -101,6 +102,7 @@ fun f() {
     d = J.text()
     if (d == null) println("null")
 }
+fun main() = f()
 // CASE: a mutable collection for what takes elements
 // FILE: Main.kt
 fun any(a: Any?) = println(a)
@@ -118,7 +120,7 @@ fun main() {
     println(J.seen)
 }
 // CASE: a read-only collection for what takes elements
-// REJECT
+// NAMES:
 // FILE: Main.kt
 fun f(l: List<String>, m: Map<String, String>) {
     val a: Any? = J.below(l)

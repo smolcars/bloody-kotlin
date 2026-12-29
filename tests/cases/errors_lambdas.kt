@@ -1,6 +1,5 @@
 // CASE: lambda value param mismatch
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:14
 class Box<T> {
     var prop: (T, Int) -> Unit = { _, _ -> }
     fun get(lam: (T, Int) -> Unit) {}
@@ -15,7 +14,6 @@ fun r1(): (Int, Int) -> Unit = { x: Int, y: String -> }
 // ONLY OURS: Main.kt:1:12: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:2:12: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:3:22: CANNOT_INFER_IT_PARAMETER_TYPE
-// OTHER COLUMNS: Main.kt:1:22 Main.kt:1:41 Main.kt:2:22 Main.kt:2:38 Main.kt:3:33
 fun a1() { buildList { val foo = { first() }; add(0, foo) } }
 fun a5() { buildList { add(0, { first() }) } }
 fun a6() { val foo = { emptyList() } }
@@ -50,7 +48,6 @@ fun test() {
 }
 // CASE: a lambda passed for a type parameter
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:8 Main.kt:4:8 Main.kt:5:8 Main.kt:6:8 Main.kt:7:7
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <T> id(t: T): T = t
 fun test() {
@@ -72,7 +69,6 @@ fun test() {
 }
 // CASE: CL ambiguous before lambda
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:7:8
 fun <T : Set<*>, R> dubRun(x: T, y: T, b: (T) -> R): R = TODO()
 fun foo(x: Int) {}
 fun foo(x: String) {}
@@ -102,7 +98,6 @@ fun test() {
 }
 // CASE: lambdas for generic class types
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:9 Main.kt:6:6
 class A<T, R>
 fun <T, R> foo(a: A<T, R>) = a
 fun <T> f(a: List<T>) = a
@@ -119,7 +114,6 @@ fun t() {
 }
 // CASE: lambdas returned with Unit results
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:38 Main.kt:2:42 Main.kt:5:62 Main.kt:6:39
 fun a(): () -> Int { return { println() } }
 fun b(): (() -> Unit) -> Int = { l1 -> l1() }
 fun c(): () -> Int { return l@{ return@l println() } }
@@ -129,7 +123,6 @@ fun f() { val x: () -> Int = { println() } }
 fun g(): () -> Any { return { println() } }
 // CASE: anonymous suspend functions as lambdas' results
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:19
 fun <T> produce(arg: () -> T): T = arg()
 fun a() = produce {
     suspend fun() {}
@@ -140,7 +133,6 @@ fun d() { produce<suspend () -> Unit> { suspend fun() {} } }
 fun e() { produce { fun() {} } }
 // CASE: lambda of the wrong shape as an initializer
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:24 Main.kt:3:31 Main.kt:4:29 Main.kt:6:34
 fun foo(f: (Any) -> Unit) {}
 val f: (Any) -> Unit = { -> }
 val c: (Int, String) -> Int = fun (x) = 3
@@ -151,7 +143,6 @@ fun test() {
 }
 // CASE: lambda parameter of a type other than the expected one
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:30 Main.kt:15:30
 interface Trait
 class Sub : Trait
 class Other
@@ -215,7 +206,6 @@ fun u() {
 }
 // CASE: destructuring a builder's variable doesn't fix it
 // NAMES:
-// OTHER COLUMNS: Main.kt:17:31 Main.kt:19:34
 class Owner<T> {
     fun constrain(t: T) {}
     fun provide(): T = null!!
@@ -286,7 +276,6 @@ fun test(aList: List<A>, s: Sup) {
 // CASE: lambda that an overload's lambda returns analyzed already
 // NAMES:
 // ONLY OURS: Main.kt:11:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:11:15 Main.kt:6:11
 @OptIn(kotlin.experimental.ExperimentalTypeInference::class)
 @OverloadResolutionByLambdaReturnType
 fun <T, R> Iterable<T>.foo(transform: (T) -> Iterable<R>): List<R> = listOf()
@@ -303,7 +292,6 @@ fun testIt(l: List<Int>) {
 }
 // CASE: lambda ending in a statement for a type expected
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:25
 fun u() {}
 fun takeInt(x: Int) {}
 fun test() {
@@ -315,7 +303,6 @@ fun test() {
 }
 // CASE: anonymous function parameters past the expected ones
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:29 Main.kt:2:33 Main.kt:3:23
 val a: (String) -> String = fun String.(y) = ""
 val b: String.(Int) -> String = fun(x: String, y, z) = ""
 val c: () -> String = fun Int.(y) = ""
@@ -331,7 +318,6 @@ fun t(f: () -> Unit) {
 }
 // CASE: a lambda joining a lower bound
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:28
 fun <T> idx2(a: Array<out T>, e: T): Int = 0
 fun <T> List<T>.idx3(e: T): Int = 0
 fun <T> two(a: T, b: T): T = a
@@ -376,6 +362,7 @@ fun g(x : Int?) = x?.let l {
 }!!
 // CASE: lambdas of a call with an erroneous type argument
 // NAMES:
+// OTHER COLUMNS: Main.kt:7:5
 open class G<X>(f: (Int) -> Int)
 fun <X> k(f: (X) -> Int) {}
 fun testFun(a: Int) = 12
@@ -402,7 +389,7 @@ fun bar(s: String) {
 // CASE: lambda for suspend and plain function-typed bounds
 // NAMES:
 // ONLY JETBRAINS: Main.kt:6:52: ARGUMENT_TYPE_MISMATCH
-// OTHER COLUMNS: Main.kt:7:55 Main.kt:7:59
+// OTHER COLUMNS: Main.kt:7:59
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <K> id(x: K): K = x
 fun <T : suspend (Int) -> Unit, K : T> takeSuspend(x: T, y: K) = x
@@ -414,7 +401,6 @@ fun main() {
 }
 // CASE: ambiguous call of a lambda's uninferred argument
 // NAMES: -XXLanguage:+CollectionLiterals
-// OTHER COLUMNS: Main.kt:11:27 Main.kt:11:46 Main.kt:12:27 Main.kt:12:7 Main.kt:13:28 Main.kt:13:9
 class LambdaCollection<T> {
     companion object {
         operator fun <T> of(vararg block: () -> LambdaCollection<T>) = LambdaCollection<T>()
@@ -433,7 +419,6 @@ fun test() {
 // CASE: lambda whose result's variable isn't inferred
 // NAMES:
 // ONLY JETBRAINS: Main.kt:13:25: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:10:25 Main.kt:10:7 Main.kt:11:22 Main.kt:11:8 Main.kt:12:32 Main.kt:13:19 Main.kt:13:7 Main.kt:5:8 Main.kt:6:26 Main.kt:6:8 Main.kt:7:19 Main.kt:7:8 Main.kt:8:20 Main.kt:8:8 Main.kt:9:29 Main.kt:9:8
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class LambdaCollection<T>
 fun <T> id(t: T): T = t
@@ -451,7 +436,6 @@ fun test() {
 }
 // CASE: suspend lambdas over a function-typed bound
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:38 Main.kt:6:37
 fun <T: (Int) -> Unit> f(x: T) = x
 fun <T: (Int) -> Unit, K: T> h(x: T, y: K) = x
 fun <T: (Int) -> Unit> g(x: T) = x
@@ -482,7 +466,6 @@ fun t10(a: Any?) { var d: Any? = null; run { d = a; d = null }; if (d is C) a.x 
 fun t11(a: Any?) { var d: Any? = null; run { d = a }; d = null; if (d is C) a.x }
 // CASE: lambda result fitting a marked and an unmarked overload
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:9
 @file:OptIn(kotlin.experimental.ExperimentalTypeInference::class)
 interface A
 interface B
@@ -513,7 +496,6 @@ fun seq() = sequence<Int> { yield(1) }
 fun start(block: suspend () -> Int, c: Continuation<Int>) { block.startCoroutine(c) }
 // CASE: named arguments of a function type's invoke
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:12 Main.kt:2:19 Main.kt:3:12 Main.kt:3:20
 fun f(g: (Int, x: String) -> Unit) {
     g(p1 = 1, x = "")
     g(p1 = 1, p1 = 2)
@@ -552,7 +534,7 @@ fun u(g: (Int) -> Unit, t: T3) {
 }
 // CASE: a lambda's bare type variable isn't fixed to the Nothing of a null argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <E> f(arg: E?, fn: E): E = TODO()
 fun <K> id(it: K) = it
 fun t1() { val x = f(null) { "" }; x() }

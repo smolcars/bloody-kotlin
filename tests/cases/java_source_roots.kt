@@ -1,7 +1,5 @@
 // CASE: in a folder
 // NAMES: -Xjava-source-roots=$SRC/root
-// ONLY OURS: Main.kt:2:8: MISSING_DEPENDENCY_CLASS
-// ONLY JETBRAINS: Main.kt:2:7: MISSING_DEPENDENCY_CLASS
 // FILE: root/A.java
 public class A {
     public B b() { return null; }

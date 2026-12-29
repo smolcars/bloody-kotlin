@@ -13,16 +13,25 @@ struct Module {
     doubts: arena.Row<arena.Row<syntax.ErrorPtr>>
 }
 
-/// Parses the files. The failures are those of files that can't be read.
+/// Parses the files. The failures are those of files that can't be read. With one of them the module has no files.
 fn Module.parse(paths: arena.Row<arena.Bytes>, jobs: i64) -> (Module, Vec<failures.Failure>) needs { arena.Memory } {
     let count = paths.len()
     let m = Module {
-        paths: paths, texts: arena.Row.zeros<arena.Bytes>(count), files: arena.Row.zeros<syntax.FilePtr>(count),
+        paths: paths, texts: arena.Row.zeros<arena.Bytes>(count), files: arena.Row<syntax.FilePtr> {},
         errors: arena.Row.zeros<arena.Row<syntax.ErrorPtr>>(count), doubts: arena.Row.zeros<arena.Row<syntax.ErrorPtr>>(count),
     }
-    let unread = reports(count)
-    parallel(count, jobs, .Parse { paths: paths, failed: unread, sources: m.texts, files: m.files, errors: m.errors, doubts: m.doubts })
-    (m, reported(unread))
+    let (unread, files) = (reports(count), arena.Row.zeros<Option<syntax.FilePtr>>(count))
+    parallel(count, jobs, .Parse { paths: paths, failed: unread, sources: m.texts, files: files, errors: m.errors, doubts: m.doubts })
+    let failures = reported(unread)
+    if failures.is_empty() { m.files = parsed_files(files) }
+    (m, failures)
+}
+
+/// What the workers parsed, once all of it is there.
+priv fn parsed_files(read: arena.Row<Option<syntax.FilePtr>>) -> arena.Row<syntax.FilePtr> needs { arena.Memory } {
+    let files = arena.Row.with_room<syntax.FilePtr>(read.len())
+    for file in read.view() { files.push(rt.known(file, "parsed file")) }
+    files
 }
 
 /// Whether the files have syntax errors. Then they are checked as far as the parser recovered them, as kotlinc does, for the
@@ -45,8 +54,9 @@ fn Module.add_metro(mut m: Module, mut library: check.Library, opts: driver.Opti
         .Ok(made) => made
         .Err(errors) => return in_order(errors.view())
     }
-    let files = arena.Row.zeros<syntax.FilePtr>(m.files.len())
-    parallel(m.files.len(), opts.jobs, .Reparse { output: files, files: m.files, sources: m.texts })
+    let parsed = arena.Row.zeros<Option<syntax.FilePtr>>(m.files.len())
+    parallel(m.files.len(), opts.jobs, .Reparse { output: parsed, files: m.files, sources: m.texts })
+    let files = parsed_files(parsed)
     for added in plan.new_files.view() {
         let (file, wrong) = lower.parse(added.path, added.src)
         if wrong.len() > 0 { return [Problem.Diagnostic(wrong.at(0))] }
@@ -97,7 +107,7 @@ fn Module.check_recovered(m: Module, library: check.Library, opts: driver.Option
             syntax_lines.add(path, e.get().pos.line)
             if e.get().name.is("SYNTAX") { places.push(e.get().pos) }
         }
-        hidden.set(path, syntax.new_error_lines(m.files.at(i), places))
+        hidden.set(path, syntax.new_error_lines(.Some(m.files.at(i)), places))
     }
     // A multiplatform module's expect declarations are matched with the actual ones that recovery kept, as in the module's check.
     if opts.multi_platform { check.expect_view(m.files) }
@@ -129,7 +139,7 @@ fn Module.generate(m: Module, cp: classpath.Path, opts: driver.Options, major: u
     let optional = check.optional_expects(m.files)
     check.drop_expects(m.files)
     codegen.host_companion_blocks(m.files.view())
-    codegen.LowerHeldParams(m.files)
+    codegen.lower_held_params(m.files)
     disk.make_folders(opts.out_dir.view()) catch { e => return [failures.Failure.joined([e.message()])] }
     // With the Kotlin standard library, function types are its interfaces.
     if !cp.has_kotlin() { m.write_function_types(opts.out_dir, major) catch { e => return [failures.Failure.joined([e.message()])] } }
@@ -137,7 +147,8 @@ fn Module.generate(m: Module, cp: classpath.Path, opts: driver.Options, major: u
     let ungenerated = reports(count)
     let has_facade = arena.Row.zeros<bool>(count)
     // The files' parts of multi-file classes.
-    let parts = arena.Row.zeros<classfile.ClassPtr>(count)
+    let no_part: Option<arena.Ref<classfile.ClassDraft>> = .None
+    let parts = arena.Row.of([no_part for _ in 0..count])
     let writer = ClassWriter.new(opts.out_dir, major, created)
     let settings = m.code_options(cp, opts, major)
     parallel(count, opts.jobs, .Emit {
@@ -169,7 +180,7 @@ priv fn Module.write_function_types(m: Module, output: arena.Bytes, major: u16) 
     disk.make_folders(style.join([output, style.from_slash(arena.text("kc/jvm/functions/"))]).view())?
     for n in 0u32..23 {
         if (arities >> n) & 1 == 0 { continue }
-        let c = codegen.FunctionInterface(n.to_i64())
+        let c = codegen.function_interface(n.to_i64())
         let path = style.join([output, style.from_slash(c.name).concat(arena.text(".class"))])
         disk.write(path.view(), classfile.with_major(arena.Bytes.lasting(c.bytes.view()), major).view())?
     }
@@ -181,7 +192,7 @@ priv fn Module.code_options(m: Module, cp: classpath.Path, opts: driver.Options,
         spilling: cp.has(arena.text("kotlin/coroutines/jvm/internal/SpillingKt")) && !opts.debug,
         inline_scopes: opts.inline_scopes, compose: opts.compose, jvm_default_compat: opts.jvm_default_compat, jvm_target: major,
         string_concat: opts.string_concat, java_parameters: opts.java_parameters, cache: codegen.CachePtr.new_(codegen.Cache {}),
-        api_version: opts.api_version, program: codegen.ProgramClasses(m.files), class_path: cp, inlines: codegen.function_files(m.files),
+        api_version: opts.api_version, program: codegen.program_classes(m.files), class_path: cp, inlines: codegen.function_files(m.files),
         pre_release: langfeat.set_pre_release(opts.features),
     })
     made.name_lambdas(m.files)
@@ -199,15 +210,15 @@ priv fn Module.code_options(m: Module, cp: classpath.Path, opts: driver.Options,
 }
 
 /// Writes the facades of the multi-file classes, each from all of its parts.
-priv fn Module.write_facades(m: Module, parts: arena.Row<classfile.ClassPtr>, writer: ClassWriter) needs { arena.Memory } fails { failures.Failure } {
-    let facades = arena.Table.new<arena.Bytes, arena.Row<classfile.ClassPtr>>()
+priv fn Module.write_facades(m: Module, parts: arena.Row<Option<arena.Ref<classfile.ClassDraft>>>, writer: ClassWriter) needs { arena.Memory } fails { failures.Failure } {
+    let facades = arena.Table.new<arena.Bytes, arena.Row<arena.Ref<classfile.ClassDraft>>>()
     for i in 0i64..parts.len() {
-        if parts.at(i).is_nil() { continue }
+        let part = parts.at(i) ?? { continue }
         let name = m.files.at(i).get().facade
-        facades.set(name, facades.get(name).with(parts.at(i)))
+        facades.set(name, facades.get(name).with(part))
     }
     for name in facades.keys().view() {
-        let c = codegen.MultifileFacade(name, facades.get(name))?
+        let c = codegen.multifile_facade(name, facades.get(name))?
         writer.write(c.name, c.bytes)
     }
 }

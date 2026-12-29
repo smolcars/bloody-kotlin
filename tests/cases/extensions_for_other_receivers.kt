@@ -1,9 +1,7 @@
 // CASE: one extension of another receiver
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// ONLY OURS: Main.kt:19:7: UNSAFE_CALL
-// ONLY JETBRAINS: Main.kt:19:6: UNSAFE_CALL
 // ONLY JETBRAINS: Main.kt:15:15: UNRESOLVED_REFERENCE
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import lib.imported
 import lib.star.*
 fun String.f() = 1
@@ -114,13 +112,10 @@ fun a(f: Boolean) {
 
 // CASE: one invoke
 // NAMES:
-// ONLY OURS: Main.kt:7:6: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY OURS: Main.kt:7:6: CANNOT_INFER_PARAMETER_TYPE
-// ONLY OURS: Main.kt:6:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY OURS: Main.kt:6:5: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:7:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY JETBRAINS: Main.kt:7:5: CANNOT_INFER_PARAMETER_TYPE
+// ONLY OURS: Main.kt:6:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY JETBRAINS: Main.kt:6:5: NONE_APPLICABLE
+// OTHER COLUMNS: Main.kt:7:6
 operator fun <T> String.invoke(t: T) = 1
 val x = 1
 fun a() {
@@ -166,21 +161,21 @@ fun <T> b(t: T) {
 
 // CASE: receivers out of the bounds
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// ONLY OURS: Main.kt:25:30: UPPER_BOUND_VIOLATED
-// ONLY OURS: Main.kt:25:21: warning: RETURN_VALUE_NOT_USED
-// ONLY OURS: Main.kt:25:21: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY OURS: Main.kt:24:7: NONE_APPLICABLE
-// ONLY OURS: Main.kt:23:15: NONE_APPLICABLE
-// ONLY OURS: Main.kt:20:13: UPPER_BOUND_VIOLATED
-// ONLY OURS: Main.kt:18:10: UPPER_BOUND_VIOLATED
 // ONLY OURS: Main.kt:13:9: ARGUMENT_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:25:21: NONE_APPLICABLE
-// ONLY JETBRAINS: Main.kt:24:7: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY JETBRAINS: Main.kt:24:7: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:23:15: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY JETBRAINS: Main.kt:23:15: CANNOT_INFER_PARAMETER_TYPE
+// ONLY OURS: Main.kt:18:7: UPPER_BOUND_VIOLATED
+// ONLY OURS: Main.kt:20:7: UPPER_BOUND_VIOLATED
+// ONLY OURS: Main.kt:23:15: NONE_APPLICABLE
+// ONLY OURS: Main.kt:24:7: NONE_APPLICABLE
+// ONLY OURS: Main.kt:25:21: UNRESOLVED_REFERENCE_WRONG_RECEIVER
+// ONLY OURS: Main.kt:25:21: UPPER_BOUND_VIOLATED
+// ONLY OURS: Main.kt:25:21: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:17:7: UNRESOLVED_REFERENCE_WRONG_RECEIVER
+// ONLY JETBRAINS: Main.kt:23:15: CANNOT_INFER_PARAMETER_TYPE
+// ONLY JETBRAINS: Main.kt:23:15: UNRESOLVED_REFERENCE_WRONG_RECEIVER
+// ONLY JETBRAINS: Main.kt:24:7: CANNOT_INFER_PARAMETER_TYPE
+// ONLY JETBRAINS: Main.kt:24:7: UNRESOLVED_REFERENCE_WRONG_RECEIVER
+// ONLY JETBRAINS: Main.kt:25:21: NONE_APPLICABLE
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import java.util.Optional
 open class A
 fun <T : A> T.c() = 1
@@ -210,16 +205,12 @@ fun a(o: Optional<Any?>, n: List<Int?>, r: Array<out Int?>, f: Foo<out Number?>,
 
 // CASE: references and other uses
 // NAMES:
-// ONLY OURS: Main.kt:27:7: warning: RETURN_VALUE_NOT_USED
-// ONLY OURS: Main.kt:27:7: NONE_APPLICABLE
-// ONLY OURS: Main.kt:25:5: warning: RETURN_VALUE_NOT_USED
-// ONLY OURS: Main.kt:24:7: warning: RETURN_VALUE_NOT_USED
-// ONLY OURS: Main.kt:22:6: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY OURS: Main.kt:21:6: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // ONLY OURS: Main.kt:21:5: warning: RETURN_VALUE_NOT_USED
+// ONLY OURS: Main.kt:24:7: warning: RETURN_VALUE_NOT_USED
+// ONLY OURS: Main.kt:25:5: warning: RETURN_VALUE_NOT_USED
+// ONLY OURS: Main.kt:27:7: NONE_APPLICABLE
+// ONLY OURS: Main.kt:27:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:27:7: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY JETBRAINS: Main.kt:22:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY JETBRAINS: Main.kt:21:5: UNRESOLVED_REFERENCE_WRONG_RECEIVER
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class C { companion object }
 fun C.f() = 1
@@ -288,15 +279,11 @@ val String.starredValue get() = 1
 
 // CASE: values of projected types and of builders
 // NAMES:
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// ONLY OURS: Main.kt:8:13: CANNOT_INFER_PARAMETER_TYPE
-// ONLY OURS: Main.kt:7:13: CANNOT_INFER_PARAMETER_TYPE
-// ONLY OURS: Main.kt:12:13: UPPER_BOUND_VIOLATED
-// ONLY JETBRAINS: Main.kt:8:7: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:7:7: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:13:9: UNRESOLVED_REFERENCE_WRONG_RECEIVER
-// ONLY JETBRAINS: Main.kt:12:9: CANNOT_INFER_PARAMETER_TYPE
+// ONLY OURS: Main.kt:12:9: UPPER_BOUND_VIOLATED
 // ONLY JETBRAINS: Main.kt:12:9: ARGUMENT_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:12:9: CANNOT_INFER_PARAMETER_TYPE
+// ONLY JETBRAINS: Main.kt:13:9: UNRESOLVED_REFERENCE_WRONG_RECEIVER
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class Box<T>(val x: T)
 fun String.own() = 1
 fun <K, V : K, R> Map<K, V>.other(f: (V) -> R) = 1

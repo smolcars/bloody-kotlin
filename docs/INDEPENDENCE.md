@@ -2,8 +2,8 @@
 
 Start with the [build instructions](../README.md#build-the-compiler).
 The only compiler sources are [compiler](../compiler) and [rt](../rt).
-There is no regeneration step. The old [translator and patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
-remain in history.
+The [translator and patches](https://github.com/smolcars/bloody-kotlin/tree/bfdb101)
+that made the first version are only in the history.
 
 ## Where to edit
 
@@ -16,7 +16,7 @@ remain in history.
 | Type inference | [infer](../compiler/infer) replaces the inference in check step by step. Literals, branches and calls of one generic function use it. See its [design](INFERENCE.md). |
 | Compiler plugins | [plugins](../compiler/plugins) has a package for each plugin: Parcelize, Compose, serialization and Metro. A package gets plain descriptions of the program. Parcelize and Metro return Kotlin code and errors. Metro plans a graph from facts alone: it lists those that it misses, and starts again when it has them. Compose returns what to do and a list of steps, which codegen turns into instructions, and serialization does both. Files with the plugins' names in check and codegen describe the program and use the result. |
 | JVM output | [codegen](../compiler/codegen), [classfile](../compiler/classfile) and [inline](../compiler/inline), which copies inline function bodies into their callers |
-| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads the declarations of class files, and [classfile](../compiler/classfile) hands them to the packages that still use the shared heap. [metadata](../compiler/metadata) reads and writes Kotlin metadata. [javasrc](../compiler/javasrc) reads Java source files. |
+| Libraries on the class path | [classpath](../compiler/classpath) indexes JARs and the JDK. [jvm](../compiler/jvm) reads and writes class files as values, and [classfile](../compiler/classfile) keeps what is read or written during a compile in the memory of the arena. [metadata](../compiler/metadata) reads and writes Kotlin metadata. [javasrc](../compiler/javasrc) reads Java source files. |
 | Language settings | [langfeat](../compiler/langfeat) lists language features and their versions. [mavenver](../compiler/mavenver) orders Maven versions. |
 | Syntax trees with all tokens | [psi](../compiler/psi) keeps a file as kotlinc's parser sees it. lower makes the tree for check from it. |
 | Numeric literals and diagnostics | [numeric](../compiler/numeric) spells floats as Java and kotlinc's plugins do and reads Java's hexadecimal ones. The rest is in std. [numbers](../rt/numbers) has the JVM's NaN and remainder. |

@@ -347,7 +347,6 @@ abstract public class J implements CharSequence {
 }
 // CASE: nested typealias
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// OTHER COLUMNS: Main.kt:7:8
 // OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 open class IBase {
@@ -370,7 +369,6 @@ class K {
 actual typealias E = K
 // CASE: nested typealias beside a syntax error
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,common:$SRC/broken.kt,jvm:$SRC/Main.kt
-// OTHER COLUMNS: Main.kt:7:8
 // OTHER ORDER: ours reports the common sources first, where kotlinc sorts all files by path
 // FILE: common.kt
 open class IBase {
@@ -396,7 +394,7 @@ actual typealias E = K
 // CASE: other parameter name
 // NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // ONLY OURS: common.kt:2:11: NO_VALUE_FOR_PARAMETER
-// ONLY OURS: common.kt:2:17: NAMED_PARAMETER_NOT_FOUND
+// ONLY OURS: common.kt:2:13: NAMED_PARAMETER_NOT_FOUND
 // ONLY JETBRAINS: Main.kt:1:12: EXPECT_ACTUAL_INCOMPATIBLE_PARAMETER_NAMES
 // FILE: common.kt
 expect fun f(a: Int)

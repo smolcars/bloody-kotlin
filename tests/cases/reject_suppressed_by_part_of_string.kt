@@ -1,4 +1,4 @@
-// REJECT: Main.kt:5:1: 'public' function exposes its
+// REJECT: Main.kt:5:5: 'public' function exposes its
 // Only a whole string suppresses an error. This one is "E".
 private class Secret
 

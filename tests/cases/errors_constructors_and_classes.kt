@@ -80,7 +80,7 @@ fun test1(x: C<Int>.DA) = x
 val b: C<String>.CT = Cell("")
 // CASE: private inline function called from a public one
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:11 Main.kt:7:23
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private inline fun hidden() {}
 inline fun shown() {
     hidden()
@@ -91,7 +91,6 @@ class C {
 }
 // CASE: member of a recursive call's value
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:18
 fun main() {
     fun f() = run {
         class C {
@@ -124,7 +123,6 @@ fun main() {
 }
 // CASE: an object expression's members in a constructor's header
 // NAMES:
-// OTHER COLUMNS: Main.kt:7:32
 fun A.foobar() = 3
 class A {
     fun foo() = 1
@@ -153,7 +151,6 @@ class D : C {
 // CASE: secondary constructors of an object
 // NAMES:
 // ONLY JETBRAINS: Main.kt:6:28: NONE_APPLICABLE
-// OTHER COLUMNS: Main.kt:2:26
 object A2 {
     constructor(x: Int = "", y: Int) : this(x * y) {
         val s: String = 1
@@ -171,7 +168,7 @@ class C : Base() {}; @Suppress(DIAG) val shown: Int = ""
 @Suppress("INITIALIZER_TYPE_MISMATCH") class E(val a: Int = 1) {}; val third: Int = ""
 // CASE: constants in Suppress in a class without a body
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:51 Main.kt:6:38 Main.kt:8:56
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 open class Base { companion object { const val DIAG = "NOTHING" } }
 class Parameters(@Suppress(DIAG) val shown: Int = "") : Base()
@@ -183,7 +180,6 @@ fun f() { class Local(@Suppress(DIAG) val shown: Int = "") : Base() }
 class Without(@Suppress(DIAG) val hidden: Int = "")
 // CASE: constants in Suppress after a class on the same line
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:45
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 const val DIAG = "INITIALIZER_TYPE_MISMATCH"
 const val OTHER = "NOTHING"
@@ -303,7 +299,6 @@ fun f(c: G<*>, d: G<out String>, i: G<StringBuilder>) {
 }
 // CASE: array class literal of another type
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:40
 import kotlin.reflect.KClass
 fun f5(): KClass<Array<Any>> = Array<*>::class
 // CASE: enum entry body that doesn't implement
@@ -315,7 +310,6 @@ enum class E {
 }
 // CASE: property and classifiers of one name
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:1 Main.kt:2:1 Main.kt:3:1
 val Test4 = null
 class Test4
 interface Test4
@@ -391,7 +385,6 @@ class M(a: () -> Unit) {
 }
 // CASE: function named as a class with a private constructor
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:6 Main.kt:8:1
 fun En() = 239
 enum class En {
     ENTRY,

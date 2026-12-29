@@ -34,7 +34,6 @@ fun written(d: D) { var p: String? = null; p = d.get<String?>(1); println(p.leng
 fun passed(d: D) { var p: String? = null; p = d.same(null); println(p.length) }
 fun branch(d: D, b: Boolean) { var p: String?; p = if (b) d.get(1) else ""; println(p.length) }
 fun chosen(d: D, b: Boolean) { var p: String?; p = when { b -> d.get(1); else -> "" }; println(p.length) }
-fun other(d: D) { var p: String?; p = d.get(1) ?: null; println(p.length) }
 fun tried(d: D) { var p: String?; p = try { d.get(1) } catch (e: Exception) { "" }; println(p.length) }
 fun wide(d: D) { var p: Any?; p = d.get(1); println(p.hashCode() + p.toString().length); val q: Any = p }
 fun number(d: D) { var p: Int?; p = d.get(1); println(p + 1) }
@@ -51,6 +50,11 @@ fun main() {
     p = D(None()).get(1)
     println(p.length)
 }
+// CASE: a nullable variable stays nullable after a useless elvis operator
+// NAMES:
+// FILE: Main.kt
+fun other(d: D) { var p: String?; p = d.get(1) ?: null; println(p.length) }
+fun main() {}
 // CASE: what may be used without a check
 // FILE: Main.kt
 class Texts : I {

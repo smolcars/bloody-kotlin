@@ -9,7 +9,7 @@ pub fn CheckerPtr.narrow_after(c: check.CheckerPtr, s: syntax.Node) needs { aren
     match syntax.node(s) {
         .VarStmt(s) => {
             if s.get().init.is_nil() { return }
-            c.narrow_by_evaluated(s.get().init)
+            c.narrow_by_evaluated(s.get().init, .None)
             let _ = c.narrow_by_not_null(s.get().init)
         }
         .Destructure(s) => {
@@ -23,31 +23,32 @@ pub fn CheckerPtr.narrow_after(c: check.CheckerPtr, s: syntax.Node) needs { aren
     }
 }
 
-/// Applies what the casts and calls say that evaluating `x` always evaluates: `f(requireNotNull(x).y)`, `val s: String = cast(x)`.
-priv fn CheckerPtr.narrow_by_evaluated(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
-    let start = c.get().state.r#scope.narrows().len()
+/// Applies what the casts and calls say that evaluating `x` always evaluates: `f(requireNotNull(x).y)`, `val s: String = cast(x)`. Of a variable that `x` assigns the scope has that already,
+/// from when they were checked, unless the assignment came after it, as in `f(s as String, run { s = null })`. What they say of `target`, which the value of `x` is assigned to, was of its old
+/// value.
+priv fn CheckerPtr.narrow_by_evaluated(c: check.CheckerPtr, x: syntax.Node, target: Option<check.FlowKey>) needs { arena.Memory } {
+    let code = arena.Row.of([x])
     check.always_evaluated(x, { part =>
-        match part {
-            .Cast(cast) => c.narrow_by_cast(cast)
-            .Call(call) => c.add_narrows(c.return_narrows(call))
-            .Next(next) => c.end_assigned(start, next)
+        let said = match part {
+            .Cast(cast) => c.cast_narrows(cast)
+            .Call(call) => c.return_narrows(call)
+            .Next(_) => arena.Row<check.Narrow> {}
         }
+        c.add_narrows(c.narrows_of_others(c.narrows_after(code, said), target))
     })
 }
 
-/// Drops the smart casts that the scope got since it had `start` of them if they are of a variable that `next` assigns, code that runs after what they come from: in
-/// `f(requireNotNull(x), run { x = null })` `x` is null after all. What the check of `next` found out of the variable stays.
-fn CheckerPtr.end_assigned(c: check.CheckerPtr, start: i64, next: syntax.Node) needs { arena.Memory } {
-    let narrows = c.get().state.r#scope.narrows()
-    if start >= narrows.len() { return }
-    let lasting = c.without_assigned(narrows.from(start), next)
-    if lasting.len() < narrows.len() - start { c.get().state.r#scope.set_narrows(joined_narrows(narrows.clipped_part(0, start), lasting)) }
+/// Those of `narrows` that aren't of `target` or, if that's a variable, read through it: `n.next` in `n = requireNotNull(n.next)`.
+priv fn CheckerPtr.narrows_of_others(c: check.CheckerPtr, narrows: arena.Row<check.Narrow>, target: Option<check.FlowKey>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let .Some(target) = target else { return narrows }
+    narrows.duplicate().remove_matching({ n => check.FlowKey.same(flow_key(n), target) || target.recv.is_nil() && c.variable_of(flow_key(n)) == target.sym })
 }
 
 /// Applies what `cast` says of its operand, and of the values that hold the same: after `val a = d.any; a as A`, `d.any` is an `A` too, as in K2.
-pub fn CheckerPtr.narrow_by_cast(c: check.CheckerPtr, cast: syntax.AsPtr) needs { arena.Memory } {
-    let .Some(narrow) = c.cast_narrow(cast) else { return }
-    c.add_narrows(joined_narrows(arena.Row.of([narrow]), c.implied_by(narrow)))
+pub fn CheckerPtr.narrow_by_cast(c: check.CheckerPtr, cast: syntax.AsPtr) needs { arena.Memory } { c.add_narrows(c.cast_narrows(cast)) }
+
+priv fn CheckerPtr.cast_narrows(c: check.CheckerPtr, cast: syntax.AsPtr) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if c.cast_narrow(cast) is .Some(narrow) { joined_narrows(arena.Row.of([narrow]), c.implied_by(narrow)) } else { arena.Row<check.Narrow> {} }
 }
 
 priv fn CheckerPtr.narrow_by_component(c: check.CheckerPtr, component: syntax.VarStmtPtr) needs { arena.Memory } {
@@ -63,15 +64,8 @@ priv fn CheckerPtr.narrow_by_not_null(c: check.CheckerPtr, x: syntax.Node) -> bo
 }
 
 priv fn CheckerPtr.narrow_after_assignment(c: check.CheckerPtr, s: syntax.AssignPtr) needs { arena.Memory } {
-    let before = c.get().state.r#scope.narrows()
-    c.narrow_by_evaluated(s.get().value)
-    // What that says of the target, `v = f(v)`, or of its properties was of its old value.
     let (target, is_key) = c.narrow_key_of(s.get().target)
-    let added = c.get().state.r#scope.narrows().from(before.len())
-    if is_key && added.len() > 0 {
-        let lasting = added.duplicate().remove_matching({ n => n.recv == target.recv && n.sym == target.sym || target.recv.is_nil() && c.variable_of(flow_key(n)) == target.sym })
-        c.get().state.r#scope.set_narrows(joined_narrows(before, lasting))
-    }
+    c.narrow_by_evaluated(s.get().value, if is_key { .Some(flow_key(target)) } else { .None })
     if syntax.node(check.unchecked(s.get().value)) is .Call(call) && s.get().op == syntax.ASSIGN { c.cond_returns_assigned(s.get().target, call) }
     // The contract of the setter: `returns() implies (value != null)`
     let setter = check.setter_call(s)
@@ -81,11 +75,11 @@ priv fn CheckerPtr.narrow_after_assignment(c: check.CheckerPtr, s: syntax.Assign
 }
 
 priv fn CheckerPtr.narrow_after_expression(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
-    c.narrow_by_evaluated(x)
+    c.narrow_by_evaluated(x, .None)
     if c.narrow_by_not_null(x) { return }
     match syntax.node(x) {
-        .Call(call) => c.narrow_by_arguments(call)
-        .If(branches) => c.narrow_after_if(branches)
+        .Call(call) => c.narrow_by_arguments(call, arena.Row<syntax.Node> {}, lambdas_in_arguments(call))
+        .If(branches) => c.narrow_after_if(branches, arena.Row<syntax.Node> {}, arena.Row<syntax.Node> {})
         _ => {}
     }
 }
@@ -98,26 +92,26 @@ pub fn CheckerPtr.return_narrows(c: check.CheckerPtr, call: syntax.CallPtr) -> a
     match call.get().builtin {
         .Require | .Check => {
             let (if_true, _) = c.narrowing(call.get().args.at(0))
-            known.with_all(if_true)
+            known.with_all(c.narrows_of_condition(call, call.get().args.at(0), if_true))
         }
-        .RequireNotNull | .CheckNotNull => known.with_all(c.equal_non_null(call.get().args.at(0), true))
+        .RequireNotNull | .CheckNotNull => known.with_all(c.narrows_of_value(call, call.get().args.at(0), c.equal_non_null(call.get().args.at(0), true)))
         _ => known
     }
 }
 
 /// Applies the smart casts after a call of the `if`s that are its arguments, or those of its arguments' calls, as K2's data flow goes through them:
-/// `id(if (s != null) "" else fail())` leaves `s` not null.
-priv fn CheckerPtr.narrow_by_arguments(c: check.CheckerPtr, call: syntax.CallPtr) needs { arena.Memory } {
+/// `id(if (s != null) "" else fail())` leaves `s` not null. `later` are the arguments of the calls around it that come after it, and `lambdas` those that K2 goes on from, see
+/// `lambdas_in_arguments`.
+priv fn CheckerPtr.narrow_by_arguments(c: check.CheckerPtr, call: syntax.CallPtr, later: arena.Row<syntax.Node>, lambdas: arena.Row<syntax.Node>) needs { arena.Memory } {
     if syntax.node(call.get().fun) is .Member(m) && check.has_safe_call(m.as_node()) { return }
     let arguments = call.get().args
     // A lambda may assign what the condition smart casts.
     for i in 0..arguments.len() { if syntax.node(check.unchecked(arguments.at(i))) is .Lambda(lambda) && lambda.get().ref.is_none() { return } }
-    let start = c.get().state.r#scope.narrows().len()
     for i in 0..arguments.len() {
-        c.end_assigned(start, arguments.at(i))
+        let after = arguments.from(i + 1).duplicate().with_all(later)
         match syntax.node(check.unchecked(arguments.at(i))) {
-            .If(branches) => c.narrow_after_if(branches)
-            .Call(inner) => c.narrow_by_arguments(inner)
+            .If(branches) => c.narrow_after_if(branches, after, lambdas)
+            .Call(inner) => c.narrow_by_arguments(inner, after, lambdas)
             _ => {}
         }
     }
@@ -126,14 +120,31 @@ priv fn CheckerPtr.narrow_by_arguments(c: check.CheckerPtr, call: syntax.CallPtr
 /// Applies the smart casts after an `if` of which one branch always jumps: those of its condition being false if that is the first branch, true if it is the `else`. The assignments of the other
 /// branch end some: `if (x == null) return else x = f()`.
 ///
-/// A branch jumps if its type is Nothing, or that of its last call, inferred after it: `smartCast(null)` for a `<E> smartCast(arg: E?): E`.
-priv fn CheckerPtr.narrow_after_if(c: check.CheckerPtr, branches: syntax.IfPtr) needs { arena.Memory } {
+/// A branch jumps if its type is Nothing, or that of its last call, inferred after it: `smartCast(null)` for a `<E> smartCast(arg: E?): E`. The code `later` runs after the `if`, and what is
+/// known of the variables that `lambdas` assign is lost.
+priv fn CheckerPtr.narrow_after_if(c: check.CheckerPtr, branches: syntax.IfPtr, later: arena.Row<syntax.Node>, lambdas: arena.Row<syntax.Node>) needs { arena.Memory } {
     let then_jumps = check.inferred_jump(branches.get().then.get().t, branches.get().then).kind == .Nothing
     let else_jumps = branches.get().otherwise is .Some(other) && check.inferred_jump(other.get().t, other).kind == .Nothing
     let (if_true, if_false) = c.narrowing(branches.get().cond)
-    if then_jumps && !else_jumps {
-        c.add_missing(if branches.get().otherwise is .Some(other) { c.without_assigned(if_false, other.as_node()) } else { if_false })
-    } else if else_jumps && !then_jumps { c.add_missing(c.without_assigned(if_true, branches.get().then.as_node())) }
+    if then_jumps == else_jumps { return }
+    let (other, narrows): (Option<syntax.BlockPtr>, arena.Row<check.Narrow>) = if then_jumps { (branches.get().otherwise, if_false) } else { (.Some(branches.get().then), if_true) }
+    let code = if other is .Some(other) { arena.Row.of([other.as_node()]).with_all(later) } else { later }
+    c.add_missing(c.narrows_after(lambdas, c.narrows_after_fitting(code, narrows)))
+}
+
+/// Those of `narrows`, which held before `code`, that still do after it: not those of a variable that it assigns, unless every value fits and `outlives_fitting` says so.
+priv fn CheckerPtr.narrows_after_fitting(c: check.CheckerPtr, code: arena.Row<syntax.Node>, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let assigned = c.assigned_vars(code)
+    let kept = arena.Row<check.Narrow> {}
+    for n in narrows.view() {
+        if !c.is_narrow_of(n, assigned) {
+            kept.push(n)
+        } else if n.recv.is_nil() && !n.only_not && !code.any_match({ part => !c.only_assigns(part, n.sym, n.t) || !c.outlives_fitting(part, n.sym.get().name) }) {
+            // Such a value may be one that was ruled out before.
+            kept.push(check.Narrow { not: .None, ..n })
+        }
+    }
+    kept
 }
 
 /// Adds those of `narrows`, what the condition of an `if` says, that say more than what is known after it. The branch that doesn't jump may have found out more, and what the condition itself

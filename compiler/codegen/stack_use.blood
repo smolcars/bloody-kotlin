@@ -21,7 +21,7 @@ priv fn GenPtr.find_inlined_code(g: codegen.GenPtr, n: syntax.Node, mut found: b
         .Lambda(l) => return g.inlines(l)
         .LocalFun(_) => return false
         // The code of an inlined lambda takes the place of its parameter. A caller in another module can pass one that suspends.
-        .Ident(name) => found = g.get().inline_params.get(name.get().sym) || g.lambda_of(name.get().sym) is .Some(_)
+        .Ident(name) => found = name.get().sym is .Some(v) && g.get().inline_params.get(v) || g.lambda_of(name.get().sym) is .Some(_)
         .Try(_) | .While(_) | .For(_) => found = true
         .Call(x) => found = x.get().builtin == .ArrayInit || syntax.copied_function(x).is_some() || has_library_code(x.get().sym)
         .Member(m) => found = has_inline_code(m.get().getter) || has_inline_code(m.get().setter)
@@ -50,8 +50,8 @@ priv struct StackScan {
     g: codegen.GenPtr
     /// Whether the code is that of the arguments themselves. In the code of an inline function that they call, an inlined lambda is only a part of the function's code.
     is_own: bool
-    /// If this isn't nil, the search is for code that runs the lambda which was passed for this parameter instead.
-    param: types.VarSymPtr = types.VarSymPtr {}
+    /// If there is one, the search is for code that runs the lambda which was passed for this parameter instead.
+    param: Option<types.VarSymPtr> = .None
     /// The functions that were searched before.
     seen: arena.Table<syntax.FunDeclPtr, bool>
 }
@@ -78,7 +78,7 @@ priv fn StackScan.finds(s: StackScan, xs: [syntax.Node]) -> bool needs { arena.M
 priv fn StackScan.finds_inlined(s: StackScan, x: syntax.Node) -> bool needs { arena.Memory } { (StackScan { is_own: false, ..s }).finds([x]) }
 
 /// Whether the search is in the arguments and for any code that starts with an empty stack. There, the call of an inlined lambda is enough.
-priv fn StackScan.is_in_arguments(s: StackScan) -> bool { s.is_own && s.param.is_nil() }
+priv fn StackScan.is_in_arguments(s: StackScan) -> bool { s.is_own && s.param.is_none() }
 
 priv fn StackScan.visit(s: StackScan, n: syntax.Node, mut found: bool) -> bool needs { arena.Memory } {
     if found { return false }
@@ -89,7 +89,7 @@ priv fn StackScan.visit(s: StackScan, n: syntax.Node, mut found: bool) -> bool n
             return false
         }
         .LocalFun(_) => return false
-        .Try(_) | .While(_) | .For(_) => found = s.param.is_nil()
+        .Try(_) | .While(_) | .For(_) => found = s.param.is_none()
         .Ident(name) => found = s.reads(name)
         .Member(m) => {
             let functions = [m.get().getter, m.get().setter, m.get().invoked]
@@ -118,7 +118,7 @@ priv fn StackScan.reads(s: StackScan, name: syntax.IdentPtr) -> bool needs { are
     let v = name.get().sym
     // shortcut: getValue is inlined here, where kotlinc calls a method that inlines it and creates the object first; add that method if a class's initializer has to
     // come first.
-    if !v.is_nil() && !v.get().delegate.is_nil() { s.calls_delegate(v, true) } else { s.accesses(v, true) }
+    if v is .Some(known) && known.get().delegate.is_some() { s.calls_delegate(v, true) } else { s.accesses(v, true) }
 }
 
 /// The same for the setter that an assignment to `x` calls.
@@ -131,13 +131,14 @@ priv fn StackScan.writes(s: StackScan, x: syntax.Node) -> bool needs { arena.Mem
 }
 
 /// The same for the getter or the setter of a property.
-priv fn StackScan.accesses(s: StackScan, p: types.VarSymPtr, is_read: bool) -> bool needs { arena.Memory } {
-    !p.is_nil() && s.copies(if is_read { p.get().getter } else { p.get().setter }, arena.Row<i64> {})
+priv fn StackScan.accesses(s: StackScan, p: Option<types.VarSymPtr>, is_read: bool) -> bool needs { arena.Memory } {
+    p is .Some(p) && s.copies(if is_read { p.get().getter } else { p.get().setter }, arena.Row<i64> {})
 }
 
 /// The same for the call of `getValue` or `setValue` that reads or writes a local delegated property.
-priv fn StackScan.calls_delegate(s: StackScan, v: types.VarSymPtr, is_read: bool) -> bool needs { arena.Memory } {
-    if v.is_nil() || v.get().delegate.is_nil() { return false }
+priv fn StackScan.calls_delegate(s: StackScan, v: Option<types.VarSymPtr>, is_read: bool) -> bool needs { arena.Memory } {
+    let v = v ?? { return false }
+    if v.get().delegate.is_none() { return false }
     let .VarStmt(d) = syntax.node(v.get().decl) else { return false }
     s.calls(if is_read { d.get().getter_call } else { d.get().setter_call })
 }
@@ -145,7 +146,7 @@ priv fn StackScan.calls_delegate(s: StackScan, v: types.VarSymPtr, is_read: bool
 /// Whether `f` is inline and its body, with the default values of the parameters `omitted`, starts with an empty stack.
 priv fn StackScan.copies(s: StackScan, f: Option<types.FunSymPtr>, omitted: arena.Row<i64>) -> bool needs { arena.Memory } {
     let f = f ?? { return false }
-    if !s.param.is_nil() { return false }
+    if s.param.is_some() { return false }
     if syntax.node(f.get().decl) is .FunDecl(d) { return (inline_accessor(d) || syntax.source_inline(.Some(f)).is_some()) && s.finds_in_body(d) }
     let .Some(body) = body_for(f, omitted) else { return false }
     let bits = arena.Row.of([f.get().contexts.len() + i for i in omitted.view()])
@@ -166,7 +167,7 @@ priv fn StackScan.calls(s: StackScan, x: Option<syntax.CallPtr>) -> bool needs {
     let x = x ?? { return false }
     let (f, d, omitted) = (x.get().sym, syntax.copied_function(x), omitted_parameters(x))
     let is_copy = d.is_some() || syntax.source_inline(f).is_none()
-    if s.param.is_nil() && (x.get().builtin == .ArrayInit || suspension_point(x) || is_copy && s.copies(f, omitted)) { return true }
+    if s.param.is_none() && (x.get().builtin == .ArrayInit || suspension_point(x) || is_copy && s.copies(f, omitted)) { return true }
     let called = if syntax.node(x.get().fun) is .Member(m) && m.get().name.is("invoke") { m.get().x } else { x.get().fun }
     match syntax.node(called) {
         .Ident(name) => { if x.get().invoke && s.is_lambda(name) { return true } }
@@ -217,10 +218,9 @@ priv fn omitted_parameters(x: syntax.CallPtr) -> arena.Row<i64> needs { arena.Me
 /// Whether `x` is the parameter that the search is for, or in the arguments themselves one that has an inlined lambda. For a parameter of the function that codegen
 /// writes, a caller in another module can pass one.
 priv fn StackScan.is_lambda(s: StackScan, x: syntax.IdentPtr) -> bool needs { arena.Memory } {
-    let v = x.get().sym
-    if v.is_nil() { return false }
-    if !s.param.is_nil() { return v == s.param }
-    s.is_own && (s.g.get().inline_params.get(v) || s.g.lambda_of(v) is .Some(_))
+    let v = x.get().sym ?? { return false }
+    if s.param is .Some(param) { return v == param }
+    s.is_own && (s.g.get().inline_params.get(v) || s.g.lambda_of(.Some(v)) is .Some(_))
 }
 
 /// Whether the code runs the lambda that is passed for parameter `i` itself, in its body or in a default value that the call uses, and not only in an object or
@@ -229,7 +229,7 @@ priv fn StackScan.runs(s: StackScan, code: CopiedCode, i: i64) -> bool needs { a
     if code.d is .Some(d) {
         let parts = [syntax.BlockPtr.node_of(d.get().body), d.get().expr_body].to_vec()
         for k in code.omitted.view() { parts.push(d.get().params.at(k).get().default) }
-        return (StackScan { is_own: false, param: code.call.get().function().get().params.at(i), ..s }).finds(parts)
+        return (StackScan { is_own: false, param: .Some(code.call.get().function().get().params.at(i)), ..s }).finds(parts)
     }
     let .Some(body) = code.body else { return true }
     let params = body.get().params

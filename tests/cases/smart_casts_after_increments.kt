@@ -77,9 +77,14 @@ fun main() {
 }
 // CASE: in a try where jumps stay in it or in the lambda
 class P(val n: Int)
-fun notReached(p: P?): Int { var q = p; if (q == null) return 0 try { run { q = P(4) }; error("x") } catch (e: Exception) { return q.n } }
-fun innerBreak(p: P?): Int { var q = p; if (q == null) return 0 try { for (i in 1..2) { run { q = P(i) }; println(); break }; q = P(3) } finally { println(q.n) } return 1 }
-fun innerContinue(p: P?): Int { var q = p; if (q == null) return 0 try { for (i in 1..2) { if (i == 1) continue; run { q = P(i) } }; q = P(3) } finally { println(q.n) } return 1 }
+fun notReached(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q = P(4) }; error("x") } catch (e: Exception) { return q.n } }
+fun innerBreak(p: P?): Int { var q = p; if (q == null) return 0
+    try { for (i in 1..2) { run { q = P(i) }; println(); break }; q = P(3) } finally { println(q.n) }
+    return 1 }
+fun innerContinue(p: P?): Int { var q = p; if (q == null) return 0
+    try { for (i in 1..2) { if (i == 1) continue; run { q = P(i) } }; q = P(3) } finally { println(q.n) }
+    return 1 }
 fun localReturn(p: P?): Int { var q = p; if (q == null) return 0; try { run { q = P(1); return@run }; q = P(3) } finally { println(q.n) }; return 1 }
 fun returnInside(p: P?): Int { var q = p; if (q == null) return 0; try { run { q = P(1); return 1 }; println() } finally { println(q.n) } }
 fun returnBefore(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { if (c) return 1; q = P(1) }; q = P(3) } finally { println(q.n) }; return 1 }

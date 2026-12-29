@@ -152,3 +152,71 @@ fun main() {
     println(Boolean("true"))
     println(Comparable())
 }
+
+// CASE: calls with lambdas in the arguments and values before `?.` that go past a built-in class
+// FILE: model/Model.kt
+package model
+class List<T> { companion object { val name = "n"; fun f() = "f" } }
+class Comparable(val x: String = "c")
+class Annotation(val x: String = "a")
+class Target(val x: Any?)
+class IntArray(val x: Any?)
+class Deprecated(val a: Any?, val b: Any?)
+class Array(val x: Any?)
+class Throwable(val x: Any?, val y: Int, val z: Int)
+// FILE: Main.kt
+import model.*
+fun go(x: Any?) { println(if (x == null) "null" else x::class.java.name + " " + x.toString().substringBefore("@")) }
+fun <T, R> ap(t: T, f: (T) -> R): R = f(t)
+fun main() {
+    go(List?.name)
+    go(List?.f())
+    go(ap("q", ::Annotation).x)
+    go(ap("q", ::Comparable).x)
+    go(Target("a".let { it }))
+    go(Target(run { 3 }))
+    go(IntArray(listOf("x").first { true }))
+    go(IntArray(listOf(1).first { true }))
+    go((IntArray(object { }).x == null).toString())
+    go(Deprecated("a".let { it }, 3))
+    go(Deprecated(listOf(1).map { it + 1 }, "x"))
+    go(Array(listOf("a").first { it == "a" }))
+    go(IntArray(3) { it })
+    go(IntArray("a") )
+    go(Throwable("a".let { it }, 1, 2))
+    go(Array(2) { it.toString() }.size)
+    go(IntArray(if (3 > 2) "a" else "b"))
+    go(IntArray(when { else -> 3 }))
+}
+
+// CASE: references to built-in classes without an expected function type
+// NAMES:
+fun f(x: Any?) = x
+val a: Any? = ::IntArray
+val b = ::Deprecated
+val c = f(::Target)
+val d: Any? = ::Array
+val e = ::IntProgression
+val g: (Int) -> IntArray = ::IntArray
+val h = listOf(3).map(::IntArray)
+
+// CASE: a class without a companion object as the receiver of an operator
+// NAMES:
+// ONLY OURS: Main.kt:14:15: NO_COMPANION_OBJECT
+// ONLY OURS: Main.kt:15:5: NO_COMPANION_OBJECT
+class X {
+    companion object {
+        operator fun not() = 1
+        operator fun unaryPlus() = 1
+        operator fun iterator() = listOf(1).iterator()
+        operator fun get(i: Int) = "a"
+        operator fun set(i: Int, v: String) {}
+    }
+}
+fun main() {
+    class X(y: Int)
+    println(!X)
+    println(+X)
+    for (i in X) println(i)
+    X[1] += "b"
+}

@@ -7,6 +7,7 @@ public class Runs {
     public static void none(Runnable runnable) { runnable.run(); }
 }
 // CASE: Unit that a lambda gives to Java
+// FILE: Main.kt
 import java.util.concurrent.*
 import java.util.function.*
 fun show(c: Callable<Unit>) = println(c.call())
@@ -40,6 +41,7 @@ fun main() {
     Runs.none { println("none") }
 }
 // CASE: Unit in maps of Java
+// FILE: Main.kt
 import java.util.concurrent.ConcurrentHashMap
 fun main() {
     val m = java.util.WeakHashMap<String, Unit>()
@@ -58,6 +60,7 @@ fun main() {
     println(c)
 }
 // CASE: Unit that a lambda gives to functional interfaces of Kotlin
+// FILE: Main.kt
 fun interface Make<T> { fun make(x: Int): T }
 fun interface Plain { fun make(): Unit }
 fun interface Both<A, B> { fun both(a: A): B; fun twice(a: A): B { both(a); return both(a) } }
@@ -76,4 +79,52 @@ fun main() {
     println(inlined { println(it) }.make(3))
     val any: Make<*> = m
     println(any.make(4))
+}
+// CASE: Unit that a lambda gives to an interface which others extend
+// FILE: Main.kt
+fun interface G<T> { fun g(): T; fun twice(): T { g(); return g() } }
+fun interface GU : G<Unit>
+fun any(g: G<*>) { println(g.g()); println(g.twice()) }
+fun main() {
+    any(GU { println("a") })
+    any(G<Unit> { println("b") })
+    any(GU { })
+    val g = GU { println("c") }
+    println(g.g())
+}
+// CASE: Unit that a lambda gives to an interface with DefaultImpls
+// OPTIONS: -jvm-default=disable
+// FILE: Main.kt
+fun interface G<T> { fun g(): T; fun twice(): T { g(); return g() } }
+fun interface GU : G<Unit>
+fun any(g: G<*>) { println(g.g()); println(g.twice()) }
+fun main() {
+    any(GU { println("a") })
+    any(G<Unit> { println("b") })
+    any(GU { })
+}
+// CASE: Unit that a reference to a property gives
+// FILE: Main.kt
+import kotlin.reflect.*
+class C { val q: Unit get() = println("q"); var v: Unit = Unit }
+class D<T>(val t: T)
+val w: Unit get() = println("w")
+val String.e: Unit get() = println("e $this")
+fun <T, R> List<T>.mine(f: (T) -> R) = map { f(it) }
+fun main() {
+    val r: KProperty1<C, *> = C::q
+    println(r.get(C()))
+    val top: KProperty0<*> = ::w
+    println(top.get())
+    println(top())
+    val bound: KProperty0<*> = C()::q
+    println(bound.get())
+    println((::w).get())
+    println(listOf(C()).mine(C::q))
+    println(listOf("a").mine(String::e))
+    println(listOf(D(Unit)).mine(D<Unit>::t))
+    val m: KMutableProperty1<C, Unit> = C::v
+    m.set(C(), Unit)
+    println(m.get(C()))
+    println(java.util.concurrent.Callable(::w).call())
 }

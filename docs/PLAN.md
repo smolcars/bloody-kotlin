@@ -649,16 +649,23 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
-- The type of an `override val` that is an extension property isn't compared with that of the overridden one:
-  `override val String.e get() = 7` for a `val String.e get() = ""`. A call through the supertype then fails with
-  a `ClassCastException`.
 - `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`,
   and the same with `Base<String?>` and `fun p(x: String)`: JetBrains' reports a "platform declaration clash", as both
   need an `access$p$jd`. Ours calls the `p` of `I` for both. For `interface I : Base<Number> { fun Number.p() = "I" }`
   and a `class C : S(), I`, with an `open class S : Base<Number>`, ours stops with an internal error that has no place.
-- A class that delegates to an interface, or has its members from a `DefaultImpls`, keeps the `T` of a `Base<T>` in the
-  bounds of a `<U : T> id(x: U)`: it has an `id(Object)` where JetBrains' has an `id(Number)`, with a generic
-  signature that Java can't read. Calls of it can't infer `U`.
+- `@JvmInline value class W(val i: Int) : Base<V>` for an `interface Base<T> { fun p(x: T): Any = "B" }` and a value
+  class `V`: JetBrains' gives it a static `p-Wv3fJ18(int, String)`, ours a `p-impl(int, Object)`. JetBrains' code that
+  calls `W(1).p(V(""))` of a library that ours compiled fails with a `NoSuchMethodError`.
+- With `-jvm-default=disable`, `abstract class C : S(), J` for an `open class S : Base<V>` that inherits a `val x: Any`
+  with a body, and an `interface J : Base<V> { override val x: String }`: refused, as the types don't match.
+- `with(c) { 1.p.length }` for a `class C : W, N` with `interface N : W` that overrides `val Int.p: Any` as a `String`: the
+  first interface's property counts, so that `length` is unresolved. For functions the more specific one
+  does, unless its type is inferred: `override fun k(x: Int) = "n"` for an `Any`.
+- Errors of calls of a member with a bounded type parameter have other names than JetBrains': `"".held` for a
+  `val <U : Int> U.held` says CANNOT_INFER_PARAMETER_TYPE, not UNRESOLVED_REFERENCE_WRONG_RECEIVER, and
+  `d.list(listOf(""))` for a `fun <U : List<Int>> list(x: U)` lacks the ARGUMENT_TYPE_MISMATCH at its argument.
+- An `internal abstract override val a` for a protected `a` that overrides a public one says CANNOT_WEAKEN_ACCESS_PRIVILEGE
+  beside CANNOT_CHANGE_ACCESS_PRIVILEGE. JetBrains' compares it with the nearest one only, as ours does for extensions.
 - `super<S>.mk()` for an `open class S : J` that JetBrains' compiled, with `interface Base<T> { fun mk(): T? = null }`
   and `interface J : Base<V>` for a value class `V`: it calls the bridge `mk()` of `S` and not its `mk-…()`, and so
   the override again, without an end. A class that ours compiled has no `mk-…()`, so that JetBrains' code for that call

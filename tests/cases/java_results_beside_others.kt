@@ -130,3 +130,17 @@ fun use(d: Dia, d2: Dia2, m2: M2, k: KC, w: Wide, w2: Wide2) {
     w.q(null)
 }
 fun main() {}
+// CASE: override of one of two methods whose parameters differ
+// NAMES:
+// FILE: Above.java
+import org.jetbrains.annotations.*; public interface Above { Above foo(@NotNull String name); }
+// FILE: Below.java
+import org.jetbrains.annotations.*; public interface Below extends Above { @NotNull Below foo(@Nullable String name); }
+// FILE: Main.kt
+abstract class Kotlins : Above { override fun foo(name: String): Above = this }
+abstract class First : Kotlins(), Below { abstract override fun foo(name: String?): Below }
+abstract class Second : Below, Kotlins() { abstract override fun foo(name: String?): Below }
+abstract class Third : Kotlins(), Below { abstract override fun foo(name: String): Below }
+abstract class Neither : Kotlins(), Below
+fun use(a: First, b: Below) { a.foo(null); b.foo(null) }
+fun main() {}

@@ -761,3 +761,30 @@ fun f(start: Out, end: Out) {
     two(run { o = end; 1 }, if (o.i.e != E.X) (when (o.i.e) { E.Y -> "y"; E.Z -> "z" }) else "x")
 }
 fun main() { f(Out(In(E.X)), Out(In(E.Y))) }
+// CASE: a value that fits, assigned on one way through a loop in the branch that goes on
+// REJECT: nullable
+fun f(start: String?, c: Boolean): Int {
+    var s: String? = start
+    if (s == null) return 0 else { for (i in 1..2) { if (c) s = "a" }; println("set") }
+    return s.length
+}
+fun main() { println(f("abc", true)) }
+// CASE: an object that fits, assigned on one way through a loop in the branch that goes on
+// REJECT: exhaustive
+sealed interface S
+object A : S
+object B : S
+fun f(start: S, c: Boolean): String {
+    var s: S = start
+    if (s !is B) return "a" else { for (i in 1..2) { if (c) s = B }; println("set") }
+    return when (s) { is B -> "b" }
+}
+fun main() { println(f(B, true)) }
+// CASE: a value that fits, assigned by the initializer of an object
+// REJECT: nullable
+fun f(start: String?): Int {
+    var s: String? = start
+    if (s == null) return 0 else { val o = object { val n = run { s = "a"; 1 } }; println(o.n) }
+    return s.length
+}
+fun main() { println(f("abc")) }

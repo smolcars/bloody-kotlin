@@ -27,6 +27,8 @@ fun calls(c: Boolean, size: Long, maybe: Long?, sizes: List<Long>) {
     println(size > last(size, log(1)))
     println(1.5 * last(size, if (c) log(1) else 2))
     println(size + run { if (c) log(1) else 2 })
+    println(size + run { if (c) log(1) else log(2) })
+    println(size + run { maybe ?: log(4) })
     println(size + sizes.fold(log(0)) { a, _ -> a + 1 })
 }
 

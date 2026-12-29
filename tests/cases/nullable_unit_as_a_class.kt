@@ -45,7 +45,24 @@ fun Any.ofAny() = "any $this"
 fun <T : Any> notNull(value: T) = "not null $value"
 fun takesAll(vararg all: Unit?) = all.toList()
 
+interface Key<T>
+class NullKey<T : Any>(val of: Key<T>) : Key<T?>
+class PairKey<A, B>(val first: Key<A>, val second: Key<B>) : Key<Pair<A, B>> { override fun toString() = "PairKey" }
+object UnitKey : Key<Unit>
+object StringKey : Key<String>
+fun <T> itself(value: T): T = value
+fun <T> keep(key: Key<T>, value: T) = "$key $value"
+val keys = arrayOf<Key<*>>(PairKey(NullKey(UnitKey), StringKey), PairKey(StringKey, NullKey(UnitKey)), PairKey(UnitKey, NullKey(UnitKey)))
+val lazyKey: Lazy<Key<*>> = lazy { PairKey(NullKey(UnitKey), StringKey) }
+class In<T>(val value: T)
+fun <T : Any> orNull(x: In<T>): In<T?> = In(x.value)
+fun <K, V> two(a: In<K>, b: In<V>) = "${a.value} ${b.value}"
+fun <K, V> paired(a: In<K>, b: In<V>): In<Pair<K, V>> = In(a.value to b.value)
+
 fun main() {
+    println("${keys.toList()} ${lazyKey.value} ${itself<Key<Pair<Unit?, String>>>(PairKey(NullKey(UnitKey), StringKey))}")
+    println(keep(PairKey(NullKey(UnitKey), StringKey), null to "a") + keep<Pair<Unit?, String>>(PairKey(NullKey(UnitKey), StringKey), Unit to "a"))
+    println(two(orNull(In(Unit)), In(1)) + two(In(1), orNull(In(Unit))) + paired(orNull(In(Unit)), In(1)).value + orNull(paired(In(Unit), orNull(In(Unit)))).value)
     for (saved in listOf(Unit, null)) {
         println("${byName(saved)} ${byQualifiedName(saved)} ${byType(saved)} ${byBound(saved)} ${narrowed(saved)}")
         println("${compared(saved, Unit)} ${compared(saved, "a")} ${checked(saved)} ${members(saved)}")

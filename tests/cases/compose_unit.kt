@@ -9,6 +9,7 @@ class InList(val list: List<Unit?>)
 
 @Composable fun Takes(saved: Unit?, plain: Unit, other: Int) { Shows(saved) }
 @Composable fun Shows(saved: Unit?, optional: Optional = Optional(saved)) {}
+@Composable fun Defaults(plain: Unit = Unit, saved: Unit? = plain, other: Unit = plain) { Takes(saved, other, 1) }
 @Composable fun gives(saved: Unit?): Unit? = saved
 @Composable fun <T : Unit?> Generic(saved: T, content: @Composable (T) -> Unit) { content(saved) }
 

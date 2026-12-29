@@ -6,17 +6,32 @@ namespace check
 /// `if (e == E.A) return`.
 pub fn CheckerPtr.equal_exclusions(c: check.CheckerPtr, x: syntax.BinaryPtr, if_true: arena.Row<check.Narrow>, if_false: arena.Row<check.Narrow>) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
     for (value, constant) in [(x.get().x, x.get().y), (x.get().y, x.get().x)] {
-        let covered = check.Coverage {}
-        covered.add(constant)
-        // `x != null` is a smart cast already.
-        covered.null = false
-        if covered.is_empty() { continue }
+        let .Some(covered) = covered_by(constant) else { continue }
         let key = c.narrow_key_of(value) ?? { continue }
-        let others = check.other_values(key.t, covered)
+        if !covered.may_be_ruled_out_of(key.t) { continue }
+        let others = check.other_values(covered)
         let is_unequal = x.get().op == syntax.NE || x.get().op == syntax.NOT_EQ_EQ
         return if is_unequal { (c.excluding(if_true, key, covered), c.excluding(if_false, key, others)) } else { (c.excluding(if_true, key, others), c.excluding(if_false, key, covered)) }
     }
     (if_true, if_false)
+}
+
+/// What the constant `x` covers in a `when`, if that can compare a value with it: `true`, an enum entry or an object. `x != null` is a smart cast already.
+fn covered_by(x: syntax.Node) -> Option<check.Coverage> needs { arena.Memory } {
+    let covered = check.Coverage {}
+    covered.add(x)
+    covered.null = false
+    if covered.is_empty() { .None } else { .Some(covered) }
+}
+
+/// Whether comparing a `t` with what `constant` covers tells K2 which values it isn't. After `if (x == true) return` an `x` that wasn't known to be a Boolean may still be `true` to it.
+fn Coverage.may_be_ruled_out_of(constant: check.Coverage, t: types.Type) -> bool needs { arena.Memory } { !constant.is_true && !constant.is_false || t.non_null().kind == .Bool }
+
+/// The subclasses of sealed classes that a value isn't of where it's a `target`.
+fn other_classes(target: types.Type) -> Option<check.Coverage> needs { arena.Memory } {
+    if target.kind != .Class { return .None }
+    let others = check.Coverage { classes: sealed_siblings(target.class_symbol()) }
+    if others.is_empty() { .None } else { .Some(others) }
 }
 
 /// The smart casts `narrows`, where the value of `key` isn't one of `others` either. That goes to its last smart cast in them, or to one of its own of the type that it has here.
@@ -66,14 +81,13 @@ priv fn CheckerPtr.narrowed_again(c: check.CheckerPtr, now: types.Type, t: types
     // The last cast comes first in an intersection.
     let (parts, both) = (t.param().get().bounds, now)
     for i in 1..parts.len() + 1 {
-        let part = parts.at(parts.len() - i)
-        both = c.narrowed_again(both, if t.is_nullable { part.nullable() } else { part })
+        both = c.narrowed_again(both, check.part_as_in(parts.at(parts.len() - i), t))
     }
     both
 }
 
 /// The index in `narrows` of the last one of the value of `key`, or -1.
-priv fn last_of(narrows: arena.Row<check.Narrow>, key: check.Narrow) -> i64 needs { arena.Memory } {
+fn last_of(narrows: arena.Row<check.Narrow>, key: check.Narrow) -> i64 needs { arena.Memory } {
     let last = -1i64
     for i in 0..narrows.len() { if narrows.at(i).sym == key.sym && narrows.at(i).recv == key.recv { last = i } }
     last
@@ -112,8 +126,8 @@ fn excluded_on_all(paths: [Option<arena.Ref<check.Coverage>>], has_same_type: bo
     let common = check.Coverage {
         null: !known.any({ other => !other.null }), is_true: may_be_null && !known.any({ other => !other.is_true }), is_false: may_be_null && !known.any({ other => !other.is_false }), assigned: first.assigned,
     }
-    let entries = first.owned.walk()
-    while entries.next() is .Some((entry, _)) { if !known.any({ other => !other.owned.has(entry) }) { common.add_entry(.Some(entry.class), entry.name) } }
+    let entries = first.entries.walk()
+    while entries.next() is .Some((entry, _)) { if !known.any({ other => !other.entries.has(entry) }) { common.entries.put(entry, true) } }
     for i in 0..first.classes.len() {
         let class = first.classes.at(i)
         if !known.any({ other => !other.classes.any_match({ own => own == class }) }) { common.classes.push(class) }
@@ -147,36 +161,52 @@ fn excluded_by_both(known: Option<arena.Ref<check.Coverage>>, more: arena.Ref<ch
 /// Whether `covered` has all that `other` covers. Null only counts for a value that `may_be_null`: `b == false` covers it too, also for a `Boolean`.
 priv fn does_cover_all(covered: check.Coverage, other: check.Coverage, may_be_null: bool) -> bool needs { arena.Memory } {
     if may_be_null && other.null && !covered.null || other.is_true && !covered.is_true || other.is_false && !covered.is_false { return false }
-    let names = other.entries.walk()
-    while names.next() is .Some((name, _)) { if !covered.entries.has(name) { return false } }
-    let entries = other.owned.walk()
-    while entries.next() is .Some((entry, _)) { if !covered.owned.has(entry) { return false } }
+    let entries = other.entries.walk()
+    while entries.next() is .Some((entry, _)) { if !covered.entries.has(entry) { return false } }
     !other.classes.any_match({ class => !covered.classes.any_match({ own => own == class }) }) && !other.types.any_match({ t => !covered.types.any_match({ own => types.Type.same(own, t) }) })
 }
 
-/// The values of type `t`, a Boolean, an enum or a sealed class, that one that equals the constant that `constant` covers isn't: null, the other Boolean, the other entries, or the
-/// subclasses that its class isn't.
-fn other_values(t: types.Type, constant: check.Coverage) -> check.Coverage needs { arena.Memory } {
+/// The values that one that equals the constant that `constant` covers isn't: null, the other Boolean, the other entries of its enum, or the subclasses of sealed classes that an
+/// object isn't.
+fn other_values(constant: check.Coverage) -> check.Coverage needs { arena.Memory } {
     let others = check.Coverage { null: true }
-    let value = t.non_null()
     if constant.is_true != constant.is_false {
         others.is_true = constant.is_false
         others.is_false = constant.is_true
-    } else if value.kind == .Class && constant.entries.len() == 1 {
-        value.class_symbol().ensure()
-        let names = value.class_symbol().get().entries
-        for i in 0..names.len() { if !constant.entries.has(names.at(i)) { others.add_entry(value.class, names.at(i)) } }
-    } else if value.kind == .Class && constant.classes.len() == 1 { others.add_other_subclasses(value.class_symbol(), constant.classes.at(0)) }
+    }
+    let entries = constant.entries.walk()
+    if entries.next() is .Some((entry, _)) {
+        entry.class.ensure()
+        for name in entry.class.get().entries.view() { if !name.eq(entry.name) { others.entries.put(check.EnumEntry { class: entry.class, name: name }, true) } }
+    }
+    if constant.classes.len() == 1 { others.classes = sealed_siblings(constant.classes.at(0)) }
     others
 }
 
-/// Adds the subclasses of `sealed_class` that an instance of `class` isn't.
-fn Coverage.add_other_subclasses(mut others: check.Coverage, sealed_class: types.ClassSymPtr, class: types.ClassSymPtr) needs { arena.Memory } {
-    if !sealed_class.get().sealed || sealed_class.is_subclass_of(class) { return }
-    let subclasses = sealed_class.get().subclasses
-    for i in 0..subclasses.len() {
-        let subclass = subclasses.at(i)
-        if subclass.is_subclass_of(class) { continue }
-        if class.is_subclass_of(subclass) { others.add_other_subclasses(subclass, class) } else { others.classes.push(subclass) }
+/// The classes that an instance of `class` isn't, of those that a `when` over a sealed class that it extends has to cover. As in K2, that leaves out those that may have a subclass with it, an
+/// interface or an open class beside an interface, whether they have one or not.
+fn sealed_siblings(class: types.ClassSymPtr) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
+    let above = arena.Table<types.ClassSymPtr, bool> {}
+    class.supertypes({ s =>
+        above.put(s, true)
+        true
+    })
+    let (siblings, seen) = (arena.Row<types.ClassSymPtr> {}, arena.Table<types.ClassSymPtr, bool> {})
+    let superclasses = above.walk()
+    while superclasses.next() is .Some((s, _)) { if s != class { add_siblings(s, class, above, mut seen, mut siblings) } }
+    siblings
+}
+
+/// Adds the siblings of `class`, which is among `above` with its superclasses, among the subclasses of `sealed_class`, if that's sealed.
+priv fn add_siblings(sealed_class: types.ClassSymPtr, class: types.ClassSymPtr, above: arena.Table<types.ClassSymPtr, bool>, mut seen: arena.Table<types.ClassSymPtr, bool>, mut siblings: arena.Row<types.ClassSymPtr>) needs { arena.Memory } {
+    if !sealed_class.get().sealed { return }
+    for subclass in sealed_class.get().subclasses.view() {
+        if seen.has(subclass) { continue }
+        seen.put(subclass, true)
+        subclass.ensure()
+        add_siblings(subclass, class, above, mut seen, mut siblings)
+        // Of a sealed class only its subclasses count, unless it has instances of its own.
+        if subclass.get().sealed && !check.java_open_sealed(subclass) || above.has(subclass) { continue }
+        if class.get().final || !subclass.is_subclass_of(class) && (subclass.get().final || !class.get().interface && !subclass.get().interface) { siblings.push(subclass) }
     }
 }

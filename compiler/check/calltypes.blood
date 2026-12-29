@@ -420,7 +420,7 @@ priv fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let waits = sys.get().lambdas.any_match({ pending => !c.is_listed_reference(pending.l) && !c.is_plain_lambda(pending) }) || sys.get().cl_atoms.len() > 0 || sys.get().csr_atoms.len() > 0
     let builds = c.in_builder() || want.has_vars()
-    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.becomes_unit(x, cd) && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) {
+    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.becomes_unit(x, cd) && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) && open_result(cd).has_vars() {
         return .None
     }
     if c.becomes_unit(x, cd) {
@@ -469,18 +469,24 @@ priv fn CheckerPtr.is_unknown_alone(c: CheckerPtr, x: syntax.CallPtr, cd: check.
 /// The same in a place that expects a `want`, if that is a type.
 priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let before = c.before_bodies(sys)
-    let found = c.solve_with(x, cd, sys, want)
-    if found.is_none() && before is .Some(before) {
-        c.undo_bodies(sys, before)
-        if !c.call_notes().get().call_faults.has(x) {
-            c.call_notes().get().given_up.set(x, true)
-            for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
-        }
+    let found = c.solve_with(x, cd, sys, want, false)
+    if found.is_some() { return found }
+    if before is .Some(before) { c.undo_bodies(sys, before) }
+    if want.kind != .Invalid && open_result(cd).has_vars() && c.call_notes().get().call_faults.has(x) {
+        // The type can be a hint of an operator: `run { "a" } in 0..2` for an `IntRange.contains(String)`. What is wrong with the call is wrong without it.
+        let start = c.before_bodies(sys)
+        let _ = c.solve_with(x, cd, sys, check.NO_WANT, true)
+        if start is .Some(start) { c.undo_bodies(sys, start) }
     }
-    found
+    if before.is_some() && !c.call_notes().get().call_faults.has(x) {
+        c.call_notes().get().given_up.set(x, true)
+        for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
+    }
+    .None
 }
 
-priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+/// With `is_trial`, only looks for what is wrong.
+priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type, is_trial: bool) -> Option<types.Type> needs { arena.Memory } {
     let v = infer.Solver.new()
     let read = BranchReading { sys: .Some(sys) }
     let expects = want.kind != .Invalid
@@ -507,6 +513,7 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
         if passed { c.note_null_argument(x, cd, want) }
         return .None
     }
+    if is_trial { return .None }
     if expects && !v.system.is_subtype(.Strict, ty, wanted) {
         if !c.is_operand(x) && read.lambdas.is_empty() && from_infer(c, mut v.system.types, ty) is .Some(found) {
             // The `J<String?>` of `id(J(null))` can fit a `J<String>`, but no String? fits a String.
@@ -668,15 +675,19 @@ priv fn with_platform_arguments(t: types.Type) -> types.Type needs { arena.Memor
 /// of. `errors` is how many errors there were before.
 fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t: types.Type, errors: i64) -> types.Type needs { arena.Memory } {
     let fault: Option<infer.Fault> = .None
+    let certain: Option<CallFault> = .None
     let v = infer.Solver.new()
     if c.get().diagnostics.errs.len() == errors {
         let before = c.before_bodies(sys)
         if c.solve_tree(mut v, x, sys, mut fault) is .Some(found) { return found }
+        if fault.is_some() { certain = c.certain_fault(mut v) }
         if before is .Some(before) { c.undo_bodies(sys, before) }
     }
     if c.call_notes().get().first_trees.find(x) is .Some(first) {
         c.close_tree(x, first)
-        return c.expr(x, check.NO_WANT)
+        let t = c.expr(x, check.NO_WANT)
+        if c.get().diagnostics.errs.len() == errors && certain is .Some(fault) { c.report_certain(x, fault) }
+        return t
     }
     if c.get().diagnostics.errs.len() > errors { c.excuse_joined(x, false) }
     sys.link_tree()
@@ -686,6 +697,7 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
         // The older rules don't know that a signed literal is none beside an unsigned one.
         if v.system.types.is_literal(lower) || v.system.types.is_literal(upper) { c.report_fault(mut v, x, t, found) }
     }
+    if c.get().diagnostics.errs.len() == errors && certain is .Some(fault) { c.report_certain(x, fault) }
     syntax.node(x).set_type(t)
     sys.write_types(x)
     t
@@ -771,6 +783,10 @@ fn CheckerPtr.with_misfit(c: CheckerPtr, x: syntax.CallPtr, t: types.Type, error
 /// anonymous function has no receiver.
 // shortcut: other faults are left to the older rules, until the inference finds none in valid calls of Java, with references or with bounds that name themselves.
 priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr) needs { arena.Memory } {
+    if c.certain_fault(mut v) is .Some(fault) { c.call_notes().get().call_faults.set(x, fault) }
+}
+
+priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver) -> Option<CallFault> needs { arena.Memory } {
     for fault in v.system.faults().to_vec() {
         let (found, wanted) = (types.INVALID_TYPE, types.INVALID_TYPE)
         match fault {
@@ -783,8 +799,9 @@ priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax
             .LambdaShape { expected } => { if !(v.system.types.node(expected) is .Class { class, .. } && class.raw >= infer.ClassId.FIRST_HOST && symbol(class).get().func) { continue } }
             _ => continue
         }
-        return c.call_notes().get().call_faults.set(x, CallFault { found, wanted })
+        return .Some(CallFault { found, wanted })
     }
+    .None
 }
 
 /// The types `lower` and `upper` of a mismatch, if it is one for sure.
@@ -794,28 +811,33 @@ priv fn CheckerPtr.certain_mismatch(c: CheckerPtr, mut arena: infer.Types, lower
     let found = if is_literal { types.INT_TYPE } else { from_infer(c, mut arena, lower) ?? { return .None } }
     let wanted = from_infer(c, mut arena, upper) ?? { return .None }
     let is_number = !is_literal && types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) })
-    if is_number || c.never_fits(found, wanted) { .Some((found, wanted)) } else { .None }
+    // K2 lets more nulls through for Java than the inference does.
+    if is_number || c.never_fits(found, wanted, !arena.knows_flexible()) { .Some((found, wanted)) } else { .None }
 }
 
-/// Whether a `found` is surely no `wanted`. A null isn't enough, as K2 lets more of them through for Java. Numbers can be literals of another type, and functions can be converted.
-priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Type) -> bool needs { arena.Memory } {
+/// Whether a `found` is surely no `wanted`. A null is only enough if `nulls_count`. Numbers can be literals of another type, and functions can be converted.
+/// An `Array<Dog>` can still become an `Array<Animal>`: the call in `return@label arrayOf(Dog())` is typed without the type that is expected.
+priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Type, nulls_count: bool) -> bool needs { arena.Memory } {
+    if nulls_count && found.is_nullable && !found.is_platform && (found.kind == .Null || is_certain_class(found)) && is_certain_class(wanted) && !types.may_be_null(wanted) { return true }
     let found = found.non_null()
     if found.is_intersection() { return is_certain_class(wanted) && !c.subtype(found, wanted) }
-    if !is_certain_class(found) || !is_certain_class(wanted) || found.is_numeric() && wanted.is_numeric() || c.subtype(found, wanted) { return false }
+    // Nothing else is a `Nothing`, and only a function becomes an object of a functional interface.
+    let is_wanted_certain = is_certain_class(wanted) || wanted.kind == .Nothing && !wanted.is_platform || check.is_builtin(found) && !wanted.is_platform && check.sam_interface(wanted)
+    if !is_certain_class(found) || !is_wanted_certain || found.is_numeric() && wanted.is_numeric() || c.subtype(found, wanted) { return false }
     if wanted.args.is_empty() { return true }
     let .Some(own) = c.as_super(found, wanted.class) else { return true }
     if own.args.len() != wanted.args.len() { return false }
     let parameters = wanted.class_symbol().get().type_params
     ([i for i in 0..std.num.min(parameters.len(), own.args.len())]).any({ i =>
         let (a, b) = (own.args.at(i), wanted.args.at(i))
-        let is_exact = a.variance == .Invariant && b.variance == .Invariant && parameters.at(i).get().var == .Invariant
-        a.variance is .Invariant | .Out && b.variance is .Invariant | .Out && parameters.at(i).get().var != .In && c.never_fits(a.t, b.t) || is_exact && c.never_fits(b.t, a.t)
+        let takes = b.variance == .In || b.variance == .Invariant && parameters.at(i).get().var == .In
+        if takes { a.variance is .Invariant | .In && c.never_fits(b.t, a.t, nulls_count) } else { a.variance is .Invariant | .Out && b.variance is .Invariant | .Out && c.never_fits(a.t, b.t, nulls_count) }
     })
 }
 
-/// Whether `t` is a class, and neither a function, an interface for one nor a type that Java leaves open to be null.
+/// Whether `t` is a class or a type parameter, and neither a function, an interface for one nor a type that Java leaves open to be null.
 priv fn is_certain_class(t: types.Type) -> bool needs { arena.Memory } {
-    !t.is_platform && (check.is_builtin(t) && t.kind != .Unit || t.kind == .Any || t.kind == .Class && !t.is_func() && !check.any_function(t) && !check.kcallable(t) && !check.sam_interface(t))
+    !t.is_platform && (check.is_builtin(t) || t.kind == .Any || t.kind == .TypeParam || t.kind == .Class && !t.is_func() && !check.any_function(t) && !check.kcallable(t) && !check.sam_interface(t))
 }
 
 /// Forgets what `note_call_fault` found in `x`, and reports it if the older rules `are_done` with the call and have reported nothing since there were `errors`.
@@ -823,8 +845,12 @@ fn CheckerPtr.report_call_fault(c: CheckerPtr, x: syntax.CallPtr, errors: i64, a
     let .Some(fault) = c.call_notes().get().call_faults.find(x) else { return }
     c.call_notes().get().call_faults.remove(x)
     if !are_done || c.get().diagnostics.errs.len() != errors { return }
-    if fault.found.kind != .Invalid && fault.wanted.kind != .Invalid { return c.branch_mismatch(x.as_node(), fault.found, fault.wanted) }
-    c.report(syntax.start_pos(x.as_node()), "ARGUMENT_TYPE_MISMATCH", "a function that is passed to this call has other parameters than expected")
+    c.report_certain(x.as_node(), fault)
+}
+
+priv fn CheckerPtr.report_certain(c: CheckerPtr, x: syntax.Node, fault: CallFault) needs { arena.Memory } {
+    if fault.found.kind != .Invalid && fault.wanted.kind != .Invalid { return c.branch_mismatch(x, fault.found, fault.wanted) }
+    c.report(syntax.start_pos(x), "ARGUMENT_TYPE_MISMATCH", "a function that is passed to this call has other parameters than expected")
 }
 
 /// Whether the inference found a type of `x` that doesn't fit the expected one. It's forgotten.
@@ -848,7 +874,7 @@ priv fn CheckerPtr.solve_tree(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node
     c.declare_missing(mut v.system.types, mut read.odd)
     let made = c.branch_operand(mut v, BranchValue { x: .Some(x) }, .Independent, mut read)
     if read.odd || !v.system.faults().is_empty() {
-        if !read.odd { fault = .Some(v.system.faults()[0]) }
+        if (!read.odd || read.is_faulty) && !v.system.faults().is_empty() { fault = .Some(v.system.faults()[0]) }
         return .None
     }
     if !c.take_all(mut v, read, sys) { return .None }

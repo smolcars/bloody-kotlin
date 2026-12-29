@@ -3,7 +3,7 @@
 // FILE: Main.kt
 interface I { var Int.v: Unit; var w: Unit }
 class A : I {
-    override var Int.v: Unit get() = Unit set(v) { println("set v$this $v") }
+    override var Int.v: Unit get() = Unit; set(v) { println("set v$this $v") }
     override var w: Unit = Unit; get() { println("get w"); return field } set(v) { println("set w $v"); field = v }
 }
 var String.top: Unit get() = println("get top $this")

@@ -45,3 +45,38 @@ fun main(d: D, e: E) {
     with(d) { 1.held = listOf("") }
     val x: String = d.same(1)
 }
+// CASE: in classes with bounds of their own
+interface I<T> { fun <U : T> f(x: U): U = x; fun <U : T> U.e(): U = this; val <U : T> U.p: U get() = this; fun <U : T> two(x: U, y: List<T>): U = x }
+class ByDelegate<Q : Number>(b: I<Q>) : I<Q> by b { fun inside(q: Q): Q = f(q).e().p }
+class Own<Q : Number> : I<Q> { override fun <U : Q> f(x: U): U { print("own "); return x }; override fun <U : Q> U.e(): U { print("own "); return this } }
+class Inherits<Q : CharSequence> : I<Q>
+class O : I<Int>
+interface Wide<T> { fun <U : T> get(x: U): Any = "wide"; fun <U : T> U.ext(): Any = "wide" }
+interface Narrow<Q : Number> : Wide<Q> { override fun <U : Q> get(x: U): String = "narrow"; override fun <U : Q> U.ext(): String = "narrow" }
+class WideFirst : Wide<Int>, Narrow<Int>
+class Overloads<Q : Number> : I<Q> { fun <U : Comparable<U>> f(x: U): String = "comparable" }
+fun main() {
+    val d = ByDelegate<Int>(O())
+    println(d.f(2) + d.f<Int>(3) + d.two(1, listOf(4)) + d.inside(5))
+    with(d) { println(f(1) + 4.e() + 5.e<Int>() + 6.p) }
+    val o = Own<Long>()
+    println(o.f(2L) + 1); println(o.f<Long>(3L) + 1)
+    with(o) { println(f(4L) + 5L.e()) }
+    println(Inherits<String>().f("abc").length); with(Inherits<String>()) { println("abcd".e().length) }
+    println(WideFirst().get(1).length); with(WideFirst()) { println(1.ext().length) }
+    println(Overloads<Int>().f("a"))
+}
+// CASE: that don't fit an override
+// NAMES:
+interface Base<T> { fun <U : T> same(x: U): U = x; fun <U : T> U.ext(): U = this }
+class D(b: Base<Int>) : Base<Int> by b
+class F : Base<Int> { override fun <U : Int> same(x: U): U = x }
+class G<Q : Number> : Base<Q> { override fun <U : Q> same(x: U): U = x }
+fun main(d: D, f: F, g: G<Int>) {
+    d.same<String>("")
+    f.same<String>("")
+    f.same("")
+    g.same<String>("")
+    g.same("")
+    with(d) { "".ext() }
+}

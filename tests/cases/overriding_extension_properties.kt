@@ -55,6 +55,7 @@ open class H { open val String.k: Int get() = 1 }
 open class H2 : H() { final override val String.k get() = 2 }
 class H3 : H2() { override val String.k get() = 2 }
 // CASE: visibility
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // NAMES:
 open class A {
     protected open val String.a: Int get() = 1
@@ -141,3 +142,57 @@ class B : LI { override val Int.b: Number get() = 1; override val String.a: Noth
 class C : LC<Int>() { override val Int.c: List<Number> get() = listOf(); override val Int.d: Int get() = 1 ;}
 class D : LC<Int>() { override val Int.c: MutableList<Int> get() = mutableListOf(); override var Int.d: Int get() = 1; set(v) {} }
 class E : LC<Int>() { override val Int.c get() = listOf(this) }
+// CASE: beside private ones
+open class S { private val String.a: Int get() = 1; private var Int.b: Int get() = 1; set(v) {}; fun t() = "".a + 1.b }
+interface I { val String.a: String }
+open class T : S() { val String.a: String get() = "x"; private var Int.b: String get() = "b"; set(v) {}; fun u() = "".a + 1.b }
+class U : S(), I { override val String.a: String get() = "u" }
+class V(i: I) : S(), I by i
+open class W { open val String.a: Int get() = 1 }
+class X : W() { fun v() = "".a }
+fun main() { println(T().t()); println(T().u()); with(T()) { println("".a) }; with(U()) { println("".a) }; with(V(U())) { println("".a) }; println(X().v()) }
+// CASE: beside private ones, and by delegation over final members
+// NAMES:
+open class S { val String.a: Int get() = 1; open val String.b: Int get() = 1; fun String.f() = 1; open fun String.g(): Any = 1; private val String.p: Int get() = 1 }
+interface A { val String.a: Int }
+interface B { val String.b: Int }
+interface F { fun String.f(): Int }
+interface G { fun String.g(): Int }
+interface AF { val String.a: Int; fun String.f(): Int }
+interface P { val String.p: Int }
+class C1(i: A) : S(), A by i
+class C2(i: B) : S(), B by i
+class C3(i: F) : S(), F by i
+class C4(i: G) : S(), G by i
+class C5(i: AF) : S(), AF by i
+class C6 : S(), P
+class C7 : S() { private val String.b: Int get() = 1 }
+class C8 : S() { private override val String.b: Int get() = 1 }
+class C9 : S() { override val String.p: Int get() = 1 }
+class C10 : S() { override val String.a: Int get() = 1 }
+// CASE: several final members by delegation
+// NAMES:
+open class S { val a: Int get() = 1; val b: Int get() = 1; fun f() = 1; fun g() = 1; fun g(x: Int) = 1
+  val String.a: Int get() = 1; val String.b: Int get() = 1; val Int.b: Int get() = 1; fun String.f() = 1; fun String.g() = 1; fun Int.g() = 1 }
+interface I1 { val a: Int; fun f(): Int }
+interface I2 { val a: Int; val b: Int }
+interface I3 { fun f(): Int; fun g(): Int }
+interface I4 { fun g(): Int; fun g(x: Int): Int }
+interface I5 { val String.a: Int; val String.b: Int }
+interface I6 { fun String.f(): Int; fun String.g(): Int }
+interface I7 { fun String.g(): Int; fun Int.g(): Int }
+interface I8 { val String.b: Int; val Int.b: Int }
+interface I9 { val a: Int; val String.a: Int }
+interface I10 { fun f(): Int; fun String.f(): Int }
+interface I11 { fun f(): Int; val String.a: Int }
+class C1(i: I1) : S(), I1 by i
+class C2(i: I2) : S(), I2 by i
+class C3(i: I3) : S(), I3 by i
+class C4(i: I4) : S(), I4 by i
+class C5(i: I5) : S(), I5 by i
+class C6(i: I6) : S(), I6 by i
+class C7(i: I7) : S(), I7 by i
+class C8(i: I8) : S(), I8 by i
+class C9(i: I9) : S(), I9 by i
+class C10(i: I10) : S(), I10 by i
+class C11(i: I11) : S(), I11 by i

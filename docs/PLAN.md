@@ -789,14 +789,6 @@ that returns one. None has a fix planned yet.
   `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
   `val x: Int; once { x = 1 }; println(x)` is refused. With
   `InvocationKind.EXACTLY_ONCE` it works.
-- A private function with the name of a class that it makes, inside another
-  class: `class T { private fun Reader(s: String) = Reader(s.map { it - '0' }) }`
-  for a `class Reader(n: List<Int>)`.
-- `repeat(3) { }` beside `import m.Util.repeat` for an `object Util` with a
-  `repeat(c: Char, n: Int)`: ours doesn't go on to Kotlin's.
-- `import m.Obj.f` for an `object Obj` with a `f(p: Pair<Long, Any>)`, in a class
-  with a `f(n: Int)` of its own: `f(1L to "x")` is refused. A variable as the
-  argument and a function outside an object work.
 - `a += 1` for a `var a: Collection<Int>` after `if (a is MutableList<Int>)`:
   "assignment operators ambiguity", where JetBrains' calls `plusAssign`.
 - `run { q += 1 }` after `q = Q()` for a `var q: Q? = null` and a `Q` with a
@@ -834,14 +826,11 @@ that returns one. None has a fix planned yet.
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
 - `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
   "ambiguous call". Tables of the Exposed library have such overloads.
-- `type.kotlin` as an argument for a `KClass<T>`, where `type` is a
-  `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`, as with OkHttp's `tag`.
-- `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
-  `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
-- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.
+- `val c: Class<String?> = String::class.java`: ours doesn't use the expected type to
+  infer the type parameter of an extension property such as `java`.
 - `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
   function: ours doesn't infer `Any` for the property's type parameter.
 - `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the

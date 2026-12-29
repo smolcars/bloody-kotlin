@@ -9,6 +9,106 @@ fn type_as_expected(v: types.VarSymPtr, x: syntax.Node, t: types.Type) -> types.
     if t.is_platform { t } else if t.kind != .Invalid && !types.may_be_null(t) { v.get().type.non_null() } else { v.get().type }
 }
 
+/// The type `t` of the value `x` once it's assigned to a variable of the type `declared`. As in K2, a value of Java isn't null where the variable can't be: after `v = System.lineSeparator()`
+/// a `var v: CharSequence` is a `String`. A `var v: T` or `T?` with a `T!` is a `T`, if the value can be null where `T` can.
+fn CheckerPtr.as_not_null_as(c: check.CheckerPtr, declared: types.Type, t: types.Type, x: syntax.Node) -> types.Type needs { arena.Memory } {
+    if !t.is_platform || declared.kind == .Invalid { return t }
+    if !types.may_be_null(declared) { return t.non_null() }
+    if !declared.is_param() || !t.is_param() || t.param() != declared.param() { return t }
+    let own = types.Type { is_nullable: false, ..declared }
+    if types.may_be_null(own) && c.gives_param(x, t.param()) { own } else { t }
+}
+
+/// Whether the value `x`, a `T!` for the type parameter `p`, can be null where `T` can, as that of `J.id(t)` for a `t: T`. For K2, what a function of Java makes of a `T!` can't be: that of
+/// `J.id(J.id(t))`.
+// shortcut: false for what isn't known here, such as a variable with a `T!`, until the types of the checker have what is not null about a `T!`.
+priv fn CheckerPtr.gives_param(c: check.CheckerPtr, x: syntax.Node, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let x = check.uncheck(x)
+    if is_param(syntax.node(x).type(), p) { return true }
+    if c.branching(x) is .Some(found) {
+        return match found.form {
+            .NotNull => false
+            .Elvis => found.operands[1].x is .Some(other) && c.gives_param(other, p)
+            _ => found.operands.any({ operand => operand.x is .Some(value) && c.gives_param(value, p) })
+        }
+    }
+    match syntax.node(x) {
+        .Call(call) => c.call_gives_param(call, p)
+        .Member(member) => {
+            if member.get().getter is .Some(getter) { return c.receiver_gives_param(member, getter.get().owner, getter.get().ret, p) }
+            let read = member.get().field ?? (member.get().prop ?? { return false })
+            c.receiver_gives_param(member, read.get().owner, read.get().type, p)
+        }
+        _ => false
+    }
+}
+
+/// The same for the result of a call: a function whose own type parameter the result is gives what an argument or the call has for it, and another what its receiver has.
+priv fn CheckerPtr.call_gives_param(c: check.CheckerPtr, call: syntax.CallPtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let f = call.get().sym ?? { return false }
+    let result = f.get().ret
+    if !result.is_param() { return false }
+    if !f.get().type_params.any_match({ own => own == result.param() }) {
+        return syntax.node(call.get().fun) is .Member(member) && c.receiver_gives_param(member, f.get().owner, result, p)
+    }
+    for written in call.type_arguments().view() {
+        if written.get().type is .Some(t) && t.get().name.eq(p.get().name) && !t.get().nullable && t.get().and.is_none() { return true }
+    }
+    let is_java = check.java_member(f)
+    for i in 0i64..call.get().args.len() {
+        let place = call.place(i)
+        if place < 0 || place >= f.get().params.len() { continue }
+        let (argument, parameter) = (check.uncheck(call.get().args.at(i)), f.get().params.at(place))
+        let taken = if parameter.get().vararg { types.vararg_elem(parameter.get().type) } else { parameter.get().type }
+        if syntax.node(argument) is .Lambda(lambda) {
+            // The result of a function type, `Supplier` or `Function` is its last argument.
+            let is_result = taken.args.len() > 0 && is_param_of(taken.args.at(taken.args.len() - 1).t, result.param())
+            if is_result && check.last_expr(lambda.get().body) is .Some(last) {
+                if is_param(syntax.node(check.uncheck(last)).type(), p) || !is_java && !takes_lambda_in_java(last) && c.gives_param(last, p) { return true }
+            }
+            continue
+        }
+        if c.passes_param(taken, syntax.node(argument).type(), result.param(), p) || !is_java && is_param_of(taken, result.param()) && c.gives_param(argument, p) { return true }
+    }
+    false
+}
+
+/// Whether `x` calls a function of Java with a lambda. For K2 what `run { J.supplied { t } }` gives isn't null.
+priv fn takes_lambda_in_java(x: syntax.Node) -> bool needs { arena.Memory } {
+    syntax.node(check.uncheck(x)) is .Call(call) && call.get().sym is .Some(f) && check.java_member(f) && check.passes_lambda(call.get().args)
+}
+
+/// Whether the member `member` of a class `owner`, whose type is the class's type parameter `result`, has a receiver with the `T` of `p` for that: `list.get(0)` of an `ArrayList<T>`.
+priv fn CheckerPtr.receiver_gives_param(c: check.CheckerPtr, member: syntax.MemberPtr, owner: Option<types.ClassSymPtr>, result: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let receiver = syntax.node(member.get().x).type()
+    if !result.is_param() || !has_argument(receiver, p) { return false }
+    let argument = c.member_subst(receiver, owner).find(result.param()) ?? { return false }
+    is_param_of(argument.t, p) && !argument.t.is_not_null
+}
+
+/// Whether an argument of type `given` for a parameter of type `taken` makes `own`, a type parameter of the function, the `T` of `p`: a `List<T>` for a `List<U>`.
+priv fn CheckerPtr.passes_param(c: check.CheckerPtr, taken: types.Type, given: types.Type, own: types.TypeParamSymPtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    if taken.is_param() { return taken.param() == own && is_param(given, p) }
+    if taken.kind != .Class || taken.args.len() == 0 || given.kind != .Class { return false }
+    // Java's `List` is a MutableList, and takes a List too.
+    let super = c.as_super(given.non_null(), taken.class) ?? c.as_super(given.non_null(), taken.class_symbol().get().read_only) ?? { return false }
+    for i in 0i64..taken.args.len() {
+        let (wanted, argument) = (taken.args.at(i), super.args.at(i))
+        if wanted.variance == .Star || argument.variance == .Star { continue }
+        // `? super V` only says what `V` is below, so it's the `T` that the variable takes.
+        if wanted.variance == .In && is_param_of(wanted.t, own) && types.may_be_null(argument.t) && c.subtype(types.param_type(p), argument.t) { return true }
+        if c.passes_param(wanted.t, argument.t, own, p) { return true }
+    }
+    false
+}
+
+/// Whether `t` is the `T` of `p`, and not a `T!`, `T?` or `T & Any`.
+priv fn is_param(t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { is_param_of(t, p) && !t.is_platform && !t.is_nullable && !t.is_not_null }
+
+priv fn is_param_of(t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { t.is_param() && t.param() == p }
+
+priv fn has_argument(t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { t.args.list().any_match({ argument => argument.variance != .Star && is_param(argument.t, p) }) }
+
 /// Whether the value takes the type that is expected instead of its own, as K2 infers it: an elvis `a ?: b`, unless b is of type Nothing, or a call of a generic function whose
 /// result is annotated with `@kotlin.internal.Exact`.
 priv fn takes_expected_type(x: syntax.Node) -> bool needs { arena.Memory } {

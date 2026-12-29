@@ -107,7 +107,8 @@ and with ours. First see with `proof build-app` that everything compiles and
 that the tests pass, as this command runs none. For a project that isn't in the
 matrix, put a Git checkout in `apps` under the work folder and name its tasks.
 `--root` is the folder of its Gradle build. `--skip` leaves a compile task to
-the project's own compiler, with both. `--init` adds a Gradle init script that
+the project's own compiler, with both, and `--ignore-plugin` leaves out a
+compiler plugin that only those tasks need. `--init` adds a Gradle init script that
 the project needs, and `--exclude` leaves out a task, also with both.
 
 Each compiler gets a fresh copy of the checkout, and both use one Gradle daemon
@@ -127,9 +128,10 @@ build with each, which also warms up the daemons, the two take turns:
 
 CPU time and peak memory are those of the compiler alone: Kotlin's daemon, or
 all our processes that run at the same time. Before each run, other programs
-have to use less than one of the computer's cores. A run during which they use
-more than one and a half is repeated. The command prints each run and the medians, and keeps
-the runs in `runs.jsonl` in its folder under `results`.
+have to use less than one of the computer's cores, or than `--others` says for
+a computer where one is always busy. A run during which they use half a core
+more than that is repeated. The command prints each run and the medians, and
+keeps the runs in `runs.jsonl` in its folder under `results`.
 
 ## What the runner does
 

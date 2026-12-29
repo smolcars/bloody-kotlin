@@ -123,7 +123,7 @@ open class B { open fun f() = 1 }
 class D : B() { override fun f() = return 1 }
 // CASE: provideDelegate property invoked
 // NAMES:
-// ONLY OURS: Main.kt:6:5: NOT_FUNCTION_AS_OPERATOR
+// ONLY OURS: Main.kt:6:12: NOT_FUNCTION_AS_OPERATOR
 // ONLY OURS: Main.kt:8:12: NOT_FUNCTION_AS_OPERATOR
 // ONLY JETBRAINS: Main.kt:6:12: DELEGATE_SPECIAL_FUNCTION_MISSING
 // ONLY JETBRAINS: Main.kt:8:9: DELEGATE_SPECIAL_FUNCTION_MISSING

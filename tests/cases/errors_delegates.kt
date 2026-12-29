@@ -13,7 +13,6 @@ fun test(p: Delegate<Int>) {
 }
 // CASE: type param delegate
 // NAMES:
-// OTHER COLUMNS: Main.kt:1:18 Main.kt:2:26
 fun f1(a: Any) { val x by a }
 fun <T : Any> f2(a: T) { val x by a }
 // CASE: a var implemented by a val of another type
@@ -328,7 +327,6 @@ interface A2 { fun a(arg: Int) }
 class C(val a: A, val a2: A2) : A by a, A2 by a2
 // CASE: getValue of the wrong type
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:25
 import kotlin.reflect.KProperty
 operator fun String.getValue(a: Any?, p: KProperty<*>) = this
 val test2: Int by "OK"

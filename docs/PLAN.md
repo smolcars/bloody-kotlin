@@ -526,6 +526,9 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
+- `val y = run { if (x is A?) x else return x }; return y` for an `x: T` in a function that returns a
+  `T`, and `val y = x ?: if (x is A?) x else return x`: `y` is an `A? & T?` or a `T?` for JetBrains', as
+  the other branch gives no value. It is sound, and refused without the `run` and the `?:`.
 
 **Crashes on invalid code**
 
@@ -645,6 +648,8 @@ that returns one. None has a fix planned yet.
   function casts most objects that it loads.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `if (x == null) { val z = x; return z }` for an `x: T` in a function that returns a `T`, and
+  `listOf(x)` for a `List<T>` there: "Nothing? but T was expected". `return x` works.
 - `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - `s.length` for `var s: String? = first` after the statement
   `s != null || (if (c) { s = "a"; true } else { s = "b"; true })`. In a condition it works.

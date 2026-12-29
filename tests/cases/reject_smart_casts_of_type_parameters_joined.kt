@@ -40,3 +40,20 @@ fun <T, U : T?> r9(x: U): T { if (x is I?) { val y = x; return y }; return x!! }
 fun <U> opt(x: U): U? = x
 fun <T> r10(x: T): T { if (x is I?) { val y = opt(x); return y }; return x }
 fun main() {}
+// CASE: the value of a branch, which may be null
+// REJECT: type mismatch: inferred type is
+interface S { fun s(): Int = 1 }
+class A : S
+class B : S
+interface I
+interface J
+fun <T> k1(x: T): T { val y = when (x) { is String, is Int, null -> x; else -> return x }; return y }
+fun <T> k2(x: T): T { val y = when (x) { null, is String -> x; else -> return x }; return y }
+fun <T> k3(x: T): T { val y = when (x) { null, is A, is B -> x; else -> return x }; return y }
+fun <T> k5(x: T): T { val y = when (x) { null, is String, is Int -> { val z = x; z }; else -> return x }; return y }
+fun <T> k10(x: T): T { if (x is I? && x is J?) { val z = if (x is A) x else x; return z }; return x }
+fun <T> k11(x: T): T { val y = if (x is I? && x is J?) x else return x; return y }
+fun <T> k12(x: T): T { val y = if (x == null || x is I && x is J) x else return x; return y }
+fun <T> k17(x: T): T { val y = if (x == null || x is String || x is Int) x else return x; return y }
+fun <T> k18(x: T): T { val y = if (x is String? || x is Int?) x else return x; return y }
+fun main() {}

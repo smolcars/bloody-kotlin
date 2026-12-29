@@ -22,7 +22,6 @@ abstract class A : Base()
 class B : A() { override fun prot() {} }
 // CASE: named arguments of a Java method
 // NAMES:
-// OTHER COLUMNS: k.kt:1:30 k.kt:2:37 k.kt:3:28 k.kt:3:35 k.kt:3:47 k.kt:4:70
 // FILE: J.java
 public class J {
     public void foo(int javaName) {}

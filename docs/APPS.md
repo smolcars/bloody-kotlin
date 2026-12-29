@@ -95,6 +95,40 @@ and test tasks. The failing test identities, exception types and assertion
 messages must agree. Candidate runs must match these failures or improve on
 them. A broken test runner or unrelated Gradle error always blocks the run.
 
+## Measure
+
+```sh
+proof bench-app mihon
+proof bench-app FOLDER --task :library:compileKotlin --task :library:compileTestKotlin
+```
+
+`proof bench-app` compares the build of a project with JetBrains' Kotlin 2.5.0
+and with ours. First see with `proof build-app` that everything compiles and
+that the tests pass, as this command runs none. For a project that isn't in the
+matrix, put a Git checkout in `apps` under the work folder and name its tasks.
+`--root` is the folder of its Gradle build. `--skip` leaves a compile task to
+the project's own compiler, with both.
+
+Each compiler gets a fresh copy of the checkout, and both use one Gradle daemon
+with 4 workers and a heap of 4 GB. The build cache, the configuration cache and
+incremental compilation are off. JetBrains' compiler runs in Kotlin's daemon,
+with the heap that the project sets for it. Ours starts for each task, as the
+[hook](../tools/apps/use-kc.init.gradle.kts) does by default. After one full
+build with each, which also warms up the daemons, the two take turns:
+
+1. **Kotlin alone**, five times: all Kotlin of the app and its unit tests
+   compiles again, and nothing else has to. The time is from the start of the
+   first compile task to the end of the last one, with a few small tasks
+   between them that Gradle repeats with both.
+2. **The clean build**, three times: the APK, or the named tasks, after the
+   outputs were removed. The time is that of the whole Gradle call.
+
+CPU time and peak memory are those of the compiler alone: Kotlin's daemon, or
+all our processes that run at the same time. Before each run, other programs
+have to use less than one of the computer's cores. A run during which they use
+more than one and a half is repeated. The command prints each run and the medians, and keeps
+the runs in `runs.jsonl` in its folder under `results`.
+
 ## What the runner does
 
 - Gradle configures all modules. Request the Android and JVM production

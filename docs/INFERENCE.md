@@ -401,6 +401,7 @@ written against the rules.
 | `ArrayList(listOf(l, 1))` for a `Long?` where a `List<Long>` is expected, and for a `List<String>` `if (c) ArrayList(listOf("a")) else ArrayList(nn)`, `ArrayList(listOf("a".takeIf { c }))` and `id(Vector(Vector(nn)))` | refuses them | accepted | The type of such a call is lost where Java's type arguments can be null or not |
 | `ArrayList(listOf(1, null))` where a `List<Any>` is expected, and `ArrayList(if (c) ArrayList(nn) else nn)` for a `List<String>` | accepts them, but not `ArrayList(listOf(1.0, null))` or `ArrayList(if (c) nn else nn)` | refused | The same |
 | `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
+| `takes(run { buildList { add(System.getProperty(k)) } })` for a `takes(l: List<String>)`, and `xs.flatMap { buildList { add(System.getProperty(k)) } }` where a `List<String>` is expected | throws for a null | adds the null | The step for builders: the lambda is checked before the function is chosen that takes its result |
 
 ## Tests
 

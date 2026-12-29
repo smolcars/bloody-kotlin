@@ -52,3 +52,18 @@ val a3: List<() -> Unit> = listOf(fun(): Int = 1, fun() {})
 val a4: List<() -> Int> = listOf(fun(): Int = 1, fun() {})
 fun a5(l: MutableList<() -> Unit>) = l.add(id(fun(): Int = 1))
 val a6: List<() -> String> = listOf(fun(): Int = 1)
+// CASE: it isn't the one of any function's parameter
+// NAMES:
+// ONLY JETBRAINS: Main.kt:4:12: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:4:5: NONE_APPLICABLE
+// ONLY JETBRAINS: Main.kt:7:22: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:7:35: RETURN_TYPE_MISMATCH
+fun a(r: () -> Unit) = "unit"
+fun a(r: () -> Int, k: Int = 0) = "int"
+fun main() {
+    Thread(fun(): Int = 1)
+    println(a(fun(): String = ""))
+    println(a(fun(): Int? = 1))
+    val r = Runnable(fun(): Int = 1)
+    listOf(1).forEach(fun(x: Int): Int = 1)
+}

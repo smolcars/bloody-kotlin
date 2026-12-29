@@ -209,3 +209,6 @@ class C1(i: I1) : S(), I1 by i
 class C2(i: I2) : S(), I2 by i
 class C3(i: I3) : S(), I3 by i
 class C4(i: I4) : S(), I4 by i
+class C5(i: I5) : T(), I5 by i
+open class T { open fun a() = 1; open fun a(x: Int) = 1; open fun String.a() = 1; open fun Int.a() = 1 }
+interface I5 { fun a(): Int; fun a(x: Int): Int; fun String.a(): Int; fun Int.a(): Int }

@@ -99,3 +99,28 @@ fun b(c: C) = c.same(1)
 fun e(c: C) = with(c) { 1.e().length }
 fun s(c: C) = with(c) { 1.s() }
 fun main() { val c = C(); println("${a(c)} ${b(c)} ${e(c)} ${s(c)}") }
+// CASE: an interface before an override whose type an extension of the same name is needed for
+interface W { fun String.k(): Any = "w" }
+interface N : W { override fun String.k() = m(); fun Int.k(): String = "int" }
+class C : W, N
+fun m() = with(C()) { 1.k() }
+fun main() { with(C()) { println("".k()) } }
+// CASE: an interface before an override whose type an overload is needed for
+interface W<T> { fun k(x: T): Any = "w" }
+interface N : W<Int> { override fun k(x: Int) = m(); fun k(x: String): String = "str" }
+class C : W<Int>, N
+fun m() = C().k("s")
+fun main() { println(C().k(1)) }
+// CASE: an interface before an override whose body calls it through the class
+interface W<T> { fun k(x: T): Any = "w"; fun String.e(): Any = "we" }
+interface N : W<Int> { override fun k(x: Int) = if (x > 0) b(x - 1) else "nk"; override fun String.e() = if (length > 0) d(drop(1)) else "ne" }
+class C : W<Int>, N
+fun b(x: Int) = C().k(x)
+fun d(s: String) = with(C()) { s.e() }
+fun main() { println(C().k(2)); with(C()) { println("ab".e()) } }
+// CASE: an interface before an override whose type an overload declared before it is needed for
+fun main() { println(C().k(1)) }
+fun m() = C().k("s")
+class C : W<Int>, N
+interface N : W<Int> { override fun k(x: Int) = m(); fun k(x: String): String = "str" }
+interface W<T> { fun k(x: T): Any = "w" }

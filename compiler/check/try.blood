@@ -8,6 +8,9 @@ priv struct CheckedTry {
     want: types.Type
     is_value: bool
     is_dependent: bool
+    /// The links before it, and those with which its finally block starts
+    before: check.Links
+    finally_start: check.Links
     /// What the blocks are joined with, not the type of a hint, which completes them
     join_want: types.Type
     /// The branches' open calls, or none: without a sink, the body and the catch blocks are inferred together, as the branches of an `if`:
@@ -34,7 +37,7 @@ pub fn CheckerPtr.try_expr(c: check.CheckerPtr, x: syntax.TryPtr, want: types.Ty
     // K2 infers a `try` with a `catch` as a synthetic call of its blocks even where its value isn't used: the V of a `fail()` that ends one is the others' type.
     let is_joined = is_direct || !value_used && x.get().catches.len() > 0
     let t = CheckedTry {
-        x: x, want: want, is_value: value_used, is_dependent: is_dependent, join_want: if is_hinted { types.INVALID_TYPE } else { want },
+        x: x, want: want, is_value: value_used, is_dependent: is_dependent, before: c.get().state.links, finally_start: c.get().state.links, join_want: if is_hinted { types.INVALID_TYPE } else { want },
         pending: if is_joined { .Some(rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {})) } else { .None },
     }
     let variables = c.watched_vars(arena.Row.of([x.as_node()]))
@@ -47,12 +50,14 @@ priv fn CheckerPtr.check_try(c: check.CheckerPtr, mut t: CheckedTry, sink: Optio
     let x = t.x
     // The catch and finally blocks don't know how far the body got: its assignments drop the variables' smart casts there, and after the `try`.
     let body_variables = c.watched_vars(arena.Row.of([x.get().body.as_node()]))
-    let exits = c.loop_exits()
+    let (exits, returns) = (c.loop_exits(), c.return_counts())
     let has_finally = x.get().finally.is_some()
     let result = c.check_try_body(mut t, sink)
     let is_compatible = true
     if x.get().catches.len() > 0 {
-        let changes = c.get().flow.alias_changes.len()
+        // As in K2, also what lambdas in the body assign.
+        // shortcut: in K2 a variable that is the same alias before the body and after each assignment in it is one here too, until code needs that.
+        let start = c.after_assignments(t.before, body_variables)
         let in_body = c.try_assigned(body_variables, arena.Row.of([x.get().body]))
         // A call can reset the smart cast of a variable that its in-place lambda assigns. A type that is valid throughout the `try`, including all those assignments, holds on
         // normal completion as well as in a catch block.
@@ -67,6 +72,7 @@ priv fn CheckerPtr.check_try(c: check.CheckerPtr, mut t: CheckedTry, sink: Optio
         for i in 0..x.get().catches.len() {
             let block = x.get().catches.at(i)
             if t.is_value && c.stays_open(.Some(x.as_node())) { t.shared = sink }
+            c.set_links(start)
             let block_type = c.check_catch(mut t, block, body_variables, in_body)
             if !t.is_value { continue }
             let joined: Option<types.Type> = if t.shared is .Some(shared) { .Some(shared.open_join(result, block_type, x.get().expr_base.p)) } else { c.join_branch_type(result, block_type, t.join_want, x.get().expr_base.p) }
@@ -76,13 +82,12 @@ priv fn CheckerPtr.check_try(c: check.CheckerPtr, mut t: CheckedTry, sink: Optio
                 break
             }
         }
-        // What the body only assigns on a way that jumps counts after the `try` if a catch block completes.
-        if !t.ends.from(1).any_match({ end => end.get().does_complete() }) { c.restore_aliases(changes) }
     }
+    c.set_links(t.before)
     if !is_compatible { return types.INVALID_TYPE }
     if c.get().builders.runs.len() > 0 && (t.is_value || c.pcla_lambda_tail(x.as_node())) { c.pcla_failed_branches(x.get().expr_base.p, t.bodies) }
     result = c.complete_try(t, result, hint)
-    if has_finally && !c.check_finally(mut t, exits) { return types.NOTHING_TYPE }
+    if has_finally && !c.check_finally(mut t, exits, returns) { return types.NOTHING_TYPE }
     result
 }
 
@@ -135,6 +140,12 @@ priv fn CheckerPtr.check_try_body(c: check.CheckerPtr, mut t: CheckedTry, sink: 
 }
 
 priv fn CheckerPtr.check_try_block(c: check.CheckerPtr, t: CheckedTry, block: syntax.BlockPtr) -> types.Type needs { arena.Memory } {
+    let result = c.with_place(check.last_expr(.Some(block)), c.is_told(t.x.as_node(), t.want), true, { => c.type_of_try_block(t, block) })
+    c.pass_open_calls(block, t.is_dependent || t.is_value && t.pending.is_none())
+    result
+}
+
+priv fn CheckerPtr.type_of_try_block(c: check.CheckerPtr, t: CheckedTry, block: syntax.BlockPtr) -> types.Type needs { arena.Memory } {
     let .Some(pending) = t.pending else { return c.block(block, t.want, t.is_value) }
     let last = check.last_expr(.Some(block))
     if !t.is_value {
@@ -185,17 +196,18 @@ priv fn CheckerPtr.caught_type(c: check.CheckerPtr, block: syntax.CatchPtr) -> t
     if problem is .CaughtNullable { t.non_null() } else { types.INVALID_TYPE }
 }
 
-/// Checks the finally block. `exits` is what `loop_exits` gave before the `try`. False if it jumps: a `break` or a `continue` in the other blocks runs the finally block, so
+/// Checks the finally block. `exits` and `returns` are what `loop_exits` and `return_counts` gave before the `try`. False if it jumps: a `break` or a `continue` in the other blocks runs the finally block, so
 /// it doesn't leave the loop then.
-priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: arena.Row<check.LoopExit>) -> bool needs { arena.Memory } {
+priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: arena.Row<check.LoopExit>, returns: arena.Row<i64>) -> bool needs { arena.Memory } {
     let variables = arena.Row<types.VarSymPtr> {}
     for i in 0..t.bodies.len() {
         let assigned = c.watched_vars(arena.Row.of([t.bodies.at(i).as_node()]))
         for k in 0..assigned.len() { if !has_variable(variables, assigned.at(k)) { variables.push(assigned.at(k)) } }
     }
     let block = rt.known(t.x.get().finally, "finally block of a try")
-    let changes = c.get().flow.alias_changes.len()
     let narrows = c.try_assigned(variables, t.bodies)
+    t.finally_start = c.after_assignments(t.before, variables)
+    c.set_links(t.finally_start)
     check.CheckerPtr.push(c)
     c.reset(variables)
     c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with_all(narrows))
@@ -207,22 +219,26 @@ priv fn CheckerPtr.check_finally(c: check.CheckerPtr, mut t: CheckedTry, exits: 
     t.finally_end = .Some(end)
     // The finally block's own breaks and continues are kept apart from those of the other blocks.
     let jumps = c.take_loop_exits(exits)
+    let returned = c.take_returns(returns)
     let result = c.block(block, check.NO_WANT, false)
     check.CheckerPtr.pop(c)
     let state = end.get().state
     t.reassigned = if state.is_reached { assigned.duplicate().remove_matching({ v => !is_dropped_cast(state.casts.get(check.FlowKey { recv: .Some(v), sym: mark })) }) } else { assigned }
-    // After it only the assignments count that the other blocks make before they end, and its own.
-    c.restore_aliases(changes)
-    for v in c.assigned_in_place(arena.Row.of([block.as_node()])).view() { if has_variable(t.reassigned, v) { c.end_alias(v) } }
     if result.kind == .Nothing { return false }
     if state.is_reached { for v in assigned.view() { state.casts.remove(check.FlowKey { recv: .Some(v), sym: mark }) } }
     // They jump once the finally block has run, with its smart casts.
     for i in 0..jumps.len() {
         for states in [jumps.at(i).breaks, jumps.at(i).continues] {
-            for k in 0..states.len() { states.set(k, c.state_after_finally(states.at(k), state, t.reassigned)) }
+            for k in 0..states.len() { states.set(k, c.state_after_finally(states.at(k), t.finally_start, state, t.reassigned)) }
         }
     }
     c.add_loop_exits(jumps)
+    for i in 0..returned.len() {
+        for links in returned.at(i).view() {
+            let after = c.links_after(links, t.finally_start, state.links)
+            c.get().state.lambda_results.at(i).update { r => r.links.push(after) }
+        }
+    }
     true
 }
 
@@ -240,12 +256,8 @@ priv fn CheckerPtr.narrow_after_try(c: check.CheckerPtr, t: CheckedTry, variable
     if finally_end.does_complete() { after = joined_narrows(after, c.finally_narrows(finally_end.state, after, t.reassigned)) }
     c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with_all(after))
     // The paths meet before the finally block runs.
-    c.bind_aliases(c.aliases_not_of(t.reassigned, common_aliases(states)))
-    // The variables that the finally block assigns are the same as at its end.
-    if finally_end.does_complete() {
-        for v in finally_end.state.aliases.keys().view() { if !has_variable(t.reassigned, v) { finally_end.state.aliases.remove(v) } }
-        c.merge_aliases(arena.Row.of([finally_end.state]))
-    }
+    let links = c.links_of_one(t.before, links_at(states))
+    c.set_links(if finally_end.does_complete() { c.links_after(links, t.finally_start, finally_end.state.links) } else { links })
 }
 
 /// Whether `key` is of one of `variables` or its property.
@@ -292,9 +304,9 @@ priv fn CheckerPtr.cast_in_finally(c: check.CheckerPtr, known: types.Type, t: ty
     if is_dropped_cast(known) { .Some(t) } else if c.subtype(known, t) { .None } else { .Some(c.is_narrowed(known, t)) }
 }
 
-/// The flow state after a finally block that a `break` or a `continue` in the other blocks runs, where it jumps with `state`. The block assigns `reassigned` and ends in `finally_state`.
-priv fn CheckerPtr.state_after_finally(c: check.CheckerPtr, state: check.FlowState, finally_state: check.FlowState, reassigned: arena.Row<types.VarSymPtr>) -> check.FlowState needs { arena.Memory } {
-    let (casts, aliases) = (state.casts.duplicate(), c.aliases_not_of(reassigned, state.aliases))
+/// The flow state after a finally block that a `break` or a `continue` in the other blocks runs, where it jumps with `state`. The block starts with the links `finally_start`, assigns `reassigned` and ends in `finally_state`.
+priv fn CheckerPtr.state_after_finally(c: check.CheckerPtr, state: check.FlowState, finally_start: check.Links, finally_state: check.FlowState, reassigned: arena.Row<types.VarSymPtr>) -> check.FlowState needs { arena.Memory } {
+    let casts = state.casts.duplicate()
     for key in state.casts.keys().view() { if c.is_key_of(key, reassigned) { casts.put(key, without_cast(key)) } }
     let keys = finally_state.casts.keys()
     for i in 0..keys.len() {
@@ -309,7 +321,7 @@ priv fn CheckerPtr.state_after_finally(c: check.CheckerPtr, state: check.FlowSta
     while before.next() is .Some((key, not)) { if !c.is_key_of(key, reassigned) { excluded.set(key, not) } }
     let in_finally = finally_state.excluded.walk()
     while in_finally.next() is .Some((key, not)) { if !is_key_itself(key, reassigned) { excluded.set(key, excluded_by_both(excluded.find(key), not)) } }
-    check.FlowState { is_reached: state.is_reached, casts, excluded, aliases, jump: state.jump }
+    check.FlowState { is_reached: state.is_reached, casts, excluded, links: c.links_after(state.links, finally_start, finally_state.links), jump: state.jump }
 }
 
 /// The types of the values of the catch blocks of `x`, checked ahead of its body, without their diagnostics and data flow: they are checked again in order.
@@ -375,6 +387,20 @@ priv fn CheckerPtr.add_loop_exits(c: check.CheckerPtr, taken: arena.Row<check.Lo
             r.flow.continues.push_all(jumps.continues)
         }
     }
+}
+
+/// How many returns to each of the lambdas around the code are known.
+priv fn CheckerPtr.return_counts(c: check.CheckerPtr) -> arena.Row<i64> needs { arena.Memory } { arena.Row.of<i64>([results.get().links.len() for results in c.get().state.lambda_results.view()]) }
+
+/// Takes the links at those since `counts`.
+priv fn CheckerPtr.take_returns(c: check.CheckerPtr, counts: arena.Row<i64>) -> arena.Row<arena.Row<check.Links>> needs { arena.Memory } {
+    let taken = arena.Row<arena.Row<check.Links>> {}
+    for i in 0..counts.len() {
+        let results = c.get().state.lambda_results.at(i)
+        taken.push(results.get().links.from(counts.at(i)).duplicate())
+        results.update { r => r.links = r.links.sub(0, counts.at(i)) }
+    }
+    taken
 }
 
 // Values of blocks whose value isn't used.

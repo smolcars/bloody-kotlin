@@ -101,13 +101,176 @@ priv fn CheckerPtr.join_with_known(c: check.CheckerPtr, t: types.Type, system: c
 
 /// Checks the lambdas of the call in its own scope: that of `sequence { yield(1) }` in `if (c) sequence { yield(1) } else seq`. The type of the other branches gives the names at their ends no meaning if `holds_names` (see `hold_names`).
 priv fn CheckerPtr.run_lambdas_of(c: check.CheckerPtr, branch: check.PendingBranch, system: check.SystemPtr, holds_names: bool) needs { arena.Memory } {
-    let outer = c.get().state.r#scope
-    if !branch.r#scope.is_empty() { c.update { it => it.state.r#scope = branch.r#scope } }
     let held: Vec<syntax.IdentPtr> = if holds_names { c.hold_names(branch.body) } else { [] }
-    c.run_lambdas(system, false)
+    c.at_end_of(branch, { => c.run_lambdas(system, false) })
     c.allow_names(held)
-    c.update { it => it.state.r#scope = outer }
 }
+
+/// Runs `check_`, which checks lambdas of the call that `branch` ends with, at its end.
+priv fn CheckerPtr.at_end_of(c: check.CheckerPtr, branch: check.PendingBranch, check_: () -> ()) needs { arena.Memory } {
+    let (scope, links) = (c.get().state.r#scope, c.get().state.links)
+    c.update { it =>
+        it.state.r#scope = branch.r#scope
+        it.state.links = branch.links
+    }
+    check_()
+    if branch.exit is .Some(exit) {
+        if exit.get().is_alone { exit.update { it => it.state = c.flow_state() } } else {
+            let assigned = c.get().state.links.assigned_since(branch.links)
+            exit.update { it => it.state.links = c.after_assignments(it.state.links, assigned) }
+        }
+    }
+    c.update { it =>
+        it.state.r#scope = scope
+        it.state.links = links
+    }
+}
+
+// What the lambdas of a call assign that is the value of a branch or a side of an elvis. K2 completes it with the branches beside it, so its lambdas are other ways to the code after all of them. A
+// variable that they make an alias is only one there if it was the same one before. But the smart casts there are those of the ways past the lambdas, even if these assign a null.
+
+/// What is known before the lambdas of the open call `x` and of the open calls in its arguments of the variables that they assign. Nothing of another `x`.
+priv fn CheckerPtr.before_lambdas(c: check.CheckerPtr, x: Option<syntax.Node>) -> check.BeforeLambdas needs { arena.Memory } {
+    if syntax.node(check.uncheck(x)) is .Call(call) { c.get().flow.before_lambdas.find(call) ?? check.BeforeLambdas {} } else { check.BeforeLambdas {} }
+}
+
+/// Notes what is known before the lambdas of the open call `x`, `own`.
+/// shortcut: only calls of functions with type parameters are noted, until code needs the smart casts that K2 keeps past the others.
+fn CheckerPtr.note_before_lambdas(c: check.CheckerPtr, x: syntax.CallPtr, own: check.BeforeLambdas) needs { arena.Memory } {
+    let first = check.BeforeLambdas {}
+    for one in arena.Row.of<check.BeforeLambdas>([c.before_lambdas(.Some(argument)) for argument in x.get().args.view()]).with(own).view() {
+        if first.types.len() == 0 { first.links = one.links }
+        for own in one.types.view() { if !first.types.any_match({ other => other.sym == own.sym }) { first.types.push(own) } }
+    }
+    if first.types.len() > 0 { c.update { it => it.flow.before_lambdas.put(x, first) } }
+}
+
+/// The type of a variable past lambdas that assign it, which make it a `now` from what it was `before`. In an argument of another call (`is_argument`) both ways meet with that call.
+/// shortcut: an elvis that ends a branch counts as an argument, until code needs the smart casts that K2 keeps past it.
+priv fn CheckerPtr.type_past_lambdas(c: check.CheckerPtr, before: check.Narrow, now: types.Type, is_argument: bool) -> types.Type needs { arena.Memory } {
+    if before.t.kind == .Null || is_argument && !c.subtype(now, before.t) { before.sym.get().type } else { before.t }
+}
+
+/// Whether the value of `x` is that of an argument of the call around it, or can be. In K2 the ways through the code also meet at `+`, `in`, `+=`, `!!` and `a[i]`, but not at `==`.
+fn CheckerPtr.is_call_argument(c: check.CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    let arguments = match syntax.node(c.get().checking.call) {
+        .Call(call) => call.get().args
+        .Index(index) => index.get().args
+        .NotNull(asserted) => arena.Row.of([asserted.get().x])
+        .Assign(assignment) => arena.Row.of([assignment.get().value])
+        .Binary(operator) => match operator.get().op {
+            syntax.AND | syntax.OR | syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ => arena.Row<syntax.Node> {}
+            syntax.IN | syntax.NOT_IN => arena.Row.of([operator.get().x])
+            _ => arena.Row.of([operator.get().y])
+        }
+        _ => arena.Row<syntax.Node> {}
+    }
+    arguments.any_match({ argument =>
+        let value = if syntax.node(argument) is .Spread(spread) { spread.get().x } else { argument }
+        check.ends_with_or_null(.Some(check.uncheck(value)), .Some(x))
+    })
+}
+
+/// Whether K2 expects the type `want` of `x`, too. It expects none of the operand of a `!`. If it expects none of an `if`, a `when`, a `try` or an elvis, then none of their branches and sides either.
+/// The type of the left side of an elvis is only a hint for the right one.
+fn CheckerPtr.is_told(c: check.CheckerPtr, x: syntax.Node, want: types.Type) -> bool needs { arena.Memory } { want.kind != .Invalid && c.get().checking.untold != .Some(x) && !c.hinted(x) }
+
+/// Whether `x` is the end of a branch beside others or a side of an elvis. K2 completes its calls with those of the others.
+fn CheckerPtr.is_joined(c: check.CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } { c.get().checking.joined == .Some(x) }
+
+/// Runs `check_`, which checks `x`. `is_told` says whether K2 expects the type of it that `check_` says, and `is_joined` whether its value is completed with others.
+fn CheckerPtr.with_place(c: check.CheckerPtr, x: Option<syntax.Node>, is_told: bool, is_joined: bool, check_: () -> types.Type) -> types.Type needs { arena.Memory } {
+    let (untold, joined) = (c.get().checking.untold, c.get().checking.joined)
+    let x = check.uncheck(x)
+    c.update { it =>
+        it.checking.untold = if is_told { .None } else { x }
+        it.checking.joined = if is_joined { x } else { .None }
+    }
+    let t = check_()
+    c.update { it =>
+        it.checking.untold = untold
+        it.checking.joined = joined
+    }
+    t
+}
+
+/// Notes that the lambdas of an open call have assigned variables. As in K2, these have no smart casts then until the call around it returns: `!(run { r = s; b } ?: r.isEmpty())` is an error.
+priv fn CheckerPtr.note_open_calls(c: check.CheckerPtr, before: check.BeforeLambdas) needs { arena.Memory } {
+    let call = c.get().state.call_number
+    if call == 0 { return }
+    for own in before.types.view() {
+        c.count_as_assigned(own.sym)
+        c.update { it => it.flow.open_assignments.push(OpenAssignment { variable: own.sym, call: call }) }
+    }
+}
+
+/// Where the code is among the calls: the number of the one around it, and how many were numbered before
+@derive(Copy)
+struct CallsBefore {
+    around: i64
+    calls: i64
+}
+
+fn CheckerPtr.calls_before(c: check.CheckerPtr) -> CallsBefore needs { arena.Memory } { CallsBefore { around: c.get().state.call_number, calls: c.get().flow.calls } }
+
+/// Starts a call of a function, before its receiver and arguments.
+fn CheckerPtr.enter_call(c: check.CheckerPtr) needs { arena.Memory } {
+    c.update { it =>
+        it.flow.calls += 1
+        it.state.call_number = it.flow.calls
+    }
+}
+
+/// Returns from the calls that were entered after `before`.
+fn CheckerPtr.leave_calls(c: check.CheckerPtr, before: CallsBefore) needs { arena.Memory } {
+    if c.get().state.call_number == before.around { return }
+    c.update { it => it.state.call_number = before.around }
+    // Those of calls that are still open can be anywhere in the list, and `around` can be another call than theirs: a function whose type is inferred in a call is in no
+    // call, and the member of an object is in the call around the object.
+    let open = arena.Row.of<check.OpenAssignment>([one for one in c.get().flow.open_assignments.view() if one.call <= before.calls])
+    if open.len() < c.get().flow.open_assignments.len() { c.set_open_assignments(open) }
+}
+
+/// Makes `open` what is noted of the variables that open calls assign.
+fn CheckerPtr.set_open_assignments(c: check.CheckerPtr, open: arena.Row<check.OpenAssignment>) needs { arena.Memory } {
+    c.unmark_arg_assigned(arena.Row.of<types.VarSymPtr>([one.variable for one in c.get().flow.open_assignments.view()]))
+    for one in open.view() { c.count_as_assigned(one.variable) }
+    c.update { it => it.flow.open_assignments = open }
+}
+
+/// Goes on past them after a side `x` of an elvis, before which the scope had `start` smart casts. If the elvis has an expected type (`is_told`), as in a condition, K2
+/// completes the calls of both sides by themselves, so their lambdas have run. As an argument it leaves them open.
+fn CheckerPtr.leave_open_calls(c: check.CheckerPtr, x: syntax.Node, start: i64, is_argument: bool, is_told: bool) needs { arena.Memory } {
+    let (r#scope, before) = (c.get().state.r#scope, c.before_lambdas(.Some(x)))
+    if before.types.len() == 0 { return }
+    let is_argument = is_argument || c.is_call_argument(x)
+    if is_told && !is_argument { return }
+    c.note_open_calls(before)
+    for own in before.types.view() {
+        let v = own.sym
+        if r#scope.means(v) { c.add_narrow(check.Narrow { sym: v, t: c.type_past_lambdas(check.Narrow { sym: v, t: r#scope.narrowed_before(v, start) }, r#scope.narrowed(v), is_argument) }) }
+    }
+    c.set_links(c.links_of_one(before.links, arena.Row.of([before.links, c.get().state.links])))
+}
+
+/// Goes on past them at the end of the branch `body`, which has just been checked.
+fn CheckerPtr.pass_open_calls(c: check.CheckerPtr, body: syntax.BlockPtr, is_argument: bool) needs { arena.Memory } {
+    let (exit, last) = (c.get().last_block_exit ?? { return }, check.last_expr(.Some(body)) ?? { return })
+    let (before, end) = (c.before_lambdas(.Some(last)), exit.get())
+    if before.types.len() == 0 { return }
+    c.note_open_calls(before)
+    if !end.does_complete() { return }
+    let is_argument = is_argument || c.is_call_argument(last)
+    for own in before.types.view() {
+        let now = end.state.casts.find(flow_key(own)) ?? { continue }
+        end.state.casts.put(flow_key(own), c.type_past_lambdas(own, now, is_argument))
+    }
+    end.state.links = c.links_of_one(before.links, arena.Row.of([before.links, end.state.links]))
+    exit.set(end)
+}
+
+/// Notes that the branch that has just been checked has no others. K2 completes its call by itself, so the lambdas have run at its end, also one that waits for its types.
+fn CheckerPtr.note_only_branch(c: check.CheckerPtr) needs { arena.Memory } { if c.get().last_block_exit is .Some(exit) { exit.update { it => it.is_alone = true } } }
 
 /// Whether the bounds of the variable `t` let it be a `target`.
 priv fn SystemPtr.takes(s: check.SystemPtr, t: types.Type, target: types.Type) -> bool needs { arena.Memory } {
@@ -123,7 +286,6 @@ priv fn SystemPtr.takes(s: check.SystemPtr, t: types.Type, target: types.Type) -
 
 /// Orders pending branches so that the open ones come last and take the types of the others. As in Kotlin, the lambdas of builders give their variables first, which `stub_inference` finds.
 pub fn CheckerPtr.open_last(c: check.CheckerPtr, pending: arena.Row<check.PendingBranch>) needs { arena.Memory } {
-    let outer = c.get().state.r#scope
     for i in 0..pending.len() {
         let p = pending.at(i)
         if pending.len() > 1 {
@@ -138,14 +300,15 @@ pub fn CheckerPtr.open_last(c: check.CheckerPtr, pending: arena.Row<check.Pendin
                     if method.is_some() { t = of_method }
                 }
                 let (parameters, _) = check.func_parts(t) ?? { continue }
-                c.update { it => it.state.r#scope = lambda.r#scope }
-                let _ = c.stub_inference(system, lambda.l, parameters, t, false)
+                c.at_end_of(p, { =>
+                    c.update { it => it.state.r#scope = lambda.r#scope }
+                    let _ = c.stub_inference(system, lambda.l, parameters, t, false)
+                })
                 if !parameters.any_match({ of => system.known(of) }) { p.open = true }
             }
         } else { p.open = true }
         pending.set(i, p)
     }
-    c.update { it => it.state.r#scope = outer }
     // One of integer literals alone, `id(1)`, has a type for the others.
     pending.sort_by({ a, b => if a.open != b.open { b.open } else { a.open && has_free_literals(a) && !has_free_literals(b) } })
 }
@@ -156,13 +319,17 @@ priv fn has_free_literals(p: check.PendingBranch) -> bool needs { arena.Memory }
 pub fn CheckerPtr.branch_lambda(c: check.CheckerPtr, p: check.PendingBranch, result: types.Type, want: types.Type) -> types.Type needs { arena.Memory } {
     let result = c.function_of_reference(result)
     let target = if result.flex().is_func() && !result.has_vars() { result } else { want }
-    let (outer, untyped) = (c.get().state.r#scope, c.get().checking.untyped_branch)
-    c.update { it => it.state.r#scope = p.r#scope }
+    let (outer, links, untyped) = (c.get().state.r#scope, c.get().state.links, c.get().checking.untyped_branch)
+    c.update { it =>
+        it.state.r#scope = p.r#scope
+        it.state.links = p.links
+    }
     // Nothing else will tell the types of its parameters. They are error types in K2, so their members are unresolved: `rs.getTimestamp` in `{ rs, column -> rs.getTimestamp(column) }` (callableReferenceHangsInFixationFinder.kt).
     if target.kind == .Invalid { c.update { it => it.checking.untyped_branch = if syntax.node(check.last_expr(.Some(p.body))) is .Lambda(lambda) { .Some(lambda) } else { .None } } }
     let t = c.block(p.body, target, true)
     c.update { it =>
         it.state.r#scope = outer
+        it.state.links = links
         it.checking.untyped_branch = untyped
     }
     t

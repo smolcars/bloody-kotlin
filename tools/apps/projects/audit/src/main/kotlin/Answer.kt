@@ -1,1 +1,1 @@
-internal fun answer(n: Int) = n + 1
+class Answer { internal fun of(n: Int) = n + 1 }

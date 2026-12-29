@@ -158,9 +158,9 @@ interface I { fun g(): Int }
 @JvmInline value class V(val x: Int) : I {
     fun f() = 1
     override fun g() = 2
-    companion object { @JvmStatic fun f() = 3; @JvmStatic fun getX() = 4 }
+    companion object { @JvmStatic fun f() = 3; @JvmStatic fun getZ() = 4 }
 }
-fun main() { println("${V(1).f()} ${V.f()} ${V.getX()} ${V(1).g()} ${(V(1) as I).g()}") }
+fun main() { println("${V(1).f()} ${V.f()} ${V.getZ()} ${V(1).g()} ${(V(1) as I).g()}") }
 
 // CASE: a static function of the companion of a value class and an override
 // NAMES:
@@ -184,4 +184,89 @@ class K { companion object {
 fun main() {
     println(K.g())
     K::class.java.declaredMethods.map { "${it.name} ${it.parameterCount}" }.sorted().forEach(::println)
+}
+
+// CASE: members of value classes that have one signature
+// NAMES:
+interface I { fun g(): Int; val y: Int; fun d(x: Int = 1) = x }
+@JvmInline value class A(val x: Int) { fun getX() = 2 }
+@JvmInline value class B(val x: Int) { fun f(a: List<Int>) = 1; fun f(a: List<String>) = 2 }
+@JvmInline value class C(val x: Int) { companion object { @JvmStatic fun getX() = 2 } }
+@JvmInline value class E(private val x: Int) { companion object { @JvmStatic fun getX() = 2 } }
+@JvmInline value class F(val x: Int) : I {
+    override fun g() = 1
+    override val y get() = 2
+    companion object { @JvmStatic fun g() = 2; @JvmStatic val y = 3; @JvmStatic fun d(x: Int) = 3 }
+}
+@JvmInline value class G(val x: Int) { fun f() = 1; val z get() = 1; companion object { @JvmStatic fun f() = 2; @JvmStatic val z = 3 } }
+@JvmInline value class H(val x: Int) { val f: Int get() = 1; fun getF() = 1 }
+@JvmInline value class J(val x: Int) { companion object { @JvmStatic fun f(a: List<Int>) = 1; @JvmStatic fun f(a: List<String>) = 2 } }
+@JvmInline value class K(val x: Int) { fun f() = 1; companion object { @JvmStatic @JvmName("f-impl") fun f(x: Int) = 2 } }
+@JvmInline value class N(val x: String) : Comparable<N> {
+    override fun compareTo(other: N) = 1
+    companion object { @JvmStatic fun compareTo(o: Any?) = 1; @JvmStatic fun compareTo(o: String) = 1 }
+}
+interface P<T> { fun p(t: T): Int }
+@JvmInline value class Q(val x: String) : P<String> {
+    override fun p(t: String) = 1
+    companion object { @JvmStatic fun p(o: Any?) = 1; @JvmStatic fun p(o: String) = 1 }
+}
+
+// CASE: static copies of a companion and inherited methods
+// NAMES:
+// FILE: J.java
+public class J { public int getA() { return 1; } public int getB() { return 1; } public int getC() { return 1; } public void setC(int c) {} public static int d() { return 1; } }
+// FILE: Main.kt
+open class A {
+    open val x = 1; open var y = 1; open fun f(x: Int) = 1; open fun getU() = 1; open fun setV(a: Int) {}
+    private fun getP() = 1; private val q = 1; val fin = 1; open fun k() = 1
+}
+class K1 : A() { companion object { @JvmStatic val x = 2 } }
+class K2 : A() { companion object { @JvmStatic var x = 2 } }
+class K3 : A() { companion object { @JvmStatic var y = 2 } }
+class K4 : A() { companion object { @JvmStatic val y = 2 } }
+class K5 : A() { companion object { @JvmStatic @JvmOverloads fun f(x: Int, y: Int = 1) = 2 } }
+class K6 : A() { companion object { @JvmStatic val u = 2 } }
+class K7 : A() { companion object { @JvmStatic var u = 2 } }
+class K8 : A() { companion object { @JvmStatic var v = 2 } }
+class K9 : A() { companion object { @JvmStatic val p = 2; @JvmStatic val q = 1 } }
+class K10 : A() { companion object { @JvmStatic val fin = 2 } }
+class K11 : A() { companion object { @JvmStatic fun getX() = 2; @JvmStatic fun setY(a: Int) {} } }
+class K12 : A() { companion object { @JvmStatic val x get() = 2; @JvmStatic var y get() = 2; set(v) {} } }
+class K13 : A() { companion object { @JvmStatic @get:JvmName("k") val z = 2; @JvmStatic val s @JvmName("getU") get() = 2 } }
+class K14 : A() { companion object { @JvmStatic val String.x get() = 2; @JvmStatic val String.u get() = 2 } }
+interface I { val x: Int get() = 1; var y: Int; fun getU() = 1; fun h(s: String) = 1; fun k(): Int }
+abstract class L1 : I { companion object { @JvmStatic val x = 2; @JvmStatic val u = 2; @JvmStatic var y = 1 } }
+abstract class L2 : I { companion object { @JvmStatic fun getX() = 2; @JvmStatic val String.h @JvmName("h") get() = 2; @JvmStatic fun k() = 1 } }
+interface M : I { companion object { @JvmStatic fun k() = 1; @JvmStatic val y = 1; @JvmStatic val u = 1 } }
+class W : J() { companion object { @JvmStatic val a = 1; @JvmStatic fun getB() = 1; @JvmStatic var c = 1; @JvmStatic fun d() = 1 } }
+
+// CASE: static copies of a companion and methods of a library's classes
+// NAMES:
+open class Z(message: String) : Exception(message) {
+    companion object { @JvmStatic val message = "a"; @JvmStatic fun getCause() = 1; @JvmStatic val localizedMessage = "a" }
+}
+class Y : AbstractList<String>() {
+    override val size get() = 0
+    override fun get(index: Int) = ""
+    companion object { @JvmStatic fun size() = 1; @JvmStatic val empty @JvmName("isEmpty") get() = true }
+}
+class T : Thread() {
+    companion object {
+        @JvmStatic fun currentThread(): Thread = Thread()
+        @JvmStatic fun run() {}
+        @JvmStatic val name = "a"
+        @JvmStatic fun start(x: Int) {}
+        @JvmStatic fun exit() {}
+        @JvmStatic fun clone(): Any = 1
+    }
+}
+class R : java.util.ArrayList<String>() { companion object { @JvmStatic fun removeRange(a: Int, b: Int) {}; @JvmStatic fun grow(a: Int): Array<Any> = arrayOf() } }
+abstract class Q : kotlin.random.Random() { companion object { @JvmStatic fun nextInt() = 1; @JvmStatic fun nextInt(a: Int) = 1; @JvmStatic fun access() = 1 } }
+class C : Comparator<String> by Comparator({ a, b -> 1 }) {
+    companion object {
+        @JvmStatic fun reversed(): Comparator<String> = TODO()
+        @JvmStatic fun compare(a: Any?, b: Any?) = 1
+        @JvmStatic fun naturalOrder(): Comparator<String> = TODO()
+    }
 }

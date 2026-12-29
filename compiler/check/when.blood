@@ -15,6 +15,9 @@ priv struct CheckedWhen {
     /// Where its branches' open calls go
     sink: Option<check.SystemPtr>
     exits: arena.Row<arena.Ref<check.BranchExit>> = arena.Row<arena.Ref<check.BranchExit>> {}
+    /// The links after the subject, and after the conditions of the branches so far
+    start: check.Links
+    later_links: check.Links
     subject_type: types.Type = types.Type {}
     /// The stable value that conditions on the subject smart cast: the subject's variable, a variable or a stable property.
     subject: Option<check.Narrow> = .None
@@ -62,7 +65,7 @@ pub fn CheckerPtr.when_expr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.
     let outer = c.take_cl_outer()
     let outer_sink = c.sink_lambdas(sink.is_some() && c.get().checking.branch_arg)
     let w = CheckedWhen {
-        x: x, is_value: value_used, expected: want, want: want, branch_want: want, is_dependent: is_dependent, sink: sink,
+        x: x, is_value: value_used, expected: want, want: want, branch_want: want, is_dependent: is_dependent, sink: sink, start: c.get().state.links, later_links: c.get().state.links,
         pending: rt.Ptr.new<arena.Row<check.PendingBranch>>(arena.Row<check.PendingBranch> {}),
     }
     // As with `if`, a branch's generic call that can't be of the class of `want` is inferred from the join of the branches, completed without it.
@@ -84,6 +87,7 @@ pub fn CheckerPtr.when_expr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.
     check.CheckerPtr.pop(c)
     c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with_all(w.after_null))
     // As after an `if`, the variables that the branches assign have the join of their types.
+    c.set_links(w.start)
     c.merge(w.exits)
     c.update { it => it.checking.lambda_sink = outer_sink }
     t
@@ -92,6 +96,7 @@ pub fn CheckerPtr.when_expr(c: check.CheckerPtr, x: syntax.WhenPtr, want: types.
 /// Checks the subject and the branches. False if their types can't be joined.
 priv fn CheckerPtr.check_branches(c: check.CheckerPtr, mut w: CheckedWhen, outer: arena.Row<types.Type>) -> bool needs { arena.Memory } {
     if w.x.get().subject.is_some() { c.check_subject(mut w) }
+    w.start = c.get().state.links
     let branches = w.x.get().branches
     for i in 0..branches.len() {
         let branch = branches.at(i)
@@ -109,14 +114,14 @@ priv fn CheckerPtr.check_branches(c: check.CheckerPtr, mut w: CheckedWhen, outer
         check.CheckerPtr.push(c)
         c.get().state.r#scope.set_narrows(deferred.narrows)
         let exit = c.watch_exit()
-        let changes = c.get().flow.alias_changes.len()
+        c.set_links(deferred.links)
         w.exits.set(deferred.exit, exit)
         c.cl_branch_for(body, others.with_all(outer))
         c.other_branches(check.last_expr(.Some(body)), w.bodies, w.branch_types)
         let t = c.check_body(w, body, c.branch_type_wanted(w, body))
         c.update { it => it.checking.cl_outer = arena.Row<types.Type> {} }
         check.CheckerPtr.pop(c)
-        c.put_off_ended_aliases(exit, changes)
+        c.set_links(w.later_links)
         w.branch_types.set(deferred.at, t)
         if !c.join_branch(mut w, body, t) { return false }
     }
@@ -129,7 +134,13 @@ priv fn CheckerPtr.branch_type_wanted(c: check.CheckerPtr, w: CheckedWhen, body:
 }
 
 priv fn CheckerPtr.check_body(c: check.CheckerPtr, w: CheckedWhen, body: syntax.BlockPtr, want: types.Type) -> types.Type needs { arena.Memory } {
-    c.if_branch(body, c.lambda_branch_want(body, w.function_branch, want, w.is_value), w.is_value, w.sink.is_none(), w.pending, w.is_dependent, w.sink)
+    let is_argument = w.is_dependent || w.sink.is_some()
+    let is_told = w.is_value && c.is_told(w.x.as_node(), w.expected)
+    // K2 completes the call of an only branch by itself, but not in an argument, in a branch or where a type is expected.
+    let is_open = w.x.get().branches.len() != 1 || is_argument || c.is_joined(w.x.as_node()) || is_told || c.is_call_argument(w.x.as_node())
+    let t = c.with_place(check.last_expr(.Some(body)), is_told, is_open, { => c.if_branch(body, c.lambda_branch_want(body, w.function_branch, want, w.is_value), w.is_value, w.sink.is_none(), w.pending, w.is_dependent, w.sink) })
+    if is_open { c.pass_open_calls(body, is_argument) } else { c.note_only_branch() }
+    t
 }
 
 /// Checks the subject of `when (x)` or `when (val y = x)` and declares its variable.
@@ -267,12 +278,14 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     let before = if has_subject { c.subject_here(w) } else { types.INVALID_TYPE }
     let found = BranchConditions { branch: branch, count: branch.get().conds.len(), before: before }
     let first_end = known
+    let after_conditions = arena.Row<check.Links> {}
     for i in 0..found.count {
         let (put_first, later) = (found.put_first, w.later.len())
         if has_subject && found.count > 1 { found.ruled_out.push(c.get().state.r#scope.excluded(w.stable_subject().recv, w.stable_subject().sym)) }
         c.check_condition(mut w, mut found, check.condition_at(branch, i))
         c.keep_value(mut w, check.condition_at(branch, i).get().x, before)
         if i == 0 { first_end = c.get().state.r#scope.narrows().len() }
+        after_conditions.push(c.get().state.links)
         if has_subject && i + 1 < found.count {
             // The next one only runs where this one doesn't hold.
             let new = found.put_first - put_first
@@ -285,8 +298,12 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
         if has_subject && found.count > 1 { c.narrow_by_several(w, mut found) }
     }
     known = c.note_evaluated(mut w, mut found, known)
-    // Only the first of several has surely run in the branch.
-    if found.count > 1 { c.may_not_run(first_end, arena.Row<check.Narrow> {}) }
+    w.later_links = c.get().state.links
+    if found.count > 1 {
+        // Only the first of them has surely run in the branch.
+        c.may_not_run(first_end, arena.Row<check.Narrow> {})
+        c.set_links(c.links_of_one(after_conditions.at(0), after_conditions))
+    }
     if is_guarded {
         c.check_guard(mut w, mut found, known)
         c.keep_value(mut w, branch.get().guard, before)
@@ -297,18 +314,18 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     let body = branch.get().body
     if w.expected.kind == .Invalid && (w.sink.is_none() && c.cl_deep(.Some(body)) || w.is_value && c.refs_in(check.last_expr(.Some(body))).len() > 0) {
         // A collection literal, or an `if` or a `when` of them, takes its class from the other branches, as in `if_expr`. So does a reference to one of several functions.
-        w.deferred.push(check.DeferredBranch { at: w.branch_types.len(), exit: w.exits.len(), narrows: joined_narrows(c.get().state.r#scope.narrows(), found.if_true) })
+        w.deferred.push(check.DeferredBranch { at: w.branch_types.len(), exit: w.exits.len(), narrows: joined_narrows(c.get().state.r#scope.narrows(), found.if_true), links: c.get().state.links })
         w.exits.push(arena.Ref.new(check.BranchExit {}))
         w.branch_types.push(types.NOTHING_TYPE)
         w.bodies.push(body)
         w.do_all_jump = false
         check.CheckerPtr.pop(c)
+        c.set_links(w.later_links)
         return true
     }
     check.CheckerPtr.push(c)
     c.get().state.r#scope.set_narrows(found.if_true)
     let exit = c.watch_exit()
-    let changes = c.get().flow.alias_changes.len()
     w.exits.push(exit)
     let pending = w.pending.get().len()
     let named = c.csr_branch(body, w.is_value, w.branch_types)
@@ -319,7 +336,7 @@ priv fn CheckerPtr.check_branch_of_when(c: check.CheckerPtr, mut w: CheckedWhen,
     w.bodies.push(body)
     check.CheckerPtr.pop(c)
     check.CheckerPtr.pop(c)
-    c.put_off_ended_aliases(exit, changes)
+    c.set_links(w.later_links)
     // A branch whose check is pending, as the 2 of `null -> 2`, has type Nothing until then, but doesn't jump.
     if t.kind == .Nothing && w.pending.get().len() == pending {
         w.does_any_jump = true
@@ -664,7 +681,7 @@ priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut foun
     let (before, first, last) = found.split_later(w, known)
     if !has_subject { c.refuse(syntax.node(guard).pos(), checks.WhenProblem.GuardWithoutSubject.error(), []) }
     else if found.count > 1 { c.refuse(syntax.node(guard).pos(), checks.WhenProblem.GuardOfSeveral.error(), []) }
-    let were_aliases = c.aliases_assigned_in(guard)
+    let links = c.get().state.links
     check.CheckerPtr.push(c)
     c.get().state.r#scope.set_narrows(joined_narrows(c.get().state.r#scope.narrows(), found.if_true))
     let given = c.get().state.r#scope.narrows().len()
@@ -672,9 +689,12 @@ priv fn CheckerPtr.check_guard(c: check.CheckerPtr, mut w: CheckedWhen, mut foun
     c.want_bool(guard)
     let (if_true, if_false) = c.narrowing(guard)
     let evaluated = c.get().state.r#scope.narrows().from(given).duplicate()
-    let end = c.end_of_right_side(guard, were_aliases)
+    let end = c.end_of_right_side(guard, links)
     check.CheckerPtr.pop(c)
     found.if_true = joined_narrows(c.known_at_end(end, guard, found.if_true), evaluated)
+    // It always runs after an `else`. Elsewhere K2 has the condition and it as one `&&`, after which the branch doesn't know that both ran.
+    if found.count > 0 { c.set_links(c.links_of_one(links, arena.Row.of([links, c.get().state.links]))) }
+    w.later_links = c.get().state.links
     w.later = c.narrows_with_or_without(before, evaluated)
     c.add_narrows(evaluated)
     if has_subject && found.count == 1 {
@@ -746,7 +766,7 @@ priv fn CheckerPtr.cover_known(c: check.CheckerPtr, mut w: CheckedWhen) needs { 
     let subject = w.asked ?? { return }
     if !c.keeps_exclusions(subject) { return }
     if c.get().state.r#scope.excluded(subject.recv, subject.sym) is .Some(known) { w.coverage.rule_out(known.get()) }
-    let same = c.get().flow.same_as.get(check.FlowKey { recv: subject.recv, sym: subject.sym })
+    let same = c.same_as(flow_key(subject))
     for i in 0..same.len() {
         let other = same.at(i)
         if c.get().state.r#scope.excluded(other.recv, other.sym) is .Some(known) && c.keeps_exclusions(other) { w.coverage.rule_out(known.get()) }

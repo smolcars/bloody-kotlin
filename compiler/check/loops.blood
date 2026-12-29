@@ -10,9 +10,11 @@ fn CheckerPtr.check_while(c: check.CheckerPtr, s: syntax.WhilePtr) -> types.Type
     let is_endless = syntax.node(s.get().cond) is .BoolLit(condition) && condition.get().val
     let exits = arena.Row<check.FlowState> {}
     let at_head = arena.Row<check.Narrow> {}
+    let head = c.get().state.links
     if s.get().do {
         check.CheckerPtr.push(c)
         c.enter_loop(assigned, variables.aliased)
+        head = c.get().state.links
         let if_false = c.check_do_while(s, context, variables)
         // `do { ... } while (true)` only ends at its breaks. Without any, what follows is dead, and sees the smart casts of the body.
         if !is_endless || !context.get().has_break { exits.push(c.state_with(arena.Row<check.Narrow> {}, if_false)) }
@@ -21,9 +23,11 @@ fn CheckerPtr.check_while(c: check.CheckerPtr, s: syntax.WhilePtr) -> types.Type
         let before = c.loop_entry(assigned)
         check.CheckerPtr.push(c)
         c.enter_loop(assigned, variables.aliased)
+        head = c.get().state.links
         let _ = c.value(s.get().cond, types.BOOL_TYPE)
         c.want_bool(s.get().cond)
         let (if_true, if_false) = c.narrowing(s.get().cond)
+        let after_condition = c.get().state.links
         c.update { it => it.state.loops = c.get().state.loops.with(context) }
         check.CheckerPtr.push(c)
         c.add_narrows(if_true)
@@ -31,6 +35,7 @@ fn CheckerPtr.check_while(c: check.CheckerPtr, s: syntax.WhilePtr) -> types.Type
         let _ = c.block(s.get().body, check.NO_WANT, false)
         check.CheckerPtr.pop(c)
         c.leave_loop()
+        c.set_links(after_condition)
         at_head = c.loop_head(assigned, .Some(s.get().cond), before, end, context)
         if !is_endless { exits.push(c.state_with(at_head, if_false)) }
         check.CheckerPtr.pop(c)
@@ -38,7 +43,8 @@ fn CheckerPtr.check_while(c: check.CheckerPtr, s: syntax.WhilePtr) -> types.Type
     c.end_loop(variables)
     c.reset(assigned)
     // As in K2, a loop that ends only where it first checks its condition keeps what is known there, whatever its body assigns.
-    if s.get().do || context.get().has_break || context.get().flow.lost { c.join_exits(context, exits, variables, at_head) } else { c.add_narrows(c.join_flows(exits)) }
+    if s.get().do || context.get().has_break { c.join_exits(context, exits, variables, at_head) } else { c.add_narrows(c.join_flows(exits)) }
+    c.set_links(c.links_of_one(head, links_at(exits.with_all(context.get().flow.breaks))))
     if is_endless && !context.get().has_break {
         s.update { it => it.infinite = true }
         return types.NOTHING_TYPE
@@ -50,15 +56,12 @@ fn CheckerPtr.check_while(c: check.CheckerPtr, s: syntax.WhilePtr) -> types.Type
 
 fn CheckerPtr.leave_loop(c: check.CheckerPtr) needs { arena.Memory } { c.update { it => it.state.loops = c.get().state.loops.sub(0, c.get().state.loops.len() - 1) } }
 
-/// Adds the smart casts that hold after a loop that changes `variables`: those where it ends otherwise, `exits`, and at its breaks have in common. There are none if a break in a lambda
-/// lost them. A variable that the loop keeps as a number, a Char or a String has that type wherever it ends. `at_head` is what `loop_head` found.
+/// Adds the smart casts that hold after a loop that changes `variables`: those where it ends otherwise, `exits`, and at its breaks have in common. A variable that the loop keeps as a number, a Char or a String has that type wherever it ends. `at_head` is what `loop_head` found.
 fn CheckerPtr.join_exits(c: check.CheckerPtr, context: arena.Ref<check.LoopCtx>, exits: arena.Row<check.FlowState>, variables: LoopVariables, at_head: arena.Row<check.Narrow>) needs { arena.Memory } {
     c.reset_changed(variables)
-    if context.get().flow.lost { return }
     let breaks = arena.Row.of<check.FlowState>([c.at_break(state, context.get().node, at_head) for state in context.get().flow.breaks.view()])
     let states = exits.with_all(breaks)
     c.add_narrows(c.join_flows(states))
-    c.merge_aliases(states)
     for cast in variables.kept { if is_kept_exactly(cast.t) && !types.Type.same(c.get().state.r#scope.narrowed(cast.variable), cast.t) { c.add_narrow(check.Narrow { sym: cast.variable, t: cast.t }) } }
 }
 
@@ -74,21 +77,19 @@ fn CheckerPtr.state_with(c: check.CheckerPtr, at_head: arena.Row<check.Narrow>, 
 
 /// Checks the body and the condition of a `do`-`while` loop, which sees the declarations of the body. Returns what the condition being false says.
 priv fn CheckerPtr.check_do_while(c: check.CheckerPtr, s: syntax.WhilePtr, context: arena.Ref<check.LoopCtx>, variables: LoopVariables) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    let head = c.get().state.links
     c.update { it => it.state.loops = c.get().state.loops.with(context) }
     s.get().body.update { it => it.t = c.stmts(s.get().body, check.NO_WANT, false) }
     // After a `continue`, the condition may read a `val` of the body before it is declared.
     if context.get().flow.continues.len() > 0 { c.update { it => it.deferred += 1 } }
     let ways = context.get().flow.continues
-    if ways.len() > 0 || context.get().flow.lost {
+    if ways.len() > 0 {
         // The condition has the smart casts of the ways to it.
         if s.get().body.get().t.kind != .Nothing { ways.push(c.flow_state()) }
-        c.end_aliases_here()
         c.update { it => it.state.r#scope = c.get().state.r#scope.names_only() }
         c.reset_changed(variables)
-        if !context.get().flow.lost {
-            c.add_narrows(c.join_flows(ways))
-            c.merge_aliases(ways)
-        }
+        c.add_narrows(c.join_flows(ways))
+        c.set_links(c.links_of_one(head, links_at(ways)))
     }
     // A `break` or `continue` in the condition is the loop's own.
     let _ = c.value(s.get().cond, types.BOOL_TYPE)

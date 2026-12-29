@@ -71,8 +71,8 @@ Mac mini, 10 cores, 24 GB of memory, macOS 27.3. The apps are at the commits in
   builds with ours weren't (31%). We stopped a second series when the computer
   ran low on memory.
 - **The other six apps** ran in that earlier series too, always five times. Here
-  is only the second one. Before, Kotlin alone took about the same with ours,
-  and up to 45% longer with JetBrains' compiler, which was less warm.
+  is only the second one. Before, Kotlin alone took at most 10% longer with
+  ours, and up to 45% longer with JetBrains' compiler, which was less warm.
   Wikipedia's clean builds took longer with both, 42.5 seconds with JetBrains'
   compiler and 24.0 with ours.
 - **Not within 10% at the end:** Gallery's Kotlin alone with both compilers
@@ -139,9 +139,10 @@ are being measured there. Every single run follows with them.
 They ended the same with both compilers, one by one, but with ours at
 `741b4d031`. The only difference between the compiler there and at the measured
 commit is [#600](https://github.com/smolcars/bloody-kotlin/pull/600), which
-fixes a class in OkHttp's tests that the JVM refuses to load. We didn't run the
-tests at the measured commit. Some of OkHttp's probably fail there: with a
-`main` from an hour before it, 14 did, and one test process hung.
+fixes a class in OkHttp's `:okhttp-testing-support` that the JVM refuses to
+load. We didn't run the tests at the measured commit. Some of OkHttp's probably
+fail there: with a `main` from an hour before it, 14 did, and one test process
+hung.
 
 | Project | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |
@@ -155,8 +156,8 @@ tests at the measured commit. Some of OkHttp's probably fail there: with a
   that module and its tests both times.
 - **ktlint:** ours compiled all tests. They ran against the five modules left
   out as JetBrains' compiler built them. The one that fails does so with both.
-- **Not run with either:** the same tests on other JDKs, ktfmt's
-  `traceNativeImageTests` and tests that need a device.
+- **Not run with either:** OkHttp's `java9Test`, ktlint's `testOnJdk17` and
+  `testOnJdk21`, ktfmt's `traceNativeImageTests` and tests that need a device.
 
 ## Generated programs
 

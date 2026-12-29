@@ -116,7 +116,8 @@ change, where JetBrains' compiler only compiles a part again.
 
 In ktlint and OkHttp, the projects' own compiler built the other modules both
 times. They aren't in these numbers, but in the time of the clean build.
-OkHttp's clean builds were too random to compare. Six more projects are being
+OkHttp's clean builds were too random to compare. Its unit tests pass with a fix
+that our compiler got after these measurements. Six more projects are being
 measured: Element X, Blixt Wallet, Maestro, Suwayomi, Pocket Casts and
 Nextcloud.
 

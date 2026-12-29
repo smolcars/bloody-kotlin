@@ -96,6 +96,7 @@ What else profiles of `d77d43722` showed, the most worthwhile first. Gains marke
 | Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Today 2,000 entries take 5.0 and 3.0 s, where JetBrains' needs 41 and 16 |
 | Undo a trial of a candidate instead of copying the system | `clone_` in `applicable`, `within_bounds` and `empty_uppers` | About 15 to 30% of the memory. Comes with the row above |
 | Walk through a function once for all warnings | `syntax.inspect` runs for each kind | About 3% of the time on large modules |
+| Let a handle only name whole records, and give parts of records an address | `rt.addr` asks at each access whether the handle is one of the few that need the [table](RUNTIME.md#heap). About 110 places make a handle of a part | Not measured. A build without the question shows whether it is worth it |
 | No box for `long ?: when { ... }` | It is unboxed at once | Smaller code |
 
 The time also grows with the square of the number of overloads or extensions of one

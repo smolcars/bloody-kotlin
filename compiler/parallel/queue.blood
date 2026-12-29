@@ -6,54 +6,59 @@ namespace parallel
 pub struct Queue<T> { h: u32 = 0 }
 
 /// The lock, and a number that changes when somebody who waits has to look again.
-@repr(C)
 @derive(Copy)
-priv struct Waiting<T> { lock: rt.shared.Word = rt.shared.Word {}, changes: rt.shared.Word = rt.shared.Word {}, items: arena.Row<T> = arena.Row<T> {}, closed: u64 = 0 }
+priv struct Waiting<T> { lock: rt.shared.Word = rt.shared.Word {}, changes: rt.shared.Word = rt.shared.Word {}, items: arena.Row<T> = arena.Row<T> {}, is_closed: bool = false }
 
 @derive(Copy)
 pub enum Taken<T> { Item(T), Closed, Late }
 
 pub fn Queue.new<T>() -> Queue<T> needs { arena.Memory } { Queue<T> { h: rt.alloc(std.mem.size_of<Waiting<T>>()) } }
 
-priv fn Queue.items<T>(q: Queue<T>) -> rt.Ptr<arena.Row<T>> { rt.Ptr<arena.Row<T>> { h: q.h + 2 } }
-priv fn Queue.closed<T>(q: Queue<T>) -> rt.Ptr<u64> { rt.Ptr<u64> { h: q.h + 4 } }
+priv fn Queue.record<T>(q: Queue<T>) -> rt.Ptr<Waiting<T>> { rt.Ptr<Waiting<T>> { h: q.h } }
+
+priv fn Queue.lock<T>(q: Queue<T>) -> rt.shared.Mutex needs { arena.Memory } { rt.shared.Mutex { h: q.record().part { it => rt.place(mut it.lock) } } }
+
+/// The address of the number that changes.
+priv fn Queue.changes<T>(q: Queue<T>) -> u64 needs { arena.Memory } { q.record().part { it => rt.address(mut it.changes) } }
 
 pub fn Queue.put<T: std.Copy>(q: Queue<T>, move value: T) needs { arena.Memory } {
-    rt.mutex_lock(rt.addr(q.h))
-    q.items().set(q.items().get().with(move value))
+    q.lock().lock()
+    let items = q.record().part { it => it.items }.with(move value)
+    q.record().update { it => it.items = items }
     q.changed()
 }
 
 /// Nothing comes after this. What is in the queue can still be taken.
 pub fn Queue.close<T>(q: Queue<T>) needs { arena.Memory } {
-    rt.mutex_lock(rt.addr(q.h))
-    q.closed().set(1)
+    q.lock().lock()
+    q.record().update { it => it.is_closed = true }
     q.changed()
 }
 
 /// Ends a change under the lock.
 priv fn Queue.changed<T>(q: Queue<T>) needs { arena.Memory } {
-    let changes = rt.addr(q.h + 1)
+    let changes = q.changes()
     let _ = rt.atomic_add_u32(changes, 1)
-    rt.mutex_unlock(rt.addr(q.h))
+    q.lock().unlock()
     rt.wake(changes, true)
 }
 
 /// Waits for the next value, but no longer than `limit` nanoseconds, if that isn't 0.
 pub fn Queue.take_within<T: std.Copy>(q: Queue<T>, limit: i64) -> Taken<T> needs { arena.Memory } {
     let end = rt.monotonic() + limit
+    let (record, lock, changes) = (q.record(), q.lock(), q.changes())
     loop {
-        rt.mutex_lock(rt.addr(q.h))
-        let seen = rt.atomic_load_u32(rt.addr(q.h + 1))
-        let items = q.items().get()
-        let closed = q.closed().get() != 0
-        if items.len() > 0 { q.items().set(items.from(1)) }
-        rt.mutex_unlock(rt.addr(q.h))
+        lock.lock()
+        let seen = rt.atomic_load_u32(changes)
+        let items = record.part { it => it.items }
+        let is_closed = record.part { it => it.is_closed }
+        if items.len() > 0 { record.update { it => it.items = items.from(1) } }
+        lock.unlock()
         if items.len() > 0 { return Taken.Item(items.at(0)) }
-        if closed { return Taken.Closed }
+        if is_closed { return Taken.Closed }
         let left = if limit == 0 { 0i64 } else { end - rt.monotonic() }
         if limit != 0 && left <= 0 { return Taken.Late }
-        rt.rest_for(rt.addr(q.h + 1), seen, left.to_u64())
+        rt.rest_for(changes, seen, left.to_u64())
     }
 }
 

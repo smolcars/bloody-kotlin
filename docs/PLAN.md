@@ -266,9 +266,6 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- A `suspend` function that returns `V?` for a value class `V` of a reference that isn't
-  null, as `V(val s: String)`: JetBrains' returns the value, ours the box. A call between
-  modules of the two compilers ends in a `ClassCastException`.
 - A library function with `java.lang.String` or `java.lang.Object` in its signature: our
   metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
 - A member of a library's value class with parameters of function types of different

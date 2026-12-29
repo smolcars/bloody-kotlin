@@ -36,6 +36,26 @@ fun twoLambdas(t: String): Int {
     if (r != null) return r.length
     return -1
 }
+fun lambdaThatAssignsTwice(t: String, u: String): Int {
+    var r: String? = null
+    later { r = t; r = u }
+    if (r != null) return r.length
+    return -1
+}
+fun localFunctionThatAssignsTwice(t: String): Int {
+    var r: String? = null
+    fun set(s: String) { r = s; if (s == "") r = "empty" }
+    set(t)
+    if (r != null) return r.length
+    return -1
+}
+fun branchThatReturns(t: String, first: String?, isAsked: Boolean): Int {
+    var r: String? = null
+    if (isAsked) { r = first; r = t + first; return r.length }
+    later { r = t }
+    if (r != null) return r.length
+    return -1
+}
 fun lambdaAndAssertion(): Int {
     var r: String? = null
     laterText { r = it }
@@ -89,6 +109,10 @@ fun main() {
     println(lambdaWithCondition(false))
     println(twoLambdas("abc"))
     println(lambdaAndAssertion())
+    println(lambdaThatAssignsTwice("a", "ab"))
+    println(localFunctionThatAssignsTwice(""))
+    println(branchThatReturns("a", null, true))
+    println(branchThatReturns("a", null, false))
     println(localFunction("abcd"))
     println(localFunctionWithExpression("abcde"))
     println(objectExpression("abcdef"))

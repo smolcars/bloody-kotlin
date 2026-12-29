@@ -67,6 +67,7 @@ fun main() {
 }
 // CASE: a nullable value of a type parameter with a bound
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: J.java
 public class J { public static <T> T same(T t) { return t; } }
 // FILE: Main.kt

@@ -43,6 +43,7 @@ fun main() {
 }
 // CASE: names of the parameters of a method in Java
 // NAMES:
+// ONLY JETBRAINS: Main.kt:15:13: ARGUMENT_TYPE_MISMATCH
 // FILE: J.java
 public class J { public J(int a) {} public static int f(int a) { return a; } public int g(int a, int b) { return a; } }
 // FILE: Main.kt

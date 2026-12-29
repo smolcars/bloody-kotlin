@@ -8,7 +8,7 @@ It gives `Option<T>` to the fields, parameters, results and locals of type T tha
 left out where a record is made, and rewrites what uses them. What it can't decide it leaves as it is and lists, so that the
 checker refuses it: above all a `.get()` with no check in sight. The handle itself becomes one that is never 0.
 """
-import collections, gc, os, re, subprocess, sys
+import ast, collections, gc, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import go_names as g
 
@@ -19,6 +19,7 @@ OPT = ('n', 'Option', [T0])
 LEAVES = ('return', 'continue', 'break', 'rt', 'fail')
 WORDS = g.KEYWORDS | set('assert fail scope try is in catch needs ref'.split())
 
+def named(x): return '.'.join(x[1:]) if x[0] == 'field' else '.'.join(x[1])
 def is_t(t): return bool(t) and t[0] == 'n' and t[1] == TYPE
 def is_opt(t): return bool(t) and t[0] == 'n' and t[1] == 'Option' and bool(t[2]) and is_t(t[2][0])
 
@@ -68,7 +69,7 @@ class Fn:
         k = i
         while k < s.b:
             t = s.tx(k)
-            if k > i and k in s.nl and t not in ('.', '&&', '||', '??') and s.tx(k - 1) not in ('&&', '||', '=', '=>', '??', '+', '=='): return k
+            if k > i and k in s.nl and (t not in ('.', '&&', '||', '??') or s.tx(k + 1)[:1].isupper()) and s.tx(k - 1) not in ('&&', '||', '=', '=>', '??', '+', '=='): return k
             if s.T[k][0] == 'p' or s.T[k][0] == 'id':
                 if t in stop: return k
             if k in s.m:
@@ -206,8 +207,39 @@ class Program:
         elif r[0] == 'n': k = (r[1], n)
         else: return None
         return k if k in s.w.fns else None
+    def let_of(s, F, d, name):
+        """the expression that the local `name` before d is given: (first token, after the last), or the slot of the part of a tuple"""
+        for k in range(d, F.a, -1):
+            if F.tx(k) != 'let' : continue
+            n = k + 1 + (F.tx(k + 1) == 'mut')
+            if F.tx(n) == name: return (F.end(n + 2, ()) and (n + 2, F.end(n + 2, ()))) if F.tx(n + 1) == '=' else None
+            if F.tx(n) == '(' and F.tx(F.m[n] + 1) == '=':
+                names = [[x for x in part if x != 'mut'] for part in s.parts(F, n)]
+                at = [i for i, x in enumerate(names) if x == [name]]
+                if not at: continue
+                a = F.m[n] + 2; b = F.end(a, ())
+                if F.tx(a) == '(' and F.m[a] == b - 1: return s.ranges(F, a)[at[0]]
+                x = s.slot(F, b)
+                return ('part', x[1], at[0]) if x and x[0] == 'ret' else None
+        return None
+    def ranges(s, F, o):
+        """the parts of the brackets at o: (first token, after the last)"""
+        r = []; b = o + 1; k = b
+        while k < F.m[o]:
+            if F.tx(k) == ',': r.append((b, k)); b = k + 1
+            k = F.m[k] + 1 if F.m.get(k, 0) > k else k + 1
+        return r + [(b, F.m[o])] * (b < F.m[o])
+    def parts(s, F, o): return [F.toks(a, b) for a, b in s.ranges(F, o)]
+    def behind(s, F, d, deep=0):
+        """the slot that the value before d comes from, behind the locals that hold it"""
+        x = s.slot(F, d)
+        if not x or x[0] != 'local' or deep > 5: return x
+        r = s.let_of(F, d - 2, x[2])
+        return x if not r else r if r[0] == 'part' else s.behind(F, r[1], deep + 1)
     def type_of(s, slot):
         if not slot: return None
+        if slot[0] == 'part':
+            t = s.w.fns[slot[1]][1]; return t[1][slot[2]] if t and t[0] == 't' and slot[2] < len(t[1]) else None
         if slot[0] == 'field': return s.w.fields.get(slot[1], {}).get(slot[2])
         if slot[0] == 'param': return dict(s.w.fns[slot[1]][0]).get(slot[2])
         if slot[0] == 'ret': return s.w.fns[slot[1]][1]
@@ -224,7 +256,7 @@ class Program:
             T = F.T
             for i in range(F.a, F.b):
                 t = F.tx(i)
-                if t == '.' and F.tx(i + 1) == 'is_nil' and is_t(F.before(i)): s.mark(s.slot(F, i), 'tested')
+                if t == '.' and F.tx(i + 1) == 'is_nil' and is_t(F.before(i)): s.mark(s.behind(F, i), 'tested')
                 elif t in (SPACE.split('.')[0], SHORT) and s.nil_at(F, i): s.mark(s.target(F, i, i + s.nil_at(F, i)), 'given nil')
                 elif t == '{' and F.tx(i - 1) in shorts and i in F.m:
                     o = w_full = s.w.full(''.join(x[1] for x in T[F.start(i):i]), F.ns)
@@ -233,6 +265,9 @@ class Program:
                     if not rest:
                         for n, ft in s.w.fields[o].items():
                             if is_t(ft) and n not in given: s.mark(('field', o, n), 'left out at %s:%d' % (f_(F), s.line(F.f, i)))
+        for x in MAYBE:
+            x, _, n = x.partition('#'); o, _, last = x.rpartition('.')
+            s.nil.setdefault(('part', (o, last), int(n)) if n else ('ret', (o, last)) if (o, last) in s.w.fns else ('field', o, last), collections.Counter())['given nil'] += 1
         # records that are made outside of functions, and defaults
         for f, T in s.w.toks.items():
             for i, t in enumerate(T):
@@ -347,7 +382,7 @@ class Program:
                             if d == 0: break
                             e += 1
                         for k in range(j, e):
-                            if T[k][0] == 'id' and T[k + 1][1] == ':' and is_t(s.w.fields[full].get(T[k][1])) and T[k - 1][1] in ('{', ',', 'pub', '}'):
+                            if T[k][0] == 'id' and T[k + 1][1] == ':' and is_t(s.w.fields[full].get(T[k][1])) and (T[k - 1][1] in ('{', ',', 'pub', '}') or k in s.w.nl[id(T)]):
                                 if ('field', full, T[k][1]) in s.nil: s.wrap(edits, f, k + 2, ns)
                                 else: s.always(edits, f, k + 2)
                         i = e
@@ -364,6 +399,11 @@ class Program:
                         if d == 1 and T[j][0] == 'id' and T[j + 1][1] == ':' and ('param', key, T[j][1]) in s.nil: s.wrap(edits, f, j + 2, ns)
                         j += 1
                     if T[j + 1][1] == '->' and ('ret', key) in s.nil: s.wrap(edits, f, j + 2, ns)
+                    if T[j + 1][1] == '->' and T[j + 2][1] == '(':
+                        k = j + 3; n = d = 0
+                        while d >= 0:
+                            if d == 0 and T[k - 1][1] in '(,' and ('part', key, n) in s.nil: s.wrap(edits, f, k, ns)
+                            d += (T[k][1] in '([<') - (T[k][1] in ')]>'); n += d == 0 and T[k][1] == ','; k += 1
                     i = j
                 i += 1
         return s.edit(edits)
@@ -444,12 +484,32 @@ class Program:
 DEEP = '--deep' in sys.argv
 # fields that are always there, says who runs it: --real syntax.If.then
 # fields that have a value wherever it is read without a check: --must syntax.Lambda.body=code makes `Lambda.code`, which stops without one
+# results and fields that may be nil though nothing here says so: --maybe check.CheckerPtr.sam, --maybe check.context_accessor#0 for a part of a tuple
+MAYBE = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == '--maybe']
 MUST = dict(sys.argv[i + 1].split('=') for i, a in enumerate(sys.argv) if a == '--must')
+# with `!` behind the name, a local that is given the field may stop too, though what reads it comes later or not at all
+EARLY = {x for x, n in MUST.items() if n.endswith('!')}; MUST = {x: n.rstrip('!') for x, n in MUST.items()}
 REAL = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == '--real']
 
 class Rewriter(Program):
+    def locals(s):
+        """a local that is nil at first, or in one of the branches that give it its value, is an Option"""
+        edits = collections.defaultdict(list)
+        for F in s.functions({SHORT}):
+            for i in range(F.a, F.b):
+                n = s.nil_at(F, i) if F.tx(i) in (SHORT, SPACE.split('.')[0]) else 0
+                if not n: continue
+                a = i
+                while F.tx(a - 1) not in ('=', 'return', '(', ',', ':') and (x := F.up(a)) is not None and F.tx(x) == '{':
+                    h = s.head(F, x)
+                    if not h or h == 'fn': break
+                    a = h[1]
+                k = a - 2
+                if F.tx(a - 1) == '=' and F.tx(k - 1) in ('let', 'mut') and F.tx(k - 2) != ',' and F.T[k][0] == 'id':
+                    edits[F.f].append((k, k + 1, F.tx(k) + ': Option<' + F.text(i, i + n - 2).strip() + '>', 'local'))
+        s.edit(edits)
     def rounds(s):
-        only = None; s.left = {}; s.last = set()
+        only = None; s.left = {}; s.last = set(); s.load(); s.locals()
         for _ in range(40):
             s.load(only); s.forget(only)
             s.words = {n for fs in s.w.fields.values() for n, t in fs.items() if is_opt(t)} | {k[1] for k, v in s.w.fns.items() if is_opt(v[1])} | {'is_nil', SHORT}
@@ -482,6 +542,8 @@ class Rewriter(Program):
             if not is_opt(t): continue
             r = s.test(F, d)
             if isinstance(r, str): s.leave(F, d, 'test', r); continue
+            # all edits of a test or none: what overlaps waits for the next round
+            if any(i < y and x < j for i, j, *_ in r[0] for x, y, *_ in out): continue
             out += r[0]; busy = r[1]
 
     def never(s, F, d):
@@ -685,11 +747,13 @@ class Rewriter(Program):
                         ft = s.w.fields[o].get(name)
                         if a == b:
                             if is_opt(ft) and is_t(s.var(F, a)): out.append((a, a + 1, name + ': .Some(' + name + ')', '.Some'))
-                        else: s.fit(F, a, b, ft, out)
+                        else: s.fit(F, a, b, ft, out, ('field', o, name))
+            if t == 'for' and F.tx(i - 1) != '[' and (o := F.up(i)) is not None and F.tx(o) == '[' and F.end(o + 1, (',', 'for')) == i and is_opt(F.expr(o + 1)): s.must(F, i, out)
             if t == '=' and F.tx(i - 2) == '.' and T[i - 1][0] == 'id' and F.tx(i + 1) != '=':
                 r = F.before(i - 2)
-                if r and r[0] == 'n': s.fit(F, i + 1, F.end(i + 1, (',',)), s.w.fields.get(r[1], {}).get(F.tx(i - 1)), out)
-            if t == 'return' and F.tx(i + 1) != '}' and i + 1 not in F.nl: s.fit(F, i + 1, F.end(i + 1, (',',)), s.ret(F), out)
+                if r and r[0] == 'n': s.fit(F, i + 1, F.end(i + 1, (',',)), s.w.fields.get(r[1], {}).get(F.tx(i - 1)), out, ('field', r[1], F.tx(i - 1)))
+            elif t == '=' and T[i - 1][0] == 'id' and F.tx(i - 2) not in ('.', 'let', 'mut', ':', ',') and F.tx(i + 1) != '=' and (i - 1 in F.nl or F.tx(i - 2) == '{'): s.fit(F, i + 1, F.end(i + 1, (',',)), s.var(F, i - 1), out)
+            if t == 'return' and F.tx(i + 1) != '}' and i + 1 not in F.nl: s.fit(F, i + 1, F.end(i + 1, (',',)), s.ret(F), out, ('ret', s.key(F)))
             if t == '(' and T[i - 1][0] == 'id' and F.tx(i - 2) != 'fn' and i in F.m and F.m[i] > i + 1:
                 k = s.callee(F, i - 1)
                 if k and i > (s.body_of(F) or F.b) and any(is_opt(p[1]) or is_t(p[1]) for p in s.w.fns[k][0]):
@@ -700,7 +764,7 @@ class Rewriter(Program):
                         while e < F.m[i] and F.tx(e) != ',': e = F.m[e] + 1 if e in F.m and F.m[e] > e else e + 1
                         if is_opt(ps[n][1]): 
                             got = s.var(F, b) if e == b + 1 else F.expr(b)
-                            s.calls[('param', k, ps[n][0])].add('wrapped' if F.toks(b, b + 3) == ['.', 'Some', '('] or is_t(got) else 'given')
+                            s.calls[('param', k, ps[n][0])].add('wrapped' if F.toks(b, b + 3) == ['.', 'Some', '('] or is_t(got) else s.giver(F, e))
                         elif is_t(ps[n][1]) and is_opt(s.var(F, b) if e == b + 1 else F.expr(b)): s.wanted.add(('param', k, ps[n][0]))
                         s.fit(F, b, e, ps[n][1], out); b = e + 1; n += 1
             if t in ('==', '!='):
@@ -711,21 +775,21 @@ class Rewriter(Program):
                 e = F.end(i + 3, ('=',))
                 if F.tx(e) == '=': s.fit(F, e + 1, F.end(e + 1, ()), g.Reader(T, i + 3, F.ns, s.w).type(), out)
         o = s.body_of(F)
-        if o and T[F.a][1] == 'fn' and (is_opt(s.ret(F)) or is_t(s.ret(F))): s.tail(F, o, s.ret(F), out)
+        if o and T[F.a][1] == 'fn': s.tail(F, o, s.ret(F), out, ('ret', s.key(F)))
     def var(s, F, i):
         try: return F.F.var(F.tx(i), i)
         except Exception: return None
     def ret(s, F): return s.w.fns.get(s.key(F), (None, None))[1]
-    def tail(s, F, o, want, out):
+    def tail(s, F, o, want, out, to=None):
         """the last expression of the block at o"""
         e = F.m[o]; k = last = o + 1
         if k == e: return
         while k < e:
-            if (k in F.nl and F.tx(k) not in ('.', '&&', '||', '??', 'else') and F.tx(k - 1) not in ('&&', '||', '=', '=>', '??', '(', ',')) or k == o + 1: last = k
+            if (k in F.nl and (F.tx(k) not in ('.', '&&', '||', '??', 'else') or F.tx(k + 1)[:1].isupper()) and F.tx(k - 1) not in ('&&', '||', '=', '=>', '??', '(', ',')) or k == o + 1: last = k
             if k in F.m and F.m[k] > k: k = F.m[k]
             k += 1
         if F.tx(last) in ('return', 'let', 'for', 'while', 'continue', 'break') or F.toks(last, last + 3) == ['rt', '.', 'panic']: return
-        s.fit(F, last, e, want, out)
+        s.fit(F, last, e, want, out, to)
     def must(s, F, d, out, deep=0):
         """the value before d comes from a field of --must: reads it with the function that stops without one"""
         x = s.slot(F, d)
@@ -733,76 +797,131 @@ class Rewriter(Program):
         if x[0] == 'field' and '.'.join(x[1:]) in MUST:
             out.append((d - 1, d, MUST['.'.join(x[1:])] + '()', 'read that must have a value')); return True
         if x[0] == 'local' and deep < 5:
-            for k in range(d - 2, F.a, -1):
-                if F.tx(k) == x[2] and F.tx(k - 1) == 'let' and F.tx(k + 1) == '=':
-                    # not if the local is asked for a value somewhere
-                    if any(F.tx(j) == x[2] and F.tx(j - 1) != '.' and (F.toks(j + 1, j + 3) in (['.', 'is_some'], ['.', 'is_none']) or F.tx(j + 1) in ('is', '??')) for j in range(k + 1, F.b)): return False
-                    return s.must(F, F.end(k + 2, ()), out, deep + 1)
+            r = s.let_of(F, d - 2, x[2])
+            # not if the local is asked for a value somewhere
+            if r and r[0] != 'part' and not any(F.tx(j) == x[2] and F.tx(j - 1) != '.' and (F.toks(j + 1, j + 3) in (['.', 'is_some'], ['.', 'is_none'], ['.', 'is_nil']) or F.tx(j + 1) in ('is', '??')) for j in range(r[1], F.b)) and ((y := s.behind(F, d)) and y[0] == 'field' and '.'.join(y[1:]) in EARLY or s.read_first(F, r[1], x[2])):
+                return s.must(F, r[1], out, deep + 1)
         return False
-    def source(s, F, d, deep=0):
+    def read_first(s, F, a, name):
+        """whether the next thing after a that is done with the local `name` is to read it, whatever happens: only then it may stop where it gets its value"""
+        k = a
+        while k < F.b:
+            t = F.tx(k)
+            if t == name and F.tx(k - 1) != '.' and F.tx(k + 1) != ':': break
+            if k in F.m and F.m[k] > k and not any(F.tx(j) == name and F.tx(j - 1) != '.' for j in range(k, F.m[k])):
+                if t == '{' and any(F.tx(j) in ('return', 'continue', 'break', '?') for j in range(k, F.m[k])): return False
+                k = F.m[k] + 1; continue
+            if t in ('{', '}', '=>', '&&', '||', '??', '?', 'return', 'continue', 'break', 'else') and not (t == 'return' and k in F.nl): return False
+            k += 1
+        else: return False
+        if F.tx(k + 1) == '.': return True
+        o = F.up(k)
+        if o is None or F.tx(o) != '(' or F.tx(k - 1) not in '(,' or F.tx(k + 1) not in ',)': return False
+        c = s.callee(F, o - 1) if F.T[o - 1][0] == 'id' else None
+        if not c: return False
+        r = F.before(o - 2) if F.tx(o - 2) == '.' else None; n = F.F.argno(o, k) + int(bool(r and r[0] not in ('ns', 'ty'))); ps = s.w.fns[c][0]
+        return n < len(ps) and is_t(ps[n][1])
+    def giver(s, F, d):
+        """the slot that gives the Option before d, or 'given' if that isn't known"""
+        x = s.behind(F, d); return x if x in s.nil else 'given'
+    def source(s, F, d):
         """notes the slot that the value before d comes from, behind the locals that hold it"""
-        x = s.slot(F, d)
-        if x and x[0] == 'local' and deep < 5:
-            for k in range(d - 2, F.a, -1):
-                if F.tx(k) == x[2] and F.tx(k - 1) == 'let' and F.tx(k + 1) == '=': return s.source(F, F.end(k + 2, ()), deep + 1)
+        x = s.behind(F, d)
         s.sources[x] += 1
-    def fit(s, F, a, b, want, out):
-        """makes the expression a..b one of the type that is wanted"""
-        if not (is_opt(want) or is_t(want)) or a >= b: return
+    def fit(s, F, a, b, want, out, to=None):
+        """makes the expression a..b one of the type that is wanted, for the slot `to`"""
+        if want and want[0] == 't' and any(is_opt(x) or is_t(x) for x in want[1]) and F.tx(a) == '(' and F.m.get(a) == b - 1:
+            for n, (i, j) in enumerate(s.ranges(F, a)):
+                if n < len(want[1]): s.fit(F, i, j, want[1][n], out, to and ('part', to[1], n))
+            return
+        if not (is_opt(want) or is_t(want) or want and want[0] == 't' and any(is_opt(x) or is_t(x) for x in want[1])) or a >= b: return
         t = F.tx(a)
         if t in ('if', 'match'):
             k = F.block_open(a + 1)
             if k is None: return s.leave(F, a, 'value', 'a branch that is not understood')
             if t == 'if':
                 while True:
-                    s.tail(F, k, want, out); k = F.m[k] + 1
+                    s.tail(F, k, want, out, to); k = F.m[k] + 1
                     if F.tx(k) != 'else': return
                     k = F.block_open(k + 2) if F.tx(k + 1) == 'if' else k + 1
                     if k is None: return
             x = k + 1
             while x < F.m[k]:
                 if F.tx(x) == '=>':
-                    if F.tx(x + 1) == '{': s.tail(F, x + 1, want, out); x = F.m[x + 1]
+                    if F.tx(x + 1) == '{': s.tail(F, x + 1, want, out, to); x = F.m[x + 1]
                     else:
                         e = x + 1
                         while e < F.m[k] and not (e in F.nl and F.tx(e) not in ('else',) and e > x + 1): e = F.m[e] + 1 if e in F.m and F.m[e] > e else e + 1
-                        if F.tx(x + 1) != 'return': s.fit(F, x + 1, e, want, out)
+                        if F.tx(x + 1) != 'return': s.fit(F, x + 1, e, want, out, to)
                         x = e; continue
                 elif x in F.m and F.m[x] > x: x = F.m[x]
                 x += 1
             return
-        if t == '.' : return
+        if t == '.':
+            if to and is_opt(want): s.calls[to].add('wrapped' if F.tx(a + 1) == 'Some' else 'given')
+            return
         got = F.expr(a) if not (F.T[a][0] == 'id' and b == a + 1) else s.var(F, a)
-        if s.nil_at(F, a) == b - a: return
-        if is_opt(want) and is_t(got): out.append((a, b, '.Some(' + F.text(a, b) + ')', '.Some'))
+        if to and is_opt(want): s.calls[to].add('wrapped' if is_t(got) and s.nil_at(F, a) != b - a else s.giver(F, b))
+        if s.nil_at(F, a) == b - a:
+            if is_opt(want): out.append((a, b, '.None', '.None'))
+            return
+        if is_opt(want) and is_t(got):
+            x = s.behind(F, b)
+            if x and x[0] in ('field', 'ret', 'part'): s.wanted.add(x)
+            out.append((a, b, '.Some(' + F.text(a, b) + ')', '.Some'))
         elif is_t(want) and is_opt(got):
             if not s.must(F, b, out): s.leave(F, a, 'value', 'an Option where the handle is wanted'); s.source(F, b)
-        elif got is None and s.unknown(F, a, b): s.leave(F, a, 'type', 'type not known')
+        elif got is None and is_opt(want) and s.unknown(F, a, b): s.leave(F, a, 'type', 'type not known')
     def unknown(s, F, a, b): return F.tx(a) not in ('.', 'return')
+
+def finds(old, w):
+    """a table without the key gives a nil handle: asks it with `find`"""
+    p = Program(old, w); edits = collections.defaultdict(list)
+    for F in p.functions({'get'}):
+        for i in range(F.a, F.b - 3):
+            if F.tx(i) == '.' and F.toks(i + 1, i + 3) == ['get', '('] and F.tx(i + 3) != ')':
+                t = F.before(i)
+                if t and t[0] == 'n' and t[1].endswith('Table') and len(t[2]) == 2 and is_t(t[2][1]): edits[F.f].append((i + 1, i + 2, 'find', 'find in a table'))
+    n = p.edit(edits); print('finds in tables:', n); return p.texts
 
 def main():
     fs = [f for f in subprocess.check_output(['git', 'ls-files'], text=True).split('\n') if f.endswith('.blood') and not f.startswith('tests/')]
     old = {f: open(f).read() for f in fs}
-    never = set(); first = None; gc.disable()
+    gc.disable(); was = old; old = finds(old, None); never = set(); first = None; rounds = 0
+    plan = sys.argv[sys.argv.index('--plan') + 1] if '--plan' in sys.argv else None
+    known = plan and os.path.exists(plan) and {ast.literal_eval(l) for l in open(plan)}
     while True:
-        p = Rewriter(old, first and first.w)
+        p = Rewriter(old, first and first.w); rounds += 1
         if first: p.nil = {k: v.copy() for k, v in nil.items()}
         else:
             p.find_nil(); passing = set(); nil = {k: v.copy() for k, v in p.nil.items()}
             before = sum(1 for F in p.functions({'is_nil'}) for i in range(F.a, F.b) if F.tx(i) == '.' and F.tx(i + 1) == 'is_nil' and is_t(F.before(i)))
             first = Program.__new__(Program); first.w = p.w
+        if known:
+            for x in list(p.nil):
+                if x not in known: p.real[x] = [w for w in p.nil.pop(x) if w.startswith('left out')]
+            for x in known:
+                if is_t(p.type_of(x)): p.nil.setdefault(x, collections.Counter())
         for x in passing: p.nil.setdefault(x, collections.Counter())['passed on'] += 1
         for x, why in list(p.nil.items()):
-            # a test alone doesn't make it nil: some value that may be has to go there
+            if known: break
             if x in passing: continue
-            if x in never or x[0] != 'param' and set(why) == {'tested'} or x[0] == 'field' and ('.'.join(x[1:]) in REAL or not {'tested', 'given nil'} & set(why)):
+            if x in never or named(x) in REAL or x[0] == 'field' and (not {'tested', 'given nil'} & set(why)):
                 p.real[x] = [w for w in p.nil.pop(x) if w.startswith('left out')]
         p.find_setters()
         p.declare(); p.rounds()
-        more = {x for x, why in p.nil.items() if x[0] == 'param' and set(why) == {'tested'} and p.calls[x] == {'wrapped'}} - never
-        on = {x for x in p.wanted if x not in never and x not in passing and p.passes_on(x)}
-        if not more and not on: break
-        never |= more; passing |= on
+        if known: break
+        # what goes to a slot that may be nil may be nil itself, until all that goes to it is seen to be there
+        on = {x for x in p.wanted if x not in never and x not in passing and x not in p.nil and is_t(p.type_of(x)) and not (x[0] == 'ret' and any(x[1] == (m.rsplit('.', 1)[0], n) for m, n in MUST.items())) and (x[0] != 'param' or p.passes_on(x)) and named(x) not in REAL}
+        if on: passing |= on; continue
+        # a test alone doesn't make it nil: some value that may be has to go there
+        stay = {x for x, why in p.nil.items() if not set(why) <= {'tested', 'passed on'} or not p.calls[x] or 'given' in p.calls[x]}
+        while n := {x for x in p.nil if x not in stay and p.calls[x] & stay}: stay |= n
+        more = set(p.nil) - stay - never
+        if '-v' in sys.argv: print('round', rounds, len(on), len(more), file=sys.stderr)
+        if not more: break
+        never |= more; passing -= more
+    if plan and not known: open(plan, 'w').write(''.join(sorted(repr(x) + '\n' for x in p.nil)))
     p.pos = {}; p.handle(); p.accessors()
     print('may be nil:', len(p.nil)); 
     if '-v' in sys.argv: 
@@ -817,7 +936,7 @@ def main():
         for x, n in p.sources.most_common(25): print('from %4d %s %s' % (n, x, dict(p.nil.get(x, {})).keys() & {'tested', 'given nil', 'passed on'} if x else ''))
     for (f, l, _), (k, w, x) in sorted(p.left.items()): print('%s:%d: %s: %s' % (f, l, w, x))
     if '--dry' not in sys.argv:
-        for f in p.touched:
-            if p.texts[f] != old[f]: open(f, 'w').write(p.texts[f])
+        for f in p.texts:
+            if p.texts[f] != was[f]: open(f, 'w').write(p.texts[f])
 
 if __name__ == '__main__': main()

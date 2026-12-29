@@ -3,7 +3,7 @@
 // FILE: Main.kt
 interface I { var Int.v: Unit; var w: Unit }
 class A : I {
-    override var Int.v: Unit get() {} set(v) { println("set v$this $v") }
+    override var Int.v: Unit get() = Unit set(v) { println("set v$this $v") }
     override var w: Unit = Unit; get() { println("get w"); return field } set(v) { println("set w $v"); field = v }
 }
 var String.top: Unit get() = println("get top $this")
@@ -11,16 +11,16 @@ var String.top: Unit get() = println("get top $this")
 var plain: Unit get() = println("get plain")
     set(v) { println("set plain $v") }
 var stored: Unit = Unit
-class B { companion object { var String.c: Unit get() {}
+class B { companion object { var String.c: Unit get() = Unit
     set(v) { println("c $this $v") } }
-  private var Int.p: Unit get() {}
+  private var Int.p: Unit get() = Unit
     set(v) { println("p $this $v") }
   fun f() { 1.p = Unit; val l = { 2.p = println("in lambda") }; l(); run { 3.p = Unit } } }
-inline var Long.inl: Unit get() {}
+inline var Long.inl: Unit get() = Unit
     set(v) { println("inl $this $v") }
-var <T> T.gen: Unit get() {}
+var <T> T.gen: Unit get() = Unit
     set(v) { println("gen $this $v") }
-var Unit.onUnit: Unit get() {}
+var Unit.onUnit: Unit get() = Unit
     set(v) { println("onUnit $this $v") }
 var Int.orNull: Unit? get() = null
     set(v) { println("orNull $this $v") }
@@ -45,7 +45,7 @@ open class Base { open var b: Unit = Unit; set(v) { println("base $v"); field = 
 class Sub : Base() { override var b: Unit get() = super.b
     set(v) { super.b = v; super.b = println("sub") } }
 object Static { @JvmStatic var st: Unit = Unit; set(v) { println("static $v"); field = v }
-    @JvmStatic var Int.ext: Unit get() {}
+    @JvmStatic var Int.ext: Unit get() = Unit
     set(v) { println("ext $this $v") } }
 inline var Int.inl: Unit get() = println("get $this")
     set(v) { println("inl $this $v"); println(v) }

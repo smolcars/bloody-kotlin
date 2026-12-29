@@ -26,7 +26,6 @@ fun t6() = s0(::top2)
 fun t7(): KProperty0<Int> = B::three
 // CASE: property reference for a generic KProperty it isn't
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:21 Main.kt:12:21 Main.kt:5:36 Main.kt:9:21
 import kotlin.reflect.*
 object A
 class B { val one: Int = 1; val three: Int = 3 }
@@ -67,7 +66,6 @@ fun t() {
 }
 // CASE: overloaded reference and untyped lambda as branches
 // NAMES:
-// OTHER COLUMNS: Main.kt:14:1 Main.kt:6:1
 class R {
     fun get(i: Int): String = ""
     fun get(s: String): String = ""
@@ -102,7 +100,6 @@ fun test(k: K) {
 fun r1(k: K): ((String) -> String) -> Inv<String> = k::kmap
 // CASE: block member references with type arguments
 // NAMES: -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
-// OTHER COLUMNS: Main.kt:21:7
 class G<A> {
     companion { fun foo() { } }
     inner class Inner {
@@ -183,7 +180,6 @@ fun main() {
 // ONLY JETBRAINS: Main.kt:11:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:8:7: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:9:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:11:14 Main.kt:8:10 Main.kt:9:17
 fun <T> T.b(): Int = 10
 fun top(x: Int): Int = x
 fun test() {
@@ -204,7 +200,7 @@ fun <T> f(s: String?) {
 }
 // CASE: callable reference on an object named with type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:9 Main.kt:11:11 Main.kt:12:12 Main.kt:9:6
+// OTHER COLUMNS: Main.kt:10:9 Main.kt:9:6
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 object MyUnit
 fun <T> T.foo() { }
@@ -264,7 +260,6 @@ class C {
 }
 // CASE: references to a class's extensions of other receivers
 // NAMES:
-// OTHER COLUMNS: Main.kt:20:13 Main.kt:23:13
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 import kotlin.reflect.*
 fun <K> bar8(f: KProperty2<K, Int, String>) {}
@@ -395,14 +390,12 @@ fun test() {
 // CASE: reference argument to a declaration being inferred
 // NAMES:
 // ONLY JETBRAINS: Main.kt:1:11: TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM
-// OTHER COLUMNS: Main.kt:2:30 Main.kt:3:22
 fun g() = run { ::g }
 fun h(x: Int) = listOf(1).map(::h)
 val a = listOf(1).map(::b)
 fun b(x: Int) = a.size + x
 // CASE: reference ruled out by the call's receiver
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:8 Main.kt:9:8
 import kotlin.reflect.KProperty1
 interface A { val bla: CharSequence get() = "" }
 class B<T>(val x: T)
@@ -415,7 +408,6 @@ fun <R : A> B<R>.test() {
 }
 // CASE: property reference that doesn't fit a generic KProperty parameter
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:10 Main.kt:12:10 Main.kt:13:10 Main.kt:14:10 Main.kt:9:10
 import kotlin.reflect.*
 val Int.x1 get() = ""
 val top = 1
@@ -457,7 +449,6 @@ fun t() {
 }
 // CASE: reference that fits no candidate
 // NAMES:
-// OTHER COLUMNS: Main.kt:15:6
 fun two(a: Int, b: Int) {}
 fun n(f: () -> Unit) {}
 fun n(f: (Int) -> Unit) {}
@@ -485,7 +476,6 @@ fun t() {
 // CASE: receiver passed to a property's reference
 // NAMES:
 // ONLY JETBRAINS: Main.kt:3:7: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:3:15
 val <T> T.x get(): Int = 10
 fun rain() {
     5.(Int::x)()
@@ -540,7 +530,6 @@ fun test() {
 }
 // CASE: reference of uninferred type arguments as an only-input argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:35
 class Foo7<T>
 fun foo7() = null as Foo7<Int>
 fun f() {
@@ -549,7 +538,8 @@ fun f() {
 }
 // CASE: nested groups
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:6 Main.kt:11:6 Main.kt:12:6 Main.kt:6:7 Main.kt:7:7 Main.kt:8:7 Main.kt:9:11
+// OTHER COLUMNS: Main.kt:11:6
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 package p1.p2.p3
 class Outer {
     object Nested
@@ -617,7 +607,6 @@ fun withLogger() {
 }
 // CASE: a named reference that names nothing
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:21
 fun th(vararg args: Int, func: () -> Unit) {}
 fun th(args: String, func: () -> Unit) {}
 fun fo(args: Int, func: () -> Unit) {}
@@ -633,7 +622,6 @@ fun test() {
 }
 // CASE: callable reference whose member's result misses the expected type
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:1
 fun expectString(f: () -> String) {}
 fun foo(): String = ""
 class A {
@@ -724,7 +712,7 @@ fun g() {
 // NAMES:
 // ONLY OURS: Main.kt:3:5: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:4:51: CANNOT_INFER_PARAMETER_TYPE
-// OTHER COLUMNS: Main.kt:1:43 Main.kt:3:14 Main.kt:9:35
+// OTHER COLUMNS: Main.kt:1:43
 fun <R> g(r: R, k: Int) { for (t in r - 1 .. k) {} }
 fun f(k: Int) {
     sequence {

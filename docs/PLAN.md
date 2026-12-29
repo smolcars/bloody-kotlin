@@ -502,10 +502,10 @@ that returns one. None has a fix planned yet.
   `x` for one that may be null. Ours warns of the safe call in `x?.length` there.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
-- 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)
-  start at another place, nearly always in another column of the same line.
-  Measured on December 27, 2026 on the tests with a single file of JetBrains'
-  diagnostics suite. It doesn't count missing or extra messages, and pairs can be
+- 3% of the errors (720 of 23,972) and 0.5% of the warnings (14 of 3,047) start at
+  another place, nearly always in another column of the same line. Measured without a
+  JDK on December 28, 2026 on the tests with a single file of JetBrains' diagnostics
+  suite. It doesn't count missing or extra messages, and pairs can be
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
@@ -694,19 +694,15 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
-- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
-  value, where JetBrains' has the name.
-- An annotation that doesn't exist is reported at its `@`, where JetBrains' has
-  the start of its name.
-- An unresolved name after `::` is reported at the `::`, where JetBrains' has the
-  name.
-- A missing argument of an annotation is reported at its `@`, or at the `(` of one in
-  another annotation, where JetBrains' has the start of its name. An argument with a
-  name that is wrong or used twice is reported at its value, where JetBrains' has the name.
-- An unresolved label is reported at the `return` or `this` before it.
-- An operator on an element whose type needs an opt-in, as in `a[0]++`, is
-  reported at the `[`, where JetBrains' has the start of `a`.
-- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
+- Type arguments of an outer class, as in `Outer<Int>.Nested`: ours reports them at the
+  start of the type, and JetBrains' at the later name or at the `<`.
+- `n += 1` with a `plusAssign` that isn't an `operator`: ours is at the `+=`, and
+  JetBrains' at the start.
+- A parameter `(x: String, y)` of a lambda that is taken apart: ours is at the `(`, and
+  JetBrains' at `x`.
+- The argument `*b` for a parameter that isn't `vararg`: ours is at the `*`, and
+  JetBrains' at `b`.
+- Many others that are rare. The cases with `OTHER COLUMNS` name them.
 
 **Missing warnings**
 

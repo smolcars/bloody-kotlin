@@ -115,15 +115,14 @@ without the arguments and the bodies of lambdas:
 
 | Part, on the generic files | `0fd9c76f5` | `f90baa115` |
 | --- | ---: | ---: |
-| The new inference, `solve_for` | 6.8 | 19.1 |
-| `SystemPtr.settle`, which writes its result into the older system | 0.0 | 6.2 |
+| The new inference, `solve_for` | 5.5 | 19.1 |
+| `SystemPtr.settle`, which writes its result into the older system | 1.3 | 6.2 |
 | The older rules, `Resolution.infer` | 23.3 | 18.7 |
 
 The bodies of the lambdas are checked only once there. The older rules still make
-a system for each candidate, add the constraints of the arguments and copy the
-system before the lambdas (`before_bodies`). `Solver.new` starts without any class,
-so `declare_missing` declares the same classes for each call, which takes 4% of
-the time.
+a system for each candidate and add the constraints of the arguments. `Solver.new`
+starts without any class, so `declare_missing` declares the same classes for each
+call, which takes 4% of the time at `f90baa115`.
 
 What could be gained, the most worthwhile first. Gains marked "about" are
 estimates, and those marked "earlier" are from `d77d43722` or a trial before it:
@@ -132,7 +131,7 @@ estimates, and those marked "earlier" are from `d77d43722` or a trial before it:
 | --- | --- | --- |
 | Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". Earlier: about 60% of the memory for such functions |
 | Build releases with a profile | | Earlier: 28% of the time on 251 files and 8% on a small program. Needs a profile for each platform |
-| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | Calls are solved twice, as above. `next_ready` and `complete` go through all variables for each one that is solved | At most 21% of the time on generic code, the share of the older rules and of `settle`. Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Earlier: 2,000 entries took 5.0 and 3.0 s, where JetBrains' needed 41 and 16 |
+| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | Calls are solved twice, as above. `next_ready` and `complete` go through all variables for each one that is solved | At most 21% of the time at `f90baa115` on generic code, the share of the older rules and of `settle`. Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Earlier: 2,000 entries took 5.0 and 3.0 s, where JetBrains' needed 41 and 16 |
 | Undo a trial of a candidate instead of copying the system | `clone_`, and `copied` for each variable. `applicable`, `within_bounds` and `empty_uppers` ask for copies | Up to 12% of the memory on generic code and 19% on the statements. Comes with the row above |
 | Collect the extensions of a name once for each call | `call_receiver`, `has_fun` and `hiding_exts` search again, up to 8 times | About 5% of the time and 10% of the memory on generic code |
 | Keep less of each Java method | A class's load calls `JavaLoad.read_method` for all of its methods at once, and `OpenEntry.bytes` keeps the unpacked file | 27 and 13% of the memory go there with many Java classes |

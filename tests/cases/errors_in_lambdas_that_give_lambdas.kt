@@ -1,6 +1,5 @@
 // CASE: a lambda at the end of another one gets values that don't fit
 // NAMES:
-// Once the call around it is wrong, the lambda isn't given the parameters that are known.
 // ONLY JETBRAINS: Main.kt:11:17: CANNOT_INFER_PARAMETER_TYPE
 // ONLY OURS: Main.kt:12:37: CANNOT_INFER_VALUE_PARAMETER_TYPE
 // ONLY JETBRAINS: Main.kt:13:53: UNRESOLVED_REFERENCE
@@ -29,7 +28,6 @@ fun nullResult(): () -> String = later { { null } }
 fun listed(): List<(Int) -> Int> = listOf(later { { it.length } }, later { { it - 1 } })
 // CASE: smart casts and assignments in a lambda at the end of another one
 // NAMES:
-// A smart cast that a later assignment forbids is reported as one.
 // ONLY JETBRAINS: Main.kt:5:85: UNRESOLVED_REFERENCE
 // ONLY OURS: Main.kt:5:83: SMARTCAST_IMPOSSIBLE
 // ONLY OURS: Main.kt:7:36: CANNOT_INFER_VALUE_PARAMETER_TYPE

@@ -1,5 +1,13 @@
 // CASE: a literal in a call for a T? beside a T that is compared with itself
 // NAMES:
+// ONLY JETBRAINS: Main.kt:15:5: TYPE_MISMATCH
+// ONLY OURS: Main.kt:15:5: UPPER_BOUND_VIOLATED
+// ONLY JETBRAINS: Main.kt:25:5: TYPE_MISMATCH
+// ONLY OURS: Main.kt:25:5: CANNOT_INFER_PARAMETER_TYPE
+// ONLY OURS: Main.kt:25:10: ARGUMENT_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:29:5: TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:34:13: TYPE_MISMATCH
+// ONLY OURS: Main.kt:34:15: UPPER_BOUND_VIOLATED
 inline fun <reified T> log(x: T): T = x
 fun <T> id(x: T): T = x
 fun <T> two(a: T, b: T): T = b

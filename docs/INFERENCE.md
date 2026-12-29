@@ -117,6 +117,9 @@ body once ([inferred_lambdas.blood](../compiler/check/inferred_lambdas.blood)). 
 the body ends in, also those in the branches of its last expression, stay open and are solved with the
 call. Those before the end that a `return@label` takes are typed alone. If the inference gives up, the old rules take the body as it was checked. Otherwise
 nested lambdas would double the work at each level. If they want another type of it, they check it again.
+A lambda that another one gives, or a branch, waits too: `later { { it + 1 } }`. It is checked with
+what was known where it is written. A call that ends a branch or a lambda has the lambdas checked at
+once whose parameters it knows, so that the code after it knows what they assign.
 As a check rewrites the tree and notes what variables are, the second one starts from how the body was
 written and from what was known before the first
 ([repeated_bodies.blood](../compiler/check/repeated_bodies.blood)).
@@ -127,9 +130,10 @@ finish the call and report the error. They solve each branch of a tree alone, as
 are left to them:
 
 - calls with a collection literal in an argument, and calls inside a builder's lambda
-- calls with a lambda that is an anonymous function, gives a lambda, if only from a branch, gives a collection literal, has
-  annotations, takes a parameter from a `*`, is passed to a function with `@OnlyInputTypes`, is for a
-  builder, a functional interface or a suspend or composable function, or stands in a branch of an argument
+- calls with a lambda that is an anonymous function, gives a collection literal or, with
+  `return@label`, a lambda, has annotations, takes a parameter from a `*`, is passed to a
+  function with `@OnlyInputTypes`, or is for a builder, a functional interface or a suspend or
+  composable function
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
   `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
 - calls with a callable reference that can mean something the checker knows no type of, as a
@@ -311,9 +315,6 @@ program shows the cause.
 | 2 | `compare(a, b)` with a `compare(String, String)` in the companion and a member that takes a `T` |
 | 2 | `if (this is String) run(n) as V` with extensions `run` of `String`, `List` and `Map` |
 | 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
-| 4 | `on(run { f })` and `on(b.let { f })` for a function `f`, an `on(Handler)` and an `on(Any)`: the `Handler` one is called here, as with a `suspend` parameter. kotlinc calls the `Any` one, as it doesn't know yet that the lambda gives a function |
-| 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
-| 4 | `item?.let { with(it) { session.onClick() } }` for an `onClick: Session.() -> Unit` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
 | 6 | `buildList { add(2L); val y = if (size == 1) put(1) else 3L }` for a `put(E): E` of a `MutableList<E>`: the `1` is a `Long` in kotlinc |
 
@@ -369,7 +370,7 @@ written against the rules.
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
 | `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
 | `same({ x: Int -> println(x + 1) }, { "a" })` for a `same(f: (T) -> Unit, g: () -> T)` | refuses it | accepted, fails when it runs | The step for lambdas: the inference finds the fault, but the older rules, which report it, don't |
-| `maxOf(lab { 1 }, lab { 2 })`, `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: a lambda in an argument of an overloaded function, and captured types |
+| `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: captured types |
 | `println(with(::a) { name })` | prints `a` | refused | The step for lambdas: a reference beside a lambda has the type of a function, not of a `KFunction` |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
 | `id(Integer::hashCode)`, `id(En::compareTo)` for an enum `En` | accepts them | refused, ambiguous or unsupported | Nothing here: the checker has no type for what these name |
@@ -380,7 +381,6 @@ written against the rules.
 | `StringBuilder::length` | a `KProperty1` | a `KMutableProperty1` | Nothing here, code generation: `setLength` counts as its setter |
 | `val f: (Int) -> String = id(::va)` for a `va(vararg x: Int)` | refuses it | accepted | Nothing here: the older rules adapt the reference |
 | `if (c) id(::a) else if (d) { x -> "$x" } else { x -> "$x" }` | accepts it | refused | The step for lambdas: the inner `if` isn't told the function type of the first branch. A `when` works |
-| `two({ x: Int -> "$x" }, ::ov)` with an `ov(Int)` and an `ov(String)` | refuses it | takes the `ov(Int)` | The step for lambdas |
 | `b?.f(3, 4)` for an `f: F` with `F : Make, F : One`, where only `One` has an `invoke` of two arguments | accepts it | refused | Nothing here: a called value has the `invoke` of all its bounds, not only of the first |
 | `take(ArrayList(nn))` for a `take(List<String>)` and an `nn: List<String?>` | accepts it | refused | The step for overloads: the argument's type argument is a platform type |
 | `p?.first?.javaClass` for a `Pair<Long, Byte>?` | gives `long` | gives `java.lang.Long` | Nothing here, code generation: the value of the inner `?.` stays a primitive in a chain |

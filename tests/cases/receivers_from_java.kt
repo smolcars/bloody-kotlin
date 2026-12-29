@@ -87,10 +87,11 @@ private fun <T> (T & Any).definite() = "definite"
 @JvmInline value class V(val n: Int)
 @JvmInline value class Name(val s: String)
 @JvmInline value class Maybe(val s: String?)
-private fun Name.own() = "own ${this as Any?}"
-private val Name.property get() = "property ${this as Any?}"
-private operator fun Name.plus(i: Int) = "plus ${this as Any?}"
-private fun Maybe.own() = "own ${this as Any?}"
+private fun text(x: Any?) = "$x"
+private fun Name.own() = "own ${text(this)}"
+private val Name.property get() = "property ${text(this)}"
+private operator fun Name.plus(i: Int) = "plus ${text(this)}"
+private fun Maybe.own() = "own ${text(this)}"
 private fun String.text() = "text"
 object O { private fun C.member() = "member"; private val C.value get() = "value"; fun f() = J.none().member(); fun g() = J.none().value }
 fun shown(name: String, f: () -> Any?) = println("$name: ${try { f() } catch (e: Exception) { "${e.javaClass.simpleName} ${e.message?.takeIf { "must not be" in it }}" }}")

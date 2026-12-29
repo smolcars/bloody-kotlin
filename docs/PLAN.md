@@ -223,6 +223,11 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
+  JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
+  calls `toString`, as both do for 1.8.
+- After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
+  `NullPointerException`.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,

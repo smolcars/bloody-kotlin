@@ -374,7 +374,7 @@ written against the rules.
 | `if (c) h[{ 1 }] else long()` or `h / { 1 }`, for a `T` that the lambda gives | gives a `Long` | an `Any` with an `Int` | The step for lambdas |
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
 | `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
-| `same({ x: List<String> -> println(x) }, { listOf(1) })` or `same({ x: Int -> println(x) }, ::text)` for a `same(f: (T) -> Unit, g: () -> T)` | refuses them | accepted, fails when it runs | The step that reports the inference's errors. Until then only those between classes without type arguments are reported, as for `{ "a" }` instead of `::text` |
+| `same({ x: List<String> -> println(x) }, { listOf(1) })` or `same({ x: Int -> println(x) }, ::text)` for a `same(f: (T) -> Unit, g: () -> T)` | refuses them | accepted, fails when it runs | The step that reports the inference's errors. Until then only a class that never fits is reported, whatever its type arguments are, as for `{ "a" }` instead of `::text` |
 | `d.mp { it.length }` for a `*` whose parameter has a bound | accepts it | refused | The step for lambdas: captured types |
 | `println(with(::a) { name })` | prints `a` | refused | The step for lambdas: a reference beside a lambda has the type of a function, not of a `KFunction` |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |

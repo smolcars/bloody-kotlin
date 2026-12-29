@@ -116,8 +116,11 @@ finish the call and report the error. They solve each branch of a tree alone, as
 `open_join` puts off what the branches have in common until each has its type. These calls
 are left to them:
 
-- calls with a lambda, a callable reference or a collection literal in an argument, and
-  calls inside a builder's lambda
+- calls with a lambda or a collection literal in an argument, and calls inside a builder's
+  lambda
+- calls with a callable reference that can mean something the checker knows no type of, as a
+  generic function or one with a vararg, and one that has to be adapted, as for a parameter with
+  a default value ([inferred_references.blood](../compiler/check/inferred_references.blood))
 - calls that are an argument of an overloaded function, where
   [inferred_overloads.blood](../compiler/check/inferred_overloads.blood) can't choose the function,
   because one is an extension of another type, one needs a context or none is clearly the best.
@@ -293,8 +296,6 @@ program shows the cause.
 | 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |
 | 2 | `compare(a, b)` with a `compare(String, String)` in the companion and a member that takes a `T` |
 | 2 | `if (this is String) run(n) as V` with extensions `run` of `String`, `List` and `Map` |
-| 3 | `for (f in listOf(::a, ::b)) f.name`: the `name` is unknown here |
-| 3 | `Comparator.comparing(Ep::published).thenComparing(Ep::added)` |
 | 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
 | 4 | `on(run { f })` and `on(b.let { f })` for a function `f`, an `on(Handler)` and an `on(Any)`: the `Handler` one is called here, as with a `suspend` parameter. kotlinc calls the `Any` one, as it doesn't know yet that the lambda gives a function |
 | 4 | `.then(comparator(names(), { it.size }, { it.time }))` |
@@ -354,6 +355,19 @@ written against the rules.
 | `if (c) h[{ 1 }] else long()` or `h / { 1 }`, for a `T` that the lambda gives | gives a `Long` | an `Any` with an `Int` | The step for lambdas |
 | `if (c) h.get("a") else text()` or `h.get("a") ?: text()` at the end of `run { }`, also with `h["a"]` | gives a `String?` and a `String` | refused, or an `Any` | The step for lambdas: the last expression of a lambda is joined with the call |
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
+| `println(with(::a) { name })` | prints `a` | refused | The step for lambdas: a reference beside a lambda has the type of a function, not of a `KFunction` |
+| `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
+| `id(Integer::hashCode)`, `id(En::compareTo)` for an enum `En` | accepts them | refused, ambiguous or unsupported | Nothing here: the checker has no type for what these name |
+| `one(eps[0]::added)` with a `one(Get<Long>)` and a `one(KProperty0<String>)` | takes the first | refused, ambiguous | Nothing here: only a name or a call of a constructor is typed before the reference. `val e = eps[0]` helps |
+| `two(::a, { it.inc() })` for an `a(x: Int): String`, also where a `List<(Int) -> Any>` is expected | gives a `List<(Int) -> Any>` | refused, a type mismatch | The step for lambdas: `two(id(::a), { it.inc() })` works |
+| `two(::h, ::g).map { it.name }` where `g` is a top-level function and also a member with a default value or a vararg | accepts it | refused, `name` is unknown | Nothing here: the checker lists such a function only in the last scope |
+| `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |
+| `with("s") { with(file) { ::length } }` | names the method of `File` | names the property of the String | Nothing here: a property of an outer receiver comes before a method of an inner one |
+| `StringBuilder::length` | a `KProperty1` | a `KMutableProperty1` | Nothing here, code generation: `setLength` counts as its setter |
+| `val f: (Int) -> String = id(::va)` for a `va(vararg x: Int)` | refuses it | accepted | Nothing here: the older rules adapt the reference |
+| `val l: List<(P) -> Any> = listOf(P::a, { it.b })` for properties `a` and `b` | accepts it | refused, `it` is unknown | The step for lambdas: only a reference to a function tells a lambda its parameters |
+| `if (c) id(::a) else if (d) { x -> "$x" } else { x -> "$x" }` | accepts it | refused | The step for lambdas: the inner `if` isn't told the function type of the first branch. A `when` works |
+| `two({ x: Int -> "$x" }, ::ov)` with an `ov(Int)` and an `ov(String)` | refuses it | takes the `ov(Int)` | The step for lambdas |
 | `b?.f(3, 4)` for an `f: F` with `F : Make, F : One`, where only `One` has an `invoke` of two arguments | accepts it | refused | Nothing here: a called value has the `invoke` of all its bounds, not only of the first |
 | `take(ArrayList(nn))` for a `take(List<String>)` and an `nn: List<String?>` | accepts it | refused | The step for overloads: the argument's type argument is a platform type |
 | `p?.first?.javaClass` for a `Pair<Long, Byte>?` | gives `long` | gives `java.lang.Long` | Nothing here, code generation: the value of the inner `?.` stays a primitive in a chain |

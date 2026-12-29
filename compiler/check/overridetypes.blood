@@ -142,22 +142,19 @@ pub fn function_n_param(p: types.VarSymPtr) -> bool needs { arena.Memory } {
 /// member it overrides gives as not null (see overridden_nullity), as K2 enhances it, with the read-only collection type of the members
 /// that it overrides (see kotlins_result_is_read_only): `List<String>`, not `MutableList<String>`, for a java.util.List.
 pub fn CheckerPtr.enhanced_overrides(c: CheckerPtr, class: types.ClassSymPtr, methods: arena.Row<types.FunSymPtr>) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
-    let java: Option<types.ClassSymPtr> = .Some(class)
-    while java is .Some(above) && !is_java_class(above) { java = above.get().super }
-    replace_methods(methods, { f =>
-        if f.get().owner is .Some(owner) { c.with_types_overridden_from(f, if java is .Some(java) && java.is_subclass_of(owner) { java } else { owner }) } else { f }
-    })
+    replace_methods(methods, { f => c.with_types_overridden_from(f, class) })
 }
 
 fn CheckerPtr.with_overridden_types(c: CheckerPtr, f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } { if f.get().owner is .Some(owner) { c.with_types_overridden_from(f, owner) } else { f } }
 
-/// The type that `f` returns: a `String?` for the `String a()` of a Java class that overrides Kotlin's `fun a(): String?`.
-fn CheckerPtr.result_or_null(c: CheckerPtr, f: types.FunSymPtr) -> types.Type needs { arena.Memory } {
-    let result = c.with_overridden_types(f).get().ret
+/// The type that `f` returns in `class`: a `String?` for the `String a()` of a Java class that overrides Kotlin's `fun a(): String?`.
+fn CheckerPtr.result_or_null(c: CheckerPtr, f: types.FunSymPtr, class: Option<types.ClassSymPtr>) -> types.Type needs { arena.Memory } {
+    let class = class ?? { return f.get().ret }
+    let result = c.with_types_overridden_from(f, class).get().ret
     if result.is_nullable && !result.is_platform { result } else { f.get().ret }
 }
 
-/// `with_overridden_types` for `f` in `class`, its own or a Java class that inherits it. That can have it for a Kotlin interface that the method's own class doesn't know.
+/// `with_overridden_types` for `f` in `class`, its own or one that inherits it. That can have it for an interface that the method's own class doesn't know.
 priv fn CheckerPtr.with_types_overridden_from(c: CheckerPtr, f: types.FunSymPtr, class: types.ClassSymPtr) -> types.FunSymPtr needs { arena.Memory } {
     let owner = f.get().owner ?? { return f }
     if f.get().static || f.get().name.is("<init>") { return f }
@@ -183,9 +180,9 @@ priv fn CheckerPtr.with_types_of_overridden(c: CheckerPtr, f: types.FunSymPtr, c
         // A suspend function's `Unit` is an object for Java.
         if f.get().suspend && f.get().ret.kind == .Class && f.get().ret.class_symbol().get().name.is("kotlin/Unit") { changed.update { it => it.ret = types.UNIT_TYPE } }
         let read_only: Option<types.ClassSymPtr> = if f.get().ret.kind == .Class { f.get().ret.class_symbol().get().read_only } else { .None }
-        if read_only is .Some(read_only) && kotlins_result_is_read_only(f, read_only) { changed.update { it => it.ret.class = .Some(read_only) } }
+        if read_only is .Some(read_only) && kotlins_result_is_read_only(f, class, read_only) { changed.update { it => it.ret.class = .Some(read_only) } }
     }
-    if is_java && !is_platform && f.get().ret.is_nullable && !f.get().merged_ret && c.kotlins_result_is_not_null(f) {
+    if is_java && !is_platform && f.get().ret.is_nullable && !f.get().merged_ret && c.overridden_nullity(f, owner).is_not_null_in_kotlin {
         // As in K2, a `@Nullable` result is neither where a Kotlin method says that it isn't null.
         changed = copy_to_change(f, changed)
         changed.update { it =>
@@ -205,7 +202,7 @@ priv fn CheckerPtr.with_types_of_overridden(c: CheckerPtr, f: types.FunSymPtr, c
             if above != owner && is_java_class(above) && !jdk_package(above.get().name) { c.add_overridden_collection(f, above, mut result) }
             true
         })
-        if f.get().ret.kind == .Class && f.get().ret.class_symbol().get().read_only is .Some(read_only) { result.is_read_only = result.is_read_only || kotlins_result_is_read_only(f, read_only) }
+        if f.get().ret.kind == .Class && f.get().ret.class_symbol().get().read_only is .Some(read_only) { result.is_read_only = result.is_read_only || kotlins_result_is_read_only(f, class, read_only) }
     }
     if takes_null && nullity.is_not_null {
         changed = copy_to_change(f, changed)
@@ -253,24 +250,33 @@ priv struct OverriddenNullity {
     is_nullable: bool = false
 }
 
-/// The same for `f` in `class`, its own or a Java class that inherits it. As K2 does it for a covariant position, this asks the nearest methods in each
+/// The same for `f` in `class`, its own or one that inherits it. As K2 does it for a covariant position, this asks the nearest methods in each
 /// supertype. The result isn't null if one of them says so, else it's nullable if one does.
 ///
 /// So `StringBuilder().toString()` and `ArrayList<Int>().iterator()` aren't null. `f` is a Java class's method, or the Java interface's member of a
 /// built-in collection type that doesn't declare it, MutableList's iterator() that MutableCollection does.
 priv fn CheckerPtr.overridden_nullity(c: CheckerPtr, f: types.FunSymPtr, class: types.ClassSymPtr) -> OverriddenNullity needs { arena.Memory } {
+    let owner = f.get().owner_class()
     let result = OverriddenNullity {}
+    c.add_nullity_above(owner, f, mut result)
+    if class != owner { c.add_nullity_above(class, f, mut result) }
+    result
+}
+
+/// Adds what the nearest methods above `class` say: all that the class of `f` overrides, or those that `class` has beside it. The
+/// interfaces that the class of `f` knows say nothing of their type arguments in `class`: a `T` of theirs is a `String!` for a `Java<String>`.
+priv fn CheckerPtr.add_nullity_above(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, mut result: OverriddenNullity) needs { arena.Memory } {
+    let owner = f.get().owner_class()
     let seen: Vec<types.ClassSymPtr> = [class]
     let next = 0u64
     while next < seen.len() {
         let above = seen[next]
         next += 1
-        if above != class && f.get().owner != .Some(above) && c.add_nullity_in(above, f, class.this(), mut result) { continue }
+        if class != owner && owner.is_subclass_of(above) || above != class && c.add_nullity_in(above, f, class.this(), mut result) { continue }
         above.ensure()
         if above.get().super is .Some(super) && !seen.contains(super) { seen.push(super) }
         for super in above.get().interfaces.view() { if !seen.contains(super) { seen.push(super) } }
     }
-    result
 }
 
 /// Adds what the methods of `above` that `f` overrides say, as `this` sees them, and returns whether those above them can't change that.
@@ -300,22 +306,11 @@ priv fn CheckerPtr.add_nullity_in(c: CheckerPtr, above: types.ClassSymPtr, f: ty
             result.is_not_null = true
         } else if t.is_nullable && !t.is_platform {
             // See `with_types_of_overridden`.
-            result.is_nullable = result.is_nullable || !c.kotlins_result_is_not_null(g)
+            result.is_nullable = result.is_nullable || !c.overridden_nullity(g, above).is_not_null_in_kotlin
             is_known = true
         }
     }
     is_known
-}
-
-/// Whether a Kotlin method that `f` overrides has a result that can't be null.
-priv fn CheckerPtr.kotlins_result_is_not_null(c: CheckerPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
-    let is_not_null = false
-    let owner = f.get().owner_class()
-    owner.supertypes({ above =>
-        is_not_null = above != owner && (says_result_is_not_null(above, f) || !is_java_class(above) && c.overridden_in(above, f).any({ g => definitely_non_null(g.get().ret) }))
-        !is_not_null
-    })
-    is_not_null
 }
 
 /// Whether `class` is a Java class that is a Kotlin built-in one whose method of the name of `f` returns no null: Any's `toString(): String`, CharSequence's
@@ -343,12 +338,12 @@ priv fn is_kotlins_for(g: types.FunSymPtr, f: types.FunSymPtr) -> bool needs { a
     !g.get().static && !g.get().private && !g.get().platform && g.get().params.len() == f.get().params.len() && jvm_desc(g).eq(jvm_desc(f))
 }
 
-/// Whether the Kotlin members that a Java method overrides return a read-only collection type, and none another type: List for a Kotlin
+/// Whether the Kotlin members that a Java method overrides return a read-only collection type in `class`, and none another type: List for a Kotlin
 /// interface's List result, not for ArrayList's iterator(), which overrides MutableCollection's.
-priv fn kotlins_result_is_read_only(f: types.FunSymPtr, read_only: types.ClassSymPtr) -> bool needs { arena.Memory } {
+priv fn kotlins_result_is_read_only(f: types.FunSymPtr, class: types.ClassSymPtr, read_only: types.ClassSymPtr) -> bool needs { arena.Memory } {
     let is_read_only = false
     let is_other = false
-    f.get().owner_class().supertypes({ above =>
+    class.supertypes({ above =>
         if above != f.get().owner_class() && !is_java_class(above) {
             let methods = above.get().methods.get(f.get().name)
             for i in 0..methods.len() {

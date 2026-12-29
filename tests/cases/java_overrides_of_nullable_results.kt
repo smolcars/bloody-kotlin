@@ -25,6 +25,7 @@ public class J2 extends J { public String a() { return null; } public String i()
 public abstract class JM implements M { public String c() { return null; } public String a() { return ""; } }
 // CASE: nullable results
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: Main.kt
 fun of(j: J) {
     j.a().length

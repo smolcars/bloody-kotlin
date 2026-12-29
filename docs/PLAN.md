@@ -227,6 +227,9 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A star import's function with the name and parameters of a built-in one or of
+  a built-in class's constructor is called: kotlinc calls its own `List(2) { it }`,
+  `Char(65)`, `Throwable("t")` and `Any()`.
 - For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
   JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
   calls `toString`, as both do for 1.8.
@@ -607,6 +610,8 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `IntArray(3) { x: String -> 5 }` with a star import's `class IntArray(n: Int, f: (String) -> Int)`:
+  the type that the lambda declares doesn't tell that the built-in class doesn't fit.
 - `x.length` for a `var x: String?` after `if (x == null) return` and
   `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
   lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is

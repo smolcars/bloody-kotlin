@@ -476,6 +476,70 @@ fun main() {
     println()
     println(c.a() + s.a() + c.b(c) + s.b(s))
 }
+// CASE: private properties of the type of a smart cast, and those of a type parameter
+// FILE: Main.kt
+interface I {
+    val v get() = "Iv "
+    var w: String
+        get() = "Iw "
+        set(x) { print("set $x, ") }
+    val f: () -> String get() = { "If " }
+}
+open class S {
+    private var v = "Sv "
+    private var w = "Sw "
+    private val f: () -> String = { "Sf " }
+    fun a(i: I) = if (i is S) i.v + i.w + i.f.invoke() else i.v + i.w + i.f.invoke()
+    fun b(i: I) { if (i is S) { i.w = "1"; i.w += "2 " } else i.w = "3" }
+    fun c(s: S) = if (s is I) s.f.invoke() + s.v + s.w else s.f.invoke()
+    fun <T : S> d(t: T) = if (t is I) t.v + t.w else t.v + t.w
+    fun e(s: S?) = if (s is C) s.v + s.w else ""
+    fun g() = if (this is I) f.invoke() + v else f.invoke()
+}
+class C : S(), I
+class D : I
+fun main() {
+    val (c, s) = C() to S()
+    println(c.a(c) + c.a(D()) + c.c(c) + c.c(s) + c.d(c) + c.d(s) + c.e(c) + c.g() + s.g())
+    c.b(c); c.b(D())
+    println(c.a(c) + c.c(c))
+}
+// CASE: calls of private values beside those of a smart cast
+// FILE: Main.kt
+interface I { val f: () -> String get() = { "If " } }
+open class S {
+    private val f: () -> String = { "Sf " }
+    fun a() = if (this is I) f() + this.f() else f()
+    fun b(s: S) = if (s is I) s.f() else s.f()
+    fun c(i: I) = if (i is S) i.f() else i.f()
+}
+class C : S(), I
+fun main() {
+    val (c, s) = C() to S()
+    println(c.a() + s.a() + c.b(c) + c.b(s) + c.c(c))
+}
+// CASE: private properties that are ambiguous beside those of another type
+// NAMES:
+// FILE: Main.kt
+interface I { val v: String get() = ""; var w: String get() = ""; set(x) {} }
+open class S {
+    private val v = ""
+    private var w = ""
+    fun a(s: S?) = if (s is I) s.v.length + s.w.length else 0
+    fun b(s: S?) { if (s is I) s.w = "5" }
+    fun c(s: Any) = if (s is S && s is I) s.v else ""
+    fun <T> d(t: T) where T : S, T : I = t.v
+    fun <T> e(t: T) where T : I, T : S { t.w = "" }
+    fun f(s: S) = if (s is I) s.run { v } else ""
+}
+// CASE: a private property that is ambiguous in a safe call
+// NAMES:
+// FILE: Main.kt
+interface I { val v: String get() = "" }
+open class S {
+    private val v = ""
+    fun a(s: S?) = if (s is I) s?.v else ""
+}
 // CASE: arguments that none of the functions takes, and functions of generic classes
 // NAMES:
 // FILE: Main.kt

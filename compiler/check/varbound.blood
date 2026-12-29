@@ -2,16 +2,16 @@ namespace check
 
 // Which bound of an intersection has a property
 
-/// The type of the receiver, `t` or one of the types of an intersection `t`, whose property `x` reads: the first that has it. For an assignment's target it's the first whose property is a `var`, as K2's intersection scope has the `var`: `a.foo = null` for an `a` of `C & B`, C's `foo` a `val String` and B's a `var String?`.
+/// The type of the receiver, `t` or one of the types of an intersection `t`, whose property `x` reads: the first that has it. For an assignment's target it's the first whose property is a `var`, as K2's intersection scope has the `var`: `a.foo = null` for an `a` of `C & B`, C's `foo` a `val String` and B's a `var String?`. The error type, which is reported, if it's ambiguous.
 pub fn CheckerPtr.prop_bound(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> types.Type needs { arena.Memory } {
     let name = x.get().name
     let is_assigned = c.get().checking.var_target == .Some(x)
     if is_assigned { c.update { it => it.checking.var_target = .None } }
     let with_field = c.bound_with_field(t, name)
     if !types.Type.same(with_field, t) { return with_field }
+    let t = c.without_private_properties(x, t)
     let (readable, property) = c.readable_bound(x, t)
     if c.bound_without(x, t, property) is .Some(bound) { return bound }
-    if c.bound_of_cast(x, t, property) is .Some(bound) { return bound }
     if is_assigned {
         let before = c.class_before_cast(x)
         let bound = if property is .Some(property) && property.get().mutable { readable } else { c.bound_with(t, { class => c.has_assignable(class, name, property, before) }) }
@@ -41,27 +41,54 @@ priv fn CheckerPtr.bound_without(c: check.CheckerPtr, x: syntax.MemberPtr, t: ty
     .Some(if types.Type.same(other, t) { first } else { other })
 }
 
-/// The bound to use `x` of if `property` is a private one of the type that the value is declared with: one that a smart cast gives it, with a property of
-/// that name. As in K2, the smart cast comes first, whether they are a `val` or a `var`. A Java getter isn't a property here.
-priv fn CheckerPtr.bound_of_cast(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type, property: Option<types.VarSymPtr>) -> Option<types.Type> needs { arena.Memory } {
-    let property = property ?? { return .None }
-    let owner = property.get().owner ?? { return .None }
-    let declared = c.type_before_cast(x)
-    if check.prop_visibility(property) != .Some(syntax.PRIVATE) || property.get().contexts.len() > 0 || declared.kind == .Invalid || types.may_be_null(declared) { return .None }
-    let is_declared = bounds_or_self(declared).any_match({ bound => if c.class_of_type(bound) is .Some(class) { is_or_extends(class, owner) } else { false } })
-    if !is_declared { return .None }
+/// `t`, or the part of it whose property `x` is, if a bound of `t` has a private property of that name and another bound a property too. As in K2, a private
+/// one isn't joined with others, so that `x` is ambiguous unless a smart cast gives the value only one of them: `s.v` of an `s: S` that is an `I` is the `v`
+/// of `I`, not the private one of `S`. Reports `x` and returns the error type if it's ambiguous. A Java getter isn't a property here.
+priv fn CheckerPtr.without_private_properties(c: check.CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    let bounds = bounds_or_self(t)
+    if bounds.len() < 2 { return t }
     let name = x.get().name
-    let other = c.bound_with(t, { class =>
-        if is_or_extends(class, owner) { return false }
-        if c.user_prop(.Some(class), name) is .Some(own) { return c.sees_property(own, class) }
-        let is_found = false
-        class.supertypes({ s =>
-            is_found = s.get().kprops.has(name)
-            !is_found
-        })
-        is_found
+    let declared = c.type_before_cast(x)
+    let (declared_classes, all_classes) = (c.classes_of_bounds(declared.non_null()), c.classes_of_receiver(x, t))
+    let own = arena.Row<types.Type> {}
+    let own_of_cast = arena.Row<types.Type> {}
+    let has_other = false
+    let is_other_of_cast = false
+    for bound in bounds.view() {
+        let class = c.class_of_type(bound) ?? { continue }
+        let property = c.member_prop(.Some(class), name)
+        if property is .Some(property) && (property.get().contexts.len() > 0 || !c.sees_property(property, class)) { continue }
+        let owner = owner_of_property(class, property, name) ?? { continue }
+        let is_of_cast = types.may_be_null(declared) || !declared_classes.any_match({ known => is_or_extends(known, owner) })
+        if property is .Some(property) && check.prop_visibility(property) == .Some(syntax.PRIVATE) {
+            if !has_private_of(all_classes, owner) && !has_private_of(declared_classes, owner) { continue }
+            own.push(bound)
+            if is_of_cast { own_of_cast.push(bound) }
+        } else {
+            has_other = true
+            is_other_of_cast = is_other_of_cast || is_of_cast
+        }
+    }
+    if own.len() == 0 || own.len() == 1 && !has_other { return t }
+    if own_of_cast.len() == 1 && !is_other_of_cast { return own_of_cast.at(0) }
+    if own_of_cast.len() > 0 || !is_other_of_cast {
+        c.refuse(x.get().expr_base.p, checks.ContextArgumentProblem.AmbiguousProperty.error(), [name.to_str()])
+        return types.INVALID_TYPE
+    }
+    let others = bounds.duplicate().remove_matching({ bound => own.any_match({ mine => types.Type.same(mine, bound) }) })
+    if others.len() == 1 { others.at(0) } else { c.intern_intersection(others) }
+}
+
+/// The class that has `property`, the one of the program that `class` has with the name `name`, or else the class of a library that has one of that name.
+priv fn owner_of_property(class: types.ClassSymPtr, property: Option<types.VarSymPtr>, name: arena.Bytes) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+    if property is .Some(property) { return property.get().owner }
+    let owner: Option<types.ClassSymPtr> = .None
+    class.supertypes({ s =>
+        if !s.get().kprops.has(name) { return true }
+        owner = .Some(s)
+        false
     })
-    if types.Type.same(other, t) { .None } else { .Some(other) }
+    owner
 }
 
 /// The bound of `t` with a Java field `name` that the code sees, or `t`. It comes before the properties of all other bounds, but not before one that a subclass of the field's class has instead.

@@ -24,7 +24,7 @@ fun main() {
     val c = true; val a = 5L
     println((if (c) 1u else 1!!) in 1..a)
     println((if (c) 1 else a) in 1..a)
-    println("a" in listOf("a", null)); println(null in listOf("a"))
+    println("a" in listOf("a", null))
     println(listOf<Any>(1).contains(if (c) 1 else "a"))
     println(mapOf(1 to 2)[if (c) 1 else 2])
     println(setOf(1L).contains(1))
@@ -56,6 +56,7 @@ fun main() {
     println(listOf(i).contains(x))
     println((if (c) 1u else "a") in 1..a)
     println("a" in listOf(1))
+    println(null in listOf("a"))
     println(listOf(1).contains(run { "a" }))
     println(listOf(1).contains(if (c) null else 1L))
     println(mapOf(1 to 2)["a"])

@@ -10,7 +10,7 @@ pub fn accessor(p: types.VarSymPtr, is_setter: bool) -> types.FunSymPtr needs { 
         let value = types.VarSymPtr.new_(types.VarSym { name: arena.text("value"), type: p.get().type, kind: .Param, resolved: true })
         types.FunSym { name: types.setter_name(p.get().name), jvm_name: p.get().jvm_setter, params: arena.Row.of([value]), ret: types.UNIT_TYPE }
     } else {
-        types.FunSym { name: types.getter_name(p.get().name), jvm_name: p.get().jvm_getter, ret: p.get().type }
+        types.FunSym { name: types.getter_name(p.get().name), jvm_name: p.get().jvm_getter, ret: p.get().type, boxed_ret: p.get().type.kind == .Unit, made_for: p }
     }
     let made = types.FunSymPtr.new_(types.FunSym { owner: p.get().owner, facade: p.get().facade, abstract: p.get().abstract, module: p.get().module, contexts: p.get().contexts, resolved: true, ..own })
     let contract = p.get().contracts[if is_setter { 1 } else { 0 }]
@@ -50,11 +50,15 @@ pub fn CheckerPtr.prop_alt(c: check.CheckerPtr, p: types.VarSymPtr, class: types
     applying.at(c.most_specific_getter(getters_of(applying)).unwrap_or(0))
 }
 
-/// Those of `properties` whose type the function type expected of the property reference being checked can return. It is all of them if none is expected, or for a single one.
-priv fn CheckerPtr.fitting_reference(c: check.CheckerPtr, properties: arena.Row<types.VarSymPtr>) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+/// Whether the function type expected of the property reference being checked, if any, can return the type `t`.
+priv fn CheckerPtr.fits_reference(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
     let want = c.get().checking.ref_prop ?? types.INVALID_TYPE
-    if want.kind == .Invalid || properties.len() < 2 { return properties }
-    properties.duplicate().remove_matching({ q => !q.get().type.has_params() && !c.subtype(q.get().type, want) })
+    want.kind == .Invalid || c.subtype(t, want)
+}
+
+/// Those of `properties` with a type that fits the property reference being checked, or a single one.
+priv fn CheckerPtr.fitting_reference(c: check.CheckerPtr, properties: arena.Row<types.VarSymPtr>) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    if properties.len() < 2 { properties } else { properties.duplicate().remove_matching({ q => !q.get().type.has_params() && !c.fits_reference(q.get().type) }) }
 }
 
 /// The place of the most specific of the getters of properties with one name, which all apply to a use. As in K2, only their receivers count and not their context parameters, and then that a
@@ -120,14 +124,20 @@ fn CheckerPtr.check_ambiguous_property(c: check.CheckerPtr, x: syntax.Node) -> b
         c.refuse(syntax.node(x).pos(), checks.ContextArgumentProblem.AmbiguousProperty.error(), [member.get().name.to_str()])
         return true
     }
-    let class = if member is .Some(member) && !member.get().x.is_nil() { c.class_of_type(syntax.node(member.get().x).type().flex().non_null()) } else { types.ClassSymPtr {} }
+    let receiver = if member is .Some(member) && !member.get().x.is_nil() { syntax.node(member.get().x).type().flex().non_null() } else { types.INVALID_TYPE }
+    let class = c.class_of_type(receiver)
     let is_ambiguous = false
     if !p.get().alt.is_nil() {
         if c.get().checking.ref_prop.is_some() && c.check_referenced_property(x, p) is .Some(has_error) { return has_error }
         let possible = c.unhidden_alternatives(p, class).remove_matching({ q => q != p && !c.prop_applies(q) })
         is_ambiguous = possible.len() > 1 && c.most_specific_getter(getters_of(possible)).is_none()
     }
-    if !is_ambiguous && !c.inherits_other_property(class, p) { return false }
+    // `prop_bound` has looked at those of several bounds.
+    if !is_ambiguous && bounds_or_self(receiver).len() == 1 && has_contextual_property(class, p.get().name) {
+        let readable = c.readable_properties(receiver, p.get().name)
+        is_ambiguous = readable.len() > 1 && c.most_specific_of(readable).is_none()
+    }
+    if !is_ambiguous { return false }
     c.refuse(syntax.node(x).pos(), checks.ContextArgumentProblem.AmbiguousProperty.error(), [p.get().name.to_str()])
     true
 }
@@ -162,16 +172,118 @@ priv fn CheckerPtr.check_referenced_property(c: check.CheckerPtr, x: syntax.Node
     .Some(true)
 }
 
-/// Whether `class` inherits another property with the name of `p` that applies here too: one of an unrelated supertype with other context parameters. As in K2, `a.b` is ambiguous for
-/// `interface I : First, Second` if First has `context(a: A) val b` and Second `context(a: Any) val b`.
-priv fn CheckerPtr.inherits_other_property(c: check.CheckerPtr, class: types.ClassSymPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
-    let owner = p.get().owner
-    if class.is_nil() || owner.is_nil() || owner.get().external { return false }
+/// A property that a use of its name can read
+@derive(Copy)
+struct ReadableProperty {
+    /// The type of the receiver, or the one of its bounds that has the property
+    bound: types.Type,
+    /// Nil if it is one of the class path
+    property: types.VarSymPtr = types.VarSymPtr {},
+    library_property: Option<types.KPropPtr> = .None,
+    contexts: arena.Row<types.VarSymPtr>,
+    /// What the type parameters of its class stand for
+    arguments: arena.Table<types.TypeParamSymPtr, types.Arg>,
+}
+
+fn ReadableProperty.getter(p: ReadableProperty) -> types.FunSymPtr needs { arena.Memory } { if p.library_property is .Some(library) { library.get().getter } else { check.accessor(p.property, false) } }
+
+/// What `name` can mean where it is read on a `t`: the properties of `t`, or of all its bounds, that the code sees, with values for their context parameters and a type that fits the
+/// property reference being checked. Properties with the same context parameters stand for each other, and only one of them is in the result.
+fn CheckerPtr.readable_properties(c: check.CheckerPtr, t: types.Type, name: arena.Bytes) -> Vec<check.ReadableProperty> needs { arena.Memory } {
+    let found: Vec<check.ReadableProperty> = []
+    for bound in bounds_or_self(t).view() {
+        let class = c.class_of_type(bound)
+        if class.is_nil() { continue }
+        class.supertypes({ s =>
+            for p in c.properties_seen(bound, class, s, name) {
+                let is_known = found.any({ q => c.same_contexts_in(q.contexts, q.arguments, p.contexts, p.arguments) })
+                if !is_known && c.can_read(p) { found.push(p) }
+            }
+            true
+        })
+    }
+    found
+}
+
+/// Whether there are values for the context parameters of `p`, and it fits the property reference being checked. The type of the property isn't inferred for others.
+priv fn CheckerPtr.can_read(c: check.CheckerPtr, p: check.ReadableProperty) -> bool needs { arena.Memory } {
+    if p.contexts.len() > 0 && !c.contexts_found_in(p.getter(), p.arguments) { return false }
+    if c.get().checking.ref_prop.is_none() { return true }
+    let t = if p.library_property is .Some(library) { library.get().getter.get().ret } else {
+        check.ensure_var(p.property)
+        p.property.get().type
+    }
+    c.fits_reference(types.subst_apply(p.arguments, t))
+}
+
+/// The bounds of a type parameter with several, or else `t` itself. A bound that is such a type parameter stands for its own: `T` in `Runnable & T`,
+/// or in `U : T`.
+fn bounds_or_self(t: types.Type) -> arena.Row<types.Type> needs { arena.Memory } {
+    let all: arena.Row<types.Type> = arena.Row<types.Type> {}
+    if t.kind == .TypeParam || t.kind == .TypeVar { for bound in t.param().get().bounds.view() { all = all.with_all(bounds_or_self(bound.non_null())) } }
+    if all.len() > 1 { all } else { arena.Row.of([t]) }
+}
+
+/// The properties `name` that `s` declares, `class` or a supertype of it, as far as the code sees them on a `bound`, a type of `class`.
+priv fn CheckerPtr.properties_seen(c: check.CheckerPtr, bound: types.Type, class: types.ClassSymPtr, s: types.ClassSymPtr, name: arena.Bytes) -> Vec<check.ReadableProperty> needs { arena.Memory } {
+    let seen: Vec<check.ReadableProperty> = []
+    let own = s.prop(name)
+    if s.get().external {
+        let .Some(library) = s.get().kprops.find(name) else { return seen }
+        let sees_protected = c.protected_via_class(s, types.FunSymPtr {}, class, types.ClassSymPtr {})
+        for p in library_properties_beside(library) {
+            let getter = p.get().getter
+            if getter.get().hidden || !c.fun_visible(getter) || check.protected_fun(getter) && !sees_protected || c.is_hidden_by_override(getter, name, bound) { continue }
+            seen.push(check.ReadableProperty { bound: bound, library_property: .Some(p), contexts: getter.get().contexts, arguments: c.member_subst(bound, s) })
+        }
+        return seen
+    }
+    if own.is_nil() { return seen }
+    for p in properties_beside(own) {
+        if !c.sees_property(p, class) || check.hidden_prop_decl(p) || c.is_hidden_in(p, class) { continue }
+        seen.push(check.ReadableProperty { bound: bound, property: p, contexts: p.get().contexts, arguments: c.member_subst(bound, s) })
+    }
+    seen
+}
+
+/// Whether a hidden property of the program stands for the library's property `name` with this `getter` in the class of `t`.
+priv fn CheckerPtr.is_hidden_by_override(c: check.CheckerPtr, getter: types.FunSymPtr, name: arena.Bytes, t: types.Type) -> bool needs { arena.Memory } {
+    let property = c.member_or_hidden_property(c.class_of_type(t), name)
+    if property.is_nil() { return false }
+    for p in properties_beside(property) {
+        if check.hidden_prop_decl(p) && p.get().owner.is_subclass_of(getter.get().owner) && c.same_contexts_in(p.get().contexts, c.member_subst(t, p.get().owner), getter.get().contexts, c.member_subst(t, getter.get().owner)) { return true }
+    }
+    false
+}
+
+/// Whether the code can access `p`, a property of `class` or a supertype, on a value of `class`.
+fn CheckerPtr.sees_property(c: check.CheckerPtr, p: types.VarSymPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    c.sees_property_from(p, class, types.ClassSymPtr {})
+}
+
+/// `sees_property` for a value that is smart cast from the class `via`, or from nil.
+fn CheckerPtr.sees_property_from(c: check.CheckerPtr, p: types.VarSymPtr, class: types.ClassSymPtr, via: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    !check.prop_not_inherited(p, class) && c.prop_visible(p) && (!check.protected_member(p) || c.protected_via_class(p.get().owner, types.FunSymPtr {}, class, via))
+}
+
+/// The place of the most specific of the properties, if there is one.
+fn CheckerPtr.most_specific_of(c: check.CheckerPtr, properties: [check.ReadableProperty]) -> Option<u64> needs { arena.Memory } {
+    let getters = arena.Row<types.FunSymPtr> {}
+    for p in properties { getters.push(p.getter()) }
+    if c.most_specific_getter(getters) is .Some(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// Whether `class` has a property `name` with context parameters, its own or inherited. It is a quick look: most have none.
+priv fn has_contextual_property(class: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    if class.is_nil() { return false }
     let is_found = false
     class.supertypes({ s =>
-        if !s.get().external && s != owner && !s.is_subclass_of(owner) && !owner.is_subclass_of(s) {
-            let q = s.prop(p.get().name)
-            is_found = !q.is_nil() && q.get().owner == s && !check.same_contexts(q.get().contexts, p.get().contexts) && c.prop_applies(q)
+        // Those beside each other differ in their context parameters.
+        if s.get().external {
+            is_found = s.get().kprops.find(name) is .Some(p) && (p.get().alt.is_some() || p.get().getter.get().contexts.len() > 0)
+        } else {
+            let p = s.prop(name)
+            is_found = !p.is_nil() && (!p.get().alt.is_nil() || p.get().contexts.len() > 0)
         }
         !is_found
     })

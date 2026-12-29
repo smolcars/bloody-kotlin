@@ -29,6 +29,18 @@ fun main() {
     l(true); l(false); m(true); m(false); n(true); o(true); o(false); p(false, null)(); q(true, null); r()
     println(said)
 }
+// CASE: results that only the expected type gives
+fun <T> make(): T { println("make"); @Suppress("UNCHECKED_CAST") return Unit as T }
+fun <T> id(t: T): T = t
+fun use(f: () -> Unit) = f()
+fun <R> gen(f: () -> R): R = f()
+fun a(f: (() -> Unit)?) = use(f ?: { make() })
+fun b(b: Boolean, f: () -> Unit) = use(if (b) f else { { make() } })
+fun c(f: (() -> Unit)?) = use(f ?: { id(Unit) })
+fun d(f: (() -> Unit)?) = use(f ?: { id(id(make())) })
+fun e(f: (() -> Unit)?) = use(f ?: { val x = 1; println(x); id(make()) })
+fun f(f: (() -> Unit)?): Unit = gen(f ?: { make() })
+fun main() { a(null); a {}; b(false) {}; b(true) {}; c(null); d(null); e(null); f(null) }
 // CASE: values that nobody uses
 // NAMES:
 fun g() {}
@@ -78,6 +90,9 @@ fun v(f: (() -> Unit)?) = use(f ?: { val x = 1 })
 fun w(f: (() -> Unit)?) = use(f ?: { null })
 fun made(): (() -> Unit)? = null
 fun x() = use(made() ?: { 5 })
+fun <T> id(t: T): T = t
+fun y(f: (() -> Unit)?) = use(f ?: { id(5) })
+fun z(b: Boolean, x: Any) = use(if (b) (x as () -> Unit) else { { 5 } })
 fun main() {}
 // CASE: results that do not fit in nested branches
 // NAMES:

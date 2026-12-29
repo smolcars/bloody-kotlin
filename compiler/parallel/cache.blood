@@ -2,21 +2,18 @@ namespace parallel
 
 /// Readers share immutable key indexes. Each key refers to an atomic
 /// link so replacing a value is visible in every published index.
-@repr(C)
 @derive(Copy)
 priv struct Snapshot<K, V> {
     entries: arena.Table<K, rt.shared.Link<V>>,
-    padding: u32 = 0,
+    /// Whether the table has had new keys since.
     stale: rt.shared.Word = rt.shared.Word {},
 }
 
-@repr(C)
 @derive(Copy)
 pub struct Storage<K, V> {
     lock: rt.shared.Word = rt.shared.Word {},
-    /// The handle of the map. `Cache.table` and `Cache.index` know the types that aren't here.
+    /// The handle of the table. Blood refuses a default value of its type.
     entries: u32 = 0,
-    padding: u32 = 0,
     /// The newest snapshot, which threads read without the lock.
     snapshot: rt.shared.Word = rt.shared.Word {},
     misses: rt.shared.Word = rt.shared.Word {},
@@ -30,25 +27,38 @@ pub fn Cache.new<K, V>() -> Cache<K, V> needs { arena.Memory } {
     Cache<K, V> { h: rt.alloc(std.mem.size_of<Storage<K, V>>()) }
 }
 
-priv fn Cache.table<K, V>(c: Cache<K, V>) -> rt.Ptr<arena.Table<K, rt.shared.Link<V>>> {
-    rt.Ptr<arena.Table<K, rt.shared.Link<V>>> { h: c.h + 1 }
+/// Changing the table takes the lock, and so does reading it.
+priv fn Cache.table<K, V>(c: Cache<K, V>) -> arena.Table<K, rt.shared.Link<V>> needs { arena.Memory } {
+    arena.Table<K, rt.shared.Link<V>> { h: (rt.Ptr<Storage<K, V>> { h: c.h }).part { it => it.entries } }
 }
 
-priv fn Cache.index<K, V>(c: Cache<K, V>) -> rt.shared.Link<Snapshot<K, V>> {
-    rt.shared.Link<Snapshot<K, V>> { h: c.h + 2 }
+priv fn Cache.lock<K, V>(c: Cache<K, V>) -> rt.shared.RWLock needs { arena.Memory } {
+    rt.shared.RWLock { h: (rt.Ptr<Storage<K, V>> { h: c.h }).part { it => rt.place(mut it.lock) } }
 }
 
-priv fn stale<K, V>(snapshot: rt.Ptr<Snapshot<K, V>>) -> rt.shared.Flag { rt.shared.Flag { h: snapshot.h + 1 } }
+priv fn Cache.index<K, V>(c: Cache<K, V>) -> rt.shared.Link<Snapshot<K, V>> needs { arena.Memory } {
+    rt.shared.Link<Snapshot<K, V>> { h: (rt.Ptr<Storage<K, V>> { h: c.h }).part { it => rt.place(mut it.snapshot) } }
+}
+
+/// How often a key was not in the newest snapshot.
+priv fn Cache.misses<K, V>(c: Cache<K, V>) -> rt.shared.Count needs { arena.Memory } {
+    rt.shared.Count { h: (rt.Ptr<Storage<K, V>> { h: c.h }).part { it => rt.place(mut it.misses) } }
+}
+
+priv fn stale<K, V>(snapshot: rt.Ptr<Snapshot<K, V>>) -> rt.shared.Flag needs { arena.Memory } {
+    rt.shared.Flag { h: snapshot.part { it => rt.place(mut it.stale) } }
+}
 
 /// Refresh only when misses have paid for a full copy. Another writer
 /// may have done the same work while we waited for exclusive access.
 priv fn Cache.refresh<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>) needs { arena.Memory } {
-    rt.rw_lock(rt.addr(c.h))
-    defer { rt.rw_unlock(rt.addr(c.h)) }
-    let entries = c.table().get()
-    let count = rt.addr(c.h + 3)
-    if rt.atomic_load_u32(count).to_i64() > entries.len() {
-        rt.atomic_store_u32(count, 0)
+    let lock = c.lock()
+    lock.lock()
+    defer { lock.unlock() }
+    let entries = c.table()
+    let misses = c.misses()
+    if misses.read().to_i64() > entries.len() {
+        misses.set(0)
         let copy = arena.Table.with_room<K, rt.shared.Link<V>>(entries.len())
         let walk = entries.walk()
         while walk.next() is .Some((key, value)) {
@@ -62,28 +72,29 @@ priv fn Cache.refresh<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>) needs {
 
 pub fn Cache.load<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K) -> Option<V> needs { arena.Memory } {
     if c.index().read() is .Some(snapshot) {
-        // Read only the first word. A writer may be changing stale.
-        let entries = rt.load<arena.Table<K, rt.shared.Link<V>>>(snapshot.addr())
-        if entries.find(key) is .Some(link) && link.read() is .Some(value) { return .Some(value.get()) }
+        // Read only the table. A writer may be changing stale.
+        if snapshot.part({ it => it.entries }).find(key) is .Some(link) && link.read() is .Some(value) { return .Some(value.get()) }
         if !stale(snapshot).read() { return .None }
     }
 
-    rt.rw_read_lock(rt.addr(c.h))
-    let entries = c.table().get()
+    let lock = c.lock()
+    lock.read_lock()
+    let entries = c.table()
     let link = entries.find(key)
     let size = entries.len()
     let result: Option<rt.Ptr<V>> = if link is .Some(link) { link.read() } else { .None }
-    rt.rw_read_unlock(rt.addr(c.h))
-    if rt.atomic_add_u32(rt.addr(c.h + 3), 1).to_i64() > size { c.refresh() }
+    lock.read_unlock()
+    if c.misses().add(1).to_i64() > size { c.refresh() }
     if result is .Some(value) { .Some(value.get()) } else { .None }
 }
 
 /// Recheck the key with exclusive access. Publish a fresh link for a
 /// newly inserted key, even when an older snapshot retains a tombstone.
 priv fn Cache.write<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K, move value: V, replace: bool) -> (V, bool) needs { arena.Memory } {
-    rt.rw_lock(rt.addr(c.h))
-    defer { rt.rw_unlock(rt.addr(c.h)) }
-    let entries = c.table().get()
+    let lock = c.lock()
+    lock.lock()
+    defer { lock.unlock() }
+    let entries = c.table()
     let existing = entries.find(key)
     let result = value
     if existing is .Some(existing) {
@@ -92,7 +103,7 @@ priv fn Cache.write<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, key: K, m
         let link = rt.shared.Link.empty<V>()
         link.set(rt.Ptr.new(move value))
         entries.put(key, link)
-        c.table().set(entries)
+        (rt.Ptr<Storage<K, V>> { h: c.h }).update { it => it.entries = entries.h }
         if c.index().read() is .Some(snapshot) { stale(snapshot).raise() }
     }
     (result, existing.is_some())
@@ -110,8 +121,3 @@ pub fn Cache.load_or_store<K: rt.Key + std.Copy, V: std.Copy>(c: Cache<K, V>, ke
 /// The cache that a record holds: `p.part { it => parallel.cache(mut it.known) }`.
 @inline(always)
 pub fn cache<K, V>(mut field: Storage<K, V>) -> Cache<K, V> needs { arena.Memory } { Cache<K, V> { h: rt.place(mut field) } }
-
-test "cache keeps its slots and alignment" {
-    assert std.mem.size_of<Storage<arena.Bytes, bool>>() == 32 && std.mem.align_of<Storage<arena.Bytes, bool>>() == 8
-    assert std.mem.size_of<Snapshot<arena.Bytes, bool>>() == 16 && std.mem.size_of<Cache<arena.Bytes, bool>>() == 4
-}

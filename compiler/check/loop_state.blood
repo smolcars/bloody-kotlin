@@ -7,6 +7,8 @@ struct LoopVariables {
     reset: arena.Row<types.VarSymPtr> = arena.Row<types.VarSymPtr> {}
     /// Those that keep their aliases, as the loop only increments, decrements or assigns them with an operation: `y += ""` in the loop doesn't end `y = x` at its start.
     aliased: arena.Row<types.VarSymPtr> = arena.Row<types.VarSymPtr> {}
+    /// Those that were aliases before it.
+    were_aliases: arena.Row<types.VarSymPtr> = arena.Row<types.VarSymPtr> {}
     kept: Vec<KeptCast>
 }
 
@@ -26,6 +28,7 @@ fn CheckerPtr.begin_loop(c: check.CheckerPtr, nodes: arena.Row<syntax.Node>) -> 
     let assigned = c.watched_vars(nodes)
     for i in 0..assigned.len() {
         let v = assigned.at(i)
+        if c.get().flow_vars.alias_vars.get(v) { found.were_aliases.push(v) }
         let has_operations_only = check.only_inc_dec(v.get().name, nodes, false)
         if has_operations_only { found.aliased.push(v) } else { c.unalias(v) }
         let t = c.get().state.r#scope.narrowed(v)
@@ -59,7 +62,9 @@ fn CheckerPtr.enter_loop(c: check.CheckerPtr, variables: arena.Row<types.VarSymP
         let v = variables.at(i)
         c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true })
         c.drop_members(v)
-        if !aliased.any_match({ other => other == v }) { c.unalias(v) }
+        if aliased.any_match({ other => other == v }) { continue }
+        c.unalias(v)
+        c.end_alias(v)
     }
 }
 
@@ -71,18 +76,18 @@ pub fn CheckerPtr.loop_entry(c: check.CheckerPtr, variables: arena.Row<types.Var
 /// The smart casts of the `variables` that a loop assigns where its `condition` is checked, for the path out of it. Like kotlinc, which checks the loop once, its body sees them with their
 /// declared types, but the paths to its condition, from `before` the loop, from the `end` of its body and from each `continue`, meet as the branches of an `if` do: after
 /// `if (x != null) while (b()) { x = x.swap() }` x is an Int if `swap()` returns one. One that the condition assigns has its declared type.
-pub fn CheckerPtr.loop_head(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, condition: syntax.Node, before: check.FlowState, end: arena.Ref<check.BranchExit>, context: arena.Ref<check.LoopCtx>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+pub fn CheckerPtr.loop_head(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, condition: Option<syntax.Node>, before: check.FlowState, end: arena.Ref<check.BranchExit>, context: arena.Ref<check.LoopCtx>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
-    if !before.is_reached() || context.get().flow.lost { return found }
+    if !before.is_reached || context.get().flow.lost { return found }
     let states = arena.Row.of([before])
     if end.get().does_complete() { states.push(end.get().state) }
-    let assigned = if condition.is_nil() { arena.Row<arena.Bytes> {} } else { c.assigns(condition) }
+    let assigned = if condition is .Some(condition) { c.assigns(.Some(condition)) } else { arena.Row<arena.Bytes> {} }
     let joined = c.join_flows(states.with_all(context.get().flow.continues))
     for i in 0..joined.len() {
         let n = joined.at(i)
         // K2 doesn't know after a loop that assigns a Boolean that it isn't `true`.
         if n.only_not && n.sym.get().type.kind == .Bool && !types.may_be_null(n.sym.get().type) { continue }
-        if n.recv.is_nil() && variables.any_match({ v => v == n.sym }) && !has_name(assigned, n.sym.get().name) { found.push(n) }
+        if n.recv.is_none() && variables.any_match({ v => v == n.sym }) && !has_name(assigned, n.sym.get().name) { found.push(n) }
     }
     found
 }
@@ -92,7 +97,7 @@ pub fn CheckerPtr.loop_head(c: check.CheckerPtr, variables: arena.Row<types.VarS
 fn CheckerPtr.at_break(c: check.CheckerPtr, state: check.FlowState, repeated: syntax.Node, at_head: arena.Row<check.Narrow>) -> check.FlowState needs { arena.Memory } {
     let known = state
     for n in at_head.view() {
-        if is_assigned_before(repeated, state.jump, n.sym.get().name) { continue }
+        if state.jump is .Some(jump) && is_assigned_before(repeated, jump, n.sym.get().name) { continue }
         let key = flow_key(n)
         let t = if known.casts.find(key) is .Some(t) { t } else { n.sym.get().type }
         if !n.only_not && !c.subtype(t, n.t) { known.casts.set(key, if c.subtype(n.t, t) { n.t } else { c.is_narrowed(t, n.t) }) }
@@ -110,19 +115,7 @@ pub fn CheckerPtr.loop_jump(c: check.CheckerPtr, i: i64, jump: syntax.JumpPtr) n
         context.update { r => r.flow.lost = true }
         return
     }
-    let state = check.FlowState { jump: jump.as_node(), ..c.flow_state() }
-    // The `finally` blocks on the way may assign them.
-    for j in 0..c.get().state.finallies.len() {
-        let block = c.get().state.finallies.at(j)
-        if block.loops <= i { continue }
-        for v in block.vars.view() { c.forget_in(state, v) }
-    }
+    // The `finally` blocks on the way change it later (see `state_after_finally`).
+    let state = check.FlowState { jump: .Some(jump.as_node()), ..c.flow_state() }
     if jump.get().kind == syntax.BREAK { context.update { r => r.flow.breaks.push(state) } } else { context.update { r => r.flow.continues.push(state) } }
-}
-
-/// Forgets in `state` what is known of the local `v` and its properties.
-priv fn CheckerPtr.forget_in(c: check.CheckerPtr, state: check.FlowState, v: types.VarSymPtr) needs { arena.Memory } {
-    state.casts.set(check.FlowKey { sym: v }, v.get().type)
-    for key in state.casts.keys().view() { if c.variable_of(key) == v { state.casts.set(key, key.sym.get().type) } }
-    for key in state.excluded.keys().view() { if c.variable_of(key) == v { state.excluded.remove(key) } }
 }

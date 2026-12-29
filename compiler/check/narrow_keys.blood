@@ -2,143 +2,138 @@
 namespace check
 
 /// The stable value `x` with its type here: a stable variable, `this`, or a final `val` of the program that is read through either.
-pub fn CheckerPtr.narrow_key_of(c: check.CheckerPtr, x: syntax.Node) -> (check.Narrow, bool) needs { arena.Memory } {
+pub fn CheckerPtr.narrow_key_of(c: check.CheckerPtr, x: syntax.Node) -> Option<check.Narrow> needs { arena.Memory } {
     if syntax.node(x) is .Member(m) {
-        if m.get().safe { return (check.Narrow {}, false) }
-        if m.get().field.is_nil() { return c.member_key(m, m.get().expr_base.t) }
+        if m.get().safe { return .None }
+        let field = m.get().field ?? { return c.member_key(m, m.get().expr_base.t) }
         // A static Java field, `J.f`, is stable if it's final and of the program's Java sources.
-        if !c.stable(m.get().field) { return (check.Narrow {}, false) }
-        return (check.Narrow { sym: m.get().field, t: c.get().state.r#scope.narrowed(m.get().field) }, true)
+        if !c.stable(field) { return .None }
+        return .Some(check.Narrow { sym: field, t: c.get().state.r#scope.narrowed(field) })
     }
     if syntax.node(x) is .Ident(name) {
         // A property of an implicit receiver is read as `this.p`.
         let member = name.get().member
         if member is .Some(member) && !member.get().safe { return c.member_key(member, member.get().expr_base.t) }
     }
-    let v = c.narrow_sym(x)
-    if v.is_nil() { return (check.Narrow {}, false) }
-    (check.Narrow { sym: v, t: c.get().state.r#scope.narrowed(v), stale: check.is_var(v) && c.get().flow_vars.nested_assigns.get(v).len() > 0 && c.get().flow_vars.alias_vars.get(v) }, true)
+    let v = c.narrow_sym(x) ?? { return .None }
+    if c.is_stale_read(x) { return .None }
+    .Some(check.Narrow { sym: v, t: c.get().state.r#scope.narrowed(v) })
 }
 
 /// The same for `a.p` of type `t`, if p is a stable property of a stable value a.
-pub fn CheckerPtr.member_key(c: check.CheckerPtr, m: syntax.MemberPtr, t: types.Type) -> (check.Narrow, bool) needs { arena.Memory } {
+pub fn CheckerPtr.member_key(c: check.CheckerPtr, m: syntax.MemberPtr, t: types.Type) -> Option<check.Narrow> needs { arena.Memory } {
     let p = m.get().prop
-    if !p.is_nil() && p.get().kind == .Global && c.stable(p) && c.package_ref(m.get().x).is_some() {
+    if p is .Some(p) && p.get().kind == .Global && c.stable(p) && c.package_ref(m.get().receiver()).is_some() {
         // `a.b.x`, a top-level property by its qualified name, is x.
-        return (check.Narrow { sym: p, t: c.get().state.r#scope.narrowed_member(types.VarSymPtr {}, p, t) }, true)
+        return .Some(check.Narrow { sym: p, t: c.get().state.r#scope.narrowed_member(.None, p, t) })
     }
-    let property = c.member_sym(m)
-    if property.is_nil() { return (check.Narrow {}, false) }
+    let property = c.member_sym(m) ?? { return .None }
     // `this.p` is p, and so is `this@C.p` in the class C.
-    if syntax.node(m.get().x) is .This(this) && this.get().recv.is_nil() { return (check.Narrow { sym: property, t: c.get().state.r#scope.narrowed_member(types.VarSymPtr {}, property, t) }, true) }
-    let receiver = c.narrow_sym(m.get().x)
-    if receiver.is_nil() || !c.var_untouched(receiver) { return (check.Narrow {}, false) }
+    if syntax.node(m.get().x) is .This(this) && this.get().recv.is_none() { return .Some(check.Narrow { sym: property, t: c.get().state.r#scope.narrowed_member(.None, property, t) }) }
+    let receiver = c.narrow_sym(m.get().receiver()) ?? { return .None }
+    if !c.var_untouched(receiver) { return .None }
     // In an object expression the `this` around it became a captured variable. Its stable properties were narrowed as simple names in the scope around.
     let around = c.get().anon.get(c.get().state.cls)
-    let is_captured_this = receiver == around.outer && property.get().owner == receiver.get().type.class
-    let declared = if is_captured_this { around.r#scope.narrowed_member(types.VarSymPtr {}, property, t) } else { t }
-    (check.Narrow { recv: receiver, sym: property, t: c.get().state.r#scope.narrowed_member(receiver, property, declared) }, true)
+    let is_captured_this = around.outer == .Some(receiver) && property.get().owner == receiver.get().type.class
+    let declared = if is_captured_this { around.r#scope.narrowed_member(.None, property, t) } else { t }
+    .Some(check.Narrow { recv: .Some(receiver), sym: property, t: c.get().state.r#scope.narrowed_member(.Some(receiver), property, declared) })
 }
 
-/// The stable property that `m` reads, or nil.
-pub fn CheckerPtr.member_sym(c: check.CheckerPtr, m: syntax.MemberPtr) -> types.VarSymPtr needs { arena.Memory } {
-    if !m.get().prop.is_nil() { return if c.stable_on(m.get().prop, syntax.node(m.get().x).type()) { m.get().prop } else { types.VarSymPtr {} } }
-    if m.get().getter.is_nil() || m.get().getter.get().owner.is_nil() { return types.VarSymPtr {} }
+/// The stable property that `m` reads, or none.
+pub fn CheckerPtr.member_sym(c: check.CheckerPtr, m: syntax.MemberPtr) -> Option<types.VarSymPtr> needs { arena.Memory } {
+    // `::p.isInitialized` of a top-level property has no receiver.
+    let receiver = m.get().x ?? { return .None }
+    if m.get().prop is .Some(prop) { return if c.stable_on(prop, syntax.node(receiver).type()) { .Some(prop) } else { .None } }
+    let getter = m.get().getter ?? { return .None }
+    if getter.get().owner.is_nil() { return .None }
     // A stable property of a class that a friend path has. A subclass may override an open one.
-    let .Some(property) = m.get().getter.get().owner.get().kprops.find(m.get().name) else { return types.VarSymPtr {} }
-    if property.get().getter != m.get().getter { return types.VarSymPtr {} }
-    let stable = property.get().stable
-    if stable.is_nil() || stable.get().final || is_of_final_class(syntax.node(m.get().x).type()) { stable } else { types.VarSymPtr {} }
+    let .Some(property) = getter.get().owner.get().kprops.find(m.get().name) else { return .None }
+    if m.get().getter != .Some(property.get().getter) { return .None }
+    let stable = property.get().stable ?? { return .None }
+    if stable.get().final || is_of_final_class(syntax.node(receiver).type()) { .Some(stable) } else { .None }
 }
 
 /// The type of `this` here, or none.
-pub fn CheckerPtr.this_type(c: check.CheckerPtr) -> types.Type needs { arena.Memory } { if c.get().state.this.is_nil() { types.INVALID_TYPE } else { c.get().state.this.get().type } }
+pub fn CheckerPtr.this_type(c: check.CheckerPtr) -> types.Type needs { arena.Memory } { if c.get().state.this is .Some(this) { this.get().type } else { types.INVALID_TYPE } }
 
 /// The value that a check of `x` narrows, also if it isn't stable. That of `a?.b` is `a.b`, which `a?.b != null` smart casts.
-pub fn CheckerPtr.chain_key_of(c: check.CheckerPtr, x: syntax.Node) -> (check.Narrow, bool) needs { arena.Memory } {
+pub fn CheckerPtr.chain_key_of(c: check.CheckerPtr, x: syntax.Node) -> Option<check.Narrow> needs { arena.Memory } {
     if syntax.node(x) is .Member(m) && m.get().safe {
-        let (key, is_stable) = c.member_key(m, m.get().expr_base.t)
-        return if is_stable { (key, true) } else { c.shadow_key(x, true) }
+        return if c.member_key(m, m.get().expr_base.t) is .Some(key) { .Some(key) } else { c.shadow_key(x, true) }
     }
-    let (key, is_stable) = c.narrow_key_of(x)
-    if is_stable { (key, true) } else { c.shadow_key_of(x) }
+    if c.narrow_key_of(x) is .Some(key) { .Some(key) } else { c.shadow_key_of(x) }
 }
 
 /// For the read `x` of a property that isn't stable, `a.p` or the p of an implicit receiver, a variable that stands for it, which only what reports the read looks at. K2 records the smart
 /// casts of such a property but doesn't apply them, and reports SMARTCAST_IMPOSSIBLE where one would have made the code valid. No name leads to the variable, so it changes no type.
-pub fn CheckerPtr.shadow_key_of(c: check.CheckerPtr, x: syntax.Node) -> (check.Narrow, bool) needs { arena.Memory } { c.shadow_key(x, false) }
+pub fn CheckerPtr.shadow_key_of(c: check.CheckerPtr, x: syntax.Node) -> Option<check.Narrow> needs { arena.Memory } { c.shadow_key(x, false) }
 
 /// The same, for `a?.p` like `a.p` if `may_be_safe`.
-priv fn CheckerPtr.shadow_key(c: check.CheckerPtr, x: syntax.Node, may_be_safe: bool) -> (check.Narrow, bool) needs { arena.Memory } {
+priv fn CheckerPtr.shadow_key(c: check.CheckerPtr, x: syntax.Node, may_be_safe: bool) -> Option<check.Narrow> needs { arena.Memory } {
     match syntax.node(x) {
-        .Member(m) => if m.get().safe && !may_be_safe { (check.Narrow {}, false) } else { c.shadow_member(x, m, false) }
+        .Member(m) => if m.get().safe && !may_be_safe { .None } else { c.shadow_member(x, m, false) }
         .Ident(name) => {
             // An implicit receiver's
-            if name.get().member is .Some(member) { return if member.get().safe && !may_be_safe { (check.Narrow {}, false) } else { c.shadow_member(x, member, true) } }
+            if name.get().member is .Some(member) { return if member.get().safe && !may_be_safe { .None } else { c.shadow_member(x, member, true) } }
             c.shadow_name(name, syntax.node(x).type())
         }
-        _ => (check.Narrow {}, false)
+        _ => .None
     }
 }
 
-priv fn CheckerPtr.shadow_name(c: check.CheckerPtr, name: syntax.IdentPtr, t: types.Type) -> (check.Narrow, bool) needs { arena.Memory } {
-    let v = name.get().sym
-    if v.is_nil() {
+priv fn CheckerPtr.shadow_name(c: check.CheckerPtr, name: syntax.IdentPtr, t: types.Type) -> Option<check.Narrow> needs { arena.Memory } {
+    let v = name.get().sym ?? {
         // A property that is inherited from a library class
-        if name.get().getter.is_nil() { return (check.Narrow {}, false) }
-        return c.shadow_of(check.ShadowKey { receiver: types.VarSymPtr {}, member: name.get().getter.h }, name.get().name, t)
+        let getter = name.get().getter ?? { return .None }
+        return c.shadow_of(check.ShadowKey { receiver: .None, member: getter.h }, name.get().name, t)
     }
-    let key = check.ShadowKey { receiver: types.VarSymPtr {}, member: v.h }
+    let key = check.ShadowKey { receiver: .None, member: v.id() }
     // A property of `this`, a top-level one or a local delegated one
-    let is_property = v.get().kind == .Prop || v.get().kind == .Global || !v.get().delegate.is_nil()
+    let is_property = v.get().kind == .Prop || v.get().kind == .Global || v.get().delegate.is_some()
     if is_property && !c.stable(v) { return c.shadow_of(key, name.get().name, t) }
     // A `var` of the code around a lambda that the code after it assigns
     if c.is_captured_and_unstable(v) { return c.closure_shadow_of(key, name.get().name, t) }
-    (check.Narrow {}, false)
+    .None
 }
 
-priv fn CheckerPtr.shadow_member(c: check.CheckerPtr, x: syntax.Node, m: syntax.MemberPtr, is_implicit: bool) -> (check.Narrow, bool) needs { arena.Memory } {
-    let member = if !m.get().prop.is_nil() { m.get().prop.h } else if !m.get().getter.is_nil() { m.get().getter.h } else { m.get().field.h }
-    if member == 0u32 { return (check.Narrow {}, false) }
+priv fn CheckerPtr.shadow_member(c: check.CheckerPtr, x: syntax.Node, m: syntax.MemberPtr, is_implicit: bool) -> Option<check.Narrow> needs { arena.Memory } {
+    let member: u32 = if m.get().prop is .Some(prop) { prop.id() } else if m.get().getter is .Some(getter) { getter.h } else if m.get().field is .Some(field) { field.id() } else { return .None }
     let t = syntax.node(x).type()
     let is_this = syntax.node(m.get().x) is .This(_)
-    let is_own_this = if syntax.node(m.get().x) is .This(this) { this.get().recv.is_nil() } else { false }
+    let is_own_this = if syntax.node(m.get().x) is .This(this) { this.get().recv.is_none() } else { false }
     // Those of `this` have no receiver, however they are read, and neither do static fields.
-    if !m.get().field.is_nil() || is_own_this || is_implicit && !is_this { return c.shadow_of(check.ShadowKey { receiver: types.VarSymPtr {}, member: member }, m.get().name, t) }
-    let receiver = c.narrow_sym(m.get().x)
-    if is_implicit || !receiver.is_nil() { return c.shadow_of(check.ShadowKey { receiver: receiver, member: member }, m.get().name, t) }
+    if m.get().field.is_some() || is_own_this || is_implicit && !is_this { return c.shadow_of(check.ShadowKey { receiver: .None, member: member }, m.get().name, t) }
+    let owner = m.get().x ?? { return .None }
+    let receiver = c.narrow_sym(owner)
+    if is_implicit || receiver.is_some() { return c.shadow_of(check.ShadowKey { receiver: receiver, member: member }, m.get().name, t) }
     // A property of one that isn't stable either: `pair.second.x` of a library's Pair
-    let (around, is_known) = c.shadow_key_of(m.get().x)
-    if !is_known { return (check.Narrow {}, false) }
-    let key = check.ShadowKey { receiver: around.sym, member: member }
+    let around = c.shadow_key_of(owner) ?? { return .None }
+    let key = check.ShadowKey { receiver: .Some(around.sym), member: member }
     if c.get().flow_vars.closure_shadows.get(around.sym) { c.closure_shadow_of(key, m.get().name, t) } else { c.shadow_of(key, m.get().name, t) }
 }
 
 /// The variable that stands for a property `name` that is declared as a `t`, with its type here.
-priv fn CheckerPtr.shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: arena.Bytes, t: types.Type) -> (check.Narrow, bool) needs { arena.Memory } {
-    if t.kind == .Invalid { return (check.Narrow {}, false) }
-    let known = c.get().flow_vars.shadow_syms.get(key)
-    let shadow = if known.is_nil() { types.VarSymPtr.new_(types.VarSym { name: name, type: t, kind: .Local, resolved: true }) } else { known }
-    if known.is_nil() {
+priv fn CheckerPtr.shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: arena.Bytes, t: types.Type) -> Option<check.Narrow> needs { arena.Memory } {
+    if t.kind == .Invalid { return .None }
+    let known = c.get().flow_vars.shadow_syms.find(key)
+    let shadow = if known is .Some(known) { known } else { types.VarSymPtr.new_(types.VarSym { name: name, type: t, kind: .Local, resolved: true }) }
+    if known.is_none() {
         c.update { it => it.flow_vars.shadow_syms.put(key, shadow) }
     }
-    (check.Narrow { sym: shadow, t: c.get().state.r#scope.narrowed(shadow) }, true)
+    .Some(check.Narrow { sym: shadow, t: c.get().state.r#scope.narrowed(shadow) })
 }
 
 /// The same for a local variable that a closure assigns, or a property of one.
-priv fn CheckerPtr.closure_shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: arena.Bytes, t: types.Type) -> (check.Narrow, bool) needs { arena.Memory } {
-    let (shadow, is_known) = c.shadow_of(key, name, t)
-    if is_known {
-        c.update { it => it.flow_vars.closure_shadows.put(shadow.sym, true) }
-    }
-    (shadow, is_known)
+priv fn CheckerPtr.closure_shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: arena.Bytes, t: types.Type) -> Option<check.Narrow> needs { arena.Memory } {
+    let shadow = c.shadow_of(key, name, t) ?? { return .None }
+    c.update { it => it.flow_vars.closure_shadows.put(shadow.sym, true) }
+    .Some(shadow)
 }
 
 /// Whether `v` is a local `var` of the code around the lambda that is checked, which it can't smart cast: code that may run while the lambda does assigns it.
 priv fn CheckerPtr.is_captured_and_unstable(c: check.CheckerPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
     if !check.is_var(v) || c.stable(v) { return false }
-    let (_, depth) = c.get().state.r#scope.find(v.get().name)
-    depth < c.get().state.r#scope.depth() && c.get().state.lambdas.len() > 0
+    c.get().state.r#scope.depth_of(v.get().name) < c.get().state.r#scope.depth() && c.get().state.lambdas.len() > 0
 }
 
 // Objects and enum entries
@@ -154,28 +149,29 @@ pub fn object_named(x: syntax.Node) -> types.ClassSymPtr needs { arena.Memory } 
 
 /// The variable that stands for an object in the smart casts of its properties, however the code names it: `Obj.y` and `example.Obj.y` are the same.
 pub fn CheckerPtr.object_sym(c: check.CheckerPtr, obj: types.ClassSymPtr) -> types.VarSymPtr needs { arena.Memory } {
-    let known = c.get().flow_vars.object_syms.get(obj)
-    if !known.is_nil() { return known }
+    let known = c.get().flow_vars.object_syms.find(obj)
+    if known is .Some(known) { return known }
     let v = types.VarSymPtr.new_(types.VarSym { name: obj.get().name, type: types.class_type(obj), kind: .Global })
     c.update { it => it.flow_vars.object_syms.put(obj, v) }
     v
 }
 
 /// The same for the enum entry that `x` names, `Message.HELLO` or an imported `HELLO`. None if it names something else.
-pub fn CheckerPtr.entry_sym(c: check.CheckerPtr, x: syntax.Node) -> types.VarSymPtr needs { arena.Memory } {
-    let entry = match syntax.node(x) {
+pub fn CheckerPtr.entry_sym(c: check.CheckerPtr, x: syntax.Node) -> Option<types.VarSymPtr> needs { arena.Memory } {
+    let entry: Option<types.VarSymPtr> = match syntax.node(x) {
         .Ident(name) => {
             if name.get().member is .Some(written_member) { return c.entry_sym(written_member.as_node()) }
-            if !name.get().sym.is_nil() && name.get().sym.get().kind == .Static { name.get().sym } else { types.VarSymPtr {} }
+            if name.get().sym is .Some(sym) && sym.get().kind == .Static { .Some(sym) } else { .None }
         }
         .Member(member) => member.get().field
-        _ => types.VarSymPtr {}
+        _ => .None
     }
-    if entry.is_nil() || entry.get().owner.is_nil() || !check.is_enum_entry(entry.get().owner, entry.get().name) { return types.VarSymPtr {} }
+    let entry = entry ?? { return .None }
+    if entry.get().owner.is_nil() || !check.is_enum_entry(entry.get().owner, entry.get().name) { return .None }
     let key = entry.get().owner.get().name.concat(arena.text(".")).concat(entry.get().name)
-    let known = c.get().flow_vars.entry_syms.get(key)
-    if !known.is_nil() { return known }
+    let known = c.get().flow_vars.entry_syms.find(key)
+    if known is .Some(known) { return .Some(known) }
     let v = types.VarSymPtr.new_(types.VarSym { name: key, type: entry.get().type, kind: .Global })
     c.update { it => it.flow_vars.entry_syms.put(key, v) }
-    v
+    .Some(v)
 }

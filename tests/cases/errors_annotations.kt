@@ -116,7 +116,6 @@ fun f() {
 }
 // CASE: annotation args after space, 5
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:16
 annotation class C(val s: String)
 @C(s = "", t = missing) fun f() {}
 // CASE: array literals outside annotations
@@ -164,7 +163,6 @@ fun test() {
 }
 // CASE: targets that don't resolve
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:10
 @Target(AnnotationTarget.EXPRESSION)
 @Retention(AnnotationRetention.SOURCE)
 annotation class M
@@ -237,7 +235,6 @@ fun test(): String {
 }
 // CASE: this in a default value
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:34
 annotation class Baz(
     val c: IntArray = [this],
     val d: Int = this,
@@ -398,7 +395,6 @@ enum class E { @field:Suppress("x") A }
 // NAMES:
 // ONLY OURS: Main.kt:10:19: WRONG_MODIFIER_CONTAINING_DECLARATION
 // ONLY OURS: Main.kt:9:19: WRONG_MODIFIER_CONTAINING_DECLARATION
-// OTHER COLUMNS: Main.kt:10:19
 fun f() {
     class L {
         annotation class A
@@ -603,7 +599,6 @@ class Outer {
 }
 // CASE: annotation parameters' default values of another type that aren't constant
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:35
 fun skip() {}
 fun s(): String = ""
 annotation class A1(val e: Int = [{}])
@@ -614,7 +609,6 @@ annotation class A5(val e: Array<String> = [::skip])
 // CASE: arguments of library source annotations
 // NAMES:
 // ONLY OURS: Main.kt:1:9: ANNOTATION_ARGUMENT_MUST_BE_CONST
-// OTHER COLUMNS: Main.kt:3:15
 @Throws(Nope::class)
 fun f() {}
 @Suppress(x = 1)
@@ -623,7 +617,6 @@ fun g() {}
 fun h() {}
 // CASE: annotation arguments passed twice
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:11 Main.kt:4:15 Main.kt:6:24
 annotation class B(val x: Int, val y: Int)
 @B(1, x = 2, y = 3)
 fun c() {}
@@ -820,7 +813,6 @@ fun <T> f() = T::class
 private val <T> List<T>.p get() = T::class
 // CASE: actual typealias right sides
 // NAMES: -Xmulti-platform
-// OTHER COLUMNS: Main.kt:10:8 Main.kt:11:8 Main.kt:12:8 Main.kt:13:8 Main.kt:14:8 Main.kt:15:8 Main.kt:16:8 Main.kt:17:8 Main.kt:18:8 Main.kt:19:8 Main.kt:20:8 Main.kt:21:8 Main.kt:6:8 Main.kt:7:8 Main.kt:8:8 Main.kt:9:8
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A<T : A<T>>
 class B<T>

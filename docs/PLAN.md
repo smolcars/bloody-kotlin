@@ -329,8 +329,11 @@ that returns one. None has a fix planned yet.
   its own: `ClassFormatError`.
 - A member of a library's value class with parameters of function types of different
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
-- Our metadata gives an inferred type the name of Kotlin's class where it is Java's own:
-  `val x = java.lang.Throwable("x")`, `fun f(s: java.lang.String) = arrayOf(s)`.
+- `java.lang.Throwable("x")` is Kotlin's `Throwable` for ours, also in the metadata of a
+  library's `val x = java.lang.Throwable("x")`.
+- JetBrains' library has a `suspend inline fun f(): V = g() ?: h()`, with `V` a value class
+  over a reference type and `g` a `suspend` function that returns a `V?`: the call of `f`
+  ends in a `ClassCastException`.
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
@@ -419,6 +422,9 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
+  arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
+  and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
@@ -591,6 +597,26 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `x.length` for a `var x: String?` after `if (x == null) return` and
+  `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
+  lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
+  sound if the lambda checks `x` again. The same goes for a `when (e)` after `if (e == E.X) return`.
+- `o.x.length` after `if (o.x == null) return` and `run { o = next() }`, or an object whose
+  initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
+- `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
+  what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `y.v.q()` after `if (y?.v !is Q?) return` and `if (y?.v != null)`, or after `val n = y?.v` and
+  `if (n !is Q) return`: ours keeps what it knows of `y?.v` only if that says that it isn't null.
+  JetBrains' also reads `y?.v` as a `Q?` then, but not as an argument, an operand of `?:` or `!!`,
+  or the value of an `if`, a `when` or a `try`.
+- `x()` and `x.p()` after `if (x !is P) return` and `if (x is Function0<*>)`: the check for a
+  function type ends the smart cast to the interface, and the other way round.
+- `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
+- `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
+- `x?.p()` for an `x: Any?` after `if (x != null) return` and `if (x is P?)` or `x as P?`: a check
+  that comes after it is known that `x` is `null` adds no members to it. Nor has `y` those of the
+  smart casts of `x` after a `val y = x` there.
 - `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
   `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
   `equals` of `x`, where JetBrains' compares by identity.

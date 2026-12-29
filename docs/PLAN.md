@@ -271,6 +271,9 @@ that returns one. None has a fix planned yet.
   calls `toString`, as both do for 1.8.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
   `NullPointerException`.
+- A Java null for a type argument `Unit` turns into `Unit` in `j.list()[0]` for a
+  `List<T> list()`, in the `x` of `J.F<Unit> { x -> println(x) }`, and in
+  `val u: Unit = j.get()`. JetBrains' keeps it. `println(j.get())` is right.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
@@ -468,6 +471,8 @@ that returns one. None has a fix planned yet.
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
   throws. So do a parameter of `T : Named?` and a list's `add`.
+- `println(b.fold { it?.length })` for a Java `<R> R fold(Function<T, R> f)`: JetBrains'
+  chooses `println(Int)` and throws for null, ours prints `null`.
 
 **Accepted, but refused by JetBrains'**
 
@@ -501,6 +506,10 @@ that returns one. None has a fix planned yet.
 - `class R : K(), J<Int>`, where `K` implements `ClosedRange<Int>` and Java's
   `J<T> extends ClosedRange<T>` declares `boolean contains(T value)`. JetBrains' says that `R`
   doesn't implement it.
+- `J.same(t).length` for a `t: T` with `T : CharSequence?` and a Java
+  `static <T> T same(T t)`, where the bound is an interface. With `T : String?` ours
+  refuses it, too.
+- `c::isOpen.get()` for a Java method `isOpen()`, whose property has no reference in Kotlin.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -810,7 +819,7 @@ that returns one. None has a fix planned yet.
   `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
 - `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
   `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
-- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
+- `buildList { this += J.same(4u) }` for a Java `static <T> T same(T t)`: "ambiguous call".
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.

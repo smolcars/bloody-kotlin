@@ -8,9 +8,9 @@ fn CheckerPtr.is_listed_reference(c: CheckerPtr, l: syntax.LambdaPtr) -> bool ne
 /// have, which anything is without bounds. They end before a scope with several.
 fn CheckerPtr.first_reference_types(c: CheckerPtr, l: syntax.LambdaPtr) -> Vec<types.Type> needs { arena.Memory } {
     let first: Vec<types.Type> = []
-    for types_of_scope in c.listed_scopes(l) {
-        if types_of_scope.len() != 1 { break }
-        first.push(types_of_scope[0])
+    for shapes in c.listed_scopes(l) {
+        if shapes.len() != 1 || !shapes[0].is_plain() { break }
+        first.push(shapes[0].t)
     }
     first
 }
@@ -18,16 +18,9 @@ fn CheckerPtr.first_reference_types(c: CheckerPtr, l: syntax.LambdaPtr) -> Vec<t
 /// The operand for the reference `l`, or None if it isn't one that the inference can look for.
 fn CheckerPtr.reference_operand(c: CheckerPtr, mut v: infer.Solver, l: syntax.LambdaPtr, mut read: BranchReading) -> Option<infer.Operand> needs { arena.Memory } {
     let scopes: Vec<Vec<infer.Target>> = []
-    for types_of_scope in c.listed_scopes(l) {
+    for shapes in c.listed_scopes(l) {
         let targets: Vec<infer.Target> = []
-        for t in types_of_scope {
-            let args = [to_infer(mut v.system.types, t.args.at(i).t, mut read.odd) for i in 0i64..t.args.len()]
-            let result = args.pop() ?? { return .None }
-            // It mentions the class, which is declared with the others.
-            let _ = to_infer(mut v.system.types, t, mut read.odd)
-            let is_property = function_reference(t.class_symbol()).is_none()
-            targets.push(infer.Target { function: infer.Function { type_params: [], params: args, result }, class: infer_class(t.class_symbol()), is_property })
-        }
+        for shape in shapes { targets.push(c.reference_target(mut v, shape, mut read)) }
         scopes.push(move targets)
     }
     if scopes.is_empty() { return .None }
@@ -37,12 +30,39 @@ fn CheckerPtr.reference_operand(c: CheckerPtr, mut v: infer.Solver, l: syntax.La
     .Some(.Reference(reference))
 }
 
+/// What `shape` is to the inference.
+priv fn CheckerPtr.reference_target(c: CheckerPtr, mut v: infer.Solver, shape: check.ReferenceShape, mut read: BranchReading) -> infer.Target needs { arena.Memory } {
+    let t = shape.t
+    let args = [to_infer(mut v.system.types, t.args.at(i).t, mut read.odd) for i in 0i64..t.args.len()]
+    let result = args.pop() ?? v.system.types.error()
+    // It mentions the class, which is declared with the others.
+    let _ = to_infer(mut v.system.types, t, mut read.odd)
+    let is_property = function_reference(t.class_symbol()).is_none()
+    let owner: Option<infer.Owner> = .None
+    let params: Vec<infer.TypeId> = []
+    if shape.extends is .Some(declared) { params.push(to_infer(mut v.system.types, declared, mut read.odd)) }
+    if shape.receiver is .Some(receiver) { owner = .Some(infer.Owner { ty: to_infer(mut v.system.types, receiver, mut read.odd) }) }
+    if shape.value is .Some(value) { owner = .Some(infer.Owner { ty: to_infer(mut v.system.types, value, mut read.odd), is_value: true }) }
+    let own = if shape.receiver.is_some() { args[1..].to_vec() } else { args }
+    let first = params.len()
+    params.append_copy(own)
+    let defaults = [false for _ in 0..first]
+    let vararg: Option<infer.Vararg> = .None
+    let hidden = if shape.receiver.is_some() { 1i64 } else { 0 }
+    for i in 0..shape.params.len() {
+        let p = shape.params.at(i)
+        defaults.push(p.get().default)
+        if p.get().vararg { vararg = .Some(infer.Vararg { param: defaults.len() - 1, element: to_infer(mut v.system.types, types.vararg_elem(t.args.at(hidden + i).t), mut read.odd) }) }
+    }
+    let type_params = [infer.ParamId { raw: p.h } for p in shape.type_params.view()]
+    for p in shape.type_params.view() { let _ = to_infer(mut v.system.types, types.param_type(p), mut read.odd) }
+    infer.Target { function: infer.Function { type_params, params, result, is_extension: first == 1 }, owner, class: infer_class(t.class_symbol()), is_property, defaults, vararg }
+}
+
 /// The references that wait in `sys` and that the solution `v` leaves to be checked, or None if one can't be an object of the type that it was given. Those
 /// passed for a type variable are checked here with their own type. `found` has the types of the variables.
-// shortcut: an adapted one is left to the older rules.
-fn CheckerPtr.checked_references(c: CheckerPtr, v: infer.Solver, read: BranchReading, sys: check.SystemPtr, found: Vec<(types.TypeParamSymPtr, types.Type)>) -> Option<arena.Row<check.PendingLambda>> needs { arena.Memory } {
+fn CheckerPtr.checked_references(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr, found: Vec<(types.TypeParamSymPtr, types.Type)>) -> Option<arena.Row<check.PendingLambda>> needs { arena.Memory } {
     for open in read.references {
-        if v.adaptation(open.reference) is .Some(_) { return .None }
         // One that doesn't wait has been passed with the type that it has for a variable.
         let waits = sys.get().lambdas.any_match({ pending => pending.l == open.l })
         if !waits && c.first_reference_types(open.l).is_empty() { return .None }
@@ -55,11 +75,26 @@ fn CheckerPtr.checked_references(c: CheckerPtr, v: infer.Solver, read: BranchRea
             continue
         }
         let open = read.references.find({ open => open.l == pending.l }) ?? { return .None }
+        if c.converted_to(pending, pending.p).0.is_some() {
+            // The method of a `Function<P?, R>` takes a `P!`, which `P::name` fits.
+            let given = pending
+            if v.interface_for(open.reference) is .Some(interface) && from_infer(c, mut v.system.types, interface) is .Some(t) { given.p = with_platform_arguments(t) }
+            left.push(given)
+            continue
+        }
+        let is_adapted = v.adaptation(open.reference) is .Some(_)
+        if is_adapted && pending.p.kind == .TypeVar { return .None }
         if check.func_parts(pending.p).is_none() || c.kfun_want(pending.p).is_some() {
             // The other arguments can decide the variable before one of several functions is chosen.
             let own = if v.target(open.reference) is .Some((scope, i)) {
-                c.listed_scopes(pending.l)[scope][i]
-            } else if pending.p.kind == .TypeVar && found.find({ solved => solved.0 == pending.p.param() }) is .Some((_, t)) {
+                let shape = c.listed_scopes(pending.l)[scope][i]
+                // Its type can only be told once it's checked.
+                if (is_adapted || !shape.is_plain()) && pending.p.kind != .TypeVar {
+                    left.push(pending)
+                    continue
+                }
+                if shape.is_plain() { shape.t } else { found_type(found, pending.p.param()) ?? { return .None } }
+            } else if pending.p.kind == .TypeVar && found_type(found, pending.p.param()) is .Some(t) {
                 t
             } else {
                 return .None
@@ -71,17 +106,18 @@ fn CheckerPtr.checked_references(c: CheckerPtr, v: infer.Solver, read: BranchRea
     .Some(left)
 }
 
-/// The types that the reference `l` can have, as a `KFunction1<Int, String>`, by scope from the inside. None if one isn't known.
-// shortcut: a function with default values has the type it is declared with, and is only taken if no scope comes after its own. Where none fits, the older
-// rules find how one is adapted.
-fn CheckerPtr.listed_scopes(c: CheckerPtr, l: syntax.LambdaPtr) -> Vec<Vec<types.Type>> needs { arena.Memory } {
+/// What was `found` for the variable `v`.
+priv fn found_type(found: Vec<(types.TypeParamSymPtr, types.Type)>, v: types.TypeParamSymPtr) -> Option<types.Type> needs { arena.Memory } {
+    if found.find({ solved => solved.0 == v }) is .Some((_, t)) { .Some(t) } else { .None }
+}
+
+/// What the reference `l` can be, with types as `KFunction1<Int, String>`, by scope from the inside. Nothing if one isn't known.
+fn CheckerPtr.listed_scopes(c: CheckerPtr, l: syntax.LambdaPtr) -> Vec<Vec<check.ReferenceShape>> needs { arena.Memory } {
     if l.get().ref.is_none() || !c.get().u.get().library.classes.has_kotlin() { return [] }
-    let scopes = c.reference_scopes(l)
-    let listed: Vec<Vec<types.Type>> = []
-    for i in 0..scopes.len() {
-        if scopes[i].has_defaults && i + 1 < scopes.len() { return [] }
-        let found: Vec<types.Type> = []
-        for t in scopes[i].shapes { found.push(c.listed_type(t) ?? { return [] }) }
+    let listed: Vec<Vec<check.ReferenceShape>> = []
+    for shapes in c.reference_scopes(l) {
+        let found: Vec<check.ReferenceShape> = []
+        for shape in shapes { found.push(check.ReferenceShape { t: c.listed_type(shape.t) ?? { return [] }, ..shape }) }
         if found.is_empty() { return [] }
         listed.push(move found)
     }

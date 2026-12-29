@@ -229,7 +229,7 @@ fn CheckerPtr.chooses_overload(c: CheckerPtr, calls: [syntax.CallPtr]) -> bool n
 /// that they are solved with it. Returns the system that takes their type variables, or none.
 fn CheckerPtr.keep_tree_open(c: CheckerPtr, x: syntax.Node) -> Option<check.SystemPtr> needs { arena.Memory } {
     let found: Vec<syntax.CallPtr> = []
-    let is_part = c.get().checking.ela_arg == .Some(x) || c.get().checking.unit_last == .Some(x) || c.get().checking.branch_sink.is_some() || c.hinted(x) || c.in_builder()
+    let is_part = c.get().checking.ela_arg == .Some(x) || c.get().checking.unit_last == .Some(x) || c.get().checking.branch_sink.is_some() || c.hinted(x) || c.in_older_builder()
     if is_part || c.was_closed(x) || !calls_in(x, mut found, true) { return .None }
     let operators = operators_in(x)
     let is_choice = c.chooses_overload(found) || operators.any({ operator => c.call_notes().get().kept.find(operator) == .Some(false) })
@@ -429,7 +429,7 @@ fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
     let waits = c.waits_for_older(sys)
     let builds = c.in_older_builder() || want.has_vars() && !(c.shared_run().is_some() && c.only_stubs(want))
-    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) && open_result(cd).has_vars() {
+    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) && !(c.shared_run().is_some() && sys.get().lambdas.len() > 0) || c.hinted(x.as_node()) && open_result(cd).has_vars() {
         return .None
     }
     if c.becomes_unit(x, cd) {
@@ -529,22 +529,11 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
             let v = infer.Solver.new()
             return c.solve_in(mut v, x, cd, sys, want, is_trial, .None)
         }
-        let v = run.get().solver.take() ?? {
-            run.lose("a call while another one is solved")
-            return .None
-        }
-        run.give_constraints(mut v)
-        let found = c.solve_in(mut v, x, cd, sys, want, is_trial, .Some(run))
-        if found.is_none() { run.lose("a call that the inference can't solve") }
-        run.give_constraints(mut v)
-        if found.is_some() { run.settle_waiting(mut v, sys) }
-        run.get().solver.put(move v)
-        return found
+        return run.solve_with_it(sys, "a call", { mut v => c.solve_in(mut v, x, cd, sys, want, is_trial, .Some(run)) })
     }
     let v = infer.Solver.new()
     let found = c.solve_in(mut v, x, cd, sys, want, is_trial, .None)
-    if c.get().builders.shared is .Some(run) { run.lose("the builder's call isn't solved") }
-    c.end_shared()
+    c.close_shared()
     found
 }
 
@@ -607,7 +596,6 @@ priv fn CheckerPtr.solve_in(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPt
     v.system.types.is_shared = around.is_some()
     let is_taken = c.take_all(mut v, read, sys)
     v.system.types.is_shared = false
-    if around is .Some(run) { run.update { it => it.has_joined = false } }
     if !is_taken {
         c.log_unsolved(mut v, x, "the checker can't take what is found")
         return .None
@@ -767,9 +755,18 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
     let certain: Option<CallFault> = .None
     let v = infer.Solver.new()
     if c.get().diagnostics.errs.len() == errors {
+        if c.shared_run() is .Some(run) && (sys.get().lambdas.len() > 0 || sys.depends_on_stub() || c.has_stub(t)) {
+            let found = run.solve_with_it(sys, "branches", { mut v =>
+                let (read, fault) = (BranchReading { sys: .Some(sys), can_build: true }, Option<infer.Fault>.None)
+                c.solve_tree(mut v, x, sys, mut read, mut fault, .Some(run))
+            })
+            if found is .Some(found) { return found }
+        }
         let before = c.before_bodies(sys)
-        let read = BranchReading { sys: .Some(sys) }
-        if c.solve_tree(mut v, x, sys, mut read, mut fault) is .Some(found) { return found }
+        let read = BranchReading { sys: .Some(sys), can_build: c.shared_run().is_none() }
+        let found = c.solve_tree(mut v, x, sys, mut read, mut fault, .None)
+        if read.can_build { c.close_shared() }
+        if found is .Some(found) { return found }
         if fault.is_some() || read.errors.len() > 0 { certain = c.certain_fault(mut v, x, read) }
         if before is .Some(before) { c.undo_bodies(sys, before) }
     }
@@ -1140,15 +1137,19 @@ fn CheckerPtr.move_joins(c: CheckerPtr, from: check.SystemPtr, to: check.SystemP
     }
 }
 
-priv fn CheckerPtr.solve_tree(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, sys: check.SystemPtr, mut read: BranchReading, mut fault: Option<infer.Fault>) -> Option<types.Type> needs { arena.Memory } {
+priv fn CheckerPtr.solve_tree(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, sys: check.SystemPtr, mut read: BranchReading, mut fault: Option<infer.Fault>, around: Option<check.StubRunPtr>) -> Option<types.Type> needs { arena.Memory } {
     c.declare_missing(mut v.system.types, mut read.odd)
     let made = c.branch_operand(mut v, BranchValue { x: .Some(x) }, .Independent, mut read)
     if read.odd || !v.system.faults().is_empty() {
         if (!read.odd || read.is_faulty) && !v.system.faults().is_empty() { fault = .Some(v.system.faults()[0]) }
         return .None
     }
+    if around.is_none() && read.can_build && !c.finish_shared(mut v, sys) { return .None }
+    v.system.types.is_shared = around.is_some()
     if !c.take_all(mut v, read, sys) { return .None }
-    sys.settle()
+    v.system.types.is_shared = false
+    if around is .Some(run) { run.lend(mut v, { => sys.settle() }) } else { sys.settle() }
+    v.system.types.is_shared = around.is_some()
     let _ = c.take_types(mut v, read.parts)
     c.note_tree_joins(read.parts)
     .Some(c.tree_type(mut v, x, made))

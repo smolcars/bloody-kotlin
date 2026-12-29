@@ -10,10 +10,11 @@ The two computers aren't comparable with each other.
 and with the same options. [APPS.md](APPS.md#measure) describes what it does and
 how to repeat it.
 
-- **Before a number counts:** `proof build-app` built the app with ours, every
-  Kotlin file, without a fallback, and each unit test ended as with JetBrains'
-  compiler. Three tests in Now in Android and two in Tasks fail with both, and
-  Gallery has none. The projects on the Ryzen have their own notes below.
+- **Before a number counts:** `proof build-app` built the Android app with ours,
+  every Kotlin file, without a fallback, and each unit test ended as with
+  JetBrains' compiler. Three tests in Now in Android and two in Tasks fail with
+  both, and Gallery has none. The unit tests of the projects on the Ryzen are
+  below.
 - **Kotlin alone:** all Kotlin compile tasks of production, generated and unit
   test code run again, and nearly everything else is up to date. The time is
   from the start of the first one to the end of the last one. A few other tasks
@@ -132,6 +133,30 @@ are being measured there. Every single run follows with them.
 - **The desktop's file indexer** used one core at the lowest priority during all
   runs, with both compilers. So other programs could use two cores there before
   a run.
+
+### Unit tests of these projects
+
+They ended the same with both compilers, one by one, but with ours at
+`741b4d031`. The only difference between the compiler there and at the measured
+commit is [#600](https://github.com/smolcars/bloody-kotlin/pull/600), which
+fixes a class in OkHttp's tests that the JVM refuses to load. We didn't run the
+tests at the measured commit. Some of OkHttp's probably fail there: with a
+`main` from an hour before it, 14 did, and one test process hung.
+
+| Project | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| OkHttp | 4,686 | 0 | 207 |
+| KotlinPoet | 1,150 | 0 | 67 |
+| ktfmt | 1,642 | 0 | 0 |
+| ktlint | 4,972 | 1 | 9 |
+
+- **OkHttp:** 942 of the passed tests and 28 of the skipped ones are in the
+  measured modules. The rest are those of `:okhttp`. JetBrains' compiler built
+  that module and its tests both times.
+- **ktlint:** ours compiled all tests. They ran against the five modules left
+  out as JetBrains' compiler built them. The one that fails does so with both.
+- **Not run with either:** the same tests on other JDKs, ktfmt's
+  `traceNativeImageTests` and tests that need a device.
 
 ## Generated programs
 

@@ -695,6 +695,8 @@ that returns one. None has a fix planned yet.
 - `!r.let { R(2) }` with a class `R` that has its own `operator fun not()`: the lambda is
   expected to give a `Boolean`.
 - `l += run { 1 }` for a `val l: MutableList<Any>`: "ambiguous".
+- `listOf({ s() }, b, "a"::ext)` as a `List<() -> Any?>`, where `s` returns nothing, `b` is a `() -> String` and
+  `ext` returns a `String`: the lambda has to return a `String` too. It works without the `b` or the reference.
 - `x.length` for a `var x: String?` after `if (x == null) return` and
   `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
   lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is

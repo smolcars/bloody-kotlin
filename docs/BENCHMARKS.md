@@ -94,7 +94,8 @@ warms up.
 
 12 cores and 24 threads, 29 GiB of memory, Linux 7.0, in a container with Ubuntu
 24.04. The Gradle hook was that of
-[#596](https://github.com/smolcars/bloody-kotlin/pull/596).
+[#596](https://github.com/smolcars/bloody-kotlin/pull/596). Six more projects are
+being measured there. Every single run follows with them.
 
 | Project | Compiler | Kotlin compile tasks, s | CPU time, s | Peak memory, MiB | Clean build, s |
 | --- | --- | ---: | ---: | ---: | ---: |

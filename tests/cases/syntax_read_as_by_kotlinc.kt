@@ -63,7 +63,7 @@ fun main() {
 }
 // CASE: type arguments that a call infers
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:29
+// OTHER COLUMNS: Main.kt:3:11
 class `_`
 fun <A, B, C> g() {}
 fun f() = g<_, `_`, List<_>>()
@@ -418,7 +418,6 @@ fun main() {
 }
 // CASE: context parameters where they can't be
 // NAMES:
-// OTHER COLUMNS: Main.kt:20:18
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A
 class B
@@ -531,7 +530,6 @@ fun f(c: Boolean) {
 }
 // CASE: reserved names of annotations
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:1
 annotation class __(val x: String)
 @__("") class C
 @`__` class D
@@ -578,7 +576,6 @@ fun uses(k: K, i: I) {
 fun f(x: Any) = -x as Int * 2
 // CASE: an annotation of a setter without a body
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:9
 class A {
     var size: Int = 3
         @Missing

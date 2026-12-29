@@ -63,8 +63,8 @@ release wait until it is done.
 ### Until no Go is left
 
 Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
-fields any more: reads take the whole record, `p.get().Name`, changes happen in
-place, `p.update { it => it.Name = name }`, and
+fields any more: reads take the whole record, `p.get().name`, changes happen in
+place, `p.update { it => it.name = name }`, and
 `p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
 [`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
 package: functions with wrapping arithmetic. CI fails when a package gets more,
@@ -78,8 +78,8 @@ Speed and memory have no limits per change until then, except that nothing may
 get about twice as slow, run out of memory or get slow with the size of the
 input. A speed pass comes at the end.
 
-For the speed pass: `p.get().Name` is a single load, but where the field goes
-straight into a function that isn't inlined, as in `f(p.get().Type)`, that
+For the speed pass: `p.get().name` is a single load, but where the field goes
+straight into a function that isn't inlined, as in `f(p.get().type)`, that
 function gets its address, and the whole record is copied. The compiler has
 about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
 a variable first where it is hot, or inline the function.
@@ -222,6 +222,10 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A friend module's call of an `internal inline` function that returns a lambda of a
+  `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
+  `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
+  which only its package sees, so `g(1)` ends in an `IllegalAccessError`. A `suspend` lambda does too.
 - A public inline function's object with a private property that holds another
   object, and a lambda that reads it and is called in place: `object { private val
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
@@ -355,6 +359,13 @@ that returns one. None has a fix planned yet.
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
+- After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
+  `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
+  between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
+  `if (b == true) return` and `if (c && (b == false || d)) f()`, or a `try` or a loop that
+  compares `b` again. It runs correctly. So does a `when (o.e)` without `E.X` after
+  `var o = p`, `if (o.e == E.X) return` and `if (c) { o = q; if (o.e == E.X) return }`:
+  JetBrains' knows the first `o.e` as `p.e`, and needs the branch.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
@@ -372,8 +383,6 @@ that returns one. None has a fix planned yet.
   checks and then stops with an error of another kind.
 - `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
   which needs the smart cast of a variable that nested code changes. It runs correctly.
-- `if (c) e++` after `if (e == E.X) return`, and then a `when (e)` without `E.X`. It can
-  throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - Internal members of a library's classes stay refused in code with
@@ -493,10 +502,10 @@ that returns one. None has a fix planned yet.
   `x` for one that may be null. Ours warns of the safe call in `x?.length` there.
 - A Java class in package `p` whose superclass `N` doesn't exist: ours can't
   access `p.N`, JetBrains' `N`.
-- 25% of the errors (6,175 of 24,903) and 9% of the warnings (367 of 4,163)
-  start at another place, nearly always in another column of the same line.
-  Measured on December 27, 2026 on the tests with a single file of JetBrains'
-  diagnostics suite. It doesn't count missing or extra messages, and pairs can be
+- 3% of the errors (720 of 23,972) and 0.5% of the warnings (14 of 3,047) start at
+  another place, nearly always in another column of the same line. Measured without a
+  JDK on December 28, 2026 on the tests with a single file of JetBrains' diagnostics
+  suite. It doesn't count missing or extra messages, and pairs can be
   matched wrongly where a kind of message occurs twice on neighboring lines.
 - `@A(Nope::name)` for a class `Nope` that doesn't exist: JetBrains' also says
   "annotation argument must be a compile-time constant".
@@ -515,6 +524,9 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
@@ -682,19 +694,15 @@ that returns one. None has a fix planned yet.
 
 **Another column in a message**
 
-- An argument whose name doesn't exist, is ambiguous or isn't allowed is reported at its
-  value, where JetBrains' has the name.
-- An annotation that doesn't exist is reported at its `@`, where JetBrains' has
-  the start of its name.
-- An unresolved name after `::` is reported at the `::`, where JetBrains' has the
-  name.
-- A missing argument of an annotation is reported at its `@`, or at the `(` of one in
-  another annotation, where JetBrains' has the start of its name. An argument with a
-  name that is wrong or used twice is reported at its value, where JetBrains' has the name.
-- An unresolved label is reported at the `return` or `this` before it.
-- An operator on an element whose type needs an opt-in, as in `a[0]++`, is
-  reported at the `[`, where JetBrains' has the start of `a`.
-- `@JvmRecord data class R(var y: Int)`: the error is at `y`, not at `var`.
+- Type arguments of an outer class, as in `Outer<Int>.Nested`: ours reports them at the
+  start of the type, and JetBrains' at the later name or at the `<`.
+- `n += 1` with a `plusAssign` that isn't an `operator`: ours is at the `+=`, and
+  JetBrains' at the start.
+- A parameter `(x: String, y)` of a lambda that is taken apart: ours is at the `(`, and
+  JetBrains' at `x`.
+- The argument `*b` for a parameter that isn't `vararg`: ours is at the `*`, and
+  JetBrains' at `b`.
+- Many others that are rare. The cases with `OTHER COLUMNS` name them.
 
 **Missing warnings**
 

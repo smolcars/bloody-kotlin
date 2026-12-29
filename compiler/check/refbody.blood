@@ -130,19 +130,19 @@ priv fn lambda_of(at: syntax.Pos, params: i64, statement: syntax.Node) -> syntax
 }
 
 /// Checks a property reference's lambda and its setter's, and sets x.KProp. `side.bound` is set for `x::p`.
-pub fn CheckerPtr.kprop_lambda(c: CheckerPtr, x: syntax.LambdaPtr, form: RefForm, side: LeftSide) -> (arena.Row<types.Type>, types.Type, bool) needs { arena.Memory } {
+pub fn CheckerPtr.kprop_lambda(c: CheckerPtr, x: syntax.LambdaPtr, form: RefForm, side: LeftSide) -> CheckedLambda needs { arena.Memory } {
     // A Java field that an invisible Kotlin property shadows is reported of a bound reference only, as kotlinc's
     // FirFieldReferenceShadowedByInvisibleKotlinProperty, which needs a dispatch receiver: `this::a`, not `Derived::a`. Either keeps
     // its type.
     let notes = rt.Ptr.new<arena.Row<ShadowNote>>(arena.Row<ShadowNote> {})
     let old = c.get().state.shadow_notes
     c.update { it => it.state.shadow_notes = notes }
-    let (params, result, ok) = c.check_property_lambda(x, form, side)
+    let checked = c.check_property_lambda(x, form, side)
     c.update { it => it.state.shadow_notes = old }
     // It's reported once the reference is taken.
-    let has_note = ok && side.bound && notes.get().len() > 0
+    let has_note = checked.fits && side.bound && notes.get().len() > 0
     c.update { it => it.state.ref_shadow = if has_note { .Some(notes.get().at(0)) } else { .None } }
-    (params, result, ok)
+    checked
 }
 
 /// Reports the shadowed Java field that the property reference kprop_lambda last checked uses, if any, once it is taken.
@@ -152,14 +152,15 @@ pub fn CheckerPtr.take_ref_shadow(c: CheckerPtr) needs { arena.Memory } {
     c.field_shadowed(note.p, note.shadow)
 }
 
-priv fn CheckerPtr.check_property_lambda(c: CheckerPtr, x: syntax.LambdaPtr, form: RefForm, side: LeftSide) -> (arena.Row<types.Type>, types.Type, bool) needs { arena.Memory } {
+priv fn CheckerPtr.check_property_lambda(c: CheckerPtr, x: syntax.LambdaPtr, form: RefForm, side: LeftSide) -> CheckedLambda needs { arena.Memory } {
     form.write(x, side)
     x.update { it => it.arrow = true }
     let old = c.get().checking.ref_prop
     c.update { it => it.checking.ref_prop = .Some(types.INVALID_TYPE) }
-    let (params, result, ok) = c.check_lambda1(x, LambdaWant { params: form.params, known: true, ret: NO_WANT })
+    let checked = c.check_lambda1(x, LambdaWant { params: form.params, known: true, ret: NO_WANT })
     c.update { it => it.checking.ref_prop = old }
-    if !ok || result.kind == .Invalid || c.member_ext_ref(x) || c.ref_contexts(x, x.get().expr_base.p) { return (params, result, false) }
+    let refused = CheckedLambda { fits: false, ..checked }
+    if !checked.fits || checked.result.kind == .Invalid || c.member_ext_ref(x) || c.ref_contexts(x, x.get().expr_base.p) { return refused }
     let (property, is_mutable, receiver) = c.ref_property(x, side.bound)
     if receiver is .Some(receiver) {
         x.get().reference().update { it => it.x = receiver.as_node() }
@@ -167,11 +168,11 @@ priv fn CheckerPtr.check_property_lambda(c: CheckerPtr, x: syntax.LambdaPtr, for
     }
     let .Some(property) = property else {
         c.unsupported(x.get().expr_base.p, "property reference", "${ref_string(x.get().reference()).to_str()} as a kotlin.reflect object: only references to properties of classes, top-level properties and top-level extension properties are supported")
-        return (params, result, false)
+        return refused
     }
-    if is_mutable { c.ref_setter(x, property, form, side, result) }
+    if is_mutable { c.ref_setter(x, property, form, side, checked.result) }
     x.update { it => it.kprop = .Some(property) }
-    (params, result, true)
+    checked
 }
 
 /// Sets the setter of the property of type `typ` that a reference of a form names, whose value is its last parameter, unless it can't
@@ -197,8 +198,8 @@ pub fn CheckerPtr.ref_setter(c: CheckerPtr, x: syntax.LambdaPtr, property: synta
         let assignment = syntax.AssignPtr.new_(syntax.Assign { p: at, op: syntax.ASSIGN, target: form.expression(x, side), value: value })
         let setter = lambda_of(at, params.len(), assignment.as_node())
         let before = c.get().diagnostics.errs.len()
-        let (_, _, ok) = c.check_lambda1(setter, LambdaWant { params: params, known: true, ret: types.UNIT_TYPE, check: true })
-        if ok && c.get().diagnostics.errs.len() == before {
+        let checked = c.check_lambda1(setter, LambdaWant { params: params, known: true, ret: types.UNIT_TYPE, check: true })
+        if checked.fits && c.get().diagnostics.errs.len() == before {
             setter.update { it => it.ret = types.UNIT_TYPE }
             property.update { it => it.setter = setter }
             return
@@ -212,7 +213,7 @@ pub fn CheckerPtr.ref_setter(c: CheckerPtr, x: syntax.LambdaPtr, property: synta
 /// Klass<*> for a `var p: Generic<T>` of Klass<T>, whose type through it is captured.
 priv fn has_captured_type(receiver: types.Type, property: syntax.KPropPtr) -> bool needs { arena.Memory } {
     let typ = receiver.flex().non_null()
-    if typ.kind != .Class || typ.args.is_nil() { return false }
+    if typ.kind != .Class || typ.args.is_empty() { return false }
     let is_member = !property.get().prop.is_nil() && property.get().prop.get().owner == typ.class
     if !is_member && (property.get().getter.is_nil() || property.get().getter.get().owner != typ.class || property.get().getter.get().ext) { return false }
     let declared = if is_member { property.get().prop.get().type } else { property.get().getter.get().ret }
@@ -226,7 +227,7 @@ priv fn has_captured_type(receiver: types.Type, property: syntax.KPropPtr) -> bo
 /// A class type with stars for its projected arguments.
 priv fn starred_args(typ: types.Type) -> types.Type needs { arena.Memory } {
     let class = typ.flex().non_null()
-    let arguments = class.args.get().list.duplicate()
+    let arguments = class.args.list().duplicate()
     for i in 0..arguments.len() {
         if arguments.at(i).variance != .Invariant { arguments.set(i, types.Arg { variance: .Star }) }
     }
@@ -237,7 +238,7 @@ priv fn starred_args(typ: types.Type) -> types.Type needs { arena.Memory } {
 priv fn bound_args(typ: types.Type) -> types.Type needs { arena.Memory } {
     let class = typ.flex().non_null()
     let parameters = class.class.get().type_params
-    let arguments = class.args.get().list.duplicate()
+    let arguments = class.args.list().duplicate()
     for i in 0..arguments.len() {
         let argument = arguments.at(i)
         if argument.variance == .Invariant { continue }
@@ -303,8 +304,7 @@ priv fn CheckerPtr.property_of_member(c: CheckerPtr, member: syntax.MemberPtr, n
         if getter.get().ext && owner.is_nil() { return ReadProperty { getter: getter, is_mutable: !getter.get().ext_setter.is_nil() } }
         if !getter.get().ext && !owner.is_nil() {
             // A property of a Kotlin class of the class path, or a Java getter seen as one, as Enum's name and ordinal.
-            let property = owner.get().kprops.get(name)
-            if !property.is_nil() && property.get().getter == getter { return ReadProperty { getter: getter, is_mutable: !property.get().setter.is_nil() } }
+            if owner.get().kprops.find(name) is .Some(property) && property.get().getter == getter { return ReadProperty { getter: getter, is_mutable: !property.get().setter.is_nil() } }
             return if owner.get().external { ReadProperty { getter: getter, is_mutable: !member.get().setter.is_nil() } } else { ReadProperty {} }
         }
     }

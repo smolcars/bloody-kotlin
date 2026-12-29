@@ -15,64 +15,107 @@ pub fn has_safe_call(x: syntax.Node) -> bool needs { arena.Memory } {
 /// Whether an operator evaluates its right operand whatever the left one is.
 pub fn evaluates_both(x: syntax.BinaryPtr) -> bool needs { arena.Memory } { x.get().op != syntax.ELVIS && !check.is_and_or(x) }
 
-/// Calls `on_cast` with the casts `x as T`, not `x as? T`, that evaluating `x` always evaluates, after which `x` is a `T`, as in `assertThat((x as T).title)`.
-pub fn always_casts(x: syntax.Node, on_cast: (syntax.AsPtr) -> ()) needs { arena.Memory } { check.always_evaluated(x, on_cast, { _ => {} }) }
+/// What `always_evaluated` finds in an expression.
+@derive(Copy)
+pub enum Evaluated {
+    /// A cast `x as T`, not `x as? T`, once it has made `x` a `T`, as in `assertThat((x as T).title)`.
+    Cast(syntax.AsPtr)
+    /// A call, once it has returned.
+    Call(syntax.CallPtr)
+    /// A part that runs, or may run, after some of those, before what is in it: in `f(x as T, run { x = y })` the second argument, which gives `x` another value.
+    Next(syntax.Node)
+}
 
-/// Calls `on_cast` with the casts of `always_casts`, and `on_call` with the calls that evaluating `x` always evaluates, each once what it evaluates has been.
-pub fn always_evaluated(x: syntax.Node, on_cast: (syntax.AsPtr) -> (), on_call: (syntax.CallPtr) -> ()) needs { arena.Memory } {
+/// Calls `visit` with the casts and calls that evaluating `x` always evaluates and with the parts that come after them, in this order.
+pub fn always_evaluated(x: syntax.Node, visit: (Evaluated) -> ()) needs { arena.Memory } {
     match syntax.node(x) {
         .As(e) => {
-            check.always_evaluated(e.get().x, on_cast, on_call)
-            if !e.get().safe { on_cast(e) }
+            check.always_evaluated(e.get().x, visit)
+            if !e.get().safe { visit(.Cast(e)) }
         }
         .Call(e) => {
             if e.get().invoke {
-                check.always_evaluated(e.get().fun, on_cast, on_call)
+                check.always_evaluated(e.get().fun, visit)
             } else if syntax.node(e.get().fun) is .Member(m) {
-                check.always_evaluated(m.get().x, on_cast, on_call)
-                if check.has_safe_call(m.as_node()) { return }
+                check.always_evaluated(m.get().x, visit)
+                if check.has_safe_call(m.as_node()) {
+                    for argument in e.get().args.view() { visit(.Next(argument)) }
+                    return
+                }
             }
-            for i in 0..e.get().args.len() { check.always_evaluated(e.get().args.at(i), on_cast, on_call) }
-            on_call(e)
+            evaluate_arguments(e.get().args, visit)
+            visit(.Call(e))
         }
         .Member(e) => {
-            check.always_evaluated(e.get().x, on_cast, on_call)
+            check.always_evaluated(e.get().x, visit)
             // The contract of a getter
             let getter = check.read_call(x)
-            if !getter.is_nil() { on_call(getter) }
+            if !getter.is_nil() { visit(.Call(getter)) }
         }
         .Ident(_) => {
             let getter = check.read_call(x)
-            if !getter.is_nil() { on_call(getter) }
+            if !getter.is_nil() { visit(.Call(getter)) }
         }
         .Index(e) => {
-            check.always_evaluated(e.get().x, on_cast, on_call)
-            if check.has_safe_call(e.get().x) { return }
-            for i in 0..e.get().args.len() { check.always_evaluated(e.get().args.at(i), on_cast, on_call) }
-            if !e.get().call.is_nil() { on_call(e.get().call) }
+            check.always_evaluated(e.get().x, visit)
+            if check.has_safe_call(e.get().x) {
+                for argument in e.get().args.view() { visit(.Next(argument)) }
+                return
+            }
+            evaluate_arguments(e.get().args, visit)
+            if !e.get().call.is_nil() { visit(.Call(e.get().call)) }
         }
         .Binary(e) => {
-            check.always_evaluated(e.get().x, on_cast, on_call)
+            check.always_evaluated(e.get().x, visit)
+            // What `x ?: return` assigns before it jumps says nothing of what comes after it.
+            if !check.never_completes(e.get().y) { visit(.Next(e.get().y)) }
             if !evaluates_both(e) { return }
-            check.always_evaluated(e.get().y, on_cast, on_call)
+            check.always_evaluated(e.get().y, visit)
             // `x in r` and `a..b` of operator functions
-            if !e.get().call.is_nil() { on_call(e.get().call) }
+            if !e.get().call.is_nil() { visit(.Call(e.get().call)) }
         }
         .Unary(e) => {
-            check.always_evaluated(e.get().x, on_cast, on_call)
-            if !e.get().call.is_nil() { on_call(e.get().call) }
+            check.always_evaluated(e.get().x, visit)
+            if !e.get().call.is_nil() { visit(.Call(e.get().call)) }
         }
-        .NotNull(e) => check.always_evaluated(e.get().x, on_cast, on_call)
-        .If(e) => check.always_evaluated(e.get().cond, on_cast, on_call)
+        .NotNull(e) => check.always_evaluated(e.get().x, visit)
+        .If(e) => {
+            check.always_evaluated(e.get().cond, visit)
+            for branch in [e.get().then, e.get().otherwise] { if does_complete(branch) { visit(.Next(branch.as_node())) } }
+        }
         .When(e) => {
             // The subject and the first condition: `x` is an Int after `when (x) { x as Int -> ...; else -> ... }`.
-            check.always_evaluated(e.get().subject, on_cast, on_call)
-            if e.get().branches.len() > 0 && e.get().branches.at(0).get().conds.len() > 0 && !e.get().branches.at(0).get().otherwise { check.always_evaluated(e.get().branches.at(0).get().conds.at(0).x, on_cast, on_call) }
+            check.always_evaluated(e.get().subject, visit)
+            for i in 0..e.get().branches.len() {
+                let branch = e.get().branches.at(i)
+                for k in 0..branch.get().conds.len() {
+                    let condition = branch.get().conds.at(k).x
+                    visit(.Next(condition))
+                    if i == 0 && k == 0 && !branch.get().otherwise { check.always_evaluated(condition, visit) }
+                }
+                visit(.Next(branch.get().guard))
+                if does_complete(branch.get().body) { visit(.Next(branch.get().body.as_node())) }
+            }
         }
-        .StringLit(e) => { for i in 0..e.get().parts.len() { check.always_evaluated(e.get().parts.at(i).x, on_cast, on_call) } }
+        .StringLit(e) => {
+            for i in 0..e.get().parts.len() {
+                visit(.Next(e.get().parts.at(i).x))
+                check.always_evaluated(e.get().parts.at(i).x, visit)
+            }
+        }
         _ => {}
     }
 }
+
+priv fn evaluate_arguments(arguments: arena.Row<syntax.Node>, visit: (Evaluated) -> ()) needs { arena.Memory } {
+    for argument in arguments.view() {
+        visit(.Next(argument))
+        check.always_evaluated(argument, visit)
+    }
+}
+
+/// Whether the code after the branch `b`, if there is one, may run once it has.
+priv fn does_complete(b: syntax.BlockPtr) -> bool needs { arena.Memory } { !b.is_nil() && check.inferred_jump(b.get().t, b).kind != .Nothing }
 
 /// The smart cast that `cast` makes of its operand, for what comes after it.
 pub fn CheckerPtr.cast_narrow(c: check.CheckerPtr, cast: syntax.AsPtr) -> Option<check.Narrow> needs { arena.Memory } {
@@ -91,7 +134,7 @@ pub fn CheckerPtr.cast_narrow(c: check.CheckerPtr, cast: syntax.AsPtr) -> Option
         return .Some(check.Narrow { t: key.t.non_null(), ..key })
     }
     let target = cast.get().target
-    if target.kind == .Class && !target.args.is_nil() && check.all_star(target) {
+    if target.kind == .Class && !target.args.is_empty() && check.all_star(target) {
         // As after `x is C<*>`, `x` has the arguments that follow from its type: a `Buildee<PTV>` cast to a `DerivedBuildee<*>` is a `DerivedBuildee<PTV>`.
         let inferred = c.bare_type(target.class, cast.get().ref, key.t)
         if c.args_in_bounds(inferred) { target = inferred }
@@ -101,16 +144,21 @@ pub fn CheckerPtr.cast_narrow(c: check.CheckerPtr, cast: syntax.AsPtr) -> Option
 
 /// Applies what the calls that argument `x` always evaluates say once they return, for the arguments after it.
 pub fn CheckerPtr.arg_return_narrows(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
-    check.always_evaluated(x, { _ => {} }, { call => if !call.get().sym.is_nil() || call.get().builtin != .None { c.add_narrows(c.return_narrows(call)) } })
+    let start = c.get().state.r#scope.narrows().len()
+    check.always_evaluated(x, { part =>
+        match part {
+            .Cast(_) => {}
+            .Call(call) => if !call.get().sym.is_nil() || call.get().builtin != .None { c.add_narrows(c.return_narrows(call)) }
+            .Next(next) => c.end_assigned(start, next)
+        }
+    })
 }
 
 /// The scope that argument `i` of a call, a lambda, is checked in: with the smart casts of the arguments before it, as `onClosed = { f(element, select) }` after
 /// `element = element as E`.
 pub fn CheckerPtr.arg_scope(c: check.CheckerPtr, arguments: arena.Row<syntax.Node>, i: i64) -> check.Scope needs { arena.Memory } {
     let narrows = arena.Row<check.Narrow> {}
-    for before in 0..i {
-        check.always_casts(arguments.at(before), { cast => if c.cast_narrow(cast) is .Some(narrow) { narrows.push(narrow) } })
-    }
-    if narrows.is_nil() { return c.get().state.r#scope }
+    for before in 0..i { narrows = joined_narrows(c.without_assigned(narrows, arguments.at(before)), c.narrows_of_casts(arguments.at(before))) }
+    if narrows.len() == 0 { return c.get().state.r#scope }
     c.get().state.r#scope.knowing(narrows)
 }

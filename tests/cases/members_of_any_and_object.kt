@@ -1,7 +1,7 @@
 // `Any` has three functions. `java.lang.Object`, which is another type to Kotlin, also has those for threads.
 // FILE: Main.kt
 // CASE: members that Any doesn't have
-// MESSAGES: -Xrender-internal-diagnostic-names
+// NAMES:
 class C<T>(val v: T)
 
 fun f(a: Any, n: Any?, s: String, c: C<Any>, l: List<Any>, j: java.util.ArrayList<Any>) {

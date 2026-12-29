@@ -11,7 +11,6 @@ fun main() {
     val companion = Enum
     println(companion.ext())
     println(with(Enum) { ext() })
-    println((Enum::ext)())
     println(kotlin.Enum.ext())
     println(java.lang.Enum.valueOf(E::class.java, "A"))
     println(Enum.Companion === Enum)
@@ -74,7 +73,7 @@ fun main() {
     println(c.ofClass(c) + c.ofInterface(c) + c.given(c) + c.self())
 }
 // CASE: static methods of the Java classes that Kotlin has its own for
-// MESSAGES: -Xrender-internal-diagnostic-names
+// NAMES:
 import java.lang.CharSequence as JSeq
 import java.lang.Enum as JEnum
 

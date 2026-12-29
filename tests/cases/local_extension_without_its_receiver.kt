@@ -1,7 +1,7 @@
 // A call of a local extension where nothing around has the type that it extends.
 // FILE: Main.kt
 // CASE: other receivers
-// MESSAGES: -Xrender-internal-diagnostic-names
+// NAMES:
 class B
 class D { fun m() { fun B.local() {}; local() } }
 fun a() { fun B.local() {}; local() }

@@ -16,7 +16,6 @@ The Go license still applies to code and tables adapted from its
 standard library in these locations.
 
 - `compiler/archive`, `compiler/display`, `compiler/failures`,
-  `compiler/host`,
   `compiler/numeric`, `compiler/options`, `compiler/parallel`, `compiler/protocol`,
   and `compiler/text`, including
   the Unicode range and case tables.

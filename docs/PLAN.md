@@ -590,6 +590,8 @@ that returns one. None has a fix planned yet.
   refused, where JetBrains' plugin writes it.
 - For `class A : Unit()` ours says SUPERTYPE_NOT_A_CLASS_OR_INTERFACE, and
   JetBrains' SINGLETON_IN_SUPERTYPE and UNRESOLVED_REFERENCE.
+- A value class that overrides a `val a: Unit`, itself or with `by i`, compiles,
+  where JetBrains' says ACCIDENTAL_OVERRIDE.
 - A lambda with the wrong number of parameters, for a `fun interface Shown {
   @Composable fun show(a: Pair<Int, Int>) }`: in ``Shown { (`a>`, b), c -> }``
   JetBrains' also refuses the name `a>`.

@@ -16,6 +16,8 @@ public class J {
     public static void take(Object o) { seen = o; }
     public <T> T same(T t) { return t; }
     public static String text() { return "text"; }
+    public static <T> T supplied(java.util.function.Supplier<T> s) { return s.get(); }
+    public static <T, R> R mapped(T t, java.util.function.Function<? super T, ? extends R> f) { return f.apply(t); }
 }
 // CASE: null isn't a String after two calls
 // NAMES:
@@ -100,6 +102,7 @@ fun <T> branch(t: T): Any { var p: T = t; p = J.id(J.id(t)); return if (t != nul
 fun <T> captured(t: T): () -> Any { val p: T; p = J.id(J.id(t)); return { p } }
 fun <T : CharSequence?> length(t: T): Any { var p: T = t; p = J.id(J.id(t)); return p.length }
 class C<T>(t: T) { val a: T; val b: Any; init { a = J.id(J.id(t)); b = a } }
+class Node<T>(val v: T) { fun other(): Any { val n = Node(J.id(J.id(v))); return n.v } }
 fun <T : Any> cast(c: Class<T>, a: Any?): Any { var p: T? = null; p = c.cast(a); return p }
 fun <T : Any> same(c: Class<T>, a: Any?): Any { val p: T?; p = J.id(c.cast(a)); return p }
 fun <T : Int> next(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.plus(1) }
@@ -111,6 +114,7 @@ fun main() {
         shown("ofList") { ofList(value) }
         shown("ofElvis") { ofElvis(value) }
         shown("C") { C(value).b }
+        shown("Node") { Node(value).other() }
         shown("argument") { argument(value) }
         shown("value") { value(value) }
         shown("nullable") { nullable(value) }
@@ -126,6 +130,22 @@ fun main() {
     val numbers = java.util.ArrayDeque(listOf(1))
     shown("next") { next(numbers) }
     shown("next") { next(numbers) }
+}
+// CASE: a variable that gets what Java makes of a lambda, or a part of a value of Java
+// FILE: Main.kt
+fun <T> supplied(t: T, r: java.util.concurrent.atomic.AtomicReference<T>): Any { var p: T = t; p = J.supplied { r.get() }; return p }
+fun <T> suppliedTwice(t: T): Any { var p: T = t; p = J.supplied { J.id(t) }; return p }
+fun <T> suppliedBranch(t: T, b: Boolean): Any { var p: T = t; p = J.supplied { if (b) J.id(t) else J.id(t) }; return p }
+fun <T> suppliedInRun(t: T): Any { var p: T = t; p = run { J.supplied { t } }; return p }
+fun <T> mapped(t: T, l: List<T>): Any { var p: T = t; p = J.mapped(l) { x -> J.first(x) }; return p }
+fun <T> key(m: java.util.TreeMap<T & Any, T>): Any { var p: T? = null; p = m.firstKey(); return p }
+fun <T> value(e: java.util.AbstractMap.SimpleEntry<T, T & Any>): Any { var p: T? = null; p = e.value; return p }
+class Supplied<T>(r: java.util.concurrent.atomic.AtomicReference<T>) { val p: T; val q: Any; init { p = J.supplied { r.get() }; q = p } }
+fun main() {
+    val r = java.util.concurrent.atomic.AtomicReference("a")
+    println(supplied("", r)); println(suppliedTwice("b")); println(suppliedBranch("c", true)); println(suppliedInRun("d"))
+    println(mapped("", listOf("e"))); println(key(java.util.TreeMap(mapOf("f" to "g")))); println(value(java.util.AbstractMap.SimpleEntry("h", "i")))
+    println(Supplied(r).q)
 }
 // CASE: a variable that gets what Java makes of a value that can be null
 // NAMES:
@@ -144,6 +164,11 @@ fun <T> j(t: T, m: Map<String, T>): Any { var p: T = t; p = J.value(m); return p
 fun <T> k(t: T, l: MutableList<T>): Any { var p: T = t; p = J.below(l); return p }
 fun <T> l(t: T, l: MutableList<in T>): Any { var p: T = t; p = J.below(l); return p }
 fun <T> m(t: T, l: MutableList<Any?>): Any { var p: T = t; p = J.below(l); return p }
+fun <T> n(t: T): Any { var p: T = t; p = J.supplied { t }; return p }
+fun <T> o(t: T): Any { var p: T = t; p = run { J.id(t) }; return p }
+fun <T> q(l: java.util.ArrayList<T>): Any { var p: T? = null; p = l.get(0); return p }
+fun <T> r(e: java.util.AbstractMap.SimpleEntry<T, T>): Any { var p: T? = null; p = e.value; return p }
+fun <T> s(r: java.util.concurrent.atomic.AtomicReference<T>): Any { var p: T? = null; p = r.get(); return p }
 // CASE: warnings about a variable that can't be null
 // MESSAGES
 // FILE: Main.kt

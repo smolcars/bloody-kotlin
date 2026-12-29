@@ -319,8 +319,6 @@ that returns one. None has a fix planned yet.
   setter writes a field and is inlined there: `VerifyError`. An example is `object {
   private fun s(v: Int) { q = v }; var q = 1; override fun toString(): String { s(8);
   return "$q${b()}" } }` for a `crossinline b`.
-- A protected `@JvmStatic` property of a superclass's companion, read in a copied
-  object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
 - A public `suspend inline` function whose own lambda calls its `crossinline` one, passed

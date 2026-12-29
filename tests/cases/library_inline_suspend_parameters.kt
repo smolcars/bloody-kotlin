@@ -150,6 +150,8 @@ fun main() {
 package lib
 
 import kotlin.coroutines.*
+import kotlin.coroutines.intrinsics.*
+import kotlin.coroutines.jvm.internal.CoroutineStackFrame
 
 val waiting = ArrayDeque<() -> Unit>()
 suspend fun <T> later(v: T): T = suspendCoroutine { c -> waiting.addLast { c.resume(v) } }
@@ -166,6 +168,15 @@ suspend inline fun nested(b: Boolean, a: suspend () -> Any?): Any? = one { one {
 suspend inline fun two(a: suspend () -> Any?): Any? = ret { val x = a(); one { "$x${a()}" } }
 suspend inline fun waits(a: suspend () -> Any?): Any? = ret { suspendCoroutine<Any?> { c -> waiting.addLast { c.resume("c") } } }.toString() + a()
 suspend inline fun tried(a: suspend () -> Any?): Any? = one { try { "${a()}" } catch (e: Exception) { "caught ${a()}" } finally { println("f" + a()) } }
+// COROUTINE_SUSPENDED is an entry of an enum, so it passes these casts.
+class Slot<T : Comparable<T>> {
+    var waiter: Continuation<T>? = null
+    fun poll(c: Continuation<T>): T { waiter = c; waiting.addLast { c.resume("late" as T) }; return COROUTINE_SUSPENDED as T }
+}
+suspend inline fun <T : Comparable<T>> Slot<T>.take(): T = suspendCoroutineUninterceptedOrReturn { c -> poll(c) }
+suspend inline fun enum(s: Slot<String>): Any? = suspendCoroutineUninterceptedOrReturn<Any?> { c -> s.poll(c as Continuation<String>) as Enum<*> }
+suspend inline fun now(a: suspend () -> Any?): Any? { val r: Any? = ret { suspendCoroutineUninterceptedOrReturn<Any?> { "now" } }; return "$r${a()}" }
+suspend fun line(): Int? = suspendCoroutineUninterceptedOrReturn { c -> (c as CoroutineStackFrame).getStackTraceElement()?.lineNumber }
 
 // FILE: Main.kt
 import kotlin.coroutines.*
@@ -187,5 +198,17 @@ fun main() {
     go("nested") { "${nested(true, p)} ${nested(false) { later(1) }}" }
     go("two") { "${two(p)} ${two { later("L") }}" }
     go("waits") { "${waits(p)} ${waits { later("L") }}" }
+    val s = Slot<String>()
+    go("take") { val r = s.take(); "got $r" }
+    go("take, Any") { val r: Any? = s.take(); "got $r" }
+    go("enum") { "got ${enum(s)}" }
+    go("now") { "${now(p)} ${now { later("L") }}" }
+    // Stack traces have the lines of the points.
+    go("lines") {
+        text { println(line()); 1 }
+        println(line())
+        nested(true) { println(line()) }
+        line()
+    }
     go("tried") { "${tried(p)} ${tried { later("L") }}" }
 }

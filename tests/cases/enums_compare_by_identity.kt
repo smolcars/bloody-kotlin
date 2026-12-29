@@ -94,6 +94,17 @@ fun later(x: Any?, a: Any?): List<Any> {
         when (val s = a) { else -> object { val y = s; fun k() = x == y }.k() }, run { d = E.B; x == d },
     )
 }
+// A copy keeps its smart cast when a loop assigns it.
+fun over(x: Any?) = "any"
+fun over(x: E) = "e" + x.ordinal
+fun loops(x: Any?, a: Any?): List<Any> {
+    if (a !is E) return listOf()
+    val b = a
+    var u = b; for (i in 0..1) { u = E.B }
+    var v = b; while (true) { if (v == E.B) break; v = E.B }
+    var w = when (val s = a) { else -> { var w = s; for (e in listOf(E.B)) w = e; over(w) } }
+    return listOf(over(u), over(v), w, x == u, x == v)
+}
 class Other(a: Any?) : Base<Any?>(a) { fun a(x: Any?) = t is E && x == t }
 fun nullable(a: E?, b: E?) = listOf(a == b, a != b, a == null, a == E.A, E.A == b)
 
@@ -108,7 +119,7 @@ fun main() {
     println(listOf(F.A.a(x), F.A.b(x), F.A.c(x), F.A.d(x), F.A.own(x), F.B.own(x), F.B.copy(x), F.A.copy(x)))
     println(subjects(x, E.A, Holds(E.A, E.B, E.A, E.A), E.A))
     println(Sub(E.A).a(x) + Sub(E.A).b(x) + Other(E.A).a(x))
-    println(Checked(E.A).all(x)); println(later(x, E.A)); println(openCopy(x, E.A)); println(projected(x, Bounded(E.A), Box(E.A), listOf(E.A)))
+    println(Checked(E.A).all(x)); println(later(x, E.A)); println(loops(x, E.A)); println(openCopy(x, E.A)); println(projected(x, Bounded(E.A), Box(E.A), listOf(E.A)))
     println(listOf(nullable(null, null), nullable(E.A, null), nullable(E.A, E.A), nullable(E.B, E.A)))
     println(listOf(E.A.own(x), E.A.own(E.A), E.B.own(E.B), sameAs(x) { E.A }, sameAs(E.B) { E.B }))
     println(listOf(Data(E.A, null, J.X) == Data(E.A, null, J.X), Data(E.A, E.B, J.X) == Data(E.A, E.A, J.X), Value(E.A) == Value(E.A), Value(E.A).equals(Value(E.B))))

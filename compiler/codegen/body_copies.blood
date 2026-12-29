@@ -21,8 +21,8 @@ pub fn GenPtr.invoke_fun(g: codegen.GenPtr, x: Option<syntax.CallPtr>, f: types.
     let .Some(body) = inline_body(f, mask) else {
         if f.get().suspend { g.called_suspend(x) }
         // A member's receiver is below the arguments.
-        let is_member = f.get().facade.is_empty() && !f.get().owner.is_nil() && !f.get().is_impl && !f.get().ext
-        if is_member { g.invoke_member(f, f.get().owner.this(), mask) } else { g.invoke_static(f.get().facade, f, mask, false) }
+        let is_member = f.get().facade.is_empty() && f.get().owner.is_some() && !f.get().is_impl && !f.get().ext
+        if is_member { g.invoke_member(f, f.get().owner_class().this(), mask) } else { g.invoke_static(f.get().facade, f, mask, false) }
         return
     }
     // The `$default` method takes them behind the arguments.
@@ -87,11 +87,11 @@ priv fn GenPtr.enter_call(g: codegen.GenPtr, body: inline.BodyPtr, x: syntax.Cal
         it.reified = classes
         it.reified_types = arguments
     }
-    let value = if x.get().sym.is_nil() { x.get().serializers } else { g.call_serializers(x, x.get().sym) }
+    let value = if x.get().sym is .Some(sym) { g.call_serializers(x, sym) } else { x.get().serializers }
     g.update { it => it.serializers = value }
     // The lines are mapped for the outermost call. A private method that the body calls is copied like the body's code. As with kotlinc, functions that can
     // only be inlined have no lines.
-    let value = if x.get().sym.get().inline is .Some(source) && source.get().private { -1 } else { g.call_line((syntax.ExprBasePtr { h: x.h }).pos()) }
+    let value = if x.get().function().get().inline is .Some(source) && source.get().private { -1 } else { g.call_line(x.base().pos()) }
     g.update { it => it.lib_line = value }
     g.update { it => it.lib_fn = body.get().method.get().name }
 }
@@ -105,7 +105,7 @@ priv fn GenPtr.new_inliner(g: codegen.GenPtr, body: inline.BodyPtr, x: Option<sy
     codegen.InlinerPtr.new_(codegen.Inliner {
         code: g.code(), b: body, x: x, locals: arena.Table.new<codegen.LocalKey, i64>(), refs: arena.Table.new<i64, classfile.Type>(), reified: g.get().reified, gaps: codegen.TryCtxPtr.new_(codegen.TryCtx {}),
         labels: arena.Table.new<i64, classfile.Label>(), pos: arena.Table.new<i64, i64>(), lambdas: arena.Table.new<i64, syntax.LambdaPtr>(),
-        invokes: arena.Table.new<i64, syntax.LambdaPtr>(), skip: arena.Table.new<i64, bool>(), typed: arena.Table.new<i64, bool>(),
+        invokes: arena.Table.new<i64, syntax.LambdaPtr>(), skip: arena.Table.new<i64, bool>(), unmarked: arena.Table.new<i64, bool>(), continuations: arena.Table.new<i64, bool>(), typed: arena.Table.new<i64, bool>(),
         caller_locals: g.code().get().slots, end: end_label(body.ret()), cont: -1, cont_param: -1, kept: if g.get().sm is .Some(sm) { sm.get().kept } else { arena.Row<i64> {} },
     })
 }
@@ -113,23 +113,20 @@ priv fn GenPtr.new_inliner(g: codegen.GenPtr, body: inline.BodyPtr, x: Option<sy
 /// Finds the lambdas of the call that the copy inlines, and the instructions of the body that load and call them.
 priv fn InlinerPtr.find_lambdas(r: codegen.InlinerPtr, g: codegen.GenPtr) needs { arena.Memory } {
     let x = r.get().x ?? { return }
-    let first = types.jvm_param(x.get().sym, r.get().b, 0)
+    let first = types.jvm_param(x.get().function(), r.get().b, 0)
     for k in 0i64..x.get().args.len() {
-        let is_literal = x.get().args.at(k).kind == .Lambda
+        let is_literal = x.get().args.at(k).kind() == .Lambda
         let lambda = if syntax.node(x.get().args.at(k)) is .Lambda(literal) {
             // It stays an object.
             if !g.inlines(literal) || literal.get().template && !g.copies_templates() { continue }
             literal
         } else {
-            let .Some(passed) = g.forwarded(x.get().args.at(k)) else { continue }
-            if r.get().owners.is_nil() {
-                r.update { it =>
-                    it.owners = arena.Table.new<syntax.LambdaPtr, arena.Ref<codegen.SrcInline>>()
-                    it.passed_by = arena.Table.new<syntax.LambdaPtr, types.VarSymPtr>()
-                }
+            let .Some(passed) = g.forwarded(.Some(x.get().args.at(k))) else { continue }
+            let param = lambda_param(.Some(x.get().args.at(k)))
+            r.update { it =>
+                it.owners.put(passed.lambda, passed.copy)
+                if param is .Some(p) { it.passed_by.put(passed.lambda, p) }
             }
-            r.get().owners.set(passed.lambda, passed.copy)
-            r.get().passed_by.set(passed.lambda, lambda_param(x.get().args.at(k)))
             passed.lambda
         }
         let index = first + parameter_of(x, k)
@@ -140,7 +137,20 @@ priv fn InlinerPtr.find_lambdas(r: codegen.InlinerPtr, g: codegen.GenPtr) needs 
         r.inline_param(index, lambda)
         if lambda.get().suspend { r.leave_out_suspensions(param) }
     }
+    r.find_unmarked_suspensions(x, first)
     r.find_template_copies(g)
+}
+
+/// Finds the calls of the `suspend` parameters to which `x` passes no inlined lambda. `first` is the body's parameter for the first of the call.
+priv fn InlinerPtr.find_unmarked_suspensions(r: codegen.InlinerPtr, x: syntax.CallPtr, first: i64) needs { arena.Memory } {
+    let body = r.get().b
+    for k in 0i64..x.get().args.len() {
+        let place = parameter_of(x, k)
+        if !x.get().function().get().params.at(place).get().type.is_suspend_func() || r.get().lambdas.has(first + place) { continue }
+        for at in body.get().params.at(first + place).get().invokes.view() {
+            if body.mark_before(at).is_none() { r.get().unmarked.set(at, true) }
+        }
+    }
 }
 
 /// Makes `lambda` the one that the copy inlines for a parameter of the body: it leaves out what loads the parameter.
@@ -155,10 +165,10 @@ fn InlinerPtr.inline_param(r: codegen.InlinerPtr, index: i64, lambda: syntax.Lam
 /// Leaves out the marks of a suspending call around the calls of a `suspend` lambda. The lambda's code has marks of its own, and these would add a second
 /// way to resume.
 priv fn InlinerPtr.leave_out_suspensions(r: codegen.InlinerPtr, param: inline.ParamPtr) needs { arena.Memory } {
-    let marks = r.get().b.get().suspends
+    let body = r.get().b
     for at in param.get().invokes.view() {
-        if marks.find(at - 1) is .Some(0) && marks.find(at + 2) is .Some(1) {
-            r.get().skip.set(at - 1, true)
+        if body.mark_before(at) is .Some(start) && body.get().suspends.find(at + 2) is .Some(1) {
+            r.get().skip.set(start, true)
             r.get().skip.set(at + 2, true)
         }
     }
@@ -179,7 +189,7 @@ priv fn InlinerPtr.take_arguments(r: codegen.InlinerPtr, g: codegen.GenPtr) need
         if kind == 'A' { r.take_type(g, slot) }
         let local = r.local(slot, kind)
         g.local(store_op_of(slot_descriptor(kind)), local)
-        if r.get().x is .Some(x) && x.get().sym.get().suspend && k == 0 && param.get().desc.is("Lkotlin/coroutines/Continuation;") {
+        if r.get().x is .Some(x) && x.get().function().get().suspend && k == 0 && param.get().desc.is("Lkotlin/coroutines/Continuation;") {
             // The caller's continuation, which its resume points restore.
             g.continuation_alias(local)
             r.update { it =>
@@ -266,15 +276,14 @@ priv fn InlinerPtr.find_late_objects(r: codegen.InlinerPtr) needs { arena.Memory
     let open: Vec<i64> = []
     let last = -1i64
     for i in 0i64..instructions.len() {
-        if r.get().b.get().suspends.has(i) || r.get().invokes.has(i) { last = i }
+        if r.get().b.get().suspends.has(i) || r.get().unmarked.has(i) || r.get().invokes.has(i) { last = i }
         let ins = instructions.at(i)
         if ins.opcode == jvm.NEW {
             open.push(i)
         } else if ins.opcode == jvm.INVOKESPECIAL && ins.name.is("<init>") && open.len() > 0 {
             let created_at = open.pop() ?? 0
             if last > created_at && instructions.at(created_at + 1).opcode == jvm.DUP && !r.get().regens.has(created_at) {
-                if r.get().late.is_nil() { r.update { it => it.late = arena.Table.new<i64, i64>() } }
-                r.get().late.set(i, created_at)
+                r.update { it => it.late.put(i, created_at) }
                 r.get().skip.set(created_at, true)
                 r.get().skip.set(created_at + 1, true)
             }

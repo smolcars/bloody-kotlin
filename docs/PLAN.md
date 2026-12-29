@@ -96,6 +96,7 @@ What else profiles of `d77d43722` showed, the most worthwhile first. Gains marke
 | Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Today 2,000 entries take 5.0 and 3.0 s, where JetBrains' needs 41 and 16 |
 | Undo a trial of a candidate instead of copying the system | `clone_` in `applicable`, `within_bounds` and `empty_uppers` | About 15 to 30% of the memory. Comes with the row above |
 | Walk through a function once for all warnings | `syntax.inspect` runs for each kind | About 3% of the time on large modules |
+| Let a handle only name whole records, and give parts of records an address | `rt.addr` asks at each access whether the handle is one of the few that need the [table](RUNTIME.md#heap). About 110 places make a handle of a part | Not measured. A build without the question shows whether it is worth it |
 | No box for `long ?: when { ... }` | It is unboxed at once | Smaller code |
 
 The time also grows with the square of the number of overloads or extensions of one
@@ -257,6 +258,66 @@ that returns one. None has a fix planned yet.
   object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
+- A public `suspend inline` function whose own lambda calls its `crossinline` one, passed
+  on by another inline function of a library: `suspend inline fun f(crossinline a: suspend
+  () -> Int): Any? { val g: suspend () -> Any? = { "g${a()}" }; return g() }` and `suspend
+  inline fun h(crossinline a: suspend () -> Int) = f(a)`. If we compiled that library, a
+  caller of `h` that JetBrains' compiled ends in a `VerifyError`.
+- In the lambda of a builder such as `buildList`, the arguments of a call can't be
+  tried on a function. A library's function can then be called in place of the
+  program's of the same name, `with(make(null)) { }` or `with([1, 2]) { }`, if the
+  program's only takes the argument once its type is inferred.
+- A call with a lambda in it is no known argument when a function of the program is
+  chosen before a library's of the same name: `with(Implicit { }) { }` calls the
+  program's `with`, and is refused if that doesn't take an `Implicit`.
+- In `fun read(t: A) = if (t is B) t.x else 0`, where `A` and `B` each have an `x`
+  that can be read and only one has context parameters, JetBrains' reads that of the
+  smart cast, also if `A` is one of the bounds of a type parameter. Ours refuses it as
+  ambiguous.
+- Whether `t.x` is ambiguous between a property with context parameters and one
+  without isn't checked everywhere. `t.message` of a `T : Throwable` that also has a
+  `context(_: String) val message` is accepted, and so is a plain `x` in an
+  interface that inherits both. JetBrains' refuses both.
+- `run { if (c) { s = null; error("") } }` ends the smart cast of `s`, though no way
+  past it assigns `s`. So does `p?.let { if (c) return@let; s = null; return }`.
+  kotlinc keeps it.
+- An assignment in a lambda that runs in place and gives an `if`, `when`, `?:` or `try` its
+  value isn't always seen by kotlinc: it keeps the smart cast of `s` after
+  `if (s == null) return else run { s = null; 1 }`, `noInt() ?: run { s = null; 1 }` and
+  `try { run { s = null; 1 } } finally { }`, and that of `n.next` after `run { n = other }`
+  in a loop. Ours refuses to use them, as `s` can be null then. The same goes for a `when (e)`
+  without `E.X` after `if (e == E.X) return`, and in the second branch of
+  `when (s !is A) { run { s = f(); c } -> 1; true -> when (s) { is B -> 2; is C -> 3 }; else -> 4 }`.
+- After `f(run { e = E.Y; 1 }, 2)`, `e` is another name of `E.Y` for kotlinc, so a `when (e)`
+  needs no `E.X`. Ours asks for it. After `v = b; run { v = b }`, `v` has the type of the
+  parameter `b` for kotlinc, and its declared one for ours.
+- `s?.equals(if (c) { s = "a"; "b" } else "d") == true` says for kotlinc that `s` isn't
+  null, and `val ok = (if (c) { n = other; true } else b) && n.next != null` that
+  `n.next` isn't where `ok` is true. Ours refuses both.
+- `fun g(x: Int = run { s = "a"; 2 }) { if (s != null) s.length }`, a local function whose
+  default value assigns `var s = first`, is refused. So is
+  `class C { constructor() { s = "a" }; fun g() { if (s != null) s.length }; constructor(x: Int) }`,
+  whose constructors are checked together after `g`. JetBrains' accepts both.
+- After `val w = s; later { s = "a" }`, where `later` may run its lambda at any time, a
+  check of `w` tells kotlinc that `s` isn't null, and so does `ok` after
+  `val ok = s != null; later { s = "a" }`. Ours refuses `s.length` then. It also refuses it
+  after `try { s!! } finally { later { s = "a" } }`, and in
+  `for (i in 1..2) later { if (s != null) { later { s = "a" }; s.length } }`.
+- In `object { init { val o = object { init { if (s != null) s.length } } } }`, kotlinc lets
+  code after the outer object assign `s`. Ours refuses that.
+- kotlinc keeps the smart casts of `n` at a `break` that runs
+  `finally { p?.x = run { n = other; 1 } }`, though `n` is another value then. Ours
+  refuses to use them.
+- `p.x` is refused as ambiguous where the class has a `private` or `protected val x`
+  that the code can't see and a public `context(_: String) val x`. JetBrains' reads
+  the public one.
+- A delegated extension property isn't taken for the same property of a second
+  interface if only the delegate's type argument makes the bounds of their type
+  parameters equal: `class C(i: I<String>) : I<String> by i, J` for `<U : T> U.n` in
+  `I<T>` and `<U : String> U.n` in `J`. JetBrains' compiles it.
+- Of the properties `x` that a class inherits with different context parameters,
+  `a.x` always means the first supertype's. It is refused if only another one's
+  context argument is there.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.
@@ -266,12 +327,14 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- An inline `suspend` member of a value class has no `$$forInline` method. A caller
-  that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
-  has a local `suspend` function.
-- A copy of a library's inline `suspend` function that calls its lambda among the
-  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
-  result is `COROUTINE_SUSPENDED`, or the program fails.
+- A `suspend` function that returns `V?` for a value class `V` of a reference that isn't
+  null, as `V(val s: String)`: JetBrains' returns the value, ours the box. A call between
+  modules of the two compilers ends in a `ClassCastException`.
+- A library function with `java.lang.String` or `java.lang.Object` in its signature: our
+  metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
+- A member of a library's value class with parameters of function types of different
+  arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
+- `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
@@ -537,6 +600,15 @@ that returns one. None has a fix planned yet.
 - A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
   Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
   function casts most objects that it loads.
+- `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
+  what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `s.length` for `var s: String? = first` after the statement
+  `s != null || (if (c) { s = "a"; true } else { s = "b"; true })`. In a condition it works.
+- `s.length` after `c || (try { s = "a"; b } catch (e: Exception) { return })`, if `s` had a
+  smart cast before.
+- `when (s) { is B -> 1; is C -> 2 }` for a sealed type of the objects A, B and C where
+  `c && (if (b) { s = B; true } else { s = B; true })` is true.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
@@ -572,17 +644,11 @@ that returns one. None has a fix planned yet.
   is one.
 - `D().u(1u, 2u)` for a Kotlin class that overrides a Java method with a boxed
   value class as parameter, `u(kotlin.UInt a, kotlin.UInt b)`: "ambiguous call".
-- `return` from a lambda of a `suspend inline fun` of a library's value class. Ours writes
-  no copy of such a member that others can inline.
-- `return` from a lambda that an inline member of a library's value class passes on to an
-  inline function, which passes it on again.
 - `::late.isInitialized` in an `init` block, for a `private lateinit var late` in a
   `companion { }` block of the class, with `-Xcompanion-blocks`: the compiler ends
   with an internal error.
 - Metro: a graph `G` in the default package beside a library's class `Impl`. Ours takes
   the generated `G.Impl` for it.
-- An inline member of a library's value class whose object or lambda uses the
-  member's lambda, if ours compiled the library: JetBrains' can't inline it.
 - In a library's `inline fun`, a `finally` block that passes its lambda on after
   other values, `h(1, block())` or `take(if (c) return 1 else v, block)`: a
   `return` in that lambda is refused.
@@ -706,8 +772,6 @@ that returns one. None has a fix planned yet.
 
 - Type arguments of an outer class, as in `Outer<Int>.Nested`: ours reports them at the
   start of the type, and JetBrains' at the later name or at the `<`.
-- `n += 1` with a `plusAssign` that isn't an `operator`: ours is at the `+=`, and
-  JetBrains' at the start.
 - A parameter `(x: String, y)` of a lambda that is taken apart: ours is at the `(`, and
   JetBrains' at `x`.
 - The argument `*b` for a parameter that isn't `vararg`: ours is at the `*`, and

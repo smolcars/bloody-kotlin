@@ -23,7 +23,7 @@ pub fn CheckerPtr.range_expr(c: check.CheckerPtr, x: syntax.Node) -> types.Type 
 pub fn CheckerPtr.return_value(c: check.CheckerPtr, x: syntax.Node, want: types.Type) -> types.Type needs { arena.Memory } {
     let outer = c.get().lambda_notes.returned
     defer { c.update { it => it.lambda_notes.returned = outer } }
-    c.update { it => it.lambda_notes.returned = x }
+    c.update { it => it.lambda_notes.returned = .Some(x) }
     let t = c.value(x, want)
     c.check_returned_lambda(x, want)
     if want.kind == .Unit && !want.is_nullable { c.safe_unit(x, t) } else { t }
@@ -41,14 +41,16 @@ priv fn CheckerPtr.check_returned_lambda(c: check.CheckerPtr, x: syntax.Node, wa
 /// The type of the value of `x`, whose type is `t`. A safe call of a function that returns `Unit` is `Unit` or `null`.
 pub fn CheckerPtr.safe_unit(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> types.Type needs { arena.Memory } {
     let unit = c.get().u.get().ext.class(arena.text("kotlin/Unit"))
-    if t.kind != .Unit || t.is_nullable || unit.is_nil() || !check.safe_call_of(x) { return t }
-    let nullable = types.class_type(unit).nullable()
+    if t.kind != .Unit || t.is_nullable { return t }
+    let unit = unit ?? { return t }
+    if !check.safe_call_of(x) { return t }
+    let nullable = types.class_type(.Some(unit)).nullable()
     syntax.node(x).set_type(nullable)
     nullable
 }
 
 /// Whether `x`, of type `t`, is a safe call of a function that returns `Unit`
-pub fn safe_unit_call(x: syntax.Node, t: types.Type) -> bool needs { arena.Memory } { check.safe_call_of(x) && t.kind == .Class && t.is_nullable && t.class.get().name.is("kotlin/Unit") }
+pub fn safe_unit_call(x: syntax.Node, t: types.Type) -> bool needs { arena.Memory } { check.safe_call_of(x) && t.kind == .Class && t.is_nullable && t.class_symbol().get().name.is("kotlin/Unit") }
 
 /// Reports the condition `x`, which is checked, unless it's a `Boolean`. A `T : Boolean` is one too.
 pub fn CheckerPtr.want_bool(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
@@ -71,7 +73,7 @@ pub fn CheckerPtr.sink_lambdas(c: check.CheckerPtr, on: bool) -> bool needs { ar
 pub fn CheckerPtr.expr(c: check.CheckerPtr, x: syntax.Node, want: types.Type) -> types.Type needs { arena.Memory } {
     let outside = c.look_from(check.node_pos(x))
     defer { c.update { it => it.state.here = outside } }
-    if !c.get().file.get().annotated.is_nil() { c.annotated_expr(x) }
+    if c.get().file.get().annotated.len() > 0 { c.annotated_expr(x) }
     // What is known of arguments is kept until the outermost expression of their scope ends.
     let (arguments, choices, scope) = (c.get().checking.seen_args, c.get().checking.choices, c.get().checking.seen_in)
     if scope != c.get().state.r#scope {
@@ -145,14 +147,14 @@ priv fn CheckerPtr.check_kind(c: check.CheckerPtr, x: syntax.Node, want: types.T
         }
         .StringLit(x) => {
             let parts = x.get().parts
-            for i in 0..parts.len() { if !parts.at(i).x.is_nil() { let _ = c.value(c.standalone(parts.at(i).x), check.NO_WANT) } }
+            for i in 0..parts.len() { if parts.at(i).x is .Some(written_x) { let _ = c.value(c.standalone(written_x), check.NO_WANT) } }
             types.STRING_TYPE
         }
-        .Unary(x) => c.unary(x, want)
+        .Unary(operator) => c.offer_sink(x, sink, { => c.unary(operator, want) })
         .Binary(x) => c.check_operator(x, want, allows_range, sink)
         .Member(x) => c.member(x)
         .Call(x) => c.check_call_expression(x, want, sink)
-        .Index(x) => c.index(x, arena.text("get"), x.get().args, want)
+        .Index(index) => c.offer_sink(x, sink, { => c.index(index, arena.text("get"), index.get().args, want) })
         .NotNull(x) => c.check_asserted(x, want, sink)
         .Spread(x) => c.check_spread(x, want, sink)
         .If(x) => c.if_expr(x, want, true)
@@ -181,18 +183,22 @@ priv fn CheckerPtr.check_kind(c: check.CheckerPtr, x: syntax.Node, want: types.T
 /// Checks a binary expression, and notes for its operands which operator they belong to.
 priv fn CheckerPtr.check_operator(c: check.CheckerPtr, x: syntax.BinaryPtr, want: types.Type, allows_range: bool, sink: Option<check.SystemPtr>) -> types.Type needs { arena.Memory } {
     let op = x.get().op
-    let (outer, outer_sink) = (c.get().checking.operator, c.get().checking.op_sink)
+    let outer = c.get().checking.operator
     // The operands of an elvis and of a condition have an expected type of their own.
     let is_operator = op != syntax.ELVIS && op != syntax.AND && op != syntax.OR
-    // A comparison is a `Boolean`, whatever the call around it expects.
-    let is_call_in_call = sink.is_some() && !check.binary_op_name(op).is_empty() && op != syntax.LT && op != syntax.GT && op != syntax.LE && op != syntax.GE
-    defer {
-        if is_call_in_call { c.update { it => it.checking.op_sink = outer_sink } }
-        if is_operator { c.update { it => it.checking.operator = outer } }
-    }
+    defer { if is_operator { c.update { it => it.checking.operator = outer } } }
     if is_operator { c.update { it => it.checking.operator = .Some(x) } }
-    if is_call_in_call && sink is .Some(s) { c.update { it => it.checking.op_sink = .Some(check.OperatorSink { x, s }) } }
-    c.binary(x, want, allows_range)
+    if gives_call(x) { c.offer_sink(x.as_node(), sink, { => c.binary(x, want, allows_range) }) } else { c.binary(x, want, allows_range) }
+}
+
+/// Checks the operator `x` with `check_operator`. If it's a call, `sink` takes its type variables, see `in_operator_sink`.
+priv fn CheckerPtr.offer_sink(c: check.CheckerPtr, x: syntax.Node, sink: Option<check.SystemPtr>, check_operator: () -> types.Type) -> types.Type needs { arena.Memory } {
+    let .Some(s) = sink else { return check_operator() }
+    let outer = c.get().checking.op_sink
+    c.update { it => it.checking.op_sink = .Some(check.OperatorSink { x, s }) }
+    let t = check_operator()
+    c.update { it => it.checking.op_sink = outer }
+    t
 }
 
 /// Checks the type arguments at `at` of `x`, a name or member that isn't called, and returns whether kotlinc takes `x` for a qualifier of type `Unit`, for which it only warns. `errors` is how many errors there were before `x`.
@@ -240,7 +246,7 @@ priv fn CheckerPtr.type_once_read(c: check.CheckerPtr, x: syntax.Node, t: types.
             let read = c.context_read(x, t, want)
             let getter = check.read_call(x)
             let refined = if getter is .Some(getter) { c.cond_returns_type(getter, read) } else { read }
-            if !types.Type.same(refined, read) && check.is_name_ref(member.get().x) {
+            if !types.Type.same(refined, read) && check.is_name_ref(member.get().receiver()) {
                 c.update { it => it.flow_vars.getter_refined.put(x, read) }
             }
             if member.get().error_safe { c.error_safe_result(member, refined) } else { refined }
@@ -255,10 +261,9 @@ priv fn CheckerPtr.type_once_read(c: check.CheckerPtr, x: syntax.Node, t: types.
 
 /// `t`, or the type parameter that `x` is smart cast to if it's an object: after `Some is T`, `Some` is a `T`.
 priv fn CheckerPtr.narrowed_object(c: check.CheckerPtr, x: syntax.Node, t: types.Type) -> types.Type needs { arena.Memory } {
-    let object = check.object_named(x)
-    if object.is_nil() { return t }
-    let variable = c.get().flow_vars.object_syms.get(object)
-    if variable.is_nil() || !types.Type.same(t, types.class_type(object)) { return t }
+    let object = check.object_named(x) ?? { return t }
+    let variable = c.get().flow_vars.object_syms.find(object) ?? { return t }
+    if !types.Type.same(t, types.class_type(.Some(object))) { return t }
     let narrowed = c.get().state.r#scope.narrowed(variable)
     if narrowed.is_param() { narrowed } else { t }
 }

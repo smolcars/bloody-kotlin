@@ -107,7 +107,8 @@ and with ours. First see with `proof build-app` that everything compiles and
 that the tests pass, as this command runs none. For a project that isn't in the
 matrix, put a Git checkout in `apps` under the work folder and name its tasks.
 `--root` is the folder of its Gradle build. `--skip` leaves a compile task to
-the project's own compiler, with both.
+the project's own compiler, with both. `--init` adds a Gradle init script that
+the project needs, and `--exclude` leaves out a task, also with both.
 
 Each compiler gets a fresh copy of the checkout, and both use one Gradle daemon
 with 4 workers and a heap of 4 GB. The build cache, the configuration cache and

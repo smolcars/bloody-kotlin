@@ -17,6 +17,10 @@ priv struct Options {
     root: str
     @cli.Command(value_name: "TASK", help: "A Kotlin compile task to leave to the project's own compiler and out of the numbers")
     skip: Vec<str>
+    @cli.Command(value_name: "FILE", help: "A Gradle init script that the project needs, for both")
+    init: Vec<str>
+    @cli.Command(value_name: "TASK", help: "A task that the build leaves out, with both")
+    exclude: Vec<str>
     @cli.Command(default: "5", help: "How often to measure the compile tasks")
     rounds: u64
     @cli.Command(default: "3", help: "How often to measure the clean build")
@@ -36,14 +40,17 @@ priv const REPEATS: u64 = 3
 priv const LOOKS: u64 = 300
 priv const GRADLE_HEAP: str = "-Xmx4g"
 
-/// A process, with its memory in MiB and the CPU time that it took so far in seconds.
+/// A process, with its memory in MiB and the CPU time that it took so far in seconds. `ended` is that of its children that have ended, which only Linux tells.
 @derive(Eq)
-struct Process { id: u64, parent: u64, memory: f64, cpu: f64, command: str }
+struct Process { id: u64, parent: u64, memory: f64, cpu: f64, ended: f64, command: str }
+
+/// All processes at one time, and on Linux the CPU time that the whole computer took so far. A container doesn't show the processes of other programs, but they are in this.
+struct Look { processes: Vec<Process>, busy: Option<f64> }
 
 /// One of the two compilers: the folder with its copy of the project and what Gradle needs to use it.
 priv struct Side { name: str, app: apps.App, folder: str, script: str, variables: Vec<str> }
 
-priv struct Bench { run: str, folder: str, tools: str, compiler: check_server.Measured, binary: str, workers: u64 }
+priv struct Bench { run: str, folder: str, tools: str, compiler: check_server.Measured, binary: str, workers: u64, more: Vec<str> }
 
 /// What a build took. `kotlin` is from the start of the first compile task to the end of the last one, and `seconds` the whole call of Gradle.
 /// `cpu` and `peak` are those of the compiler alone, in seconds and MiB. `others` is how many cores other programs used meanwhile.
@@ -62,7 +69,10 @@ pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock } fails { 
     let run = work.run(folder, "mktemp", ["-d", "$folder/results/${app.name}-bench-XXXXXX"])?.trim()
     std.sys.Stdio.write_out("Recording ${app.name} in ${std.path.file_name(run) ?? ""}\n")?
     let binary = work.compiler(.None)?
-    let bench = Bench { compiler: check_server.Measured.new("ours", binary, run)?, tools: "${git.root()?}/tools/apps", workers: options.workers, run, folder: folder.clone(), binary: binary.clone() }
+    let more: Vec<str> = []
+    for script in options.init { more.append_move(["--init-script", std.sys.Fs.resolve(script)?]) }
+    for task in options.exclude { more.append_move(["-x", task.clone()]) }
+    let bench = Bench { more, compiler: check_server.Measured.new("ours", binary, run)?, tools: "${git.root()?}/tools/apps", workers: options.workers, run, folder: folder.clone(), binary: binary.clone() }
     let heap = daemon_options(work.read("${app.root(folder)}/gradle.properties")?)
     std.sys.Stdio.write_out("Gradle: ${options.workers} workers, $GRADLE_HEAP. Kotlin's daemon: $heap\n")?
     let skipped = "KC_SKIP=${std.text.join(options.skip, ",")}"
@@ -143,7 +153,7 @@ priv fn Bench.build(b: Bench, side: Side, what: str, tasks: Vec<str>) -> Run nee
     std.sys.write_text(b.compiler.usage, "")?
     b.wait_until_quiet()?
     let (load, free) = (load()?, free_memory()?)
-    let before = processes()?
+    let before = look()?
     let start = std.sys.Clock.now()
     let child = std.sys.spawn_io(b.gradle(side, tasks), std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "${b.run}/build.log", append: true }, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
     let peak = 0.0
@@ -160,18 +170,18 @@ priv fn Bench.build(b: Bench, side: Side, what: str, tasks: Vec<str>) -> Run nee
     let seconds = (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0
     let _ = std.sys.IoChild.close(move child)?
     if !(exit is .Code(0)) { fail work.refuse("The $what build with ${side.name} failed. See build.log in ${b.run}") }
-    let after = processes()?
-    let cpu = cpu_since(before, after.filter { p => b.is_compiler(p, side.name) })
+    let after = look()?
+    let cpu = cpu_since(before.processes, after.processes.filter { p => b.is_compiler(p, side.name) })
     if side.name == "ours" {
         let took = check_server.usage(work.read(b.compiler.usage)?)?
         cpu = took.cpu
         if took.peak > peak { peak = took.peak }
     }
-    let own = b.own(after)
-    let strangers = after.filter { p => !own.contains(p.id) }
-    let others = cpu_since(before, strangers) / seconds
+    let own = b.own(after.processes)
+    let strangers = after.processes.filter { p => !own.contains(p.id) }
+    let others = b.others_since(before, after) / seconds
     let (kotlin, count, also) = tasks_of(work.read(times)?)?
-    let took = Run { compiler: side.name.clone(), what: what.clone(), seconds, kotlin, cpu, peak, tasks: count, others, busiest: busiest(before, strangers), load, free, also }
+    let took = Run { compiler: side.name.clone(), what: what.clone(), seconds, kotlin, cpu, peak, tasks: count, others, busiest: busiest(before.processes, strangers), load, free, also }
     std.sys.Stdio.write_out("$what ${side.name}: Kotlin ${short(kotlin)} s in $count tasks, Gradle ${short(seconds)} s, CPU ${short(cpu)} s, peak ${short(peak)} MiB, ${took.also.len()} other tasks, others ${short(others)} cores, free ${short(free)} MiB, load ${took.load}\n")?
     if count == 0 { fail work.refuse("No Kotlin compile task ran") }
     let _ = work.run(b.run, "sh", ["-c", "printf '%s\\n' \"$$1\" >> runs.jsonl", "sh", std.json.encode(took)])?
@@ -195,6 +205,7 @@ priv fn Bench.gradle(b: Bench, side: Side, tasks: Vec<str>) -> std.sys.Command n
         "--init-script", "${b.tools}/${side.script}", "--init-script", "${b.tools}/bench.init.gradle",
     ]
     if !side.app.variant.is_empty() { command.args.append_move(["--init-script", "${b.tools}/audit.init.gradle"]) }
+    command.args.append_cloned(b.more)
     command.args.append_cloned(tasks)
     command.env = .Some(variables)
     command
@@ -287,26 +298,77 @@ fn busiest(before: [Process], now: [Process]) -> str {
 
 /// Waits until other programs are done with what they do.
 priv fn Bench.wait_until_quiet(b: Bench) needs { work.System, std.sys.Clock } fails { std.sys.IoError, work.Refused } {
-    let before = processes()?
+    let before = look()?
     for _ in 0..LOOKS {
         std.sys.Clock.sleep(std.time.Duration { ns: BEFORE.to_i64() })
-        let now = processes()?
-        let own = b.own(now)
-        if cpu_since(before, now.filter { p => !own.contains(p.id) }) * 1_000_000_000.0 / BEFORE.to_f64() < OTHERS { return }
+        let now = look()?
+        if b.others_since(before, now) * 1_000_000_000.0 / BEFORE.to_f64() < OTHERS { return }
         before = now
     }
     fail work.refuse("Other programs use too much of the computer")
 }
 
-/// All processes of the computer. Linux only gives whole seconds of CPU time here.
-priv fn processes() -> Vec<Process> needs { std.sys.Process } fails { std.sys.IoError, work.Refused } { listed(work.run("/", "ps", ["-axww", "-o", "pid=,ppid=,rss=,time=,command="])?)? }
+/// The CPU time that other programs took since an earlier look, in seconds.
+priv fn Bench.others_since(b: Bench, before: Look, now: Look) -> f64 needs { std.sys.Process } {
+    let own = b.own(now.processes)
+    if before.busy is .Some(earlier) && now.busy is .Some(busy) {
+        return busy - earlier - cpu_since(before.processes.map(with_ended), now.processes.filter { p => own.contains(p.id) }.map(with_ended))
+    }
+    cpu_since(before.processes, now.processes.filter { p => !own.contains(p.id) })
+}
 
+priv fn with_ended(p: Process) -> Process { Process { cpu: p.cpu + p.ended, ..p.clone() } }
+
+priv fn look() -> Look needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    let busy: Option<f64> = if std.os.target() is .Linux { .Some(busy_time(work.read("/proc/stat")?)?) } else { .None }
+    Look { processes: processes()?, busy }
+}
+
+/// All processes that can be seen.
+priv fn processes() -> Vec<Process> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    if !(std.os.target() is .Linux) { return listed(work.run("/", "ps", ["-axww", "-o", "pid=,ppid=,rss=,time=,command="])?)? }
+    // ps only gives whole seconds here.
+    let found: Vec<Process> = []
+    for entry in std.sys.Fs.list("/proc")? {
+        let _ = std.num.parse_u64(entry.name) catch { _ => continue }
+        // One that has ended meanwhile is left out.
+        let (stat, command) = try { (std.sys.Fs.read_text("/proc/${entry.name}/stat")?, std.sys.Fs.read_text("/proc/${entry.name}/cmdline")?) } catch { _ => continue }
+        if process(stat, command)? is .Some(p) { found.push(p) }
+    }
+    found
+}
+
+/// Linux counts CPU time in hundredths of a second and memory in pages of 4 KiB.
+priv const TICKS: f64 = 100.0
+
+/// Reads the `stat` and `cmdline` of a process on Linux: its number, its name in parentheses, its state, its parent, and at 14 to 17 the CPU time of itself and of its children that have ended. 24 is its memory.
+fn process(stat: str, command: str) -> Option<Process> fails { work.Refused } {
+    let parts = stat.split(")")
+    if parts.len() < 2 { return .None }
+    let f = std.text.split_whitespace(parts[parts.len() - 1])
+    if f.len() < 22 { return .None }
+    .Some(Process {
+        id: number(stat.split(" ")[0])?.to_u64(), parent: number(f[1])?.to_u64(), memory: number(f[21])? / 256.0,
+        cpu: number(f[11])? / TICKS + number(f[12])? / TICKS, ended: number(f[13])? / TICKS + number(f[14])? / TICKS, command: command.replace("\0", " ").trim(),
+    })
+}
+
+/// The CPU time in /proc/stat that all cores took so far, without waiting, in seconds.
+fn busy_time(stat: str) -> f64 fails { work.Refused } {
+    let f = std.text.split_whitespace(stat.lines()[0])
+    if f.len() < 9 || f[0] != "cpu" { fail work.refuse("Can't read /proc/stat") }
+    let total: f64 = 0.0
+    for i in [1u64, 2, 3, 6, 7, 8] { total += number(f[i])? / TICKS }
+    total
+}
+
+/// Reads what ps wrote.
 fn listed(text: str) -> Vec<Process> fails { work.Refused } {
     let found: Vec<Process> = []
     for line in text.lines() {
         let f = std.text.split_whitespace(line)
         if f.len() < 5 { continue }
-        found.push(Process { id: number(f[0])?.to_u64(), parent: number(f[1])?.to_u64(), memory: number(f[2])? / 1024.0, cpu: cpu_time(f[3])?, command: std.text.join(f.slice(4, f.len()), " ") })
+        found.push(Process { id: number(f[0])?.to_u64(), parent: number(f[1])?.to_u64(), memory: number(f[2])? / 1024.0, cpu: cpu_time(f[3])?, ended: 0.0, command: std.text.join(f.slice(4, f.len()), " ") })
     }
     found
 }
@@ -320,7 +382,8 @@ fn cpu_time(text: str) -> f64 fails { work.Refused } {
     total
 }
 
-priv fn load() -> str needs { std.sys.Process } fails { std.sys.IoError, work.Refused } {
+priv fn load() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+    if std.os.target() is .Linux { return std.text.split_whitespace(work.read("/proc/loadavg")?)[0].clone() }
     let words = std.text.split_whitespace(work.run("/", "uptime", [])?)
     words[words.len() - 3].replace(",", "")
 }

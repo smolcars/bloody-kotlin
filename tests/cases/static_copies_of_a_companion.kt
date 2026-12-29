@@ -1,0 +1,187 @@
+// CASE: a static function of an enum's companion named as valueOf
+// NAMES:
+enum class F { A; companion object { @JvmStatic @JvmName("valueOf") fun x(s: String): F = A } }
+
+// CASE: a static function of an enum's companion named as values
+// NAMES:
+enum class F { A; companion object { @JvmStatic fun values(): Array<F> = arrayOf() } }
+
+// CASE: a static getter of an enum's companion named as that of the entries
+// NAMES:
+enum class F { A; companion object { @JvmStatic @JvmName("getEntries") fun x(): kotlin.enums.EnumEntries<F> = entries } }
+
+// CASE: a static function of a data class's companion named as its default copy
+// NAMES:
+data class K(val x: Int) { companion object { @JvmStatic @JvmName("copy\$default") fun y(k: K, x: Int, i: Int, o: Any?): K = k } }
+
+// CASE: a static function of a companion named as a member
+// NAMES:
+class K { fun f(x: Int) = 1
+    companion object { @JvmStatic fun f(x: Int) = 2 } }
+
+// CASE: a static function of a companion named as a delegated member
+// NAMES:
+interface I { fun a(): Int; val b: Int }
+class D(i: I) : I by i { companion object { @JvmStatic fun a() = 1; @JvmStatic fun getB() = 2 } }
+
+// CASE: a static function of a companion named as a component
+// NAMES:
+data class K(val x: Int) { companion object { @JvmStatic fun component1() = 1; @JvmStatic fun copy(x: Int) = K(x); @JvmStatic fun getX() = 2 } }
+
+// CASE: a static function with defaults of a companion beside a member with defaults
+// NAMES:
+class K { fun f(x: Int = 1) = 1
+    companion object { @JvmStatic @JvmName("f\$default") fun g(k: K, x: Int, i: Int, o: Any?) = 2 } }
+
+// CASE: private static functions of a companion and members
+// NAMES:
+class K { fun f() = 1
+    companion object { @JvmStatic private fun f() = 2; fun g() = f() } }
+
+// CASE: a static property of a companion and a member with its name
+// NAMES:
+class K { val x = 1
+    companion object { @JvmStatic val x = 2 } }
+
+// CASE: a property with only a static getter
+// NAMES:
+class K { fun getX() = 1; fun setX(v: Int) {}
+    companion object { @get:JvmStatic var x = 2 } }
+
+// CASE: a property with only a static setter
+// NAMES:
+class K { fun getX() = 1; fun setX(v: Int) {}
+    companion object { @set:JvmStatic var x = 2 } }
+
+// CASE: a static extension property of a companion
+// NAMES:
+class K { fun getX(s: String) = 1
+    companion object { @JvmStatic val String.x get() = 2 } }
+
+// CASE: a static function of an interface's companion
+// NAMES:
+interface K { fun f() = 1
+    companion object { @JvmStatic fun f() = 2 } }
+
+// CASE: a static function of a companion and an abstract member
+// NAMES:
+abstract class K { abstract fun f(): Int
+    companion object { @JvmStatic fun f() = 2 } }
+
+// CASE: a static function of a companion and an override
+// NAMES:
+open class A { open fun f() = 1 }
+class K : A() { override fun f() = 1
+    companion object { @JvmStatic fun f() = 2 } }
+
+// CASE: a static function of a companion and an inherited one
+// NAMES:
+open class A { open fun f() = 1 }
+class K : A() { companion object { @JvmStatic fun f() = 2 } }
+
+// CASE: a static function of a companion and private members
+// NAMES:
+class K { private fun f() = 1; private val x = 1
+    fun g() = f() + x
+    companion object { @JvmStatic fun f() = 2; @JvmStatic fun getX() = 3 } }
+
+// CASE: overloads of a static function of a companion
+// NAMES:
+class K { fun f(x: Int) = x
+    companion object { @JvmStatic @JvmOverloads fun f(x: Int, y: Int = 1) = 2 } }
+
+// CASE: the default methods of a static function and of a member
+class K { fun f(x: Int = 1) = 1
+    companion object { @JvmStatic fun f(k: K, x: Int = 1) = 2 } }
+fun main() { println(K.f(K()) + K().f()) }
+
+// CASE: two clashes at one place
+// NAMES:
+class K(val x: Int, val y: Int) { fun f() = 1
+    companion object { @JvmStatic fun f() = 2; @JvmStatic fun getX() = 2; @JvmStatic fun getY() = 2 } }
+
+// CASE: two clashes of what an enum has
+// NAMES:
+enum class F { A; @JvmName("getEntries") fun e(): kotlin.enums.EnumEntries<F> = entries
+    companion object { @JvmStatic fun values(): Array<F> = arrayOf(); @JvmStatic @JvmName("valueOf") fun x(s: String): F = A } }
+
+// CASE: a member of an enum named as the getter of its entries
+// NAMES:
+enum class F { A; fun getEntries(): kotlin.enums.EnumEntries<F> = entries }
+
+// CASE: static functions of a companion that have other types
+class K { fun f(x: Int) = 1; val y = 1
+    companion object { @JvmStatic fun f(x: Long) = 2; @JvmStatic fun f(x: Int): Any = 3; @JvmStatic val y = 2L; @JvmStatic fun g() = 4; @JvmField val z = 1 } }
+fun main() { println("${K().f(1)} ${K.f(1L)} ${K.f(1)} ${K.y} ${K.g()} ${K.z}") }
+
+// CASE: an internal static function of a companion and an internal member
+// NAMES:
+class K { internal fun f() = 1; internal val x = 1
+    companion object { @JvmStatic internal fun f() = 2; @JvmStatic internal val x = 2 } }
+
+// CASE: a suspending static function of a companion
+// NAMES:
+class K { suspend fun f() = 1
+    companion object { @JvmStatic suspend fun f() = 2 } }
+
+// CASE: a function of an object in a class
+class K { fun f() = 1; object O { @JvmStatic fun f() = 2 } }
+fun main() { println(K.O.f()) }
+
+// CASE: a static function of an annotation's companion
+// NAMES:
+annotation class K(val x: Int) { companion object { @JvmStatic fun x() = 2 } }
+
+// CASE: a protected static function of a companion
+// NAMES:
+open class K { fun f() = 1
+    companion object { @JvmStatic protected fun f() = 2 } }
+
+// CASE: static accessors of a companion and inherited ones
+// NAMES:
+open class A { open val x = 1; open var y = 1; open fun f(x: Int) = 1 }
+class K : A() { companion object {
+    @JvmStatic val x = 2
+    @JvmStatic var y = 2
+    @JvmStatic @JvmOverloads fun f(x: Int, y: Int = 1) = 2
+} }
+interface I { fun g() = 1; val z: Int get() = 1 }
+class L : I { companion object { @JvmStatic fun g() = 2; @JvmStatic val z = 2 } }
+
+// CASE: static functions of the companions of a class and of its superclass
+open class A { private fun h() = 0; companion object { @JvmStatic fun f() = 1; @JvmStatic val x = 1; @JvmStatic fun g(x: Int = 1) = x } }
+class K : A() { companion object { @JvmStatic fun f() = 2; @JvmStatic val x = 2; @JvmStatic fun g(x: Int = 2) = x; @JvmStatic fun h() = 3 } }
+fun main() { println("${A.f()} ${A.x} ${A.g()} ${K.f()} ${K.x} ${K.g()} ${K.h()}") }
+
+// CASE: static functions of the companion of a value class
+interface I { fun g(): Int }
+@JvmInline value class V(val x: Int) : I {
+    fun f() = 1
+    override fun g() = 2
+    companion object { @JvmStatic fun f() = 3; @JvmStatic fun getX() = 4 }
+}
+fun main() { println("${V(1).f()} ${V.f()} ${V.getX()} ${V(1).g()} ${(V(1) as I).g()}") }
+
+// CASE: a static function of the companion of a value class and an override
+// NAMES:
+interface I { fun g(): Int; val y: Int }
+@JvmInline value class V(val x: Int) : I {
+    override fun g() = 2
+    override val y get() = 2
+    companion object { @JvmStatic fun g() = 3; @JvmStatic val y = 3; @JvmStatic fun hashCode(x: Int) = 1 }
+}
+
+// CASE: single static accessors of a companion
+class K { companion object {
+    @get:JvmStatic var a = 1
+    @set:JvmStatic var b = 1
+    @get:JvmStatic var String.c get() = 1; set(v) {}
+    @set:JvmStatic var String.d get() = 1; set(v) {}
+    @JvmStatic private var e = 1
+    @JvmStatic private fun f() = e
+    fun g() = f()
+} }
+fun main() {
+    println(K.g())
+    K::class.java.declaredMethods.map { "${it.name} ${it.parameterCount}" }.sorted().forEach(::println)
+}

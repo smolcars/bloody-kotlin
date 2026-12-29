@@ -11,6 +11,7 @@ priv struct Around {
     path: classpath.Path,
     /// By name. Of several with the same name the last one counts.
     kotlin: arena.Row<KotlinClass>,
+    aliases: arena.Row<KotlinAlias>,
 }
 
 /// A class of the Kotlin sources, or the one that holds a file's functions, which has no declaration.
@@ -23,28 +24,37 @@ priv struct KotlinClass {
     outer: arena.Bytes,
 }
 
+/// A type alias at the top level of the Kotlin sources. Java sees only what it stands for, in the supertypes of Kotlin classes.
+/// shortcut: those of libraries and those in classes aren't known, read them once a program needs it.
+@derive(Copy)
+priv struct KotlinAlias { name: arena.Bytes, declaration: syntax.TypeAliasDeclPtr, file: syntax.FilePtr }
+
 /// A class's type parameters and the generic signatures of its supertypes, `Lp/A<Ljava/lang/String;>;`.
 pub struct GenericSupers { pub type_params: Vec<str>, pub signatures: Vec<str> }
 
 /// Nothing yet: the class path opens and the Kotlin sources are parsed while the Java ones are.
-pub fn Outside.new() -> Outside needs { arena.Memory } { Outside { around: .Some(arena.Ref.new(Around { path: classpath.Path {}, kotlin: arena.Row<KotlinClass> {} })) } }
+pub fn Outside.new() -> Outside needs { arena.Memory } { Outside { around: .Some(arena.Ref.new(Around { path: classpath.Path {}, kotlin: arena.Row<KotlinClass> {}, aliases: arena.Row<KotlinAlias> {} })) } }
 
 pub fn Outside.set_path(o: Outside, path: classpath.Path) needs { arena.Memory } {
     if o.around is .Some(at) { at.set(Around { path: path, ..at.get() }) }
 }
 
 pub fn Outside.set_kotlin(o: Outside, files: [syntax.FilePtr]) needs { arena.Memory } {
-    let classes: Vec<KotlinClass> = []
+    let (classes, aliases): (Vec<KotlinClass>, Vec<KotlinAlias>) = ([], [])
     for file in files {
         for node in file.get().decls.view() {
-            if syntax.node(node) is .ClassDecl(d) { add_class(file, "", folder(file), d, mut classes) }
+            match syntax.node(node) {
+                .ClassDecl(d) => add_class(file, "", folder(file), d, mut classes)
+                .TypeAliasDecl(d) => aliases.push(KotlinAlias { name: arena.Bytes.of("${folder(file)}${d.get().name.to_str()}"), declaration: d, file: file })
+                _ => {}
+            }
         }
         if file.has_facade() {
             classes.push(KotlinClass { name: file.class(), declaration: .None, file: file, outer: arena.Bytes {} })
         }
     }
     std.slice.sort_by(mut classes[..], { a, b => std.slice.cmp(a.name.view(), b.name.view()) })
-    if o.around is .Some(at) { at.set(Around { kotlin: arena.Row.of(classes), ..at.get() }) }
+    if o.around is .Some(at) { at.set(Around { kotlin: arena.Row.of(classes), aliases: arena.Row.of(aliases), ..at.get() }) }
 }
 
 priv fn add_class(file: syntax.FilePtr, outer: str, prefix: str, d: syntax.ClassDeclPtr, mut classes: Vec<KotlinClass>) needs { arena.Memory } {
@@ -68,8 +78,13 @@ priv fn Around.class(a: Around, name: str) -> Option<KotlinClass> needs { arena.
     .Some(classes[end - 1])
 }
 
-/// Whether there is such a class, also one of the Java sources.
-priv fn Around.exists(a: Around, name: str) -> bool needs { arena.Memory } { a.class(name) is .Some(_) || a.path.has(arena.Bytes.of(name)) }
+priv fn Around.alias(a: Around, name: str) -> Option<KotlinAlias> needs { arena.Memory } {
+    for alias in a.aliases.view() { if std.slice.eq(alias.name.view(), std.bytes.of_str(name)) { return .Some(alias) } }
+    .None
+}
+
+/// Whether there is such a class, also one of the Java sources, or such an alias.
+priv fn Around.exists(a: Around, name: str) -> bool needs { arena.Memory } { a.class(name) is .Some(_) || a.path.has(arena.Bytes.of(name)) || a.alias(name) is .Some(_) }
 
 priv fn Around.library(a: Around, name: str) -> Option<library.JavaClass> needs { arena.Memory } { .Some(a.path.class(name)?.get()) }
 
@@ -98,8 +113,11 @@ fn Outside.supers(o: Outside, name: str) -> (Vec<str>, bool) needs { arena.Memor
         for written in d.get().supers.view() {
             let type = written.get().type
             if type.get().name.is_empty() { continue }
-            if type.get().args.len() > 0 && around.signature(class, .Some(type)) is .None { continue }
-            if around.kotlin_type(class, type.get().name.to_str()) is .Some(name) { supers.push(name.clone()) }
+            if around.signature(class, .Some(type)) is .Some(signature) {
+                if signature.starts_with("L") { supers.push(class_of(signature[1..signature.len() - 1])) }
+            } else if type.get().args.len() == 0 && around.kotlin_type(class, type.get().name.to_str()) is .Some(name) {
+                supers.push(name.clone())
+            }
         }
         return (supers, d.get().interface)
     }
@@ -211,15 +229,16 @@ priv fn library_supers(class: library.JavaClass) -> Option<GenericSupers> needs 
 }
 
 /// The generic signature of a type in the supertypes of a Kotlin class, as Java sees it: a class of the program or the class
-/// path, a built-in type named by its simple name, or a type parameter of the class. None for a function type, a nested
-/// class's type with arguments of its outer class, or a name that means nothing.
-priv fn Around.signature(a: Around, class: KotlinClass, type: Option<syntax.TypeRefPtr>) -> Option<str> needs { arena.Memory } {
+/// path, a built-in type named by its simple name, or a type parameter of the class or of one around an inner class. None for a
+/// function type, a nested class's type with arguments of its outer class, or a name that means nothing.
+priv fn Around.signature(a: Around, class: KotlinClass, type: Option<syntax.TypeRefPtr>) -> Option<str> needs { arena.Memory } { a.signature_in(class, [], type, 0) }
+
+/// The same in an alias with the type parameters `own`, or none, after `depth` other aliases. They can go in a circle, which is an error of its own.
+priv fn Around.signature_in(a: Around, class: KotlinClass, own: [syntax.TypeParamPtr], type: Option<syntax.TypeRefPtr>, depth: i64) -> Option<str> needs { arena.Memory } {
     let type = type ?? { return .None }
     if type.get().name.is_empty() { return .None }
     let written = type.get().name.to_str()
-    if type.get().args.len() == 0 && !written.contains(".") && class.declaration is .Some(d) {
-        for parameter in d.get().type_params.view() { if parameter.get().name.to_str() == written { return .Some("T$written;") } }
-    }
+    if type.get().args.len() == 0 && !written.contains(".") && (own.any({ p => p.get().name.to_str() == written }) || a.has_parameter(class, written)) { return .Some("T$written;") }
     let name = a.kotlin_type(class, written) ?? { class_of_java(written) ?? { return .None } }
     // Java sees a type of Kotlin's own by another name.
     if name.starts_with("kotlin/") { return .None }
@@ -229,16 +248,34 @@ priv fn Around.signature(a: Around, class: KotlinClass, type: Option<syntax.Type
             arguments.push("*")
             continue
         }
-        let .Some(signature) = a.signature(class, argument.get().type) else { return .None }
+        let .Some(signature) = a.signature_in(class, own, argument.get().type, depth) else { return .None }
         let variance = match argument.get().variance { .Out => "+", .In => "-", _ => "" }
         arguments.push("$variance$signature")
     }
+    if a.alias(name) is .Some(alias) { return a.expanded(alias, arguments, depth) }
     .Some(if arguments.is_empty() { "L$name;" } else { "L$name<${std.text.join(arguments, "")}>;" })
 }
 
+/// Whether the class, or one around it as an inner class, has the type parameter.
+priv fn Around.has_parameter(a: Around, class: KotlinClass, name: str) -> bool needs { arena.Memory } {
+    let .Some(d) = class.declaration else { return false }
+    if d.get().type_params.view().any({ p => p.get().name.to_str() == name }) { return true }
+    d.get().modifiers.inner && a.class(text_of(class.outer)) is .Some(outer) && a.has_parameter(outer, name)
+}
+
+/// The signature of what an alias with type arguments stands for.
+priv fn Around.expanded(a: Around, alias: KotlinAlias, arguments: Vec<str>, depth: i64) -> Option<str> needs { arena.Memory } {
+    let parameters = alias.declaration.get().type_params.view()
+    if depth > 16 || parameters.len() != arguments.len() { return .None }
+    let place = KotlinClass { name: alias.name, declaration: .None, file: alias.file, outer: arena.Bytes {} }
+    let signature = a.signature_in(place, parameters, alias.declaration.get().type, depth + 1)?
+    if !signature.starts_with("L") { return .None }
+    .Some(substitute(signature, [Argument { name: parameters[i].get().name.to_str(), signature: arguments[i].clone() } for i in 0..arguments.len()]))
+}
+
 /// The internal name of a type written in the supertypes of a Kotlin class, without type arguments. It can be in the classes
-/// around, in the file's explicit imports, in its package, in its star imports or in java.lang, or have its whole name.
-/// shortcut: it doesn't know type aliases, resolve them here once a program needs it.
+/// around, in the file's explicit imports, in its package, in its star imports or in java.lang, or have its whole name. It can also be the
+/// name of an alias.
 priv fn Around.kotlin_type(a: Around, class: KotlinClass, written: str) -> Option<str> needs { arena.Memory } {
     let end = (try written.find(".")).ok() ?? written.len()
     let first = written[0..end].clone()
@@ -313,6 +350,13 @@ priv fn class_of_java(kotlin: str) -> Option<str> {
         "List" | "MutableList" => "java/util/List"
         "Set" | "MutableSet" => "java/util/Set"
         "Map" | "MutableMap" => "java/util/Map"
+        // These are aliases.
+        "ArrayList" => "java/util/ArrayList"
+        "HashMap" => "java/util/HashMap"
+        "LinkedHashMap" => "java/util/LinkedHashMap"
+        "HashSet" => "java/util/HashSet"
+        "LinkedHashSet" => "java/util/LinkedHashSet"
+        "Comparator" => "java/util/Comparator"
         _ => return .None
     })
 }

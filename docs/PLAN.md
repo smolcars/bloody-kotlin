@@ -76,36 +76,66 @@ ends only where code works on values instead of places in memory.
 ### Speed
 
 No change may get about twice as slow, run out of memory or get slow with the
-size of the input. A speed pass comes at the end.
+size of the input. The first speed pass is done: against `e0537ff46`, 251 files
+take 16% less time and 13% less memory, and 1,000 overloads of one name half of
+both. A second one through the whole code comes next.
 
 For later, not needed for a release: about 95 small records in
 `compiler/check/types.blood`, such as `RvClass`, still have short names. Give them
 clear ones and move each to the file that it belongs to.
 
-For the speed pass: `p.get().name` is a single load, but where the field goes
-straight into a function that isn't inlined, as in `f(p.get().type)`, that
-function gets its address, and the whole record is copied. The compiler has
-about 5,000 such copies, which cost 3 to 5% of its CPU time. Read the field into
-a variable first where it is hot, or inline the function.
+Where time and memory go at `0fd9c76f5`, in percent of the CPU time and of the
+memory, each with everything called from there. The rows overlap. The programs
+are 251 files that call each other, 100 files of generic calls of the standard
+library, 156 files with 6,200 uses of Java classes, and one file with 1,960
+statements of all kinds:
 
-What else profiles of `d77d43722` showed, the most worthwhile first. Gains marked
-"about" are estimates:
+| Part | 251 files | Generic | Java | Statements |
+| --- | ---: | ---: | ---: | ---: |
+| Checking bodies | 58, 41 | 66, 54 | 35, 17 | 68, 55 |
+| `Resolution.complete`, the inference of a call | 10, 4 | 45, 35 | 0, 0 | 20, 9 |
+| `call_receiver`, which also checks what is before the dot | 10, 9 | 30, 24 | 10, 4 | 5, 3 |
+| `ext_callees_for`, the search for extensions | 5, 9 | 8, 14 | 4, 4 | 3, 4 |
+| `SystemPtr.clone_`, a copy of a system to try something | 0, 4 | 2, 12 | 0, 0 | 2, 19 |
+| `syntax.inspect`, walks for warnings and labels | 8, 1 | 7, 2 | 9, 3 | 7, 1 |
+| `load_class`, reading library classes | 0, 0 | 0, 1 | 21, 40 | 0, 1 |
+| Writing class files | 17, 28 | 15, 21 | 9, 6 | 11, 14 |
+| Parsing | 3, 3 | 2, 1 | 3, 0 | 3, 7 |
+
+No single function takes much time itself. The first are `syntax.kind_of`, which
+finds the kind of a node (3 to 5%), and copies of memory in libc (about 4%).
+
+What could be gained, the most worthwhile first. Gains marked "about" are
+estimates, and those marked "earlier" are from `d77d43722` or a trial before it:
 
 | Change | Cause | Gain |
 | --- | --- | --- |
-| Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". About 60% of the memory for such functions |
-| Build releases with a profile | | 28% of the time on 251 files, 8% on a small program. Needs a profile for each platform |
-| Look a pair of classes up in `is_below_class` without a row for it | Each question allocates | About 2% of the memory. With many extensions of one name, about 60% of it and a third of the time |
-| Collect the extensions of a name once for each call | `call_receiver`, `has_fun` and `hiding_exts` search again, up to 8 times | About 5% of the time on generic code |
-| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Today 2,000 entries take 5.0 and 3.0 s, where JetBrains' needs 41 and 16 |
-| Undo a trial of a candidate instead of copying the system | `clone_` in `applicable`, `within_bounds` and `empty_uppers` | About 15 to 30% of the memory. Comes with the row above |
-| Walk through a function once for all warnings | `syntax.inspect` runs for each kind | About 3% of the time on large modules |
+| Give locals back after an inlined call, and share the list of assigned ones between labels | Each label copies the list, and the locals of finished calls stay in it | A function with 500 calls of `map { }` compiles, which we refuse as "method too large". Earlier: about 60% of the memory for such functions |
+| Build releases with a profile | | Earlier: 28% of the time on 251 files and 8% on a small program. Needs a profile for each platform |
+| Finish moving calls to `infer`, then keep a variable's readiness until its constraints change | `next_ready` and `complete` go through all variables for each one that is solved | Time no longer grows with the square of the size of `mapOf(...)` and `listOf(listOf(...), ...)`. Earlier: 2,000 entries took 5.0 and 3.0 s, where JetBrains' needed 41 and 16 |
+| Undo a trial of a candidate instead of copying the system | `clone_`, and `copied` for each variable. `applicable` and `within_bounds` ask for a copy | Up to 12% of the memory on generic code and 19% on the statements. Comes with the row above |
+| Collect the extensions of a name once for each call | `call_receiver`, `has_fun` and `hiding_exts` search again, up to 8 times | About 5% of the time and 10% of the memory on generic code |
+| Keep less of each Java method | `JavaLoad.read_method` makes the symbols of all methods of a class at once, and `OpenEntry.data` keeps the unpacked file | 27 and 13% of the memory go there with many Java classes |
+| Walk through a function once for all warnings | `syntax.inspect` runs for each kind. `local_warnings` and `opt_in_errors` have the largest shares | About 3 to 5% of the time |
+| Read fields before a call | `p.get().name` is a single load. But in `f(p.get().type)`, a function that isn't inlined gets the field's address, and the whole record is copied. There are about 5,000 such copies | Earlier: 3 to 5% of the time |
 | Let a handle only name whole records, and give parts of records an address | `rt.addr` asks at each access whether the handle is one of the few that need the [table](RUNTIME.md#heap). About 110 places make a handle of a part | Not measured. A build without the question shows whether it is worth it |
 | No box for `long ?: when { ... }` | It is unboxed at once | Smaller code |
 
-The time also grows with the square of the number of overloads or extensions of one
-name, if all are called: 0.3 s for 500 declarations and calls. Thin LTO is right: full
-LTO saves 5% of the time for 6 more minutes of build.
+The time still grows with the square of the number of overloads or extensions of
+one name, if all are called. 1,000 overloads take 1.1 s and 1,061 MiB, and 1,000
+extensions 0.7 s and 85 MiB. Half of the memory for overloads is a system and a
+record for each candidate of each call (`Resolution.candidate`), and 29% its copy
+in `taking_arguments`. A candidate that can't take the types could be refused
+before that. Thin LTO is right: full LTO saves 5% of the time for 6 more minutes
+of build.
+
+To measure again, check out the branch `bench/finished-tree-speed`. Write the
+commits to compare into `bench/commits`, the base first, and push. A run takes
+about 10 minutes on free runners, and longer if compilers have to be built. It
+measures time and memory (`bench/run.py`) and profiles the last commit
+(`bench/profile3.sh`). The artifact `bench-profile` has the stacks:
+`zcat large251.cpu.gz | python3 bench/callers.py syntax.kind_of` lists who takes
+the time, and who calls `kind_of`. The files `*.mem.gz` have the same for memory.
 
 CI runs on Linux only. After a change to files, streams or threads, run their tests
 and compile a few programs on macOS and Windows too.

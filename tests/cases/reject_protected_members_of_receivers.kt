@@ -1,5 +1,6 @@
 // CASE: named after this
-// REJECT: it is protected in 'Base'|the setter is protected in 'Base'
+// REJECT: it is protected in 'Base'
+// REJECT: the setter is protected in 'Base'
 open class Base {
     protected fun f() = 1
     protected var p = 1

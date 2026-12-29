@@ -1,5 +1,6 @@
 // CASE: outside of objects and of overrides
-// REJECT: only members in named objects and companion objects can be annotated with '@JvmStatic'|override member cannot be '@JvmStatic' in an object
+// REJECT: only members in named objects and companion objects can be annotated with '@JvmStatic'
+// REJECT: override member cannot be '@JvmStatic' in an object
 interface T { val String.o: Int; var String.p: Int }
 class A {
     val String.x: Int @JvmStatic get() = 1

@@ -240,28 +240,40 @@ fun main() {}
 public interface All extends Some { String v(); java.util.List<String> l(); java.util.Iterator<String> it(); java.util.Map<String, String> m(); Integer n(); }
 // FILE: Base.java
 public abstract class Base implements Some { public String v() { return null; } public java.util.List<String> l() { return null; } public java.util.Iterator<String> it() { return null; } public java.util.Map<String, String> m() { return null; } public Integer n() { return null; } }
+// FILE: Raw.java
+import java.util.*; public interface Raw extends Nulls { List<String> l(); Iterator<String> it(); String[] a(); Collection<List<String>> n(); }
 // FILE: Generic.java
 public abstract class Generic { public <T> T g() { return null; } }
 // FILE: Main.kt
 interface Some { fun v(): String; fun l(): MutableList<String>; fun it(): MutableIterator<String>; fun m(): MutableMap<String, String>; fun n(): Int }
 interface Less { fun v(): String?; fun l(): List<String>?; fun it(): Iterator<String>?; fun m(): Map<String, String>?; fun n(): Int? }
 interface OrNull { fun <T> g(): T? }
-interface A : Less, All
-interface B : All, Less
-abstract class C : Base(), Less
-abstract class D : Generic(), OrNull
-fun a(x: A) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
-fun b(x: B) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
-fun c(x: C) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
-fun d(x: D) = x.g<String>().length
+interface Nulls { fun l(): MutableList<String?>; fun it(): MutableIterator<String?>; fun a(): Array<String?>; fun n(): MutableCollection<List<String?>> }
+interface FewerNulls { fun l(): List<String?>; fun it(): Iterator<String?>; fun a(): Any; fun n(): Collection<List<String?>> }
+interface T1 : Less, All
+interface T2 : All, Less
+abstract class T3 : Base(), Less
+abstract class T4 : Generic(), OrNull
+interface T5 : FewerNulls, Raw
+fun a(x: T1) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
+fun b(x: T2) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
+fun c(x: T3) { x.v().length; x.l().add(""); x.it().remove(); x.m().clear(); x.n() + 1 }
+fun d(x: T4) = x.g<String>().length
+fun e(x: T5) { println(x.l()[0].length); println(x.it().next().length); println(x.a()[0].length); println(x.n().first()[0].length) }
 fun main() {}
 // CASE: the one of the inherited methods that a call takes
 // FILE: Above.java
 import org.jetbrains.annotations.*; public interface Above { Above foo(@NotNull String name); }
 // FILE: Below.java
 import org.jetbrains.annotations.*; public interface Below extends Above { @NotNull Below foo(@NotNull String name); }
+// FILE: Lower.java
+import org.jetbrains.annotations.*; public interface Lower extends Below { @NotNull Lower foo(@NotNull String name); }
 // FILE: Made.java
-public class Made extends Both { public Below foo(String name) { return this; } }
+public class Made extends Both { public Lower foo(String name) { return this; } }
+// FILE: Compared.java
+public interface Compared<T> { Object compare(java.util.List<T> with); }
+// FILE: ComparedToo.java
+public interface ComparedToo<T> extends Compared<T> { Object compare(java.util.List<T> with); }
 // FILE: Main.kt
 interface Names { operator fun iterator(): Iterator<String> }
 class NameList : AbstractMutableList<String>(), Names {
@@ -272,18 +284,24 @@ class NameList : AbstractMutableList<String>(), Names {
     override fun removeAt(index: Int): String = all.removeAt(index)
     override fun add(index: Int, element: String) { all.add(index, element) }
 }
-abstract class Wide : Above { abstract fun foo(name: String?): Any }
-abstract class Both : Wide(), Below
+abstract class Anything : Above { abstract fun foo(name: String?): Any }
+abstract class Both : Anything(), Below, Lower
+abstract class OfTexts : Compared<String> { override fun compare(with: List<String>): Any = "texts $with" }
+class Texts : OfTexts(), ComparedToo<String>
 fun which(x: Any) = println("Any")
 fun which(x: Above) = println("Above")
 fun which(x: Below) = println("Below")
+fun which(x: Lower) = println("Lower")
 fun main() {
     val names = NameList()
     val i = names.iterator()
-    i.next()
+    println(i.next())
     i.remove()
     println(names)
     val both: Both = Made()
     which(both.foo(""))
     which(both.foo(null))
+    val compare = Texts()::compare
+    println(compare(listOf("a")))
+    println(Texts().compare(listOf("b")))
 }

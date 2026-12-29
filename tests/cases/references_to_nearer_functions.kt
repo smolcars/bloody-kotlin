@@ -281,3 +281,113 @@ val X.n: Int get() = 5
 fun X.k() = 6
 class C { fun n() = "member"; val k = "member"; fun a() = with(X()) { on(::n) + on(::k) + 1 } }
 fun main() { println(E().a()); println(C().a()) }
+// CASE: that leave out default values before outer ones that fit
+fun String.up() = "up"
+fun Int.up() = "Int"
+object Test1 {
+    fun <T> foo(f: () -> T): T = f()
+    fun bar(): Int = 0
+    object Scope {
+        fun bar(x: Int = 0): String = "scope"
+        fun test(): String { val result = foo(::bar); return result + result.up() }
+    }
+}
+object Test0 {
+    fun <T> foo(f: () -> T): T = f()
+    fun baq(): Int = 0
+    object Scope {
+        fun baq(x: Int = 0): String = "scope"
+        fun test(): String { val result = foo(::baq); return result + result.up() }
+    }
+}
+fun <T> sus(f: suspend () -> T, t: () -> T): T = t()
+object Test2 {
+    suspend fun bar(): Int = 0
+    object Scope {
+        fun bar(): String = ""
+        fun test(): String { val result = sus(::bar) { "sus" }; return result + result.up() }
+    }
+}
+class Out {
+    fun <T> foo(f: () -> T): T = f()
+    fun bar(): Int = 0
+    fun baz(x: Int = 1): Int = 0
+    inner class In {
+        fun bar(x: Int = 0): String = "in"
+        fun baz(): String = "in"
+        fun test(): String { val a = foo(::bar); val b = foo(::baz); return a + a.up() + b + b.up() }
+    }
+}
+class C1 { fun bar(x: Int = 0): String = "c1" }
+fun bar(): Int = 1
+fun <T> foo(f: () -> T): T = f()
+fun <T> foo1(f: (Int) -> T): T = f(1)
+fun C1.t(): String { val a = foo(::bar); return a + a.up() }
+fun t2(c: C1): String = with(c) { val a = foo(::bar); a + a.up() }
+class X { fun q(x: Int = 0): String = "X"; fun two(x: Int, y: Int = 0): String = "X" }
+class Y {
+    fun q(): Int = 1
+    fun two(x: Int): Int = 1
+    fun a() = with(X()) { val a = foo(::q); val b = foo1(::two); a + a.up() + b + b.up() }
+    fun X.b(): String { val a = foo(::q); val b = foo1(::two); return a + a.up() + b + b.up() }
+    fun local(): String {
+        fun q(x: Int = 0): String = "local"
+        fun two(x: Int, y: Int = 0): String = "local"
+        val a = foo(::q)
+        val b = foo1(::two)
+        return a + a.up() + b + b.up()
+    }
+}
+class E1 { fun a(): String { val a = foo(::ext); return a + a.up() } }
+fun E1.ext(x: Int = 0): String = "ext"
+fun ext(): Int = 1
+fun main() {
+    println(Test1.Scope.test()); println(Test0.Scope.test()); println(Test2.Scope.test()); println(Out().In().test()); println(C1().t()); println(t2(C1()))
+    println(Y().a()); with(Y()) { println(X().b()) }; println(Y().local()); println(E1().a())
+}
+// CASE: beside statics and hidden properties, and with smart casts and type arguments
+// FILE: J.java
+public class J { public static int st = 5; public static int of() { return 6; } }
+// FILE: Main.kt
+fun text(f: () -> String) = f()
+fun <R> run2(f: () -> R) = f()
+fun st() = "file"
+fun of() = "file"
+class K : J() {
+    fun a() = run2(::st) + 1
+    fun b(): Int = run2(::of)
+    fun c(): Int { val x = run2(::of); return x + 1 }
+}
+fun values() = "file"
+enum class En { A, B; fun a() = run2(::values); fun b(): Array<En> = run2(::values); companion object { fun c() = run2(::values) } }
+val hidden = "file"
+open class Hiding { private val hidden = "private" }
+class Shown : Hiding() { fun hidden() = "member"; fun a() = text(::hidden) + ", " + text(this::hidden) }
+class Plain : Hiding() { fun a() = text(::hidden) }
+val value = "file"
+val counted = "file"
+class Box<T>(val v: T) { fun value(): T = v }
+class Counting { fun counted(vararg x: Int, y: Int) = "member"; fun a() = text(::counted) }
+val cast = "file"
+open class Open { fun a() = if (this is Sub) text(::cast) + ", " + run2(::cast) else "" }
+class Sub : Open() { fun cast() = "member" }
+fun Open.b() = if (this is Sub) text(::cast) else ""
+val local = "file"
+class Local {
+    fun a(): String {
+        fun <T> List<T>.local() = "extension of a list"
+        return text(::local) + ", " + listOf(1).run { text(::local) }
+    }
+    fun b(): String {
+        fun <T : Local> T.local() = "extension"
+        return text(::local)
+    }
+}
+fun main() {
+    println(K().a()); println(K().b()); println(K().c())
+    println(En.A.a().size); println(En.A.b().size); println(En.c().size)
+    println(Shown().a()); println(Plain().a())
+    println(with(Box(1)) { text(::value) }); println(with(Box("box")) { text(::value) }); println(Counting().a())
+    println(Sub().a()); println(Sub().b())
+    println(Local().a()); println(Local().b())
+}

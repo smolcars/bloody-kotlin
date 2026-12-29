@@ -75,3 +75,28 @@ fun main() {
     println(last(P(1))); println(inFinally(P(1))); println(set(P(1))); println(argument(P(1))); println(branch(P(1), true)); println(branch(P(1), false))
     println(nested(P(1))); println(again(P(1))); println(asserted(P(1))); println(checked(P(1))); println(compared(P(1)))
 }
+// CASE: in a try where jumps stay in it or in the lambda
+class P(val n: Int)
+fun notReached(p: P?): Int { var q = p; if (q == null) return 0 try { run { q = P(4) }; error("x") } catch (e: Exception) { return q.n } }
+fun innerBreak(p: P?): Int { var q = p; if (q == null) return 0 try { for (i in 1..2) { run { q = P(i) }; println(); break }; q = P(3) } finally { println(q.n) } return 1 }
+fun innerContinue(p: P?): Int { var q = p; if (q == null) return 0 try { for (i in 1..2) { if (i == 1) continue; run { q = P(i) } }; q = P(3) } finally { println(q.n) } return 1 }
+fun localReturn(p: P?): Int { var q = p; if (q == null) return 0; try { run { q = P(1); return@run }; q = P(3) } finally { println(q.n) }; return 1 }
+fun returnInside(p: P?): Int { var q = p; if (q == null) return 0; try { run { q = P(1); return 1 }; println() } finally { println(q.n) } }
+fun returnBefore(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { if (c) return 1; q = P(1) }; q = P(3) } finally { println(q.n) }; return 1 }
+fun returnAfter(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1); if (c) return 1 }; q = P(3) } finally { println(q.n) }; return 1 }
+fun returnNested(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1); run { if (c) return 1 } }; q = P(3) } finally { println(q.n) }; return 1 }
+fun otherLocalReturn(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1) }; run { if (c) return@run; println() }; q = P(3) } finally { println(q.n) }; return 1 }
+fun forEach(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1) }; listOf(1).forEach { if (c) return@forEach; println() }; q = P(3) } finally { println(q.n) }; return 1 }
+fun innerLoop(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1) }; while (true) { if (c) break; println() }; q = P(3) } finally { println(q.n) }; return 1 }
+fun localFunctions(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1) }; fun z() { return }; val y = fun(): Int { return 1 }; q = P(3) } finally { println(q.n) }; return 2 }
+fun thrown(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0; try { run { q = P(1) }; if (c) throw Exception(); q = P(3) } finally { println(q.n) }; return 2 }
+fun main() {
+    try { println(notReached(P(1))) } catch (e: Throwable) { println("thrown") }
+    println(innerBreak(P(1))); println(innerContinue(P(1))); println(localReturn(P(1))); println(returnInside(P(1)))
+    for (c in listOf(true, false)) {
+        println(returnBefore(P(1), c)); println(returnAfter(P(1), c)); println(returnNested(P(1), c)); println(otherLocalReturn(P(1), c))
+        println(forEach(P(1), c)); println(localFunctions(P(1), c))
+        try { println(thrown(P(1), c)) } catch (e: Exception) { println("thrown") }
+    }
+    println(innerLoop(P(1), true))
+}

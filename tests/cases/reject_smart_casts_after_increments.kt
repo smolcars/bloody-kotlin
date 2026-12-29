@@ -108,3 +108,29 @@ fun inCatch(p: P?): Int { var q = p; if (q == null) return 0
     try { println() } catch (e: Exception) { run { q += 1 }; println() } finally { q.n }
     return q.n }
 fun main() {}
+// CASE: in a try that throws or that jumps leave
+// REJECT: nullable receiver of type P?
+class P(val n: Int)
+fun nullThenThrown(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q = null }; error("x") } catch (e: Exception) { return q.n } }
+fun nullThenAssigned(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q = null }; check(false); q = P(3) } catch (e: Exception) { return q.n }
+    return 1 }
+fun nullable(p: P?, r: P?): Int { var q = p; if (q == null) return 0
+    try { run { q = r }; check(false); q = P(3) } catch (e: Exception) { return q.n }
+    return 1 }
+fun nullThenReturned(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q = null; return 1 }; println() } finally { q.n } }
+fun nullInNested(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { run { q = null }; q = P(2) }; q = P(3) } finally { q.n }
+    return 1 }
+fun returned(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0
+    try { run { q = P(1) }; run { if (c) return 1 }; q = P(3) } finally { q.n }
+    return 1 }
+fun returnedFromLambda(p: P?, c: Boolean): Int { var q = p; if (q == null) return 0
+    run { try { run { q = P(1) }; if (c) return@run; q = P(3) } finally { q.n } }
+    return 1 }
+fun broken(p: P?): Int { var q = p; if (q == null) return 0
+    for (i in 1..2) { try { run { q = P(i) }; println(); break } finally { q.n } }
+    return 1 }
+fun main() {}

@@ -85,3 +85,20 @@ fun unknownFunction(s: Any): Int { return run { foo(s); 1 } }
 fun unknownMember(s: Any): Int { return run { s.foo } }
 fun wrongResult(): Int { return run { "" } }
 fun wrongBranch(s: Any): Int { return run { if (s is Int) s else "" } }
+// CASE: variables and declarations in lambdas that are checked twice
+// NAMES:
+fun <T> both(f: () -> T, g: () -> T): List<T> = listOf(f(), g())
+fun <T> later(f: () -> T): T = f()
+fun assignedInSibling(s: String?): List<List<(Int) -> Int>> { var r: String? = "a"; r!!.length; return both({ val n = r.length; listOf({ it + n }) }, { r = null; listOf({ it }) }) }
+fun nullAfterRun(s: String?): Int { var r: String? = "a"; val l: List<(Int) -> Int> = run { r = null; listOf({ it }) }; return r.length }
+fun nullAfterLater(s: String?): Int { var r: String? = "a"; val l: List<(Int) -> Int> = later { r = null; listOf({ it }) }; return r.length }
+fun nullAfterCheck(s: String?): Int { var r = s; if (r == null) return 0; val f: List<() -> Int> = run { r = null; listOf({ 1 }) }; return r.length }
+fun nullAfterExplicit(s: String?): Int { var r = s; if (r == null) return 0; both<List<(Int) -> Int>>({ r = null; listOf({ it }) }, { listOf({ it }) }); return r.length }
+fun nullInLoop(s: String?): List<(Int) -> Int> { var r = s; return run { while (r != null) { r.length; r = null; r.length }; listOf({ it }) } }
+fun nestedLater(s: String?): List<(Int) -> Int> = run { val n = later { s.length }; listOf({ it + n }) }
+fun maybeUnassigned(): List<(Int) -> Int> = run { val x: Int; if (System.nanoTime() > 1) x = 1; listOf({ it + x }) }
+fun assignedInLater(): List<(Int) -> Int> { val x: Int; val l: List<(Int) -> Int> = later { x = 1; listOf({ it }) }; return l }
+fun propertyInClass(): List<(Int) -> Int> = run { class A { val q: Int }; listOf({ it }) }
+fun memberOfObject(): List<(Int) -> Int> = run { val o = object { fun z(): String = 1 }; listOf({ it }) }
+fun argumentOfLocal(): List<(Int) -> Int> = run { fun z(x: Int): Int { return 1 }; z(""); listOf({ it }) }
+fun wrongReturnType(): List<(Int) -> String> = run { val n = 1; listOf({ it + n }) }

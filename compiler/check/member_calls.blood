@@ -19,47 +19,55 @@ fn leaving_out(functions: arena.Row<types.FunSymPtr>, is_out: (types.FunSymPtr) 
     if functions.any_match({ f => is_out(f) }) { functions.duplicate().remove_matching({ f => is_out(f) }) } else { functions }
 }
 
-/// Checks a call of a member or an extension on a value of the type `receiver`.
-pub fn CheckerPtr.java_call(c: CheckerPtr, x: syntax.CallPtr, member: syntax.MemberPtr, receiver: types.Type, want: types.Type, sink: Option<SystemPtr>) -> types.Type needs { arena.Memory } {
+/// Checks a call of a member or an extension on a value of the type `receiver`. Returns the type of the call, and that of the value
+/// as the called function takes it: another one of the types that the value has, if the function is a member of that.
+fn CheckerPtr.java_call(c: CheckerPtr, x: syntax.CallPtr, member: syntax.MemberPtr, receiver: types.Type, want: types.Type, sink: Option<SystemPtr>) -> (types.Type, types.Type) needs { arena.Memory } {
     let name = member.get().name
     let class = c.class_of_type(receiver)
     // toString() and hashCode() of a class that the code can't see, as a library's internal class, are those of Any, which it can, to K2.
     // equals isn't: K2 reports it.
     let is_of_any = (name.is("toString") || name.is("hashCode")) && x.get().args.len() == 0
-    if is_of_any && class is .Some(class) && c.invisible_library_class(class) { return c.java_call(x, member, types.ANY_TYPE, want, sink) }
+    if is_of_any && class is .Some(class) && c.invisible_library_class(class) {
+        let (t, _) = c.java_call(x, member, types.ANY_TYPE, want, sink)
+        return (t, receiver)
+    }
     // A class that isn't there has no members, to K2 too.
     let class = class ?? {
         c.refuse(member.get().expr_base.p, checks.MemberCallProblem.Unresolved.error(), [name.to_str()])
-        return c.refused_call(x)
+        return (c.refused_call(x), receiver)
     }
     if is_missing_dep(.Some(class)) {
         c.refuse(member.get().expr_base.p, checks.MemberCallProblem.Unresolved.error(), [name.to_str()])
-        return c.refused_call(x)
+        return (c.refused_call(x), receiver)
     }
-    if !c.usable(class, member.get().expr_base.p) { return c.refused_call(x) }
+    if !c.usable(class, member.get().expr_base.p) { return (c.refused_call(x), receiver) }
     let element = java_annotation_element(class, name)
     if element is .Some(element) {
         c.refuse(member.get().expr_base.p, checks.MemberCallProblem.NotAFunction.error(), [name.to_str(), c.shown(c.kclass_of_java(element.get().ret))])
-        return c.refused_call(x)
+        return (c.refused_call(x), receiver)
     }
     let hiding = c.hiding_exts(name, receiver, x)
-    if hiding.len() > 0 { return c.resolve(x, hiding, want, sink) }
+    if hiding.len() > 0 { return (c.resolve(x, hiding, want, sink), receiver) }
     let call = MemberCall { c: c, x: x, member: member, receiver: receiver, class: class, want: want, sink: sink }
     let has_names = names_arguments(x)
     let methods = call.candidates()
-    let t = if methods.len() == 0 { call.resolve_without_members() } else { call.resolve_with(methods) }
+    let others = call.members_of_other_types(methods, true)
+    // As in K2, all are candidates if none takes the arguments: `t.f(null)` of an `f(x: Int)` and an `f(x: String)` isn't a wrong argument for the first.
+    if others.is_empty() && methods.len() > 0 && !c.any_may_take(methods, x) { others = call.members_of_other_types(methods, false) }
+    methods = leaving_out(methods, { f => others.any({ other => c.same_params(receiver, f, other.callee.f) && call.comes_before(other.callee.f, f) }) })
+    let t = if methods.len() == 0 && others.is_empty() { call.resolve_without_members() } else { call.resolve_with(methods, others) }
     if has_names { c.ambiguous_named_args(x, class, receiver) }
-    t
+    if x.get().sym is .Some(called) && !methods.contains(called) {
+        for other in others { if called.get().owner == other.callee.f.get().owner { return (t, other.receiver) } }
+    }
+    (t, receiver)
 }
 
 /// The members that the call may be of.
 priv fn MemberCall.candidates(call: MemberCall) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
     let (c, x, name) = (call.c, call.x, call.member.get().name)
     // Each bound of the declared type of a value that is smart cast has a say (see `declared_class`).
-    let declared = bounds_or_self(c.type_before_cast(call.member).non_null())
-    let also = arena.Row<types.ClassSymPtr> {}
-    for bound in declared.view() { if c.class_of_type(bound) is .Some(class) { also.push(class) } }
-    let visible = c.accessible(.Some(call.class), c.java_methods(call.class, name), also)
+    let visible = c.accessible(.Some(call.class), c.methods_on(call.receiver, call.class, name), c.classes_of_bounds(c.type_before_cast(call.member).non_null()))
     let methods = c.low_priority_gives_way(c.callable_on(visible, call.member), name, call.receiver, x)
     // A member that is deprecated with level HIDDEN is no candidate, so an extension of its name is called: Material3's
     // `ExposedDropdownMenuBoxScope.ExposedDropdownMenu(expanded, ...) { }`.
@@ -78,6 +86,12 @@ priv fn MemberCall.candidates(call: MemberCall) -> arena.Row<types.FunSymPtr> ne
         return arena.Row.of<types.FunSymPtr>([char_sequence_get(c.get().u.get().library.classes.class(arena.text("java/lang/CharSequence")))])
     }
     methods
+}
+
+fn CheckerPtr.classes_of_bounds(c: CheckerPtr, t: types.Type) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
+    let classes = arena.Row<types.ClassSymPtr> {}
+    for bound in bounds_or_self(t).view() { if c.class_of_type(bound) is .Some(class) { classes.push(class) } }
+    classes
 }
 
 /// A modifier that a function needs for some calls.
@@ -126,6 +140,141 @@ priv fn CheckerPtr.with_declared_protected(c: CheckerPtr, m: syntax.MemberPtr, c
     found
 }
 
+/// A member that a call may be of, and the type of the value that has it.
+@derive(Copy)
+priv struct MemberOfType { receiver: types.Type, callee: Callee }
+
+/// What the call may be of beside `known`, the members of the class: the members of the other types that the value is known to be of by
+/// its bounds or by smart casts, and of the type that it is declared with. As in K2, they are all candidates, and the most specific one is
+/// called: for a `f(x: String)` of the declared type and a `f(x: Any)` of the one of a smart cast, `f("")` is the first. Of two with the same
+/// parameters, one can come before the other. A protected one has to be visible on a value of its type. If `is_taking`, it leaves out those that
+/// can't take the arguments.
+priv fn MemberCall.members_of_other_types(call: MemberCall, known: arena.Row<types.FunSymPtr>, is_taking: bool) -> Vec<MemberOfType> needs { arena.Memory } {
+    let (c, x, member, name) = (call.c, call.x, call.member, call.member.get().name)
+    let found: Vec<MemberOfType> = []
+    let whole = syntax.node(member.get().x).type().non_null()
+    let declared = c.type_before_cast(member).non_null()
+    if !whole.is_param() && declared.kind == .Invalid { return found }
+    let (parts, declared_classes, all_classes) = (bounds_or_self(whole), c.classes_of_bounds(declared), c.classes_of_receiver(member, whole))
+    if declared.kind != .Invalid { parts = parts.with_all(bounds_or_self(declared)) }
+    for part in parts.view() {
+        let class = c.class_of_type(part) ?? { continue }
+        if class == call.class || is_missing_dep(.Some(class)) { continue }
+        let functions = c.callable_on(c.accessible(.Some(class), c.methods_on(part, class, name), arena.Row<types.ClassSymPtr> {}), member)
+        functions = leaving_out(functions, { f =>
+            let is_known = known.any_match({ g => f == g || c.same_params(whole, f, g) && call.gives_way_to(f, g) })
+                || found.any({ other => f == other.callee.f || c.same_params(whole, f, other.callee.f) && call.gives_way_to(f, other.callee.f) })
+            let is_unseen = f.get().hidden || f.get().private && !has_private(all_classes, f) && !has_private(declared_classes, f) || c.is_protected_from_code(f, class)
+            is_known || is_unseen || (if c.needed_modifier(x) is .Some(modifier) { !modifier.is_of(f) } else { false }) || is_taking && !c.may_take(f, x)
+        })
+        if functions.len() == 0 { continue }
+        found = [other for other in found if !functions.any_match({ f => c.same_params(whole, f, other.callee.f) && call.comes_before(f, other.callee.f) })]
+        if names_arguments(x) { functions = c.with_kotlin_names(class, part, functions) }
+        for callee in c.named_callees(x, class, part, functions).view() { found.push(MemberOfType { receiver: part, callee: callee }) }
+    }
+    found
+}
+
+/// The classes of the type `whole` of the receiver of `m`, in the order in which K2 looks among them for that of a private member: those of its
+/// smart casts come before those of the type that it's declared with.
+fn CheckerPtr.classes_of_receiver(c: CheckerPtr, m: syntax.MemberPtr, whole: types.Type) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
+    let classes = c.classes_of_bounds(whole)
+    let declared = c.smart_cast_from(m.get().receiver(), syntax.node(m.get().x).type()) ?? { return classes }
+    let before = c.classes_of_bounds(declared.non_null())
+    classes.remove_matching({ class => before.contains(class) }).with_all(before)
+}
+
+/// Whether `f`, a member of another type of the value, isn't a candidate beside `g`, which has the same parameters.
+priv fn MemberCall.gives_way_to(call: MemberCall, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if f.get().private || g.get().private { call.comes_before(g, f) } else { !call.comes_before(f, g) }
+}
+
+/// Whether `f` is called in place of `g`, which has the same parameters and is of another type of the value. As in K2, a value of both types has the one with
+/// the narrower result, but a private function isn't joined with others: one of the type that the value is declared with gives way to one of a smart cast,
+/// and otherwise the call is ambiguous.
+priv fn MemberCall.comes_before(call: MemberCall, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let (c, member) = (call.c, call.member)
+    if f.get().private || g.get().private { return c.is_of_declared_type(member, g) && !c.is_of_declared_type(member, f) }
+    c.has_narrower_result(f, g)
+}
+
+/// Whether the type that the receiver of `m` has without its smart cast has `f`. If it can be null, the smart cast gives the value its members.
+priv fn CheckerPtr.is_of_declared_type(c: CheckerPtr, m: syntax.MemberPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let owner = f.get().owner ?? { return false }
+    let declared = c.type_before_cast(m)
+    !f.get().ext && !types.may_be_null(declared) && c.classes_of_bounds(declared).any_match({ class => is_or_extends(class, owner) })
+}
+
+/// Those of `candidates` of the call `x`, none of which is the most specific, that K2 goes on to compare, also if none takes the arguments: only those that a smart cast gives the receiver, if
+/// there are any. `s.f("")` of an `s: S` that is a `C` is the `f(x: Any)` of `C`, not the `f(x: String?)` of `S`. The functions that `C` inherits from a generic
+/// class are others than those of `S` to K2, so that the call stays ambiguous. So is one that joins the `f` of `S` and that of another supertype.
+fn CheckerPtr.preferring_cast<T: std.Copy>(c: CheckerPtr, x: syntax.CallPtr, candidates: arena.Row<T>, called: (T) -> types.FunSymPtr) -> arena.Row<T> needs { arena.Memory } {
+    let .Member(m) = syntax.node(x.get().fun) else { return candidates }
+    preferring(candidates, { candidate =>
+        let f = called(candidate)
+        let is_generic = f.get().owner is .Some(owner) && owner.get().type_params.len() > 0
+        is_generic && !f.get().private || !c.is_of_declared_type(m, f) || c.is_joined_by_cast(m, f)
+    })
+}
+
+/// The function that a class has for given parameters: one that it declares or inherits, or a new one of the class `joined_in`, in which K2 joins
+/// those that several of its supertypes have. `function` is one of these then.
+@derive(Copy)
+priv struct MemberLike { function: types.FunSymPtr, joined_in: Option<types.ClassSymPtr> = .None }
+
+priv fn MemberLike.is_same(m: MemberLike, other: MemberLike) -> bool {
+    if m.joined_in.is_some() || other.joined_in.is_some() { m.joined_in == other.joined_in } else { m.function == other.function }
+}
+
+/// The function of `class` with the parameters of `f` for a value of the type `t`.
+priv fn CheckerPtr.member_like(c: CheckerPtr, t: types.Type, class: types.ClassSymPtr, f: types.FunSymPtr) -> Option<MemberLike> needs { arena.Memory } {
+    class.ensure()
+    let own = methods_named(class, f).find({ g => g.get().owner == .Some(class) && !g.get().static && !g.get().private && (f == g || c.same_params(t, f, g)) })
+    if own is .Some(own) { return .Some(MemberLike { function: own }) }
+    let found: Option<MemberLike> = .None
+    for above in direct_supers(class).view() {
+        let other = c.member_like(t, above, f) ?? { continue }
+        let known = found ?? {
+            found = .Some(other)
+            continue
+        }
+        if !known.is_same(other) { found = .Some(MemberLike { function: if c.has_narrower_result(other.function, known.function) { other.function } else { known.function }, joined_in: .Some(class) }) }
+    }
+    found
+}
+
+/// Whether the type of the smart cast of the receiver of `m` has another function with the parameters of `f`, a member of the type that it's
+/// declared with, which isn't a candidate itself: one that joins `f` with others, or that of another part of the type, unless `f` has the
+/// narrower result.
+priv fn CheckerPtr.is_joined_by_cast(c: CheckerPtr, m: syntax.MemberPtr, f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if f.get().private { return false }
+    let t = syntax.node(m.get().x).type().non_null()
+    let known_classes = c.classes_of_bounds(t)
+    // To K2, an `S` that is an `I` is both, and `t` is only the `I`.
+    let parts = bounds_or_self(t).with_all(c.only_declared_bounds(m, t).remove_matching({ bound =>
+        let class = c.class_of_type(bound) ?? { return true }
+        known_classes.any_match({ known => is_or_extends(known, class) })
+    }))
+    parts.any_match({ part =>
+        let class = c.class_of_type(part) ?? { return false }
+        let found = c.member_like(part, class, f) ?? { return false }
+        let is_known = bounds_or_self(c.type_before_cast(m).non_null()).any_match({ before =>
+            let declared_class = c.class_of_type(before) ?? { return false }
+            if c.member_like(before, declared_class, f) is .Some(other) { found.is_same(other) } else { false }
+        })
+        let joins_it = found.joined_in is .Some(joined_in) && is_or_extends(joined_in, f.get().owner_class())
+        !is_known && (joins_it || parts.len() > 1 && !c.has_narrower_result(f, found.function))
+    })
+}
+
+/// Whether the result of `f` is a proper subtype of that of `g`.
+priv fn CheckerPtr.has_narrower_result(c: CheckerPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
+    peek_fun(f)
+    peek_fun(g)
+    let (a, b) = (f.get().ret, g.get().ret)
+    f.get().resolved && g.get().resolved && !a.has_params() && !b.has_params() && c.subtype(a, b) && !c.subtype(b, a)
+}
+
 // Without a member
 
 /// Resolves the call if no member is a candidate: to an extension, or to an error by what the name means instead.
@@ -133,7 +282,7 @@ priv fn MemberCall.resolve_without_members(call: MemberCall) -> types.Type needs
     let (c, x, member, name) = (call.c, call.x, call.member, call.member.get().name)
     let extensions = c.ext_callees_for(name, call.receiver, .Some(x))
     if extensions.len() > 0 { return c.resolve(x, extensions, call.want, call.sink) }
-    let unseen = c.java_methods(call.class, name)
+    let unseen = c.methods_on(call.receiver, call.class, name)
     if unseen.len() > 0 {
         // The code can't see them, or they are private in a supertype, from which the class doesn't inherit them.
         let t = c.resolve(x, c.named_callees(x, call.class, call.receiver, unseen), call.want, call.sink)
@@ -209,9 +358,10 @@ pub fn CheckerPtr.hidden_method_error(c: CheckerPtr, p: syntax.Pos, f: types.Fun
 
 // With members
 
-/// Resolves the call to one of the members, or to an extension that comes before them.
-priv fn MemberCall.resolve_with(call: MemberCall, methods: arena.Row<types.FunSymPtr>) -> types.Type needs { arena.Memory } {
+/// Resolves the call to one of the members, those of the class and of the `others`, or to an extension that comes before them.
+priv fn MemberCall.resolve_with(call: MemberCall, own: arena.Row<types.FunSymPtr>, others: Vec<MemberOfType>) -> types.Type needs { arena.Memory } {
     let (c, x, name) = (call.c, call.x, call.member.get().name)
+    let methods = if others.is_empty() { own } else { own.with_all(arena.Row.of<types.FunSymPtr>([other.callee.f for other in others])) }
     // The JDK's own members of collections come after extensions: `xs.forEach { }` is `Iterable.forEach` of Kotlin, if the lambda fits.
     // Those of Any don't: `x.hashCode()` isn't the extension `Any?.hashCode()`, which gives 0 for null. Nor does an ArrayList's
     // toArray(), which Kotlin's own collections don't have.
@@ -222,12 +372,14 @@ priv fn MemberCall.resolve_with(call: MemberCall, methods: arena.Row<types.FunSy
         })
         if extensions.len() > 0 { return c.resolve(x, extensions, call.want, call.sink) }
     }
-    let members = c.named_callees(x, call.class, call.receiver, methods)
+    let members = c.named_callees(x, call.class, call.receiver, own)
+    if !others.is_empty() { members = members.with_all(arena.Row.of<Callee>([other.callee for other in others])) }
     // Members that don't apply give way to extensions, as in Kotlin: Taggable's `tag(type)` to the extension `tag<T>()`, and BigDecimal's
     // `plus(MathContext)` to the operator `BigDecimal.plus(BigDecimal)`.
     let extensions = c.ext_callees_for(name, call.receiver, .Some(x))
     if extensions.any_match({ callee => is_platform_dependent_extension(callee.f) }) { extensions = extensions.duplicate().remove_matching({ callee => map_args(callee.f, x).is_none() }) }
-    if extensions.len() > 0 {
+    // As in K2, a member that names a class that isn't there is called, which is an error, before an extension.
+    if extensions.len() > 0 && !own.any_match({ f => c.missing_class_of(f).is_some() && c.takes_missing_class(f, call.receiver, x) }) {
         if call.gives_way(methods, members, extensions) { return c.resolve(x, extensions, call.want, call.sink) }
         // Resolving checks the arguments, but lambdas are checked once.
         if x.get().operator || !passes_lambda(x.get().args) { return call.resolve_either(members, extensions) }
@@ -319,11 +471,16 @@ priv fn is_in_lambda_body(argument: syntax.Node, at: syntax.Pos) -> bool needs {
     !at.before(start) && at.before(body.get().end)
 }
 
-/// The type of the call of a member: `get(key)` of a Java Map may be null, as Kotlin's `Map.get`, unless the Java class annotates it not to.
+/// The type of the call of a member: `get(key)` of a Java Map may be null, as Kotlin's `Map.get`, unless the Java class annotates it not to. A `get` of
+/// another type of the value, or one that a class in Kotlin declares, has its own type.
 priv fn MemberCall.with_null(call: MemberCall, t: types.Type) -> types.Type needs { arena.Memory } {
     let (c, x) = (call.c, call.x)
-    if !call.member.get().name.is("get") || x.get().args.len() != 1 || t.kind == .Invalid || !c.is_subclass_of(call.class, arena.text("java/util/Map")) { return t }
-    if x.get().sym is .Some(sym) && c.get().u.get().library.classes.non_null_annotated(sym.get().annotations) { t } else { t.nullable() }
+    if !call.member.get().name.is("get") || x.get().args.len() != 1 || t.kind == .Invalid { return t }
+    let sym = x.get().sym
+    let class = if sym is .Some(f) && f.get().owner is .Some(owner) { owner } else { call.class }
+    let is_in_kotlin = !class.get().external || class.get().from_kotlin && class.get().kotlin_name.is_empty()
+    if is_in_kotlin || !c.is_subclass_of(class, arena.text("java/util/Map")) { return t }
+    if sym is .Some(sym) && c.get().u.get().library.classes.non_null_annotated(sym.get().annotations) { t } else { t.nullable() }
 }
 
 // Members of Java's collections

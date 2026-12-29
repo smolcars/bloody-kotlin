@@ -5,10 +5,15 @@ namespace check
 pub fn CheckerPtr.call_bound(c: check.CheckerPtr, t: types.Type, x: syntax.CallPtr, m: syntax.MemberPtr) -> types.Type needs { arena.Memory } {
     let name = m.get().name
     let first = c.bound_with(t, { class => c.has_member_named(class, name) })
-    if types.Type.same(first, t) { return first }
+    let is_only = types.Type.same(first, t)
     let bounds = bounds_or_self(t)
     // Where all members lack the modifier that the call needs, it calls an extension that has it. That can be one of any bound.
-    if c.needed_modifier(x) is .Some(modifier) && !bounds.any_match({ bound => c.has_member_with(modifier, bound.non_null(), name) }) && c.has_extension_with(modifier, name, t, x) { return t }
+    if !is_only && c.needed_modifier(x) is .Some(modifier) && !bounds.any_match({ bound => c.has_member_with(modifier, bound.non_null(), name) }) && c.has_extension_with(modifier, name, t, x) { return t }
+    if c.bound_of_called_value(t, x, m) is .Some(bound) {
+        if !bounds.any_match({ known => types.Type.same(known, bound) }) { m.update { it => it.x = .Some(check.checked(m.get().receiver(), bound).as_node()) } }
+        return bound
+    }
+    if is_only { return first }
     if c.bound_past_private(t, c.class_of_type(first), m) is .Some(other) { return other }
     if x.get().names.len() > 0 { return first }
     if t.is_intersection() && x.get().args.len() > 0 {
@@ -28,6 +33,123 @@ pub fn CheckerPtr.call_bound(c: check.CheckerPtr, t: types.Type, x: syntax.CallP
         }
     }
     best
+}
+
+/// A property whose value a call may mean, seen through the bound that has it.
+@derive(Copy)
+priv struct ValueOfBound {
+    property: types.VarSymPtr
+    t: types.Type
+    bound: types.Type
+    /// Whether the type that the receiver is declared with has it, not only the one of a smart cast.
+    is_declared: bool
+}
+
+/// The bound of `t`, or of the type that the value is declared with, whose property `m` has the value that `x` calls, if one of them is private and no function
+/// of that name takes the arguments. As in K2, each value that takes the arguments fits. If they have one type, the first is called: those of the type that the
+/// value is declared with come before those of a smart cast, and private ones last. So `s.f()` of an `s: S` that is an `I` calls the private `f` of `S`, though
+/// `s.f` is the one of `I`. If their types differ, those of the smart cast are left.
+// shortcut: `.None` if the types of those that are left differ too, compare them as overloads when a call of such a value goes wrong
+priv fn CheckerPtr.bound_of_called_value(c: check.CheckerPtr, t: types.Type, x: syntax.CallPtr, m: syntax.MemberPtr) -> Option<types.Type> needs { arena.Memory } {
+    let name = m.get().name
+    let bounds = bounds_or_self(t)
+    if bounds.any_match({ bound => if c.class_of_type(bound) is .Some(class) { c.any_may_take(c.java_methods(class, name), x) } else { false } }) { return .None }
+    let (declared_classes, all_classes) = (c.classes_of_bounds(c.type_before_cast(m).non_null()), c.classes_of_receiver(m, t))
+    let values = arena.Row<ValueOfBound> {}
+    let has_own = false
+    for bound in bounds.with_all(c.only_declared_bounds(m, t)).view() {
+        let class = c.class_of_type(bound) ?? { continue }
+        if c.any_may_take(c.java_methods(class, name), x) { return .None }
+        let property = c.member_prop(.Some(class), name) ?? { continue }
+        let owner = property.get().owner ?? { continue }
+        let is_own = is_private_property(property)
+        if is_own && !has_private_of(all_classes, owner) && !has_private_of(declared_classes, owner) || !c.sees_property(property, class) { continue }
+        has_own = has_own || is_own
+        if inferring(property) { continue }
+        ensure_var(property)
+        let called = types.subst_apply(c.member_subst(bound, .Some(owner)), property.get().type)
+        values.push(ValueOfBound { property, t: called, bound, is_declared: declared_classes.any_match({ known => is_or_extends(known, owner) }) })
+    }
+    if !has_own { return .None }
+    let taking = values.remove_matching({ value => !c.invoke_takes(value.t, x) })
+    let left = if have_one_type(taking) { taking } else { taking.remove_matching({ value => value.is_declared }) }
+    if left.len() == 0 || !have_one_type(left) { return .None }
+    let best = left.at(0)
+    for value in left.view() {
+        let is_earlier = if value.is_declared == best.is_declared { is_private_property(best.property) && !is_private_property(value.property) } else { value.is_declared }
+        if is_earlier { best = value }
+    }
+    .Some(best.bound)
+}
+
+/// Whether all values surely have the same type for K2. An `Int.() -> Unit` is an `(Int) -> Unit` here, but an `(x: Int) -> Unit` isn't.
+priv fn have_one_type(values: arena.Row<ValueOfBound>) -> bool needs { arena.Memory } {
+    if values.len() < 2 { return true }
+    let t = without_receivers(values.at(0).t)
+    let names = names_of_value(values.at(0)) ?? { return false }
+    !values.any_match({ value => !types.Type.same(t, without_receivers(value.t)) || !(names_of_value(value) is .Some(other) && other == names) })
+}
+
+/// `t` with the same functions, but none with a receiver: it's their first parameter.
+priv fn without_receivers(t: types.Type) -> types.Type needs { arena.Memory } {
+    let plain = types.Type { has_receiver: false, ..t }
+    if t.is_param() || t.args.is_empty() { return plain }
+    types.Type { args: types.make_args(arena.Row.of([types.Arg { t: without_receivers(a.t), ..a } for a in t.args.list().view()])), ..plain }
+}
+
+/// The names of the parameters of all functions in the type of a value, empty where there is none, or `.None` if its declaration doesn't write them all out.
+// shortcut: `.None` for a typealias, a library's property and a type that something else than a lambda gives. The value of the smart cast is called then, though
+// kotlinc knows the names. Keep them in `types.Type` when such a call goes wrong.
+priv fn names_of_value(value: ValueOfBound) -> Option<Vec<str>> needs { arena.Memory } {
+    let count = count_functions(value.t)
+    let written = WrittenFunctions { count: 0, names: [] }
+    match syntax.node(value.property.get().decl) {
+        .PropDecl(d) => {
+            if d.get().type is .Some(ref) {
+                written.add(ref)
+            } else if count == 1 && syntax.node(d.get().init) is .Lambda(_) {
+                return .Some(["" for _ in 1..value.t.args.len()])
+            }
+        }
+        .CtorParam(d) => { if d.get().param.type is .Some(ref) { written.add(ref) } }
+        _ => {}
+    }
+    if written.count == count { .Some(written.names) } else { .None }
+}
+
+priv fn count_functions(t: types.Type) -> i64 needs { arena.Memory } {
+    let count = if t.is_func() { 1i64 } else { 0 }
+    if t.is_param() { return count }
+    for a in t.args.list().view() { if a.variance != .Star { count += count_functions(a.t) } }
+    count
+}
+
+/// The functions that are written in a type, `(x: Int) -> Unit`, and the names of their parameters.
+priv struct WrittenFunctions { count: i64, names: Vec<str> }
+
+/// Adds those in `ref`. A receiver and a context parameter are parameters without a name.
+priv fn WrittenFunctions.add(mut w: WrittenFunctions, ref: syntax.TypeRefPtr) needs { arena.Memory } {
+    let unnamed = ref.get().contexts.duplicate()
+    if ref.get().recv is .Some(receiver) { unnamed.push(receiver) }
+    for part in unnamed.view() {
+        w.names.push("")
+        w.add(part)
+    }
+    for i in 0..ref.get().params.len() {
+        w.names.push(function_parameter_name(ref, i).to_str())
+        w.add(ref.get().params.at(i))
+    }
+    if ref.get().ret is .Some(result) {
+        w.count += 1
+        w.add(result)
+    }
+    for argument in ref.arguments().view() { if argument.get().type is .Some(written) { w.add(written) } }
+}
+
+/// The bounds of the type that the receiver of `m` is declared with whose classes `t`, its type after a smart cast, doesn't name.
+fn CheckerPtr.only_declared_bounds(c: check.CheckerPtr, m: syntax.MemberPtr, t: types.Type) -> arena.Row<types.Type> needs { arena.Memory } {
+    let known_classes = c.classes_of_bounds(t)
+    bounds_or_self(c.type_before_cast(m).non_null()).duplicate().remove_matching({ bound => if c.class_of_type(bound) is .Some(class) { known_classes.contains(class) } else { true } })
 }
 
 /// The first bound of `t` with a function `m` that the code sees, if `first`, the class of a bound before it, only has those that are private in its

@@ -286,8 +286,39 @@ that returns one. None has a fix planned yet.
 - For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
   JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
   calls `toString`, as both do for 1.8.
+- `private val x = 1` or `val x = 1` beside a `const val x = 2` or a `@JvmField val x = 2` in the companion
+  object, both of one type, gives a class with two such fields, which can't be loaded. So does a property
+  named like a field that the compiler adds: `this$0` in an inner class, `$$delegate_0` beside a delegation
+  or `$$delegatedProperties` beside a delegated property. JetBrains' renames one of them.
+- `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
+  one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
+  in the object.
+- With `interface Base { fun p(x: String?) = "B" }`, `interface I : Base { fun p(x: Number) = "I" }`,
+  `open class S : Base` and `class C : S(), I`, `C().p("")` fails with a `ClassCastException`, as `C` gets a
+  method that passes the `String` to `p(x: Number)`. For a `p(x: Any)`, `C().p(null)` calls that one. It's
+  right without `S`.
+- `if (this is Collection<*>) size` in a class with a `private val size` of the same type reads the private
+  one, and JetBrains' that of the collection. `s.size` is right.
+- `s.g(1)` for an `s: Any` that is cast to `S` and to `J`, where `S` has a `private val g: (Int) -> String` and
+  `J` a `val g: (Any) -> String`, calls the one of `J`, and JetBrains' the one of `S`. An `s: S` or a `T : S` that is
+  a `J` is right.
+- `s.f()` for an `s: S` that is a `J`, where both have an `f` with a function in it, and the one of `S` is private,
+  calls the one of `J` in these cases, and JetBrains' that of `S`: the type of one is written with a typealias, comes from
+  a library or from another property. Both have a class with one `invoke`, such as `Inv` and a `Sub : Inv`. `s` is also a
+  `K` whose `f` has a wider type. Or `s` is cast outside of the `s.run { f("") }` that calls it, and the `f` of `J` takes
+  a `CharSequence`. If `S<T>` has the `f: (T) -> String` and the one of `J` takes an `Int`, ours calls the one of `S`
+  for a `C : S<Int>(), J`, and JetBrains' that of `J`.
+- The same with other receivers: for a `T : J, T : S`, ours always calls the one of `J`, and JetBrains' that of `S` if
+  the types differ. For `if (this is J) f(1)`, where the types differ only in a parameter's name, `*` and `Any?`, a projection
+  or `Int?` and `Int`, ours calls the one of `S`, and JetBrains' that of `J`. A `Function1<Int, String>` is an
+  `(Int) -> String` for JetBrains', which ours doesn't know here, nor the type of `{ x: Int -> { y: Int -> "S" } }`.
+- `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with
+  a `VerifyError` when it's used.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
   `NullPointerException`.
+- A Java null for a type argument `Unit` turns into `Unit` in `j.list()[0]` for a
+  `List<T> list()`, in the `x` of `J.F<Unit> { x -> println(x) }`, and in
+  `val u: Unit = j.get()`. JetBrains' keeps it. `println(j.get())` is right.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
@@ -485,6 +516,8 @@ that returns one. None has a fix planned yet.
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
   throws. So do a parameter of `T : Named?` and a list's `add`.
+- `println(b.fold { it?.length })` for a Java `<R> R fold(Function<T, R> f)`: JetBrains'
+  chooses `println(Int)` and throws for null, ours prints `null`.
 - A parameter `x` of the type `Nothing`, which only an unchecked cast or reflection can give a
   value. Where a suspend or private function or a suspend lambda reads it, as in `h(x)` for a
   `fun h(x: Any?)`, ours throws a `KotlinNothingValueException`, and JetBrains' uses the value.
@@ -526,6 +559,12 @@ that returns one. None has a fix planned yet.
 - `class R : K(), J<Int>`, where `K` implements `ClosedRange<Int>` and Java's
   `J<T> extends ClosedRange<T>` declares `boolean contains(T value)`. JetBrains' says that `R`
   doesn't implement it.
+- `J.same(t).length` for a `t: T` with `T : CharSequence?` and a Java
+  `static <T> T same(T t)`, where the bound is an interface. With `T : String?` ours
+  refuses it, too.
+- `c::isOpen.get()` for a Java method `isOpen()`, whose property has no reference in Kotlin.
+- `s.v(1)` where `S` has a private `v` of a class with an `invoke(Int)` and `J` a `val v: (Int) -> String`, for an
+  `s: S?` that is a `J`, an `s: Any` that is cast to both, and a `T : S, T : J`. For JetBrains' it's ambiguous.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -542,10 +581,9 @@ that returns one. None has a fix planned yet.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
-- `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
-  `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
-- `override fun annotationType()` in a class that extends `Annotation`, for the same
-  reason: Kotlin's has no such member. Ours even asks for it.
+- `override fun annotationType()` in a class that extends `Annotation`. Kotlin's has no
+  such member, but ours takes Java's interface for it and even asks for the method.
+- `@A(a("x"))` with `import kotlin.arrayOf as a`.
 - `class K : Exception(), J` for a Java `interface J { Throwable getCause(); }`. Kotlin's
   `Throwable` has only the property `cause`, so kotlinc misses the method.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
@@ -607,10 +645,6 @@ that returns one. None has a fix planned yet.
   `tools/apps/` doesn't pass the fragments of a multiplatform module on, so the
   common code isn't checked on its own. For the same reason, platform code may
   use annotations that only common code can, such as `@ThreadLocal`.
-- `Inner` in a Java class that extends a Kotlin `KBase`, where the superclass of
-  `KBase` is an alias of `Outer<String>`. Inside a class that extends
-  `Outer<Integer>`, ours takes it as `Outer<Integer>.Inner`, so `val n: Int =
-  read().get()` compiles and then throws a `ClassCastException`.
 - `internal inline fun use(b: () -> String) = log(b())` for a `log` that a
   `private companion object : Logger()` inherits. A call from another file fails
   with a `NoSuchMethodError`.
@@ -625,6 +659,8 @@ that returns one. None has a fix planned yet.
 - `val y = run { if (x is A?) x else return x }; return y` for an `x: T` in a function that returns a
   `T`, and `val y = x ?: if (x is A?) x else return x`: `y` is an `A? & T?` or a `T?` for JetBrains', as
   the other branch gives no value. It is sound, and refused without the `run` and the `?:`.
+- `a.f(null)` for a Java source's `f(Gone g)` and `f(String s)`, where the class `Gone` isn't there: ours calls
+  the second, and for JetBrains' the call is ambiguous.
 
 **Crashes on invalid code**
 
@@ -636,11 +672,6 @@ that returns one. None has a fix planned yet.
   extends X<T>`, and a Java class that extends one of them: the compiler never
   ends. JetBrains' compiles it. javac can't write such classes in one run. The
   same with a Java source `B` that extends a library's `C`, which extends `B`.
-- `KG<Long>.KIn.Inner` in a Java source, for a Kotlin `inner class KIn :
-  Outer<T>()` in `KG<T>`: ours doesn't find the type, so any use of it is
-  accepted.
-- `fun B.local() {}` in a function, called as `with("K") { local() }` without a `B`:
-  "operand stack underflow" in code generation instead of an error at the call.
 
 **Slow**
 
@@ -672,6 +703,10 @@ that returns one. None has a fix planned yet.
 - `@N(x = 1, 2)` for a Java annotation `N`: ours says that named and positional
   arguments can't be mixed, and JetBrains' that Java annotations take only named
   ones. For `@N(value = "b", 1)`, ours says both.
+- `@JvmStatic override fun toString()` in the companion of a data class: ours says ACCIDENTAL_OVERRIDE,
+  and JetBrains' CONFLICTING_JVM_DECLARATIONS, also at the class.
+- `@JvmStatic val size` in the companion of a subclass of `ArrayList`, and `@JvmStatic fun getLength()` in
+  that of a value class with `CharSequence by x`: ours only says that the class has the method twice.
 - Two messages with the same text on one line are printed once, as for `"\q\q"`.
 - Parcelize's own messages have other texts and positions.
 - For `class A : Unit()` ours says SUPERTYPE_NOT_A_CLASS_OR_INTERFACE, and
@@ -786,7 +821,6 @@ that returns one. None has a fix planned yet.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
-- `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
 - `::f` where the class has a property `f` and the class around it a function `f`.
 - `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
@@ -826,12 +860,11 @@ that returns one. None has a fix planned yet.
   a library's interface that has nothing to do with it, for want of the same definition.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
-- `import kotlin.arrayOf as a`, and the same for the other functions that make
-  arrays.
 - `if (c) requireNotNull(Box()) else ...` beside a function of the program
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
 - `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
   "ambiguous call". Tables of the Exposed library have such overloads.
+- `buildList { this += J.same(4u) }` for a Java `static <T> T same(T t)`: "ambiguous call".
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.
@@ -846,24 +879,17 @@ that returns one. None has a fix planned yet.
 - `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the
   `if` is accepted.
 - `J.get()!!` at the end of a branch whose value isn't used.
-- `S().N<Byte>()` for an inner class `N<U>` of a Java class: ours drops the type
-  argument, so `first()` is an `Any!` and not a `String!`.
-- `Mark`, an inner class that a Java class inherits from a Kotlin `inner class
-  KSC : KeyCursor()`: "cannot access class 'Mark'".
-- A `String` from `Inner` in a Java source whose class extends `Outer<String>`,
-  where the source names `Inner` in a static class: ours takes it as raw.
-- A Java field of type `T.Inner` for a `T extends Outer<String>`: ours takes it
-  as `T`.
 - `run { if (c) J.get() else throw e }`, also with a generic Kotlin function.
 - `run { try { when { c -> 1 } } finally { } }`, a `when` without an `else` at the end
   of a `try` whose value is one.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.
-- `import kotlin.Int.Companion`. Importing its members works.
-- An extension of `Enum.Companion` called as `Enum.ext()`.
+- `s.g(1)` for an `s: Q` that is a `Z`, where `Q` has a `fun g(x: Int)` beside a `private val g: (String) -> String`
+  and `Z` a `val g: (String) -> String`. JetBrains' calls the function.
+- `if (this is J) k(1)` in a class with a `private val k: (Int) -> String`, where `J` has a `val k: (String) -> String`.
+  `this.k(1)` works.
+- `s.k(::two)` and `s.k(fun(): Int { return 3 })` for a private `k` of `S`, where `s` is a `J` with a `k` that doesn't take them.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
-- `with(C()) { f() }` if C has `f` from an interface and a superclass has a
-  private one.
 - `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
   the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
   `getFoo` that calls A's; ours reports a clash.
@@ -941,6 +967,9 @@ that returns one. None has a fix planned yet.
 
 **Missing warnings**
 
+- `super` in a class that extends `java.lang.Object`, as a use of a class that Kotlin's `Any` stands for.
+- The unused value of `i.compareTo(null)` for a Java source's class that declares or inherits a `compareTo(Gone)`, where
+  the class `Gone` isn't there. The error about that class is given.
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
 - A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of

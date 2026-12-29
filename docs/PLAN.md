@@ -483,6 +483,12 @@ that returns one. None has a fix planned yet.
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
   throws. So do a parameter of `T : Named?` and a list's `add`.
+- A parameter `x` of the type `Nothing`, which only an unchecked cast or reflection can give a
+  value. Where a suspend or private function or a suspend lambda reads it, as in `h(x)` for a
+  `fun h(x: Any?)`, ours throws a `KotlinNothingValueException`, and JetBrains' uses the value.
+  In other functions and lambdas JetBrains' refuses a `null` with a `NullPointerException`, also
+  if nothing reads `x`, and ours doesn't then. A lambda given another object throws a
+  `ClassCastException` with JetBrains' and runs with ours if nothing reads `x`.
 
 **Accepted, but refused by JetBrains'**
 

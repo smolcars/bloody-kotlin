@@ -339,8 +339,6 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- A member of a library's value class with parameters of function types of different
-  arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
 - `java.lang.Throwable("x")` is Kotlin's `Throwable` for ours, also in the metadata of a
   library's `val x = java.lang.Throwable("x")`.
 - JetBrains' library has a `suspend inline fun f(): V = g() ?: h()`, with `V` a value class
@@ -429,6 +427,11 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `copyOf(listOf(1))` with `import java.util.List.*` and `import java.util.Set.*`, which is
+  ambiguous, as are the static methods that two star imports of other Java classes give.
+- `K.valueOf(K::class.java, "A")` for a Java enum `K`.
+- Reading an imported static field `n` of a Java class that needs an opt-in. `n = 1` and
+  `J.n` are reported.
 - `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
@@ -436,10 +439,6 @@ that returns one. None has a fix planned yet.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
-- A `when` on a value of a sealed type in the `else` branch of another `when` on
-  the same value doesn't have to be exhaustive:
-  `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
-  throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
 - After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
   `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
   between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
@@ -609,6 +608,14 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
+  JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
+  returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
+- `count = 4` with an import of `J.count`, a static field of a Java class `J` that isn't
+  imported itself: `J` is unresolved.
+- `::f` with an import of `J.f`, a static method, and
+  `val c: (Int) -> Any = java.util.List<Int>::of`.
+- `import kotlin.String as KS`.
 - `!r.let { R(2) }` with a class `R` that has its own `operator fun not()`: the lambda is
   expected to give a `Boolean`.
 - `l += run { 1 }` for a `val l: MutableList<Any>`: "ambiguous".
@@ -620,7 +627,6 @@ that returns one. None has a fix planned yet.
   initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
 - `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
   what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
-- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
 - `y.v.q()` after `if (y?.v !is Q?) return` and `if (y?.v != null)`, or after `val n = y?.v` and
   `if (n !is Q) return`: ours keeps what it knows of `y?.v` only if that says that it isn't null.
   JetBrains' also reads `y?.v` as a `Q?` then, but not as an argument, an operand of `?:` or `!!`,
@@ -655,10 +661,6 @@ that returns one. None has a fix planned yet.
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
-- `when (x) { !is Int, !in 1..9 -> ... }`: the later conditions of a branch don't know
-  the smart cast of those before.
-- `when (x) { is String, !is Int -> 0; else -> x + 1 }`: the later branches don't know
-  that `x` is an `Int`.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
 - `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
 - `::f` where the class has a property `f` and the class around it a function `f`.
@@ -824,6 +826,8 @@ that returns one. None has a fix planned yet.
 
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
+- A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of
+  an object ours reports one, and JetBrains' doesn't.
 
 **Other order of messages**
 

@@ -53,8 +53,9 @@ change to closures. `blood check` alone doesn't prove that they compile.
 
 With `-serve` the compiler reads one JSON array of arguments per line and
 answers each with a JSON object. It keeps the libraries it has read. Nothing
-is freed, so once its heap reaches 512 MiB the server sets `exit` in the answer
-and ends, as it does after a failure that isn't a diagnostic. The client then
+is freed, so once its heap is twice as large as after it last read a class path,
+but at least 256 and at most 512 MiB, the server sets `exit` in the answer and
+ends, as it does after a failure that isn't a diagnostic. The client then
 starts another for its next compile, and must not send a request before it has
 the answer to the one before. The [source](../compiler/cmd/kc/serve.blood)
 describes the protocol.
@@ -74,7 +75,7 @@ proof check-server
 ```
 
 It sends 24 compiles of a generated 31-file program to a server, runs
-each result on the JVM and fails if a server takes more than 1 GiB.
+each result on the JVM and fails if a server takes more than 512 MiB.
 It also covers a 301-file program, changing class paths, diagnostics,
 syntax errors and hundreds of small compiles. `proof check-files` covers
 a broken request.

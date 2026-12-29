@@ -227,7 +227,6 @@ fun <T> h(x: T) where T : P, T : Q {
 }
 // CASE: a qualifier from two star imports
 // NAMES:
-// ONLY JETBRAINS: test3.kt:3:19: UNRESOLVED_REFERENCE
 // FILE: some/Map.kt
 package some
 

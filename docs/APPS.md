@@ -110,6 +110,9 @@ matrix, put a Git checkout in `apps` under the work folder and name its tasks.
 the project's own compiler, with both, and `--ignore-plugin` leaves out a
 compiler plugin that only those tasks need. `--init` adds a Gradle init script that
 the project needs, and `--exclude` leaves out a task, also with both.
+`--once` runs a task only in the first build, which doesn't count, such as one that
+compiles C++. `--keep` names the folder in a module's `build` where it writes, so
+that it stays for the clean builds.
 
 Each compiler gets a fresh copy of the checkout, and both use one Gradle daemon
 with 4 workers and a heap of 4 GB, unless `--workers` and `--heap` say

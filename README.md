@@ -18,8 +18,9 @@ We started with [kotlin-compiler-go](https://github.com/barteo/kotlin-compiler-g
 >
 > - **Expect new projects to fail.** It builds the nine apps we fixed it
 >   against. The two apps we held back as a surprise test both failed.
-> - **Tested on Apple Silicon.** Linux x86-64 passed the native tests and some
->   of the compiler tests. On Windows it has only compiled a few small programs.
+> - **Tested on Apple Silicon.** Linux x86-64 passed the native tests, some of
+>   the compiler tests and the unit tests of ten projects, six of them compiled
+>   only in part. On Windows it has only compiled a few small programs.
 > - **Kotlin 2.5.0 for the JVM and Android only.** No Kotlin/Native, JS or Wasm.
 > - **[Server mode](docs/RUNTIME.md#server-mode) is experimental.** Use a fresh
 >   process per compile for Android.
@@ -61,9 +62,10 @@ tests. A file compiled for two targets counts twice. Some apps needed small
 
 We also test against six projects that aren't apps, and against two more apps,
 Pocket Casts and Nextcloud. bloody-kotlin compiles KotlinPoet and ktfmt in full.
-Of the others it can't compile every module yet, so JetBrains' compiler builds
-the rest. Every unit test we ran ends as with JetBrains Kotlin, including
-ktlint's one failure.
+It can't compile all of the others yet, so JetBrains' compiler builds the rest.
+Every unit test we ran ends as with JetBrains Kotlin, including ktlint's one
+failure. In OkHttp, 3,744 of the passed tests are in the module that JetBrains'
+compiler builds, with the tests themselves.
 
 | Project | Kotlin files by bloody-kotlin | Tests passed | Skipped | Failed |
 | --- | ---: | ---: | ---: | ---: |
@@ -120,25 +122,27 @@ change, where JetBrains' compiler only compiles a part again.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Element X | 40.5 s | **11.4 s** | 6,264 MiB | **628 MiB** | – | – |
 | Pocket Casts, 74 of 78 tasks | 40.1 s | **6.45 s** | 5,858 MiB | **506 MiB** | – | – |
-| Maestro, 19 of 20 modules | 20.0 s | **11.4 s** | 2,406 MiB | **251 MiB** | 26.9 s | **18.9 s** |
-| Suwayomi, 6 of 8 modules | 9.53 s | **1.35 s** | 3,706 MiB | **814 MiB** | 26.4 s | **18.5 s** |
+| Maestro, 19 of 20 tasks | 20.0 s | **11.4 s** | 2,406 MiB | **251 MiB** | 26.9 s | **18.9 s** |
+| Suwayomi, 6 of 8 tasks | 9.53 s | **1.35 s** | 3,706 MiB | **814 MiB** | 26.4 s | **18.5 s** |
 | Blixt Wallet | 4.35 s | **0.95 s** | 4,742 MiB | **182 MiB** | 19.2 s | **16.0 s** |
-| ktlint, 29 of 34 modules | 3.79 s | **0.58 s** | 3,626 MiB | **355 MiB** | 9.95 s | **7.81 s** |
-| OkHttp, 38 of 42 modules | 2.64 s | **0.70 s** | 4,050 MiB | **104 MiB** | 20.0 s | **17.2 s** |
+| ktlint, 29 of 34 tasks | 3.79 s | **0.58 s** | 3,626 MiB | **355 MiB** | 9.95 s | **7.81 s** |
+| OkHttp, 38 of 42 tasks | 2.64 s | **0.70 s** | 4,050 MiB | **104 MiB** | 20.0 s | **17.2 s** |
 | KotlinPoet | 2.60 s | **0.37 s** | 2,796 MiB | **286 MiB** | 3.12 s | **0.93 s** |
-| Nextcloud, 2 of 3 modules | 1.96 s | **0.62 s** | 3,251 MiB | **192 MiB** | – | – |
+| Nextcloud, 2 of 3 tasks | 1.96 s | **0.62 s** | 3,251 MiB | **192 MiB** | – | – |
 | ktfmt | 1.95 s | **0.24 s** | 2,350 MiB | **133 MiB** | 4.43 s | **2.85 s** |
 
-Where the table names a part of the modules or tasks, ours can't compile the
+Where the table names a part of the compile tasks, ours can't compile the
 others. They aren't in the numbers for Kotlin alone. JetBrains' compiler builds
-them both times, which counts in the clean build. The two modules of Nextcloud
+them both times, which counts in the clean build. The two tasks of Nextcloud
 have only 81 of its 1,184 files, so we leave out its clean build. Those of
 Element X and Pocket Casts reached the memory limit of 18 GB that we had set.
 
 About ten of Maestro's 20.0 and 11.4 seconds aren't compiling: a task that packs
 a jar runs in between. Compiling alone took 9.98 seconds with JetBrains'
-compiler and 1.23 with ours. OkHttp's unit tests pass with a fix that our
-compiler got after these measurements.
+compiler and 1.23 with ours. Element X and Pocket Casts have three runs, with
+less time to warm up. Blixt's C++ and JavaScript aren't built again in its clean
+builds. OkHttp's unit tests pass with a fix that our compiler got after these
+measurements.
 
 ### Generated programs, without Gradle
 

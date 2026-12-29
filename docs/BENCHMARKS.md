@@ -10,11 +10,11 @@ The two computers aren't comparable with each other.
 and with the same options. [APPS.md](APPS.md#measure) describes what it does and
 how to repeat it.
 
-- **Before a number counts:** `proof build-app` built the Android app with ours,
-  every Kotlin file, without a fallback, and each unit test ended as with
-  JetBrains' compiler. Three tests in Now in Android and two in Tasks fail with
-  both, and Gallery has none. The unit tests of the projects on the Ryzen are
-  below.
+- **Before a number counts:** `proof build-app` built each of the nine apps in
+  [apps.tsv](apps.tsv) with ours, every Kotlin file, without a fallback, and
+  each unit test ended as with JetBrains' compiler. Three tests in Now in
+  Android and two in Tasks fail with both, and Gallery has none. The unit tests
+  of the projects on the Ryzen are below.
 - **Kotlin alone:** all Kotlin compile tasks of production, generated and unit
   test code run again, and nearly everything else is up to date. The time is
   from the start of the first one to the end of the last one. A few other tasks
@@ -122,54 +122,55 @@ Clean builds are medians of the last three.
 | | **Blood** | 11.42 (11.19–11.55) | 50.9 | 628 | – |
 | Pocket Casts, 74 of 78 tasks | JetBrains 2.5.0 | 40.13 (38.60–40.67) | 139.0 | 5,858 | – |
 | | **Blood** | 6.45 (6.32–6.64) | 28.0 | 506 | – |
-| Maestro, 19 of 20 modules | JetBrains 2.5.0 | 19.99 (19.91–20.37) | 22.9 | 2,406 | 26.89 (26.84–27.16) |
+| Maestro, 19 of 20 tasks | JetBrains 2.5.0 | 19.99 (19.91–20.37) | 22.9 | 2,406 | 26.89 (26.84–27.16) |
 | | **Blood** | 11.38 (11.21–11.45) | 5.1 | 251 | 18.92 (18.74–18.96) |
-| Suwayomi, 6 of 8 modules | JetBrains 2.5.0 | 9.53 (9.18–9.66) | 16.6 | 3,706 | 26.40 (26.28–26.73) |
+| Suwayomi, 6 of 8 tasks | JetBrains 2.5.0 | 9.53 (9.18–9.66) | 16.6 | 3,706 | 26.40 (26.28–26.73) |
 | | **Blood** | 1.35 (1.34–1.40) | 4.7 | 814 | 18.51 (18.32–18.55) |
-| Blixt Wallet, all modules | JetBrains 2.5.0 | 4.35 (4.22–4.39) | 14.2 | 4,742 | 19.18 (18.62–20.01) |
+| Blixt Wallet, all tasks | JetBrains 2.5.0 | 4.35 (4.22–4.39) | 14.2 | 4,742 | 19.18 (18.62–20.01) |
 | | **Blood** | 0.95 (0.91–1.23) | 3.6 | 182 | 16.02 (15.99–16.27) |
-| ktlint, 29 of 34 modules | JetBrains 2.5.0 | 3.79 (3.71–3.88) | 12.2 | 3,626 | 9.95 (9.82–10.30) |
+| ktlint, 29 of 34 tasks | JetBrains 2.5.0 | 3.79 (3.71–3.88) | 12.2 | 3,626 | 9.95 (9.82–10.30) |
 | | **Blood** | 0.58 (0.58–0.59) | 3.7 | 355 | 7.81 (7.74–8.43) |
-| OkHttp, 38 of 42 modules | JetBrains 2.5.0 | 2.64 (2.55–2.83) | 9.8 | 4,050 | 20.00 (19.98–20.35) |
+| OkHttp, 38 of 42 tasks | JetBrains 2.5.0 | 2.64 (2.55–2.83) | 9.8 | 4,050 | 20.00 (19.98–20.35) |
 | | **Blood** | 0.70 (0.67–0.75) | 2.8 | 104 | 17.24 (15.47–17.43) |
-| KotlinPoet, all 7 modules | JetBrains 2.5.0 | 2.60 (2.49–2.71) | 7.8 | 2,796 | 3.12 (3.09–3.23) |
+| KotlinPoet, all 7 tasks | JetBrains 2.5.0 | 2.60 (2.49–2.71) | 7.8 | 2,796 | 3.12 (3.09–3.23) |
 | | **Blood** | 0.37 (0.36–0.38) | 1.9 | 286 | 0.93 (0.93–0.95) |
-| Nextcloud, 2 of 3 modules | JetBrains 2.5.0 | 1.96 (1.88–2.25) | 4.1 | 3,251 | 60.72 (60.56–61.02) |
+| Nextcloud, 2 of 3 tasks | JetBrains 2.5.0 | 1.96 (1.88–2.25) | 4.1 | 3,251 | 60.72 (60.56–61.02) |
 | | **Blood** | 0.62 (0.61–0.66) | 1.0 | 192 | 59.53 (58.82–62.05) |
-| ktfmt, all 3 modules | JetBrains 2.5.0 | 1.95 (1.85–2.05) | 4.9 | 2,350 | 4.43 (4.34–4.75) |
+| ktfmt, all 3 tasks | JetBrains 2.5.0 | 1.95 (1.85–2.05) | 4.9 | 2,350 | 4.43 (4.34–4.75) |
 | | **Blood** | 0.24 (0.23–0.26) | 0.8 | 133 | 2.85 (2.59–3.33) |
 
-- **Six projects are partial.** The table says how many of their modules are
-  measured, or compile tasks for Pocket Casts: those that ours compiles. In
-  ktlint the others need the compiler plugin Poko, which ours doesn't have, and
-  in the rest ours refuses valid code. The project's own version of JetBrains'
-  compiler builds them, both times. They aren't in the first three columns, but
-  in the clean build. [README](../README.md#tested-apps) has the number of
-  files.
-- **Nextcloud** is measured with 81 of its 1,184 files. Ours refuses the app's
-  main module, which has the other 1,103. So its clean build says little about
-  the two compilers.
+- **Six projects are partial.** The table says how many of their Kotlin compile
+  tasks are measured: those that ours compiles. In ktlint the others need the
+  compiler plugin Poko, which ours doesn't have, and in the rest ours refuses
+  valid code. The project's own version of JetBrains' compiler builds them, both
+  times. They aren't in the first three columns, but in the clean build.
+  [README](../README.md#tested-apps) has the number of files.
+- **Nextcloud** is measured with 81 of its 1,184 files, most of them the app's
+  unit tests. Ours refuses the app's production code, which has the other 1,103.
+  So its clean build says little about the two compilers.
 - **Maestro** packs a jar for about ten seconds between two Kotlin tasks, with
   both compilers. A compile task really ran for 9.98 seconds (9.92–10.36) with
   JetBrains' compiler and 1.23 (1.21–1.30) with ours. In Nextcloud such other
-  work takes 0.3 of the 0.62 seconds with ours. The other projects weren't
-  affected that much.
+  work takes 0.3 of the 0.62 seconds with ours. In Element X and Pocket Casts
+  it's at most 0.3 seconds. We didn't look at it in the others.
 - **Element X and Pocket Casts** have only three runs, so JetBrains' daemon had
   less time to warm up, as in Tasks.
-- **No time for a clean build** of Element X and Pocket Casts: those builds
-  reached the container's memory limit of 18 GB, with either compiler.
+- **No time for a clean build** of Element X and Pocket Casts: those of Element
+  X reached the container's memory limit of 18 GB, with either compiler. So did
+  the only one of Pocket Casts, with JetBrains' compiler, and one of its runs of
+  Kotlin alone with ours.
 - **The heap of Gradle's daemon** was 5 GB for Element X and Pocket Casts and 8
   GB for OkHttp's clean builds, with both compilers. With 4 GB, Element X ran
-  out of memory and OkHttp's clean builds took 18 to 47 seconds with either
-  compiler. We don't use those.
+  out of memory and OkHttp's clean builds took 17 to 53 seconds, at random with
+  either compiler. We don't use those.
 - **OkHttp's clean builds ended early**, after the three that count: JetBrains'
   compiler failed once in `:mockwebserver3-junit5`, with "Symbol is declared in
   an unnamed module which is not read by current module".
 - **Blixt's clean builds** don't build its C++ and JavaScript again. A first
   build made those, with each compiler. The compile tasks and the clean builds
   of Blixt, Suwayomi, Nextcloud and OkHttp are from two series each.
-- **ktlint** applies Poko's compiler plugin to every module. Ours leaves it out
-  of the 29 measured ones, which don't use it. JetBrains' compiler loads it.
+- **ktlint** applies Poko's compiler plugin everywhere. Ours leaves it out of
+  the 29 measured tasks, which don't use it. JetBrains' compiler loads it.
 - **Not within 10% at the end:** the compile tasks of OkHttp (12%) and ktfmt
   (11%), of Nextcloud with JetBrains' compiler (20%, after 13 runs) and of Blixt
   with ours (35%, one run of five was slower), and the clean builds of ktfmt
@@ -177,8 +178,9 @@ Clean builds are medians of the last three.
 - **The files of the other compiler** were dropped from Linux's cache of files
   before each run of Element X and of Blixt's clean builds, but not a compiler's
   own ones. A compiler that ran twice in a row could find them there. Those runs
-  were at most 3% faster. Later, for Pocket Casts, Nextcloud and OkHttp's clean
-  builds, the files of both were dropped. Before, for the others, none were.
+  were at most 3% faster than the next fastest one. Later, for Pocket Casts,
+  Nextcloud and OkHttp's clean builds, the files of both were dropped. Before,
+  for the others, none were.
 - **The desktop's file indexer** used about one core at the lowest priority
   during many runs, with both compilers. So other programs could use two cores
   there before a run.
@@ -188,7 +190,8 @@ Clean builds are medians of the last three.
 In the order in which they ran, after a first full build. The medians are those
 of the last five or three. Series that we repeated aren't here: some reached the
 memory limit, OkHttp's clean builds varied at random with 4 GB, and others had
-too few runs or were too far apart.
+too few runs, were too far apart or didn't record how long Maestro was
+compiling.
 
 | Project | Compiler | Kotlin compile tasks, s | Clean builds, s |
 | --- | --- | --- | --- |
@@ -246,9 +249,9 @@ with a `main` from an hour before it, 14 did, and one test process hung.
 | Suwayomi | 624 | 0 | 11 |
 | Blixt Wallet | 8 | 0 | 0 |
 
-- **Partial projects:** JetBrains' compiler built the modules left out here too.
-  In Nextcloud that's the app that the tests run against, and in Suwayomi the
-  test code of `:server`.
+- **Partial projects:** JetBrains' compiler built what is left out here too. In
+  Nextcloud that's the production code that the tests run against, and in
+  Suwayomi the test code of `:server`.
 - **OkHttp:** 942 of the passed tests and 28 of the skipped ones are in the
   measured modules. The rest are those of `:okhttp`. JetBrains' compiler built
   that module and its tests both times.

@@ -17,6 +17,8 @@ struct CheckedBody {
     /// The calls that are still open at the end of the body, and the branches that they join
     tail: check.SystemPtr
     joins: arena.Row<TreeJoin>
+    /// Whether a lambda that it gives waits in `tail`
+    gives_lambda: bool
     /// What the check reported
     errors: arena.Row<syntax.ErrorPtr>
     warnings: arena.Row<syntax.ErrorPtr>
@@ -42,12 +44,16 @@ struct BeforeBodies {
 /// Whether the inference can take the waiting lambda.
 // shortcut: anonymous functions, functional interfaces, suspend and composable functions are left to the older rules.
 fn CheckerPtr.is_plain_lambda(c: CheckerPtr, pending: check.PendingLambda) -> bool needs { arena.Memory } {
-    let l = pending.l.get()
-    if l.ref.is_some() || l.anon || l.suspend_mod || l.annotated || check.ends_in_lambda(pending.l) || gives_lambda(pending.l) || c.is_no_infer_lambda(pending.l) || c.get().lambda_notes.projected.get(pending.l) { return false }
+    if !is_plainly_written(pending.l) || c.is_no_infer_lambda(pending.l) || c.get().lambda_notes.projected.get(pending.l) { return false }
     // shortcut: the older rules know that the parameter for the `*` of a receiver is an `Any?`, until the inference has captured types there.
     if check.star_params(pending.p).any_match({ is_star => is_star }) { return false }
     let function = pending.p.flex()
     pending.p.kind == .TypeVar || function.is_func() && !check.is_suspend_func(function) && !check.is_composable_func(function)
+}
+
+/// Whether `l` is no reference, anonymous function, `suspend { }` or lambda with annotations, and gives no lambda but plain ones at its end.
+fn is_plainly_written(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    l.get().ref.is_none() && !l.get().anon && !l.get().suspend_mod && !l.get().annotated && !returns_lambda(l)
 }
 
 /// What the calls of `sys` are before the bodies of its lambdas are checked, if it has some.
@@ -131,9 +137,13 @@ priv fn gives_literal(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
     values_of(l).any({ end => syntax.node(end) is .Call(call) && (call.get().cl || call.get().literal) })
 }
 
-/// Whether `l` gives a lambda, if only from a branch.
-// shortcut: the older rules check that one with the type that is expected of the call, `val f: String.() -> Int = run { if (c) { { length } } else { { 1 } } }`, until the inference lets it wait for its parameters.
-priv fn gives_lambda(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { values_of(l).any({ end => syntax.node(check.uncheck(end)) is .Lambda(given) && given.get().ref.is_none() }) }
+/// Whether `l` gives a lambda with a `return`, or one at its end that isn't plain.
+// shortcut: the older rules check that one with the type that is expected of the call, `val f: () -> Long = run made@{ if (b) return@made { 1 }; { 2 } }`, until the inference lets it wait for its parameters.
+priv fn returns_lambda(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    let last: Vec<syntax.Node> = []
+    if check.last_expr(l.get().body) is .Some(x) { collect_ends(x, mut last) }
+    values_of(l).any({ end => syntax.node(check.uncheck(end)) is .Lambda(given) && given.get().ref.is_none() && !(last.contains(end) && is_plainly_written(given)) })
+}
 
 /// Whether a value that `l` gives has a type like `String!`.
 fn gives_platform_type(l: syntax.LambdaPtr) -> bool needs { arena.Memory } { values_of(l).any({ end => syntax.node(end).type().is_platform }) }
@@ -216,6 +226,9 @@ priv fn CheckerPtr.has_body(c: CheckerPtr, v: infer.Solver, lambda: infer.Lambda
 // shortcut: they have given the branches at its end their types too, until the inference can type those again.
 priv fn CheckerPtr.is_still_open(c: CheckerPtr, sys: check.SystemPtr, l: syntax.LambdaPtr, wanted: types.Type) -> bool needs { arena.Memory } {
     if c.has_settled_value(l, wanted) { return true }
+    // It was checked for the type that is expected where it is, and has that.
+    let own = check.func_result(l.get().expr_base.t)
+    if wanted.kind != .Invalid && !own.has_vars() && types.Type.same(own, wanted) { return true }
     !check.passes_branches(check.last_expr(l.get().body)) && sys.get().fixups.any_match({ fixup => fixup is .LambdaResult(late) && late.get().l == l })
 }
 
@@ -260,19 +273,91 @@ fn CheckerPtr.check_lambda_once(c: CheckerPtr, s: check.SystemPtr, pending: chec
     let is_open = want.ret.kind == .Invalid && c.keep_tail_open(pending.l) || leaves_call_open(pending.l, want)
     let first: Option<FirstCheck> = .None
     let before = c.made_before()
+    let outer = c.call_notes().get().open_tail
+    c.call_notes().update({ mut notes => notes.open_tail = .Some(tail) })
     let value = c.in_scope_of(pending, { =>
         first = c.start_first_check(pending.l)
         before = c.made_before()
         if is_open { c.check_open_tail(tail, s, pending.l, want, result) } else { c.check_lambda(pending.l, want).result }
     })
+    c.call_notes().update({ mut notes => notes.open_tail = outer })
     if first is .Some(first) { c.call_notes().get().first_checks.set(pending.l, FirstCheck { made: c.made_since(before), ..first }) }
+    let gives_lambda = tail.get().lambdas.any_match({ inner => c.call_notes().get().waiting_at.has(inner.l) })
+    if gives_lambda && pending.l.get().body is .Some(body) { tail.later(.TypeOfBlock(body, value)) }
     let kept = tail.clone_()
     let joins = arena.Row<TreeJoin> {}
     for join in c.call_notes().get().joins.view() { if join.sys == tail { joins.push(join) } }
-    let body = CheckedBody { want, value, tail: kept, joins, errors: c.get().diagnostics.errs.from(errors).duplicate(), warnings: c.get().diagnostics.warns.from(warnings).duplicate() }
+    let body = CheckedBody { want, value, tail: kept, joins, gives_lambda, errors: c.get().diagnostics.errs.from(errors).duplicate(), warnings: c.get().diagnostics.warns.from(warnings).duplicate() }
     c.call_notes().get().bodies.set(pending.l, body)
     s.merge(tail)
     value
+}
+
+/// Lets the lambda `l`, a value that `s` infers the type of, wait for its parameters, with a type variable for its type. Gives that.
+fn CheckerPtr.let_wait(c: CheckerPtr, l: syntax.LambdaPtr, s: check.SystemPtr) -> types.Type needs { arena.Memory } {
+    let ty = s.new_variable("K", l.get().expr_base.p)
+    s.update { it => it.lambdas = s.get().lambdas.with(check.PendingLambda { l, p: ty, r#scope: c.get().state.r#scope, place: c.get().state.r#scope, links: c.get().state.links, no_sam: true, lambdas: c.get().state.lambdas.clipped() }) }
+    c.keep_place(l)
+    ty
+}
+
+/// Whether `x`, at the end of a lambda that the inference checks, waits with that one's result for the types of the parameters of its own lambdas: `listOf(later { listOf({ it + 1 }) })`. Not if it has a builder's.
+fn CheckerPtr.waits_with_tail(c: CheckerPtr, x: syntax.CallPtr, sink: check.SystemPtr, system: check.SystemPtr) -> bool needs { arena.Memory } {
+    let kept = c.call_notes().get().kept
+    let is_open = kept.get(x.as_node()) || c.call_notes().get().open_tail == .Some(sink)
+    let calls: Vec<syntax.CallPtr> = []
+    if !is_open || !calls_in(x.as_node(), mut calls, true) { return false }
+    let is_builder = system.get().lambdas.any_match({ pending =>
+        !c.is_plain_lambda(pending) || c.inputs(system, pending).any_match({ input =>
+            let t = system.apply(input)
+            t.kind != .TypeVar && t.has_vars()
+        })
+    })
+    if !is_builder { kept.set(x.as_node(), true) }
+    !is_builder
+}
+
+/// Checks the bodies of the lambdas of `x`, an operand of the call or the branches around it, whose parameters don't depend on those. As in K2 that is done where `x` is, so that the code after it knows what they do. The others keep their place.
+fn CheckerPtr.check_ready_bodies(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr) needs { arena.Memory } {
+    let lambdas = sys.get().lambdas
+    for pending in lambdas.view() { c.keep_place(pending.l) }
+    if lambdas.any_match({ pending => !c.is_listed_reference(pending.l) && !c.is_plain_lambda(pending) }) { return }
+    let before = c.before_bodies(sys) ?? { return }
+    let v = infer.Solver.new()
+    let read = BranchReading { sys: .Some(sys) }
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let _ = c.open_call(mut v, x, cd, .Dependent, mut read, false)
+    // The bodies stay known.
+    c.undo_bodies(sys, before)
+}
+
+/// Whether the `result` of a call in `sys` is only what a lambda gives that never returns, as that of `run { return }`.
+fn CheckerPtr.never_returns(c: CheckerPtr, sys: check.SystemPtr, result: types.Type) -> bool needs { arena.Memory } {
+    let r = sys.unfixed_var(result) ?? { return false }
+    if r.get().lower.len() + r.get().lits.len() > 0 { return false }
+    let is_over = false
+    for pending in sys.get().lambdas.view() {
+        if sys.unfixed_var(check.func_result(pending.p)) != .Some(r) { continue }
+        is_over = c.call_notes().get().bodies.find(pending.l) is .Some(body) && check.never(body.value)
+        if !is_over { return false }
+    }
+    is_over
+}
+
+/// Whether the inference has checked the body of `l` and let a lambda that it gives wait. The older rules check that with the body.
+fn CheckerPtr.gave_lambda(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } { c.call_notes().get().bodies.find(l) is .Some(body) && body.gives_lambda }
+
+/// Adds the types of the lambdas in `read` that another one gives to `found`. False if the checker has none for one.
+fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr, mut found: Vec<(types.TypeParamSymPtr, types.Type)>) -> bool needs { arena.Memory } {
+    for open in read.lambdas {
+        let .Some(pending) = sys.get().lambdas.find({ pending => pending.l == open.l }) else { continue }
+        if pending.p.kind != .TypeVar { continue }
+        let variable = pending.p.param()
+        if found.any({ solution => solution.0 == variable }) { continue }
+        let ty = v.type_of(.Lambda(open.lambda))
+        found.push((variable, from_infer(c, mut v.system.types, ty) ?? { return false }))
+    }
+    true
 }
 
 /// The type of the value of `l` and the calls that are open at its end, if `check_lambda_once` has checked it for this `want`. What it reported then is reported again.

@@ -299,6 +299,9 @@ that returns one. None has a fix planned yet.
   right without `S`.
 - `if (this is Collection<*>) size` in a class with a `private val size` of the same type reads the private
   one, and JetBrains' that of the collection. `s.size` is right.
+- `s.g(1)` for an `s: Any` that is cast to `S` and to `J`, where `S` has a `private val g: (Int) -> String` and
+  `J` a `val g: (Any) -> String`, calls the one of `J`, and JetBrains' the one of `S`. An `s: S` or a `T : S` that is
+  a `J` is right.
 - `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with
   a `VerifyError` when it's used.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
@@ -544,6 +547,8 @@ that returns one. None has a fix planned yet.
   `static <T> T same(T t)`, where the bound is an interface. With `T : String?` ours
   refuses it, too.
 - `c::isOpen.get()` for a Java method `isOpen()`, whose property has no reference in Kotlin.
+- `s.v(1)` where `S` has a private `v` of a class with an `invoke(Int)` and `J` a `val v: (Int) -> String`, for an
+  `s: S?` that is a `J`, an `s: Any` that is cast to both, and a `T : S, T : J`. For JetBrains' it's ambiguous.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -869,6 +874,10 @@ that returns one. None has a fix planned yet.
   of a `try` whose value is one.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.
+- `s.g(1)` for an `s: Q` that is a `Z`, where `Q` has a `fun g(x: Int)` beside a `private val g: (String) -> String`
+  and `Z` a `val g: (String) -> String`. JetBrains' calls the function.
+- `if (this is J) k(1)` in a class with a `private val k: (Int) -> String`, where `J` has a `val k: (String) -> String`.
+  `this.k(1)` works.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
   the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a

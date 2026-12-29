@@ -35,16 +35,27 @@ pub fn CheckerPtr.call_bound(c: check.CheckerPtr, t: types.Type, x: syntax.CallP
     best
 }
 
+/// A property whose value a call may mean, seen through the bound that has it.
+@derive(Copy)
+priv struct ValueOfBound {
+    property: types.VarSymPtr
+    t: types.Type
+    bound: types.Type
+    /// Whether the type that the receiver is declared with has it, not only the one of a smart cast.
+    is_declared: bool
+}
+
 /// The bound of `t`, or of the type that the value is declared with, whose property `m` has the value that `x` calls, if one of them is private and no function
-/// of that name takes the arguments. As in K2, each value that takes the arguments fits, and the first one is called: those of the type that the value is declared with come
-/// before those of a smart cast, and private ones last. So `s.f()` of an `s: S` that is an `I` calls the private `f` of `S`, though `s.f` is the one of `I`.
+/// of that name takes the arguments. As in K2, each value that takes the arguments fits. If they have one type, the first is called: those of the type that the
+/// value is declared with come before those of a smart cast, and private ones last. So `s.f()` of an `s: S` that is an `I` calls the private `f` of `S`, though
+/// `s.f` is the one of `I`. If their types differ, those of the smart cast are left.
+// shortcut: `.None` if the types of those that are left differ too, compare them as overloads when a call of such a value goes wrong
 priv fn CheckerPtr.bound_of_called_value(c: check.CheckerPtr, t: types.Type, x: syntax.CallPtr, m: syntax.MemberPtr) -> Option<types.Type> needs { arena.Memory } {
     let name = m.get().name
     let bounds = bounds_or_self(t)
     if bounds.any_match({ bound => if c.class_of_type(bound) is .Some(class) { c.any_may_take(c.java_methods(class, name), x) } else { false } }) { return .None }
     let (declared_classes, all_classes) = (c.classes_of_bounds(c.type_before_cast(m).non_null()), c.classes_of_receiver(m, t))
-    let best: Option<types.Type> = .None
-    let best_place = 4i64
+    let values = arena.Row<ValueOfBound> {}
     let has_own = false
     for bound in bounds.with_all(c.only_declared_bounds(m, t)).view() {
         let class = c.class_of_type(bound) ?? { continue }
@@ -54,15 +65,57 @@ priv fn CheckerPtr.bound_of_called_value(c: check.CheckerPtr, t: types.Type, x: 
         let is_own = is_private_property(property)
         if is_own && !has_private_of(all_classes, owner) && !has_private_of(declared_classes, owner) || !c.sees_property(property, class) { continue }
         has_own = has_own || is_own
-        if inferring(property) || !c.invoke_fits(property, x) { continue }
-        let is_declared = declared_classes.any_match({ known => is_or_extends(known, owner) })
-        let place = (if is_declared { 0i64 } else { 2 }) + (if is_own { 1i64 } else { 0 })
-        if place < best_place {
-            best = .Some(bound)
-            best_place = place
-        }
+        if inferring(property) { continue }
+        ensure_var(property)
+        let called = types.subst_apply(c.member_subst(bound, .Some(owner)), property.get().type)
+        values.push(ValueOfBound { property, t: called, bound, is_declared: declared_classes.any_match({ known => is_or_extends(known, owner) }) })
     }
-    if has_own { best } else { .None }
+    if !has_own { return .None }
+    let taking = values.remove_matching({ value => !c.invoke_takes(value.t, x) })
+    let left = if c.have_one_type(taking) { taking } else { taking.remove_matching({ value => value.is_declared }) }
+    if left.len() == 0 || !c.have_one_type(left) { return .None }
+    let best = left.at(0)
+    for value in left.view() {
+        let is_earlier = if value.is_declared == best.is_declared { is_private_property(best.property) && !is_private_property(value.property) } else { value.is_declared }
+        if is_earlier { best = value }
+    }
+    .Some(best.bound)
+}
+
+/// Whether all values have the same type for K2. An `Int.() -> Unit` is an `(Int) -> Unit` here, but an `(x: Int) -> Unit` isn't.
+priv fn CheckerPtr.have_one_type(c: check.CheckerPtr, values: arena.Row<ValueOfBound>) -> bool needs { arena.Memory } {
+    if values.len() < 2 { return true }
+    let first = values.at(0)
+    let names = parameter_names_in(written_type_of_property(first.property))
+    !values.any_match({ value => !c.same_type(first.t, value.t) || parameter_names_in(written_type_of_property(value.property)) != names })
+}
+
+// shortcut: the type of a library's property and a typealias have no names here, keep them in `types.Type` when a call of such a value goes wrong
+priv fn written_type_of_property(p: types.VarSymPtr) -> Option<syntax.TypeRefPtr> needs { arena.Memory } {
+    match syntax.node(p.get().decl) {
+        .PropDecl(d) => d.get().type
+        .CtorParam(d) => d.get().param.type
+        _ => .None
+    }
+}
+
+/// The names of the parameters of function types in `ref`, each after its place: `0:x()` for `(x: Int) -> Unit`. None for `Function1<Int, Unit>`.
+priv fn parameter_names_in(ref: Option<syntax.TypeRefPtr>) -> str needs { arena.Memory } {
+    let ref = ref ?? { return "" }
+    let parts = ref.get().contexts.duplicate()
+    if ref.get().recv is .Some(receiver) { parts.push(receiver) }
+    let first = parts.len()
+    for parameter in ref.get().params.view() { parts.push(parameter) }
+    let end = parts.len()
+    if ref.get().ret is .Some(result) { parts.push(result) }
+    for argument in ref.arguments().view() { if argument.get().type is .Some(written) { parts.push(written) } }
+    let text = ""
+    for i in 0..parts.len() {
+        let name = if i >= first && i < end { function_parameter_name(ref, i - first).to_str() } else { "" }
+        let inner = parameter_names_in(.Some(parts.at(i)))
+        if !name.is_empty() || !inner.is_empty() { text = "$text$i:$name($inner)" }
+    }
+    text
 }
 
 /// The bounds of the type that the receiver of `m` is declared with whose classes `t`, its type after a smart cast, doesn't name.

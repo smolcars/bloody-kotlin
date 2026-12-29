@@ -618,3 +618,60 @@ fun main() {
     val (c, s) = C() to S("s")
     println(s.a(c) + s.a(s) + s.b(c) + c.b(s))
 }
+// CASE: calls of private values that have another type than those of a smart cast
+// FILE: Main.kt
+class Inv(val n: String) { operator fun invoke(x: Int) = n }
+class Other(val n: String) { operator fun invoke(x: Int) = n }
+interface J {
+    val a: (Int) -> String get() = { "J" }
+    val b: Int.() -> String get() = { "J" }
+    val c: (Int, Int) -> String get() = { _, _ -> "J" }
+    val d: (Int) -> CharSequence get() = { "J" }
+    val e: Inv get() = Inv("J")
+    val f: (Int) -> String get() = { "J" }
+    val g: (Any) -> String get() = { "J" }
+    val h: (Int) -> String get() = { "J" }
+    val i: Inv get() = Inv("J")
+    val j: Other get() = Other("J")
+    val k: (String) -> String get() = { "J" }
+    val l: (Int) -> String get() = { "J" }
+    val m: (Int) -> String get() = { "J" }
+    val n: ((x: Int) -> Int) -> String get() = { "J" }
+    val o: (x: Int) -> String get() = { "J" }
+}
+interface G<T> { val a: (T) -> String get() = { "G" }; val l: (T) -> String get() = { "G" } }
+interface GI : G<Int>
+open class S {
+    private val a: (Int) -> String = { "S" }
+    private val b: (Int) -> String = { "S" }
+    private val c: Int.(Int) -> String = { "S" }
+    private val d: (Int) -> String = { "S" }
+    private val e = Inv("S")
+    private val f: (Any) -> String = { "S" }
+    private val g: (Int) -> String = { "S" }
+    private val h = Inv("S")
+    private val i: (Int) -> String = { "S" }
+    private val j = Inv("S")
+    private val k: (Int) -> String = { "S" }
+    private val l: (String) -> String = { "S" }
+    private val m: (x: Int) -> String = { "S" }
+    private val n: ((Int) -> Int) -> String = { "S" }
+    private val o: (x: Int) -> String = { "S" }
+    private val num = 4
+    fun two() = 2
+    fun text() = "s"
+    fun one(s: S) = if (s is J) "a" + s.a(1) + " b" + s.b(1) + " c" + s.c(1, 2) + " d" + s.d(1) + " e" + s.e(1) + " f" + s.f(1) + " g" + s.g(1) + " h" + s.h(1) + " i" + s.i(1) + " j" + s.j(1) else ""
+    fun arguments(s: S) = if (s is J) "k" + s.k(1) + s.k(num) + s.k(two()) + s.k(1 + 2) + s.k("") + s.k(text()) + " l" + s.l(num) + s.l(two()) + s.l(1 + 2) + s.l(text()) + s.l("a$num") else ""
+    fun names(s: S) = if (s is J) "m" + s.m(1) + " n" + s.n { it } + " o" + s.o(1) else ""
+    fun own() = if (this is J) "a" + a(1) + " d" + d(1) + " f" + f(1) + this.f(1) + " k" + this.k(two()) + this.k(text()) + " l" + this.l(two()) + this.l(text()) else ""
+    fun inside(s: S) = s.run { if (this is J) "a" + a(1) + " d" + d(1) + " k" + k(two()) + k(text()) else "" }
+    fun generic(s: S) = if (s is GI) "a" + s.a(1) + " l" + s.l(two()) + s.l(text()) else ""
+    fun fromJ(j: J) = if (j is S) "a" + j.a(1) + " g" + j.g(1) + j.g("") + " f" + j.f(1) else ""
+    fun <T> both(t: T) where T : S, T : J = "g" + t.g(1)
+}
+class C : S(), J
+class D : S(), GI
+fun main() {
+    val c = C()
+    println(c.one(c) + "\n" + c.arguments(c) + "\n" + c.names(c) + "\n" + c.own() + "\n" + c.inside(c) + "\n" + c.generic(D()) + "\n" + c.fromJ(c) + "\n" + c.both(c))
+}

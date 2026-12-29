@@ -526,10 +526,9 @@ that returns one. None has a fix planned yet.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
-- `wait()`, `notify()`, `notifyAll()`, `getClass()`, `clone()` and `finalize()` on an `Any`.
-  `Any` and Java's `Object` are one class for ours, so it takes Java's members for both.
-- `override fun annotationType()` in a class that extends `Annotation`, for the same
-  reason: Kotlin's has no such member. Ours even asks for it.
+- `override fun annotationType()` in a class that extends `Annotation`. Kotlin's has no
+  such member, but ours takes Java's interface for it and even asks for the method.
+- `@A(a("x"))` with `import kotlin.arrayOf as a`.
 - `class K : Exception(), J` for a Java `interface J { Throwable getCause(); }`. Kotlin's
   `Throwable` has only the property `cause`, so kotlinc misses the method.
 - Metro: `@ContributesIntoSet` on a class that has no constructor to inject.
@@ -616,8 +615,6 @@ that returns one. None has a fix planned yet.
   extends X<T>`, and a Java class that extends one of them: the compiler never
   ends. JetBrains' compiles it. javac can't write such classes in one run. The
   same with a Java source `B` that extends a library's `C`, which extends `B`.
-- `fun B.local() {}` in a function, called as `with("K") { local() }` without a `B`:
-  "operand stack underflow" in code generation instead of an error at the call.
 
 **Slow**
 
@@ -761,7 +758,8 @@ that returns one. None has a fix planned yet.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
-- `o?.A<Int>(3)` for an inner class `A`: `unresolved reference`.
+- `if (this is I) h("")` in a class with a private `h(x: String)`, for an unrelated interface
+  `I` with an `h(x: Any)`: ours calls that of `I`, and JetBrains' the closer one.
 - `::f` where the class has a property `f` and the class around it a function `f`.
 - `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with
@@ -809,8 +807,6 @@ that returns one. None has a fix planned yet.
   a library's interface that has nothing to do with it, for want of the same definition.
 - `listOf(object : () -> String { ... }, { "b" })` where a `List<() -> String>`
   is expected.
-- `import kotlin.arrayOf as a`, and the same for the other functions that make
-  arrays.
 - `if (c) requireNotNull(Box()) else ...` beside a function of the program
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
 - `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
@@ -833,11 +829,7 @@ that returns one. None has a fix planned yet.
   of a `try` whose value is one.
 - `return` without a label in an inline function's lambda, inside an anonymous
   function.
-- `import kotlin.Int.Companion`. Importing its members works.
-- An extension of `Enum.Companion` called as `Enum.ext()`.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
-- `with(C()) { f() }` if C has `f` from an interface and a superclass has a
-  private one.
 - `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
   the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a
   `getFoo` that calls A's; ours reports a clash.

@@ -66,4 +66,3 @@ annotation class FloatsAnn(val c: FloatArray)
 fun annotated() {}
 // NAMES:
 // ONLY JETBRAINS: Main.kt:37:13: warning: DIVISION_BY_ZERO
-// OTHER COLUMNS: Main.kt:26:16

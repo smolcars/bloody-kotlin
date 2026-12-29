@@ -2,7 +2,6 @@
 // NAMES:
 // ONLY JETBRAINS: Main.kt:5:16: ARGUMENT_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:6:16: ARGUMENT_TYPE_MISMATCH
-// OTHER COLUMNS: Main.kt:5:15 Main.kt:6:15
 class Cons<T>(val head: T, val tail: Cons<T>?)
 typealias C<T> = Cons<T>
 typealias CC<T> = C<C<T>>
@@ -21,7 +20,7 @@ fun bar2(m: TMap<*>, x: MutableList<out Number>) {
 }
 // CASE: an error type left of an intersection
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:12 Main.kt:4:14
+// OTHER COLUMNS: Main.kt:4:12
 fun <T> f() {
     val w: List & Any = null!!
     val u: Unr & Any = null!!
@@ -44,9 +43,9 @@ fun main() {
 typealias R<T: List<R>> = List<T>
 // CASE: builder uninferred in bound
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY OURS: Main.kt:3:12: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:4:12: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:3:22 Main.kt:3:38 Main.kt:4:22 Main.kt:4:36 Main.kt:5:14 Main.kt:5:28
 fun <T> T.extension() {}
 fun <R> c(lambda: (List<R>) -> Unit) {}
 fun t1() { buildList { val x = listOf(this) } }
@@ -55,7 +54,6 @@ fun t3() { c { it.extension() } }
 fun t4() { buildList { add(1); val x = listOf(this) } }
 // CASE: null for an uninferred non-null variable
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:8 Main.kt:5:9 Main.kt:6:9 Main.kt:7:8
 fun <T> foo(a: T & Any) {}
 fun <T : Any> foo7(a: T) {}
 fun t(s: String?) {
@@ -80,7 +78,6 @@ fun t() {
 }
 // CASE: signed and unsigned literals for one variable
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:19 Main.kt:4:19 Main.kt:5:19 Main.kt:9:19
 fun <K> select(x: K, y: K): K = TODO()
 fun takeAny(a: Any) {}
 fun t() {
@@ -97,7 +94,6 @@ fun t() {
 // CASE: nested calls and a second type parameter
 // NAMES:
 // ONLY JETBRAINS: Main.kt:6:25: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:4:11 Main.kt:4:7 Main.kt:5:9 Main.kt:6:7
 fun <T> id(t: T): T = t
 fun <A, B> pair(a: A, b: B): A = a
 fun test() {
@@ -107,7 +103,6 @@ fun test() {
 }
 // CASE: what infers the type parameter
 // NAMES:
-// OTHER COLUMNS: Main.kt:8:10
 fun <T> id(t: T): T = t
 fun <T> run2(f: () -> T): T = f()
 fun test() {
@@ -147,13 +142,11 @@ fun test(x: X) {
 // CASE: a call alone
 // NAMES: -XXLanguage:+EagerLambdaAnalysis
 // ONLY OURS: Main.kt:2:21: warning: RETURN_VALUE_NOT_USED
-// OTHER COLUMNS: Main.kt:2:29 Main.kt:2:37
 fun test() {
     listOf(1, 2, 3).flatMap { listOf() }
 }
 // CASE: declaration check names
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:28
 import kotlin.contracts.*
 abstract class A {
     abstract val e3: Int = 0; get() = 1
@@ -185,7 +178,6 @@ fun f(b: Boolean, s: String): dynamic {
 fun g(s: String): String = parse(s)
 // CASE: generic call whose argument's constraint doesn't hold
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:8 Main.kt:8:8
 interface A<T>
 class Inv<T>
 fun <T: Any> doA(i: A<T?>) {}
@@ -217,7 +209,6 @@ val a: N<String>? = null
 val b: Num<String>? = null
 // CASE: wrong number of type arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:15 Main.kt:5:32 Main.kt:6:32 Main.kt:6:39
 fun myFun(i: String) {}
 fun myFun(i: Int) {}
 fun test() {
@@ -227,7 +218,6 @@ fun test() {
 }
 // CASE: a nullable argument for an uninferred T & Any
 // NAMES:
-// OTHER COLUMNS: Main.kt:5:8 Main.kt:6:8 Main.kt:8:8
 class Foo<T, U>
 fun <W> foo(x: W & Any) {}
 fun <T, U> bar(x: Foo<T & Any, U>) {}
@@ -239,7 +229,6 @@ fun <R, T : Any> use(x: String?, r: R, t: T, f: Foo<R, R>) {
 }
 // CASE: the least bad of several inapplicable candidates
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:8
 fun foo(x: String) {}
 fun foo(x: Int) {}
 fun <T : Number> gen(x: T) {}
@@ -298,7 +287,6 @@ inline fun <reified T> f4(b: Boolean): Any {
 }
 // CASE: generic call in a nested if with a star-projected expected type
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:39 Main.kt:6:28 Main.kt:8:42 Main.kt:8:53
 interface Promise<T>
 fun <T> mat(): Promise<T> = TODO()
 fun f1(x: Int, p1: Promise<String>, p2: Promise<Int>): Promise<*> =
@@ -313,7 +301,6 @@ fun f5(x: Int, p1: Promise<String>): Promise<*> =
     when { x == 0 -> p1; else -> when { x == 3 -> mat(); else -> p1 } }
 // CASE: inner typealias's constructor called on an instance
 // NAMES:
-// OTHER COLUMNS: Main.kt:12:18
 class Pair<X, Y>(val x: X, val y: Y)
 class C<T> {
     inner typealias P = Pair<T, T>
@@ -344,7 +331,6 @@ open class Owner<TO> {
 }
 // CASE: a member and extensions that don't take the arguments
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:15
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun test(mc: MutableCollection<out CharSequence>, l: List<String>) {
     mc.addAll(mc)
@@ -355,7 +341,7 @@ fun test(mc: MutableCollection<out CharSequence>, l: List<String>) {
 }
 // CASE: identity equality of a type parameter and a primitive
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:13 Main.kt:5:13 Main.kt:6:13
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 interface Buffered
 interface AIPowered
 fun <P> p1(printer: P, s: String) where P : Buffered, P : AIPowered {
@@ -385,7 +371,7 @@ abstract class CA { internal abstract val x: Int }
 abstract class CA3 : CA(), IV
 // CASE: static-like members through a generic left side
 // NAMES:
-// OTHER COLUMNS: Main.kt:16:8 Main.kt:17:7
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class G<A> { class Nested; companion object { fun cf() {} } }
 class NG { class Nested; companion object }
 enum class E { X }
@@ -433,7 +419,7 @@ fun <T> h() {}
 val x: String = h(1)
 // CASE: Suppress on a type parameter with a bound after where
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:14 Main.kt:6:18
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun <@Suppress("INITIALIZER_TYPE_MISMATCH") T> f(
     x: Int = ""
 ) where T : Any {}
@@ -452,7 +438,6 @@ fun f(c: C) {
 }
 // CASE: uninferred nullable variable in an argument
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:16 Main.kt:9:14
 class A<T1, T2>
 class V<R> {
     fun foo2(x: A<String?, R & Any>) {}
@@ -471,7 +456,6 @@ class Bar<T : Foo>
 class Buzz<T> where T : Bar<Int>, T : Nioho
 // CASE: join of Nothing? and Unit
 // NAMES:
-// OTHER COLUMNS: Main.kt:9:39
 fun <T> sel(a: T, b: T): T = a
 interface F<out R>
 fun test(x: () -> Nothing?, u: F<Nothing?>, v: F<Unit>) {
@@ -485,7 +469,6 @@ fun test(x: () -> Nothing?, u: F<Nothing?>, v: F<Unit>) {
 }
 // CASE: call fixed to an intersection with a builder's variable
 // NAMES:
-// OTHER COLUMNS: Main.kt:10:12 Main.kt:12:14 Main.kt:15:12 Main.kt:7:14
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 interface B
 fun <T> two(x: T, y: T) {}
@@ -512,7 +495,6 @@ fun f() {
 }
 // CASE: typealias constructor out of a captured bound
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:20
 class Bound<X, Y : X>(val x: X, val y: Y)
 typealias BOutIn<T> = Bound<out List<T>, in T>
 typealias BOut<T> = Bound<out List<T>, List<T>>
@@ -541,7 +523,7 @@ fun <A> main(tp: A, h: H) {
 }
 // CASE: wrong number of type arguments, 2
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:7 Main.kt:7:7 Main.kt:8:7 Main.kt:9:7
+// OTHER COLUMNS: Main.kt:7:7 Main.kt:8:7 Main.kt:9:7
 class C<T> { companion object { operator fun <T> invoke(name: String) = C<T>() } }
 class D<T>
 fun <T> g() {}
@@ -564,7 +546,6 @@ fun test() {
 }
 // CASE: less visible types of inline declarations
 // NAMES:
-// OTHER COLUMNS: Main.kt:3:28
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 private open class P
 private interface I
@@ -599,14 +580,12 @@ fun t(a: A<out CharSequence>) {
 }
 // CASE: expected type with a conflicting projection
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:38
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class InInner<in G>
 fun c1(): InInner<out Char> = InInner()
 fun c2(): InInner<in Char> = InInner()
 // CASE: error type as a type argument for a variable
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:12 Main.kt:12:7 Main.kt:13:7 Main.kt:14:7
 class Foo<T>
 class Bar<S>
 fun <T> consume(x: Foo<out T>, y: Foo<out T>) {}
@@ -626,7 +605,6 @@ fun test(fe: Foo<ErrorType>, fb: Foo<Bar<Int>>, e: ErrorType, l: List<ErrorType>
 }
 // CASE: star projection within a type argument for a variable
 // NAMES:
-// OTHER COLUMNS: Main.kt:11:12 Main.kt:12:12 Main.kt:13:12
 class Out<out T>
 class In<in T>
 class Inv<T>
@@ -680,7 +658,6 @@ fun main() {
 }
 // CASE: mismatches every candidate has
 // NAMES:
-// OTHER COLUMNS: Main.kt:6:6 Main.kt:7:6 Main.kt:8:6
 fun <T> h(a: T, b: Int, c: String) = 1
 fun <T> h(a: T, b: String, c: String) = 2
 fun k(a: Char, b: Int, c: Boolean) = 1

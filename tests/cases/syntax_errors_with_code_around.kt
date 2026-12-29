@@ -13,7 +13,6 @@ fun other(s: String) { val y = s!! }
 // ONLY JETBRAINS: Main.kt:1:4: ANNOTATION_ARGUMENT_MUST_BE_CONST
 // ONLY JETBRAINS: Main.kt:3:8: ANNOTATION_ARGUMENT_MUST_BE_CONST
 // ONLY JETBRAINS: Main.kt:6:8: ANNOTATION_ARGUMENT_MUST_BE_CONST
-// OTHER COLUMNS: Main.kt:1:1 Main.kt:3:5 Main.kt:6:5
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 @A({ if }) class B
 fun f() {
@@ -139,11 +138,9 @@ fun foo(a: A.) {}
 // NAMES:
 // ONLY JETBRAINS: Main.kt:1:17: SYNTAX
 // ONLY JETBRAINS: Main.kt:1:23: UNRESOLVED_REFERENCE
-// OTHER COLUMNS: Main.kt:1:17
 fun foo(a: List<@Anno(X)>) {}
 // CASE: annotation of nothing
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:5
 fun foo() {
     @Anno
 }
@@ -158,7 +155,6 @@ fun foo() {
 fun foo() = "${buf.}"
 // CASE: companion block's dangling annotation
 // NAMES:
-// OTHER COLUMNS: Main.kt:4:9
 class C {
     companion {
         fun t() {}
@@ -167,7 +163,6 @@ class C {
 }
 // CASE: nameless function with modifiers
 // NAMES:
-// OTHER COLUMNS: Main.kt:2:5
 class C {
     @Anno companion {
         fun t() {}

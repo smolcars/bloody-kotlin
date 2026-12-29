@@ -55,6 +55,8 @@ inline var U.topInlined: Int
 
 tailrec fun U.repeated(n: Int): String = if (n == 0) "end $this" else U.repeated(n - 1)
 
+operator fun U.getValue(owner: Any?, property: Any?): Int = 12
+operator fun U.setValue(owner: Any?, property: Any?, value: Int) = println("$this $value")
 @Target(AnnotationTarget.PROPERTY) annotation class Marked
 @Marked val U.marked: Int get() = 1
 
@@ -93,5 +95,10 @@ fun main() {
     println(v?.local())
     println(v?.copied(8))
     println(U.marked)
+    val read by U
+    var written by U
+    written = read + 1
+    val later = { written += 2; read }
+    println(later())
     println(Class.forName("app.MainKt").declaredMethods.filter { "marked" in it.name || "topLevel" in it.name }.map { it.toString() }.sorted())
 }

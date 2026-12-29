@@ -59,7 +59,8 @@ struct CallNotes {
     numbered: arena.Row<arena.Bytes> = arena.Row {}
     /// The code in the file that a `@Suppress` is for, once a lambda's body had an error
     suppressed: Option<arena.Row<check.SuppressRange>> = .None
-    number_fault: Option<NumberFault> = .None
+    /// What the inference found wrong in the call that it gave up on last
+    call_fault: Option<CallFault> = .None
     /// Where the lambdas are that the inference checks later
     waiting_at: arena.Table<syntax.LambdaPtr, WaitingPlace>
     /// The system of the calls at the end of the lambda whose body the inference checks now
@@ -82,9 +83,9 @@ struct CallNotes {
 @derive(Copy)
 struct Misfit { call: syntax.CallPtr, ty: types.Type }
 
-/// A literal in `call` that is a `found` where a `wanted` is needed
+/// What is wrong in `call`: a `found` is no `wanted`, or a lambda has other parameters if there are none
 @derive(Copy)
-struct NumberFault { call: syntax.CallPtr, found: types.Type, wanted: types.Type }
+struct CallFault { call: syntax.CallPtr, found: types.Type = types.INVALID_TYPE, wanted: types.Type = types.INVALID_TYPE }
 
 fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new() } }
 
@@ -487,20 +488,21 @@ priv fn CheckerPtr.solve_with(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candid
     // The lambdas of an operand are checked before the operator says what it takes.
     let passed = expects && (c.get().checking.ela_arg == .Some(x.as_node()) || c.is_operand(x) && sys.get().lambdas.len() > 0)
     let mode: infer.Mode = if passed { .Dependent } else if expects { .Expected { ty: wanted } } else { .Independent }
+    c.call_notes().update({ mut notes => notes.call_fault = .None })
     let made = c.open_call(mut v, x, cd, mode, mut read, false)
-    if read.odd {
-        return .None
-    }
-    if passed {
+    if passed && !read.odd {
         made = v.pass_to(made, wanted)
         if made is .Call { call } { c.answer_bodies(mut v, call, mut read) }
-        if read.odd { return .None }
+    }
+    if read.odd {
+        if read.is_faulty { c.note_call_fault(mut v, x) }
+        return .None
     }
     let ty = v.declared_type_of(made)
     // `T : Comparable<Long>` makes no Int of a 1, though each is below both types.
     let is_other = c.is_operand(x) && v.system.types.node(ty) is .Meet { .. }
     if !v.system.faults().is_empty() || is_other {
-        c.note_number_fault(mut v, x)
+        c.note_call_fault(mut v, x)
         if passed { c.note_null_argument(x, cd, want) }
         return .None
     }
@@ -763,23 +765,39 @@ fn CheckerPtr.with_misfit(c: CheckerPtr, x: syntax.CallPtr, t: types.Type, error
     if c.get().diagnostics.errs.len() == errors { misfit.ty } else { t }
 }
 
-/// Notes that the first fault that `v` found in the call `x` is a literal that is an `Int` where a `Long?`, `Short?` or `Byte?` is wanted. The older rules make it one: the `id(0)` of `f(aLong, id(0))` for a `fun <T : Comparable<T>> f(a: T, b: T?)`.
-priv fn CheckerPtr.note_number_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr) needs { arena.Memory } {
+/// Notes the first fault that `v` found in the call `x`, if it is certain. The older rules, which finish the call then, can miss it: that the `id(0)` of
+/// `f(aLong, id(0))` for a `fun <T : Comparable<T>> f(a: T, b: T?)` is an `Int`, that the `"a"` of `pass({ x: Int -> }, { "a" })` isn't one, or that an
+/// anonymous function has no receiver.
+// shortcut: other faults are left to the older rules, until the inference finds none in valid calls of Java, with references or with bounds that name themselves.
+priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr) needs { arena.Memory } {
     if v.system.faults().is_empty() { return }
-    let .Mismatch { lower, upper, .. } = v.system.faults()[0] else { return }
-    let .Some(found) = from_infer(c, mut v.system.types, lower) else { return }
-    let .Some(wanted) = from_infer(c, mut v.system.types, upper) else { return }
-    if types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) }) {
-        c.call_notes().update({ mut notes => notes.number_fault = .Some(NumberFault { call: x, found, wanted }) })
+    let (found, wanted) = (types.INVALID_TYPE, types.INVALID_TYPE)
+    match v.system.faults()[0] {
+        .Mismatch { lower, upper, .. } => {
+            found = from_infer(c, mut v.system.types, lower) ?? { return }
+            wanted = from_infer(c, mut v.system.types, upper) ?? { return }
+            let is_number = types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) })
+            if !is_number && !(is_plain_class(found) && is_plain_class(wanted) && !c.subtype(found, wanted)) { return }
+        }
+        .LambdaShape { .. } => {}
+        _ => return
     }
+    c.call_notes().update({ mut notes => notes.call_fault = .Some(CallFault { call: x, found, wanted }) })
 }
 
-/// Reports what `note_number_fault` found in `x`, unless the older rules have reported something since there were `errors`.
-fn CheckerPtr.report_number_fault(c: CheckerPtr, x: syntax.CallPtr, errors: i64) needs { arena.Memory } {
-    let .Some(fault) = c.call_notes().get().number_fault else { return }
+/// Whether `t` is a class of Kotlin without type arguments, and no interface that a function is converted to.
+priv fn is_plain_class(t: types.Type) -> bool needs { arena.Memory } {
+    t.kind == .Class && !t.is_nullable && !t.is_platform && t.args.len() == 0 && !t.class_symbol().is_interface()
+}
+
+/// Forgets what `note_call_fault` found in `x`, and reports it if the older rules `are_done` with the call and have reported nothing since there were `errors`.
+fn CheckerPtr.report_call_fault(c: CheckerPtr, x: syntax.CallPtr, errors: i64, are_done: bool) needs { arena.Memory } {
+    let .Some(fault) = c.call_notes().get().call_fault else { return }
     if fault.call != x { return }
-    c.call_notes().update({ mut notes => notes.number_fault = .None })
-    if c.get().diagnostics.errs.len() == errors { c.branch_mismatch(x.as_node(), fault.found, fault.wanted) }
+    c.call_notes().update({ mut notes => notes.call_fault = .None })
+    if !are_done || c.get().diagnostics.errs.len() != errors { return }
+    if fault.found.kind != .Invalid && fault.wanted.kind != .Invalid { return c.branch_mismatch(x.as_node(), fault.found, fault.wanted) }
+    c.report(syntax.start_pos(x.as_node()), "ARGUMENT_TYPE_MISMATCH", "a function that is passed to this call has other parameters than expected")
 }
 
 /// Whether the inference found a type of `x` that doesn't fit the expected one. It's forgotten.

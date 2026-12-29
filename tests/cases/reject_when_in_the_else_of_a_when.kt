@@ -44,3 +44,12 @@ fun main() { println(f(E.X)) }
 enum class E { X, Y, Z }
 fun f(x: E): Int = when (x) { E.X, E.Y -> when (x) { E.X -> 1 }; else -> 2 }
 fun main() { println(f(E.X)) }
+// CASE: an entry of another enum with the same name
+// REJECT: 'when' expression must be exhaustive
+interface I
+enum class E : I { X, Y }
+enum class F : I { X, Y }
+fun f(x: I): Int = when (x) { E.X -> 0; is F -> when (x) { F.Y -> 1 }; else -> 2 }
+fun f2(x: I): Int { if (x == E.X) return 0; if (x is F) return when (x) { F.Y -> 1 }; return 2 }
+fun f3(x: Any): Int { if (x == E.X) return 0; if (x is F) return when (x) { F.Y -> 1 }; return 2 }
+fun main() {}

@@ -168,3 +168,29 @@ fun d29(h: H): Int = when (val x = h.s) { null, is A -> x?.a ?: 0; else -> x.s()
 fun d30(x: S?): Int = when (x) { null -> 0; is A, null -> x.a; else -> 1 }
 fun d31(x: S?): Int = when (x) { is A? -> x?.a ?: 0; null, is B -> x.b; else -> x.s() }
 fun main() {}
+// CASE: a class or an object, in both orders
+// NAMES:
+sealed class T; class T1 : T(); class T2 : T(); object T3 : T(); object T4 : T()
+enum class E { X, Y, Z }
+class H(val t: T, val n: T?)
+fun a1(s: T) { if (s is T1 || s == T3) when (s) { is T1 -> {}; T3 -> {} } }
+fun a2(s: Any) { if (s is T1 || s == T3) when (s) { is T1 -> {}; T3 -> {} } }
+fun a3(s: T?) { if (s is T1 || s == T3) when (s) { is T1 -> {}; T3 -> {} } }
+fun a4(s: T) { if (s is T1 || s === T3 || s is T2) when (s) { is T1 -> {}; T3 -> {}; is T2 -> {} } }
+fun a5(s: T) { if (s is T1 || s is T2 || s == T3) when (s) { is T1 -> {}; T3 -> {}; is T2 -> {} } }
+fun a6(s: T) { if (s is T1 || s == T3 || s == T4) when (s) { is T1 -> {}; T3 -> {}; T4 -> {} } }
+fun a7(s: T) { if (s !is T1 && s != T3) return; when (s) { is T1 -> {}; T3 -> {} } }
+fun a8(s: T) { if (s != T3 && s !is T1) return; when (s) { is T1 -> {}; T3 -> {} } }
+fun a9(h: H) { if (h.t is T1 || h.t == T3) when (h.t) { is T1 -> {}; T3 -> {} } }
+fun a10(h: H) { if (h.n is T1 || h.n == T3) when (h.n) { is T1 -> {}; T3 -> {} } }
+fun a11(h: H) { if (h.n is T1? || h.n == T3) when (h.n) { is T1 -> {}; T3 -> {} } }
+fun a12(s: T, c: Boolean) { if (s is T1 || c) when (s) { is T1 -> {}; T3 -> {} } }
+fun a13(s: T, c: Boolean) { if (s is T1 || (s == T3 && c)) when (s) { is T1 -> {}; T3 -> {} } }
+fun a14(s: T) { if (s is T1 || s != T3) when (s) { is T1 -> {}; T4 -> {}; is T2 -> {} } }
+fun a15(s: T) { if (s is T1 || s != T3) when (s) { is T1 -> {}; T4 -> {} } }
+fun a16(s: T?) { if (s == null || s == T3) when (s) { null -> {}; T3 -> {} } }
+fun a17(s: T?) { if (s is T1? || s != T3) when (s) { is T1 -> {}; T4 -> {}; is T2 -> {}; null -> {} } }
+fun a18(s: T) { if (s is T1 || s == T3) { when (s) { is T1 -> {} } } }
+fun a19(s: T) { if (s is T1 || s == T3) { when (s) { T3 -> {}; T4 -> {} } } }
+fun a20(s: T?) { if (s is T1 || s == T3) { when (s) { is T1 -> {}; T3 -> {}; null -> {} } } }
+fun main() {}

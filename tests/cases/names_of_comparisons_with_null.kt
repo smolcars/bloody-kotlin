@@ -68,3 +68,42 @@ fun <T> a12(x: T): Int { if (x == null) return when (val y = x) { null -> 6; els
 class B<T>(val x: T) { fun a13(): Int { if (x == null) return when (x) { null -> 6; "" -> 1; else -> 2 }; return 3 } }
 fun <T> a14(x: T): Int = when (x) { is Any -> 1; null -> 2; "" -> 3; else -> 3 }
 fun main() {}
+// CASE: generic properties that are null
+// NAMES:
+class B<T>(val v: T) { val w: T = v; fun m(o: B<T>): Int { if (o.v == null) { if (o.v == null) return 1 }; return 0 }
+  fun n(): Int { if (w == null) { if (w == null) return 1; if (w != null) return 2 }; return 0 }
+  fun n2(): Int { if (this.w == null) { if (this.w == null) return 1; if (w == null) return 2 }; return 0 } }
+class C<T : Any>(val v: T?) { fun n(): Int { if (v == null) { if (v == null) return 1 }; return 0 } }
+fun <T> f(b: B<T>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun <T> f2(b: B<T>): Int { if (b.v == null) { if (b.v != null) return 1 }; return 0 }
+fun f3(b: B<String?>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun <T> f4(b: B<T>): Int { if (b.v == null) return when (b.v) { null -> 1; "a" -> 2; else -> 3 }; return 0 }
+fun <T : Any> f5(b: B<T?>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun <T : Any> f6(b: B<T>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun <T> f7(b: B<B<T>>): Int { if (b.v.v == null) { if (b.v.v == null) return 1 }; return 0 }
+fun f8(b: B<*>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun <T> f9(b: B<T>): Int { if (b.w == null) return when (b.w) { null -> 1; else -> 3 }; return 0 }
+fun f10(b: B<String?>): Int { if (b.v == null) return when (b.v) { null -> 1; "a" -> 2; else -> 3 }; return 0 }
+fun <T> f11(b: Pair<T, T>): Int { if (b.first == null) { if (b.first == null) return 1 }; return 0 }
+fun <T : String?> f12(b: B<T>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun <T, U : T> f13(b: B<U>): Int { if (b.v == null) { if (b.v == null) return 1 }; return 0 }
+fun main() {}
+// CASE: a value beside a known null
+// NAMES:
+class D(val v: String?, val i: Int?)
+class B<T>(val v: T)
+sealed interface S { object O : S; class P : S }
+class Q(val s: S?)
+fun g1(b: D): Int { if (b.v == null) return when (b.v) { "a" -> 2; else -> 3 }; return 0 }
+fun g2(b: D): Int { if (b.v == null) return when (b.v) { null -> 1; "a" -> 2; else -> 3 }; return 0 }
+fun g3(b: String?): Int { if (b == null) return when (b) { "a" -> 2; else -> 3 }; return 0 }
+fun g4(b: String?): Int { if (b == null) return when (b) { null -> 1; "a" -> 2; else -> 3 }; return 0 }
+fun g5(b: B<String?>): Int { if (b.v == null) return when (b.v) { "a" -> 2; else -> 3 }; return 0 }
+fun g6(b: B<Int?>): Int { if (b.v == null) return when (b.v) { 1 -> 2; else -> 3 }; return 0 }
+fun g7(b: D): Int { if (b.i == null) return when (b.i) { 1 -> 2; else -> 3 }; return 0 }
+fun g8(b: String?): Int { if (b == null) return when (b) { "a" -> 2; null -> 1; else -> 3 }; return 0 }
+fun g9(b: Q): Int { if (b.s == null) return when (b.s) { S.O -> 2; else -> 3 }; return 0 }
+fun g10(b: Int?): Int { if (b == null) return when (b) { 1 -> 2; else -> 3 }; return 0 }
+fun g11(b: String?): Int = when (b) { null -> when (b) { "a" -> 2; else -> 3 }; else -> 0 }
+fun g12(b: String?): Int = when { b == null -> when (b) { "a", "b" -> 2; else -> 3 }; else -> 0 }
+fun main() {}

@@ -46,6 +46,8 @@ struct CallNotes {
     rewritten: arena.Table<syntax.CallPtr, WrittenCall>
     /// The system of the branching expression around that nothing expects a type of
     tree: Option<check.SystemPtr> = .None
+    /// The system of the branch that is checked now, if nothing around it is inferred with it
+    own_branch: Option<check.SystemPtr> = .None
     /// The types that such expressions join
     joins: arena.Row<TreeJoin> = arena.Row {}
     /// The last call whose type doesn't fit the expected one, though it may to the older rules
@@ -418,9 +420,9 @@ priv fn operands_of(x: syntax.Node) -> Vec<syntax.Node> needs { arena.Memory } {
 /// finishes it. None if it has a part that the inference can't type yet or if it finds
 /// something wrong. The older rules then solve it, or report what is wrong.
 fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
-    let waits = sys.get().lambdas.any_match({ pending => !c.is_listed_reference(pending.l) && !c.is_plain_lambda(pending) }) || sys.get().cl_atoms.len() > 0 || sys.get().csr_atoms.len() > 0
+    let waits = c.waits_for_older(sys)
     let builds = c.in_builder() || want.has_vars()
-    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.becomes_unit(x, cd) && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) && open_result(cd).has_vars() {
+    if waits || builds || c.may_give_long(x, sys) || !sys.unfixed() && !c.is_inferred_choice(x, cd) || c.hinted(x.as_node()) && open_result(cd).has_vars() {
         return .None
     }
     if c.becomes_unit(x, cd) {
@@ -483,6 +485,21 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
         for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
     }
     .None
+}
+
+/// Notes what is wrong for sure in `x`, the last call of a branch that the older rules complete. They can miss it if a lambda is passed.
+fn CheckerPtr.look_for_fault(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr) needs { arena.Memory } {
+    let before = c.before_bodies(sys) ?? { return }
+    if c.waits_for_older(sys) || c.in_builder() || c.call_notes().get().given_up.has(x) { return }
+    let _ = c.solve_with(x, cd, sys, check.NO_WANT, true)
+    c.undo_bodies(sys, before)
+    // They take the bodies that were checked.
+    for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
+}
+
+/// Whether something in `sys` waits that only the older rules know.
+priv fn CheckerPtr.waits_for_older(c: CheckerPtr, sys: check.SystemPtr) -> bool needs { arena.Memory } {
+    sys.get().lambdas.any_match({ pending => !c.is_listed_reference(pending.l) && !c.is_plain_lambda(pending) }) || sys.get().cl_atoms.len() > 0 || sys.get().csr_atoms.len() > 0
 }
 
 /// With `is_trial`, only looks for what is wrong.
@@ -791,7 +808,7 @@ priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.N
     let faults = v.system.faults().to_vec()
     if faults.is_empty() { return .None }
     // K2 lets more nulls through for Java than the inference does.
-    let sure = SureOf { nulls: !v.system.types.knows_flexible() && !has_other_null(x), params: !v.system.types.knows_captured() }
+    let sure = SureOf { nulls: !v.system.types.knows_flexible() && !has_other_null(x), numbers: !passes_lambdas(x), params: !v.system.types.knows_captured() }
     for fault in faults {
         let (found, wanted) = (types.INVALID_TYPE, types.INVALID_TYPE)
         match fault {
@@ -815,14 +832,23 @@ priv fn CheckerPtr.certain_mismatch(c: CheckerPtr, mut arena: infer.Types, lower
     let is_literal = arena.node(lower) is .Literal { .. }
     let found = if is_literal { types.INT_TYPE } else { from_infer(c, mut arena, lower) ?? { return .None } }
     let wanted = from_infer(c, mut arena, upper) ?? { return .None }
-    let is_number = !is_literal && types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) })
-    if is_number || c.never_fits(found, wanted, sure) { .Some((found, wanted)) } else { .None }
+    let is_number = !is_literal && sure.numbers && types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) })
+    if is_number || c.never_fits(found, wanted, SureOf { numbers: sure.numbers || is_literal, ..sure }) { .Some((found, wanted)) } else { .None }
 }
 
-/// What can be told of the types in a call: whether a null is one, and whether its type parameters and `Nothing`s are what a value was compared with and
-/// not the bounds of a captured type
+/// What can be told of the types in a call: whether a null is one, whether an `Int` that isn't a literal is no `Long?`, as a call at the end of a lambda can
+/// give a literal, and whether its type parameters and `Nothing`s are what a value was compared with and not the bounds of a captured type
 @derive(Copy)
-priv struct SureOf { nulls: bool, params: bool }
+priv struct SureOf { nulls: bool, numbers: bool, params: bool }
+
+priv fn passes_lambdas(x: syntax.Node) -> bool needs { arena.Memory } {
+    let found = false
+    syntax.inspect(.Some(x), { part =>
+        if syntax.node(part) is .Lambda(_) { found = true }
+        !found
+    })
+    found
+}
 
 /// Whether something in `x` other than a `null` has its type. That can be a `Nothing!` of Java.
 priv fn has_other_null(x: syntax.Node) -> bool needs { arena.Memory } {
@@ -837,17 +863,22 @@ priv fn has_other_null(x: syntax.Node) -> bool needs { arena.Memory } {
 }
 
 /// Whether a `found` is surely no `wanted`, as far as the call is `sure` of it. Numbers can be literals of another type, and functions can be converted.
-/// An `Array<Dog>` can still become an `Array<Animal>`: the call in `return@label arrayOf(Dog())` is typed without the type that is expected.
+/// An `Array<Dog>` can still become an `Array<Animal>`, and a `Sink<String>` a `Sink<Any>`: some calls are typed before the type that is expected of them is
+/// known, as those in `return@label arrayOf(Dog())` and `arrayOf(Dog())!!` and those with a lambda without types. An `Int` can still become a `Long?` or an
+/// unsigned number then. The type arguments of a class that has none itself are final: a `String` is a `Comparable<String>`.
 priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Type, sure: SureOf) -> bool needs { arena.Memory } {
     // What is captured from an `in` is at most an `Any?`.
-    if !sure.params && (found.kind == .TypeParam && !found.is_intersection() || found.kind == .Any && found.is_nullable || wanted.kind is .TypeParam | .Nothing) { return false }
+    if !sure.params && (found.kind == .TypeParam && !found.is_intersection() || found.kind == .Any && found.is_nullable || wanted.kind is .TypeParam | .Nothing | .Null) { return false }
     let takes_no_null = !wanted.is_platform && (wanted.kind == .Class || is_certain_class(wanted)) && !types.may_be_null(wanted)
-    if sure.nulls && found.is_nullable && !found.is_platform && (found.kind == .Null || is_certain_class(found)) && takes_no_null { return true }
+    if sure.nulls && types.may_be_null(found) && !found.is_platform && (found.kind == .Null || is_certain_class(found)) && takes_no_null && !c.subtype(found, wanted) { return true }
     let found = found.non_null()
     if found.is_intersection() { return is_certain_class(wanted) && !c.subtype(found, wanted) }
-    // Nothing else is a `Nothing`, and only a function becomes an object of a functional interface.
-    let is_wanted_certain = is_certain_class(wanted) || wanted.kind == .Nothing && !wanted.is_platform || check.is_builtin(found) && !wanted.is_platform && check.sam_interface(wanted)
-    if !is_certain_class(found) || !is_wanted_certain || found.is_numeric() && wanted.is_numeric() || c.subtype(found, wanted) { return false }
+    // Nothing else is a `Nothing`, and only a function becomes another function or an object of a functional interface.
+    let is_wanted_certain = is_certain_class(wanted) || (wanted.kind is .Nothing | .Null || wanted.is_func()) && !wanted.is_platform
+    let is_found_certain = is_certain_class(found) || found.is_func() && !found.is_platform && check.is_builtin(wanted)
+    if !is_found_certain || !is_wanted_certain || c.subtype(found, wanted) || check.sam_interface(wanted) && c.func_view(found, -1).is_some() { return false }
+    let number = wanted.non_null()
+    if found.is_numeric() && (number.is_numeric() || check.is_unsigned_type(number) && !sure.numbers) || check.is_unsigned_type(found) && check.is_unsigned_type(number) { return false }
     if wanted.args.is_empty() { return true }
     let .Some(own) = c.as_super(found, wanted.class) else { return true }
     if own.args.len() != wanted.args.len() { return false }
@@ -855,13 +886,13 @@ priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Ty
     ([i for i in 0..std.num.min(parameters.len(), own.args.len())]).any({ i =>
         let (a, b) = (own.args.at(i), wanted.args.at(i))
         let takes = b.variance == .In || b.variance == .Invariant && parameters.at(i).get().var == .In
-        if takes { a.variance is .Invariant | .In && c.never_fits(b.t, a.t, sure) } else { a.variance is .Invariant | .Out && b.variance is .Invariant | .Out && c.never_fits(a.t, b.t, sure) }
+        if takes { found.args.is_empty() && a.variance is .Invariant | .In && c.never_fits(b.t, a.t, sure) } else { a.variance is .Invariant | .Out && b.variance is .Invariant | .Out && c.never_fits(a.t, b.t, sure) }
     })
 }
 
-/// Whether `t` is a class or a type parameter, and neither a function, an interface for one nor a type that Java leaves open to be null.
+/// Whether `t` is a class or a type parameter, and neither a function nor a type that Java leaves open to be null.
 priv fn is_certain_class(t: types.Type) -> bool needs { arena.Memory } {
-    !t.is_platform && (check.is_builtin(t) || t.kind == .Any || t.kind == .TypeParam && !t.param().get().captured && !t.param().get().union || t.kind == .Class && !t.is_func() && !check.any_function(t) && !check.kcallable(t) && !check.sam_interface(t))
+    !t.is_platform && (check.is_builtin(t) || t.kind == .Any || t.kind == .TypeParam && !t.param().get().captured && !t.param().get().union || t.kind == .Class && !t.is_func() && !check.any_function(t) && !check.kcallable(t))
 }
 
 /// Forgets what `note_call_fault` found in `x`, and reports it if the older rules `are_done` with the call and have reported nothing since there were `errors`.

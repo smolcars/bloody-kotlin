@@ -334,3 +334,12 @@ class C { var x: Int get() = 1; set(v) {}; fun getX() = 1; fun setX(v: Int) {} }
 class D { lateinit var x: String; companion object { @JvmStatic fun getX() = "a"; @JvmStatic fun setX(s: String) {} } }
 class E { var x by lazy { 1 }; fun getX() = 1; companion object { @JvmStatic val y by lazy { 1 } }; fun getY() = 1 }
 operator fun <T> Lazy<T>.setValue(a: Any?, b: Any?, c: T) {}
+
+// CASE: static copies of both accessors of a property
+// NAMES:
+class A { var w = 1; companion object { @JvmStatic var w = 1 } }
+class B { fun getW() = 1; fun setW(x: Int) {}; companion object { @JvmStatic var w = 1 } }
+class C { fun getW() = 1; fun setW(x: Int) {}; companion object { @JvmStatic var w: Int get() = 1; set(v) {} } }
+class D { fun getW() = 1; fun setW(x: Int) {}; companion object { @get:JvmStatic @set:JvmStatic var w: Int = 1 } }
+class E { fun setW(x: String) {}; companion object { @JvmStatic lateinit var w: String } }
+object O { fun getW() = 1; fun setW(x: Int) {}; @JvmStatic var w = 1 }

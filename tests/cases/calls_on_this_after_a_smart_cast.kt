@@ -161,3 +161,35 @@ class C : S(), I {
     var nn: String? = null
 }
 fun main() { C().a(); C().b(); C().c(); C().d(); C().e(); C().g(); println(C().h()); println(C().i()) }
+
+// CASE: private properties with accessors, beside those of the type of a smart cast
+// FILE: Main.kt
+import kotlin.reflect.KProperty
+class D(var v: String) {
+    operator fun getValue(a: Any?, p: KProperty<*>) = v
+    operator fun setValue(a: Any?, p: KProperty<*>, x: String) { v = "$x of ${p.name}" }
+}
+open class S(private val e: String) {
+    private val a by lazy { "Sa" }
+    private val b: String get() = "Sb"
+    private var c: String by D("Sc")
+    private var d = "Sd"
+        set(v) { field = "S$v" }
+    fun f() {
+        if (this is C) {
+            c = "1"
+            d = "2"
+            println(a + b + c + d + e)
+            println(this.a + this.b + this.c + this.d + this.e)
+        }
+        println(a + b + c + d + e)
+    }
+}
+class C : S("Se") {
+    val a = "Ca"
+    val b by lazy { "Cb" }
+    var c = "Cc"
+    var d: String by D("Cd")
+    val e get() = "Ce"
+}
+fun main() { C().f() }

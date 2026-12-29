@@ -266,6 +266,10 @@ that returns one. None has a fix planned yet.
 - For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
   JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
   calls `toString`, as both do for 1.8.
+- `private val x = 1` or `val x = 1` beside a `const val x = 2` or a `@JvmField val x = 2` in the companion
+  object, both of one type, gives a class with two such fields, which can't be loaded. So does a property
+  named like a field that the compiler adds: `this$0` in an inner class, `$$delegate_0` beside a delegation
+  or `$$delegatedProperties` beside a delegated property. JetBrains' renames one of them.
 - `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
   one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
   in the object.
@@ -606,6 +610,8 @@ that returns one. None has a fix planned yet.
 - `val y = run { if (x is A?) x else return x }; return y` for an `x: T` in a function that returns a
   `T`, and `val y = x ?: if (x is A?) x else return x`: `y` is an `A? & T?` or a `T?` for JetBrains', as
   the other branch gives no value. It is sound, and refused without the `run` and the `?:`.
+- `a.f(null)` for a Java source's `f(Gone g)` and `f(String s)`, where the class `Gone` isn't there: ours calls
+  the second, and for JetBrains' the call is ambiguous.
 
 **Crashes on invalid code**
 
@@ -766,10 +772,6 @@ that returns one. None has a fix planned yet.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class
   whose `getMessage()` is final. Ours takes the two for one method.
 - `in 1..3` in a `when` if a generic `contains` of the program takes the subject.
-- A property named like a field that the compiler adds, such as `this$0` in an inner class,
-  `$$delegate_0` beside a delegation or `$$delegatedProperties` beside a delegated property, and
-  a `private val x` or `lateinit var x` beside a companion's `@JvmField val x` or `lateinit var x`:
-  "the class has x twice". JetBrains' renames one of the fields.
 - `::f` where the class has a property `f` and the class around it a function `f`.
 - `run(::f)` with a member `f` of the class around it, as `T.run` is chosen.
 - Compose: a `try` around an object whose initializer declares a local `val m by D()` with

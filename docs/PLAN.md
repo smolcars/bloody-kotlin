@@ -440,6 +440,11 @@ that returns one. None has a fix planned yet.
   Where it is an `Integer`, `J.nn() ?: 3`, `J.nn() == 1` and
   `J.nn().let { it }` throw instead. So does `m.getOrPut(k) { J.nn() }` if
   `m`'s type itself comes from a `J.nn()`.
+- After `var p: T = t` and `p = J.id(J.id(t))` for a Java `<T> T id(T t)`, a null `p` is returned as an
+  `Any` by JetBrains', also as `try { p } finally { }`, `run { p }`, `p.let { it }`, `J.id(p)`, or a
+  `var q = p`. Ours returns `p` itself, and throws for the others.
+- `stream()` and `spliterator()` of Kotlin's collections aren't checked for null, nor is `J.S::toString`.
+  `toString()` that a Java interface declares again is, where JetBrains' passes the null on.
 - `f(if (c) J.get() else "s")` for an `f(String?)` passes the `null` on, where
   JetBrains' throws.
 - `m.getOrDefault(k, if (c) id(0) else 1)` for a `MutableMap<String, Long>`, with
@@ -466,6 +471,14 @@ that returns one. None has a fix planned yet.
 - `copyOf(listOf(1))` with `import java.util.List.*` and `import java.util.Set.*`, which is
   ambiguous, as are the static methods that two star imports of other Java classes give.
 - `K.valueOf(K::class.java, "A")` for a Java enum `K`.
+- A `String?` that goes through two calls of Java, `J.id(J.id(s))` for a `<T> T id(T t)`, if an
+  overloaded function, a `<T : Any> f(x: T)` or a `listOf<String>(...)` takes the result, or a
+  branch for a `val x: Any`. So does `val x: String = J.id(J.first(l))` for a `List<String?>`,
+  `J.id(J.sup { s })` and `J.map(J.id(s)) { it }`.
+- `p = J.id(J.id(n))` for a `var p: T` and an `n: T?`.
+- `val x: Any = J.id(t)` for a `t: T`, and `return p` as an `Any` after `var p: T = t` and `p = J.id(t).also { }`,
+  `J.last(*array)`, `J.Box.of(t).get()`, `J.sup { return@sup t }`, or a `val q = J.id(t)`. See the `shortcut` at
+  `gives_param`.
 - Reading an imported static field `n` of a Java class that needs an opt-in. `n = 1` and
   `J.n` are reported.
 - `"s" in listOf("s" as java.lang.String)`, and `indexOf` of the same.
@@ -660,6 +673,12 @@ that returns one. None has a fix planned yet.
 - `x?.a` for an `x: T` in the branch `null, is A ->`, or after `x == null || x is A`. For
   JetBrains' it is a `T & A?` there, for ours only a `T`. `val y = x; return y` in a function that
   returns a `T`, after `if (x != null) print(1)`: `y` is a `T?` for ours.
+- `f(J.sup { s })` and `f(J.map(s) { it })` for a `f(x: String)` and a `s: String?`, with Java's
+  `<T> T sup(Supplier<T> f)` and `<T, R> R map(T t, Function<? super T, ? extends R> f)`.
+- `p = swapped.a(); return p` as an `Any`, for a `var p: T?` and a `Swapped<T, T & Any>`, where
+  `Swapped<X, Y>` is a Java class that extends one with a `Y a()`. A platform type of a
+  `T & Any` is one of `T` to ours.
+- `when (x) { in 1..3 -> 5; else -> 7 }` for an `x: Any?`.
 - `count = 4` with an import of `J.count`, a static field of a Java class `J` that isn't
   imported itself: `J` is unresolved.
 - `::f` with an import of `J.f`, a static method, and

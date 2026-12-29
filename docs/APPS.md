@@ -111,8 +111,9 @@ the project's own compiler, with both. `--init` adds a Gradle init script that
 the project needs, and `--exclude` leaves out a task, also with both.
 
 Each compiler gets a fresh copy of the checkout, and both use one Gradle daemon
-with 4 workers and a heap of 4 GB. The build cache, the configuration cache and
-incremental compilation are off. JetBrains' compiler runs in Kotlin's daemon,
+with 4 workers and a heap of 4 GB, unless `--workers` and `--heap` say
+otherwise. The build cache, the configuration cache and incremental compilation
+are off. JetBrains' compiler runs in Kotlin's daemon,
 with the heap that the project sets for it. Ours starts for each task, as the
 [hook](../tools/apps/use-kc.init.gradle.kts) does by default. After one full
 build with each, which also warms up the daemons, the two take turns:

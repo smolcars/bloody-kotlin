@@ -76,3 +76,52 @@ fun main() {
     n = println("n")
     println(n)
 }
+// CASE: of value classes
+// FILE: Main.kt
+@JvmInline value class V(val i: Int) {
+    var u: Unit get() { println("get $i"); return Unit }
+        set(v) { println("set $i $v") }
+    fun f() { u = Unit; u = println("inside"); val l = { u = Unit }; l() }
+}
+fun main() {
+    val v = V(1)
+    v.u = Unit
+    v.u = println("arg")
+    println(v.u)
+    v.f()
+    val n: V? = v
+    n?.u = Unit
+    v.apply { u = Unit }
+    V::u.set(v, Unit)
+    v::u.set(println("ref"))
+}
+// CASE: of other places for a value
+// FILE: Main.kt
+@JvmInline value class V(val i: Int) { var u: Unit get() { println("get $i"); return Unit }
+    set(v) { println("set $i $v") }
+    var String.x: Unit get() = Unit
+    set(v) { println("x $this $i $v") } }
+interface I { var u: Unit; var d: Unit get() { println("I.d"); return Unit }
+    set(v) { println("I.d $v") } }
+abstract class A : I { override var u: Unit = Unit; private var h: Unit = Unit; fun f() { u = println("A"); val l = { h = println("l"); h }; println(l()); object { fun g() { h = Unit; println(h) } }.g() } }
+class B : A() { override var d: Unit get() = super.d
+    set(v) { super.d = v; super.d = println("B") } }
+class C(j: I) : I by j
+class G<T>(var t: T)
+object O { private var q: Unit = Unit; lateinit var z: Unit; fun f() { q = println("q"); { q = Unit }(); println(q); z = println("z"); println(z) } }
+class K { companion object { var s: Unit = Unit; private set; @JvmField var jf: Unit = Unit; @JvmStatic var js: Unit = Unit; fun f() { s = println("s"); { s = println("s2") }() } }; fun g() { K.f(); println(s) } }
+var top: Unit = Unit
+    private set
+fun setTop() { val l = { top = println("top") }; l(); println(top) }
+var String.gen: Unit get() = Unit
+    set(v) { val r = { println("$this $v") }; r() }
+inline var String.inl: Unit get() = Unit
+    set(v) { val r = { println("$this $v") }; r(); println(v) }
+fun main() {
+    val v = V(1); v.u = Unit; v.u = println("arg"); with(v) { "s".x = Unit; "t".x = println("arg2") }
+    val b = B(); b.f(); b.d = Unit; val c = C(b); c.d = println("c"); println(c.u)
+    val g = G(Unit); g.t = println("g"); println(g.t); val n = G<Unit?>(null); n.t = Unit; println(n.t)
+    O.f(); K().g(); K.jf = println("jf"); println(K.jf); K.js = println("js"); println(K.js); setTop()
+    "a".gen = Unit; "b".gen = println("arg3"); "c".inl = Unit; "d".inl = println("arg4")
+    val l = mutableListOf(Unit, Unit); l[0] = println("l"); println(l); val m = mutableMapOf<Int, Unit>(); m[1] = println("m"); m[2] = Unit; println(m)
+}

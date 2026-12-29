@@ -868,6 +868,10 @@ that returns one. None has a fix planned yet.
   ours doesn't go on to Kotlin's. The same holds for a `try`.
 - `val c: Class<String?> = String::class.java`: ours doesn't use the expected type to
   infer the type parameter of an extension property such as `java`.
+- `b.change { "" }` for a `Box<in String>` and a `change(f: UnaryOperator<T>)`: the
+  captured type that the lambda returns has no lower bound in ours.
+- `three(v.shower, v.list, v.values)`, where several arguments of one value have
+  exactly the captured type of its star, and `maps(v.map)` with two of them.
 - `with("a".boxed) { }` for a `val <T> T.boxed: MutableList<T>` beside that
   function: ours doesn't infer `Any` for the property's type parameter.
 - `f(if (c) 1 else 2)` for a `fun f(x: Comparable<Long>)`. A literal without the

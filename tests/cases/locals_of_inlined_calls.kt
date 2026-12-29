@@ -164,3 +164,688 @@ fun main() {
     later(listOf(1, 2, 3)) { n += it; println("$it $n") }.run()
     for (i in held(listOf(1, 2, 3)) { it + n }) println(i)
 }
+// CASE: 440 calls, each in a try with a finally block
+// FILE: Main.kt
+fun big(a: List<Int>): Int {
+    var x = 0
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }; try { x += a.map { it + 1 }.size } finally { x++ }
+    return x
+}
+fun main() = println(big(listOf(1, 2, 3)))
+// CASE: 540 catch clauses with locals
+// FILE: Main.kt
+fun big(l: List<Int>): Long {
+    var s = 0L
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } catch (e: ArithmeticException) { val a = s + 1; val b = a * 2; s = b - s }
+    return s
+}
+fun main() = println(big(listOf(1, 0)))
+// CASE: 460 finally blocks with locals
+// FILE: Main.kt
+fun big(l: List<Int>): Long {
+    var s = 0L
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }; try { s += l.sumOf { 6 / it } } finally { val a = s + 1; val b = a * 2; s = b - s }
+    return s
+}
+fun main() = println(big(listOf(1, 2)))
+// CASE: locals around handlers that inline calls
+// FILE: Main.kt
+import kotlin.coroutines.*
+
+fun <T> go(f: suspend () -> T): T {
+    var r: Result<T>? = null
+    f.startCoroutine(Continuation(EmptyCoroutineContext) { r = it })
+    return r!!.getOrThrow()
+}
+suspend fun later(x: Any?): String = suspendCoroutine { it.resume("$x") }
+class Closed(val name: String, val log: MutableList<String>) : AutoCloseable { override fun close() { log += "close $name" } }
+
+fun plain(l: List<Int>, log: MutableList<String>): String {
+    val before = "before"
+    var n = 0
+    val first = try { l.map { it + 1 }.sum().toLong() } finally { log += "f" + l.map { it * 2 } }
+    var d = 1.5
+    for (i in l) {
+        val text = "t$i"
+        try {
+            n += l.map { it / (it - i) }.size
+        } catch (e: ArithmeticException) {
+            val kept = e.message
+            d += l.fold(0.5) { a, b -> a + b }
+            log += "$text $kept ${l.filter { it > i }}"
+        } finally {
+            val inner = l.maxOf { it + n }
+            log += "$text $inner"
+        }
+        if (i == 3) continue
+        n += try { text.toInt() } catch (e: NumberFormatException) { val w = 7L; (w + text.length).toInt() }
+    }
+    val value: Any = try { Closed("a", log).use { a -> Closed("b", log).use { b -> a.name + b.name + first } } } catch (e: IllegalStateException) { e } finally { log += "end" }
+    val last = l.map { x -> try { x + d } finally { n++ } }
+    return "$before $n $first $d $value $last"
+}
+
+fun left(l: List<Int>, log: MutableList<String>): Int {
+    val a = 5L
+    l.forEach { x ->
+        try {
+            if (x == 2) return (a + x + l.map { it }.size).toInt()
+        } finally { val s = "left $x"; log += s + l.map { it + a } }
+        try { log += "m$x" } finally { val s = x * 2.0; log += "$s" }
+    }
+    return -1
+}
+
+suspend fun suspending(l: List<Int>, log: MutableList<String>): String {
+    val before = "before"
+    var n = 1L
+    for (i in l) {
+        val text = "s$i"
+        try {
+            n += l.map { later(it + i).length }.sum()
+            if (i == 2) error("two" + later(n))
+        } catch (e: IllegalStateException) {
+            val kept = later(e.message)
+            log += "$text $kept ${l.map { later(it) + n }} ${e.message}"
+        } finally {
+            val inner = l.map { later("$it$text") }
+            log += "$inner ${later(n)} $text"
+        }
+        n += try { later(text).toInt() } catch (e: NumberFormatException) { later(text).length }
+    }
+    val value = try { later(l.map { later(it) }) } finally { log += later("end $before") }
+    return "$before $n $value"
+}
+
+fun main() {
+    val log = mutableListOf<String>()
+    println(plain(listOf(1, 2, 3), log))
+    println(left(listOf(1, 2, 3), log))
+    println(go { suspending(listOf(1, 2, 3), log) })
+    log.forEach(::println)
+}

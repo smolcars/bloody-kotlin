@@ -339,13 +339,13 @@ that returns one. None has a fix planned yet.
   crashes.
 - An inline `suspend` member that keeps a crossinline `suspend` lambda in one of
   its own: `ClassFormatError`.
-- A `suspend` function that returns `V?` for a value class `V` of a reference that isn't
-  null, as `V(val s: String)`: JetBrains' returns the value, ours the box. A call between
-  modules of the two compilers ends in a `ClassCastException`.
 - A library function with `java.lang.String` or `java.lang.Object` in its signature: our
   metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
 - A member of a library's value class with parameters of function types of different
   arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
+- JetBrains' library has a `suspend inline fun f(): V = g() ?: h()`, with `V` a value class
+  over a reference type and `g` a `suspend` function that returns a `V?`: the call of `f`
+  ends in a `ClassCastException`.
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.
@@ -403,8 +403,6 @@ that returns one. None has a fix planned yet.
 - `print(try { mutableListOf("a") } catch ...)` beside a function of the program
   `<T : MutableList<Any>> print(x: T)` calls Kotlin's. The type of a `try` isn't
   inferred together with a type parameter's bound.
-- A suspend `fun interface` made of a lambda, `F<V> { ... }`, returns a value
-  class without its box.
 - `J.nn()` isn't checked where a generic Kotlin function passes it on, as in
   `id(J.nn())`, `listOf(J.nn())[0]` or `J.nn().also { }`, nor where a lambda
   returns it, as in `withLock { J.nn() }` or `run { return@run J.nn() }`.

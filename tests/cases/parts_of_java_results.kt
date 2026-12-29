@@ -65,7 +65,7 @@ fun c4(x: C4) { println(x.l()[0].length) }
 fun c5(x: C5) { println(x.l()[0].length) }
 fun c6(x: C6) { println(x.l()[0].length) }
 fun c7(x: C7) { println(x.l()[0].length) }
-fun c8(x: C8) { println(x.l()?.add("")) }
+fun c8(x: C8) { println(x.l().add("")) }
 fun main() {}
 // CASE: parts of a result that are null and must not be
 // FILE: JNulls.java

@@ -62,7 +62,7 @@ release wait until it is done.
 
 ### Values in place of shared memory
 
-Nothing is left of the first version's runtime or of code from Go's library: the
+Nothing is left of Go's runtime or of code from its library: the
 last pieces were its tables of characters and its decoder of DEFLATE data. No code
 has offsets of fields. Reads take the whole record, `p.get().name`, changes happen
 in place, `p.update { it => it.name = name }`, and

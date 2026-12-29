@@ -12,15 +12,17 @@ HOME = os.environ["KOTLIN_HOME"]
 STDLIB, JAR = HOME + "/lib/kotlin-stdlib.jar", HOME + "/lib/kotlin-compiler.jar"
 sha = subprocess.check_output(["git", "rev-parse", "--short=12", (ROOT / "bench/commits").read_text().split()[-1]], cwd=ROOT, text=True).strip()
 OURS, THEIRS = "Blood", "JetBrains"
+# The heap limit of JetBrains' compiler, and whether this only tries what that does.
+HEAP, TRIAL = os.environ.get("HEAP", "2g"), os.environ.get("TRIAL")
 FRESH = {OURS: [str(KC / f"kc-{sha}"), "-j", "4"], THEIRS: [HOME + "/bin/kotlinc", "-Xbackend-threads=4"]}
-KEPT = {OURS: [str(KC / f"kc-{sha}"), "-serve"], THEIRS: ["java", "-Xmx2g", "-cp", f"{WORK}/kept:{JAR}", "Kept"]}
+KEPT = {OURS: [str(KC / f"kc-{sha}"), "-serve"], THEIRS: ["java", f"-Xmx{HEAP}", "-Dkotlin.environment.keepalive=true", "-cp", f"{WORK}/kept:{JAR}", "Kept"]}
 OPTIONS = {OURS: ["-j", "4"], THEIRS: ["-Xbackend-threads=4"]}
 EXPECTED = {30: "checksum: 83958", 300: "checksum: 1158257"}
 
 
 def fresh(command, args, folder):
     start = time.perf_counter()
-    p = subprocess.Popen([*command, *args], cwd=folder, env=dict(os.environ, JAVA_OPTS="-Xmx2g"))
+    p = subprocess.Popen([*command, *args], cwd=folder, env=dict(os.environ, JAVA_OPTS=f"-Xmx{HEAP}"))
     _, status, use = os.wait4(p.pid, 0)
     wall = time.perf_counter() - start
     p.returncode = os.waitstatus_to_exitcode(status)
@@ -34,7 +36,7 @@ def main():
     (WORK / "kept").mkdir(exist_ok=True)
     subprocess.run(["javac", "-cp", JAR, "-d", str(WORK / "kept"), str(ROOT / "bench/Kept.java")], check=True)
     records = []
-    for count, fresh_rounds, kept_rounds in ((30, 10, 20), (300, 6, 12)):
+    for count, fresh_rounds, kept_rounds in ((300, 3, 7),) if TRIAL else ((30, 10, 20), (300, 6, 12)):
         folder = Path(tempfile.mkdtemp(dir=WORK / "tmp"))
         sources = check_server.program(folder, count)
         args = ["-classpath", STDLIB, "-jvm-target", "17", *sources]

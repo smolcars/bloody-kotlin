@@ -14,14 +14,13 @@ pub fn CheckerPtr.assigned_var(c: check.CheckerPtr, v: types.VarSymPtr, t: types
 
 /// Records that code nested in the code that declares the local `var` v assigns it a value of type `t`, and so does the outermost frame around it that doesn't run in place.
 pub fn CheckerPtr.assigned_nested(c: check.CheckerPtr, v: types.VarSymPtr, t: types.Type) needs { arena.Memory } {
-    let (_, declared) = c.get().state.r#scope.find(v.get().name)
-    let depth = c.depth_past_calls_in_place(declared, v.get().name)
+    let depth = c.depth_past_calls_in_place(c.get().state.r#scope.depth_of(v.get().name), v.get().name)
     let is_nested = depth < c.get().state.r#scope.depth()
     // The initializers of an object expression run in place, as in K2: the code after the object sees what they assign (see `object_init_assigns`), and only the object's members may run
     // while they do.
     let is_in_place = c.is_in_object_initializer(depth)
     // An alias can be bound again (see `bind_value`).
-    if is_nested && !is_in_place { c.get().flow_vars.nested_assigns.set(v, c.get().flow_vars.nested_assigns.get(v).with(t)) } else if !is_in_place { c.get().flow_vars.alias_vars.remove(v) }
+    if is_nested && !is_in_place { c.get().flow_vars.nested_assigns.set(v, c.get().flow_vars.nested_assigns.get(v).with(t)) } else if !is_in_place { c.end_alias(v) }
     if is_in_place || is_nested && depth < c.get().state.lambdas.len() {
         let key = check.VarFrame { v: v, frame: c.get().state.lambdas.at(depth) }
         c.get().flow_vars.frame_assigns.set(key, c.get().flow_vars.frame_assigns.get(key).with(t))
@@ -35,11 +34,9 @@ pub fn CheckerPtr.assign_checked(c: check.CheckerPtr, s: syntax.AssignPtr, t: ty
 
 /// Narrows a `val` property that an initializer block or a constructor assigns to the type `t` of the value, as `assigned_var` does a local.
 pub fn CheckerPtr.assigned_val(c: check.CheckerPtr, target: syntax.Node, t: types.Type) needs { arena.Memory } {
-    let (key, is_stable) = c.narrow_key_of(target)
-    if !is_stable {
+    let key = c.narrow_key_of(target) ?? {
         // The assignment ends the smart casts that K2 records of a property that isn't stable, without one to the type of the value: `m.p = ""` leaves m.p a `String?`.
-        let (unstable, is_known) = c.shadow_key_of(target)
-        if is_known { c.add_narrow(check.Narrow { t: unstable.sym.get().type, is_reassigned: true, ..unstable }) }
+        if c.shadow_key_of(target) is .Some(unstable) { c.add_narrow(check.Narrow { t: unstable.sym.get().type, is_reassigned: true, ..unstable }) }
         return
     }
     if t.kind is .Invalid | .Null | .Nothing { return }
@@ -48,12 +45,14 @@ pub fn CheckerPtr.assigned_val(c: check.CheckerPtr, target: syntax.Node, t: type
 
 /// The smart casts of `variables` in the `catch` and `finally` blocks of a `try` whose `blocks` assign them. They may run after any of those assignments, so as in kotlinc a variable has the
 /// common type of the one before the `try` and of the values assigned: String after `s = ""` before and in it. It has its declared type if nested code or anything but `=` assigns it.
+/// Nor are the variables aliases there (see `end_alias`).
 pub fn CheckerPtr.try_assigned(c: check.CheckerPtr, variables: arena.Row<types.VarSymPtr>, blocks: arena.Row<syntax.BlockPtr>) -> arena.Row<check.Narrow> needs { arena.Memory } {
     let found = arena.Row<check.Narrow> {}
     for i in 0..variables.len() {
         let v = variables.at(i)
+        c.end_alias(v)
         let joined: Option<types.Type> = .Some(c.get().state.r#scope.narrowed(v))
-        for j in 0..blocks.len() { check.inspect(blocks.at(j).as_node(), { n => c.join_assigned(v, n, mut joined) }) }
+        for j in 0..blocks.len() { check.inspect(.Some(blocks.at(j).as_node()), { n => c.join_assigned(v, n, mut joined) }) }
         if joined is .Some(t) && !types.Type.same(t, v.get().type) && c.subtype(t, v.get().type) { found.push(check.Narrow { sym: v, t: t }) }
     }
     found
@@ -72,7 +71,7 @@ priv fn CheckerPtr.join_assigned(c: check.CheckerPtr, v: types.VarSymPtr, n: syn
         .Unary(_) => if assigned_name(n) is .Some(name) && name.eq(v.get().name) { joined = .None }
         .Assign(s) => {
             let .Ident(target) = syntax.node(s.get().target) else { return true }
-            if !target.get().name.eq(v.get().name) || !target.get().sym.is_nil() && target.get().sym != v { return true }
+            if !target.get().name.eq(v.get().name) || target.get().sym is .Some(sym) && sym != v { return true }
             joined = c.type_with_assigned(v, before, s)
         }
         _ => {}
@@ -92,24 +91,13 @@ priv fn CheckerPtr.type_with_assigned(c: check.CheckerPtr, v: types.VarSymPtr, b
 /// statement of an `init` block and nothing else there assigns it, and to its declared type otherwise.
 pub fn CheckerPtr.object_init_assigns(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
     let assigned: Vec<InitializedLocal> = Vec.new()
-    for supertype in d.get().supers.view() {
-        if supertype.get().call is .Some(call) { note_initialized(call.as_node(), mut assigned) }
-        if !supertype.get().delegate.is_nil() { note_initialized(supertype.get().delegate, mut assigned) }
-    }
-    for i in 0..d.get().members.len() {
-        match syntax.node(d.get().members.at(i)) {
-            .InitBlock(block) => note_initialized(block.get().body.as_node(), mut assigned)
-            .PropDecl(property) => if !property.get().init.is_nil() { note_initialized(property.get().init, mut assigned) }
-            _ => {}
-        }
-    }
+    note_object(d, mut assigned)
     for i in 0..d.get().members.len() { if syntax.node(d.get().members.at(i)) is .InitBlock(block) { note_statements(block.get().body, mut assigned) } }
     for local in assigned {
         let v = local.variable
-        let (found, _) = c.get().state.r#scope.find(v.get().name)
         // Not one that is declared in the object
-        if found != v || !v.get().mutable || v.get().kind != .Local { continue }
-        if local.last is .Some(last) && local.count == local.statements && !last.get().value.is_nil() {
+        if !c.get().state.r#scope.means(v) || !v.get().mutable || v.get().kind != .Local { continue }
+        if local.last is .Some(last) && local.count == local.statements {
             c.assigned_var(v, if check.branches(check.uncheck(last.get().value)) { c.get().flow_vars.assign_types.get(last) } else { syntax.node(last.get().value).type() }, true)
         } else {
             c.assigned_var(v, v.get().type, false)
@@ -126,16 +114,42 @@ priv struct InitializedLocal {
     last: Option<syntax.AssignPtr> = .None
 }
 
-/// Counts the assignments in `code`, not those in nested functions and classes.
-priv fn note_initialized(code: syntax.Node, mut assigned: Vec<InitializedLocal>) needs { arena.Memory } {
-    check.inspect(code, { n =>
-        let is_nested = match syntax.node(n) {
-            .Lambda(lambda) => !runs_during_call(lambda)
-            .LocalFun(_) | .LocalClass(_) | .ObjectExpr(_) => true
-            _ => false
+/// The code of the object expression `d` that runs in place: the arguments of the superclass, the values that it delegates to and the initializers.
+fn initializers_of(d: syntax.ClassDeclPtr) -> arena.Row<syntax.Node> needs { arena.Memory } {
+    let code = arena.Row<syntax.Node> {}
+    for supertype in d.get().supers.view() {
+        if supertype.get().call is .Some(call) { code.push(call.as_node()) }
+        if supertype.get().delegate is .Some(delegate) { code.push(delegate) }
+    }
+    for member in d.get().members.view() {
+        match syntax.node(member) {
+            .InitBlock(block) => code.push(block.get().body.as_node())
+            .PropDecl(property) => if property.get().init is .Some(init) { code.push(init) }
+            _ => {}
         }
-        if syntax.node(n) is .Assign(s) && syntax.node(s.get().target) is .Ident(target) && !target.get().sym.is_nil() { count_assignment(target.get().sym, mut assigned) }
-        !is_nested
+    }
+    code
+}
+
+/// Counts the assignments in the initializers of the object expression `d`.
+priv fn note_object(d: syntax.ClassDeclPtr, mut assigned: Vec<InitializedLocal>) needs { arena.Memory } {
+    for code in initializers_of(d).view() { note_initialized(code, mut assigned) }
+}
+
+/// Counts the assignments in `code`, not those in nested functions and classes that may run at any time.
+priv fn note_initialized(code: syntax.Node, mut assigned: Vec<InitializedLocal>) needs { arena.Memory } {
+    check.inspect(.Some(code), { n =>
+        match syntax.node(n) {
+            .Lambda(lambda) => { return runs_during_call(lambda) }
+            .LocalFun(_) | .LocalClass(_) => { return false }
+            .ObjectExpr(object) => {
+                note_object(object.get().decl, mut assigned)
+                return false
+            }
+            .Assign(s) => if syntax.node(s.get().target) is .Ident(target) && target.get().sym is .Some(sym) { count_assignment(sym, mut assigned) }
+            _ => {}
+        }
+        true
     })
 }
 
@@ -155,7 +169,7 @@ priv fn note_statements(block: syntax.BlockPtr, mut assigned: Vec<InitializedLoc
         let .Ident(target) = syntax.node(s.get().target) else { continue }
         if s.get().op != syntax.ASSIGN { continue }
         for j in 0..assigned.len() {
-            if assigned[j].variable == target.get().sym {
+            if target.get().sym == .Some(assigned[j].variable) {
                 assigned[j].statements += 1
                 assigned[j].last = .Some(s)
             }

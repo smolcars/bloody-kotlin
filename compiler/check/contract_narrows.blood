@@ -3,21 +3,9 @@ namespace check
 
 /// The smart casts that hold when the function that `x` calls returns `returns`: 1 is true, 0 false, 2 a value that isn't null, 3 null, and -1 anything.
 pub fn CheckerPtr.contract_narrows(c: check.CheckerPtr, x: syntax.CallPtr, returns: i64) -> arena.Row<check.Narrow> needs { arena.Memory } {
-    let f = x.get().sym
-    if f.is_nil() || f.get().implies.len() == 0 { return arena.Row<check.Narrow> {} }
-    let narrows = c.effect_narrows(x, f, f.get().implies, returns)
-    // As in K2, what the arguments said of a local that a lambda argument assigns no longer holds when the call returns: `myRequire(x is Int) { x = 41 }` doesn't make
-    // `x` an Int.
-    let assigned: Vec<arena.Table<arena.Bytes, bool>> = []
-    for i in 0..x.get().args.len() {
-        if syntax.node(x.get().args.at(i)) is .Lambda(l) && l.get().body is .Some(body) { assigned.push(check.assigned_names(body.as_node())) }
-    }
-    if assigned.is_empty() { narrows } else { narrows.duplicate().remove_matching({ n => is_of_assigned(n, assigned) }) }
-}
-
-priv fn is_of_assigned(n: check.Narrow, assigned: [arena.Table<arena.Bytes, bool>]) -> bool needs { arena.Memory } {
-    let variable = if n.recv.is_nil() { n.sym } else { n.recv }
-    !variable.is_nil() && check.is_var(variable) && assigned.any({ names => names.get(variable.get().name) })
+    let f = x.get().sym ?? { return arena.Row<check.Narrow> {} }
+    if f.get().implies.len() == 0 { return arena.Row<check.Narrow> {} }
+    c.effect_narrows(x, f, f.get().implies, returns)
 }
 
 /// The smart casts of those of `effects`, which the contract of `f` has, that are for `returns`. Each builds on those before it: `myRequireAnd(x is B, x is C)` makes
@@ -61,18 +49,18 @@ priv fn CheckerPtr.logic_narrows(c: check.CheckerPtr, x: syntax.CallPtr, f: type
 }
 
 /// The value that the effect is about: the receiver of `x`, or an argument or a context argument.
-priv fn effect_operand(x: syntax.CallPtr, f: types.FunSymPtr, effect: types.Effect) -> syntax.Node needs { arena.Memory } {
-    let none = syntax.Node {}
+priv fn effect_operand(x: syntax.CallPtr, f: types.FunSymPtr, effect: types.Effect) -> Option<syntax.Node> needs { arena.Memory } {
+    let none: Option<syntax.Node> = .None
     if effect.param < 0 {
         // `(x is String) { … }` calls the operator `Boolean.invoke`.
-        return if syntax.node(x.get().fun) is .Member(m) && !m.get().safe { check.unchecked_once(m.get().x) } else { none }
+        return if syntax.node(x.get().fun) is .Member(m) && !m.get().safe { .Some(check.unchecked_once(m.get().receiver())) } else { none }
     }
     let context = effect.param - f.get().params.len()
-    if context >= 0 { return if context < x.get().ctx.len() { x.get().ctx.at(context) } else { none } }
+    if context >= 0 { return if context < x.get().ctx.len() { .Some(x.get().ctx.at(context)) } else { none } }
     let operand = none
     for i in 0..x.get().args.len() {
-        let parameter = if i < x.get().arg_map.len() { x.get().arg_map.at(i) } else { i }
-        if parameter == effect.param { operand = x.get().args.at(i) }
+        let parameter = x.known_place(i) ?? i
+        if parameter == effect.param { operand = .Some(x.get().args.at(i)) }
     }
     operand
 }
@@ -81,24 +69,53 @@ priv fn unchecked_once(x: syntax.Node) -> syntax.Node needs { arena.Memory } { i
 
 /// The smart casts of an effect without parts that holds, and those that are known where it doesn't, which only an alternative of `a || b` (`is_part`) needs.
 priv fn CheckerPtr.effect_narrow(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, effect: types.Effect, is_part: bool) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
+    let operand = effect_operand(x, f, effect) ?? { return (arena.Row<check.Narrow> {}, arena.Row<check.Narrow> {}) }
+    let (if_true, if_false) = c.operand_narrows(x, f, effect, operand, is_part)
+    if effect.holds { (c.narrows_of_condition(x, operand, if_true), c.narrows_of_condition(x, operand, if_false)) } else { (c.narrows_of_value(x, operand, if_true), c.narrows_of_value(x, operand, if_false)) }
+}
+
+/// Those of `narrows`, what the condition `operand` says at its end, that still hold when the call `x` returns, whose argument it is: the arguments after it may assign the variable, or a
+/// lambda in any of them, which K2 goes on from. One that may run at any time makes them unstable instead: `require(s != null, later { s = null })`.
+pub fn CheckerPtr.narrows_of_condition(c: check.CheckerPtr, x: syntax.CallPtr, operand: syntax.Node, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if narrows.len() == 0 { return narrows }
+    c.narrows_not_of(c.assigned_in_place(arguments_after(x, operand).with_all(lambdas_in_arguments(x))), narrows)
+}
+
+/// Those of `narrows`, what the call `x` says of the value of its argument `operand`, that still hold when it returns. As in K2, the variable or property that is the argument is known to
+/// have it then, even if an argument after it assigns the variable: `n.next` in `requireNotNull(n.next) { n = other; "" }`. Not a variable that a lambda in the arguments assigns.
+pub fn CheckerPtr.narrows_of_value(c: check.CheckerPtr, x: syntax.CallPtr, operand: syntax.Node, narrows: arena.Row<check.Narrow>) -> arena.Row<check.Narrow> needs { arena.Memory } {
+    if !narrows.any_match({ n => c.is_based_on_var(n) }) { return narrows }
+    let lambdas = lambdas_in_arguments(x)
+    let assigned = c.assigned_in_place(arguments_after(x, operand).with(operand).with_all(lambdas))
+    let key = c.narrow_key_of(operand)
+    let in_lambdas = c.assigned_in_place(lambdas)
+    narrows.duplicate().remove_matching({ n => n.recv.is_none() && c.is_stale_alias(n.sym) || c.is_narrow_of(n, if key is .Some(key) && check.FlowKey.same(flow_key(n), flow_key(key)) { if n.recv.is_none() { in_lambdas } else { arena.Row<types.VarSymPtr> {} } } else { assigned }) })
+}
+
+/// The arguments of `x` that run after `operand`: all of them if it's the receiver. A lambda that may run at any time makes what it assigns unstable instead.
+priv fn arguments_after(x: syntax.CallPtr, operand: syntax.Node) -> arena.Row<syntax.Node> needs { arena.Memory } {
+    let first = 0i64
+    for i in 0..x.get().args.len() { if x.get().args.at(i) == operand { first = i + 1 } }
+    x.get().args.from(first).duplicate().remove_matching({ a => syntax.node(a) is .Lambda(l) && !runs_during_call(l) })
+}
+
+/// The smart casts of the effect on `operand`, as `effect_narrow` returns them, once `operand` has been evaluated.
+priv fn CheckerPtr.operand_narrows(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, effect: types.Effect, operand: syntax.Node, is_part: bool) -> (arena.Row<check.Narrow>, arena.Row<check.Narrow>) needs { arena.Memory } {
     let none = arena.Row<check.Narrow> {}
-    let operand = effect_operand(x, f, effect)
-    if operand.is_nil() { return (none, none) }
     if effect.holds {
         // `check(x is T)`, or `true + (x is String)` of an operator `plus`, whose argument is checked already.
         let (if_true, if_false) = c.narrowing(check.unchecked(operand))
         return if effect.negated { (if_false, if_true) } else { (if_true, if_false) }
     }
     if effect.null {
-        let (key, is_known) = c.chain_key_of(operand)
-        if !is_known || !types.may_be_null(key.t) { return (none, none) }
+        let key = c.chain_key_of(operand) ?? { return (none, none) }
+        if !types.may_be_null(key.t) { return (none, none) }
         key.t = types.NULL_TYPE
         return (arena.Row.of([key]), none)
     }
     // Nor are the receivers of its safe calls null: `!x?.y.isNullOrEmpty()` means that `x` isn't either.
     let .Some(tested) = effect.tested_type else { return (c.equal_non_null(operand, true), none) }
-    let (key, is_known) = c.narrow_key_of(operand)
-    if !is_known { return (none, none) }
+    let key = c.narrow_key_of(operand) ?? { return (none, none) }
     let target = c.effect_type(x, f, effect.param, tested.get(), key.t)
     // Its type arguments aren't known.
     if names_parameter_of(f, target) { return (none, none) }
@@ -117,11 +134,11 @@ priv fn CheckerPtr.effect_narrow(c: check.CheckerPtr, x: syntax.CallPtr, f: type
 /// The type `tested` that an effect on the parameter `param` says its operand, of type `of`, has.
 priv fn CheckerPtr.effect_type(c: check.CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, param: i64, tested: types.Type, of: types.Type) -> types.Type needs { arena.Memory } {
     let t = c.contract_args(f, param, of, check.call_type_args(x, f, tested))
-    if t.kind != .Class || t.class.get().type_params.len() == 0 || !names_parameter_of(f, t) { return t }
+    if t.kind != .Class || t.class_symbol().get().type_params.len() == 0 || !names_parameter_of(f, t) { return t }
     // `this is Error`, of a `NetRequestStatus<T>`: the type arguments are the operand's, as for `x is Error`.
-    let (known, is_known, _) = c.bare_args(t.class, syntax.TypeRefPtr.new_(syntax.TypeRef { nullable: t.is_nullable }), of)
+    let (known, is_known, _) = c.bare_args(t.class_symbol(), syntax.TypeRefPtr.new_(syntax.TypeRef { nullable: t.is_nullable }), of)
     if is_known { return known }
-    if x.get().type_args.len() > 0 || !x.get().reified.is_nil() || !x.get().contract_types.is_nil() { return t }
+    if x.type_arguments().len() > 0 || x.get().reified.len() > 0 || x.get().contract_types.len() > 0 { return t }
     // The read of a property doesn't record its getter's type arguments: `this is List<T>` tells that it's a `List<*>`.
     let stars = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
     for i in 0..f.get().type_params.len() { stars.set(f.get().type_params.at(i), types.Arg { variance: .Star }) }

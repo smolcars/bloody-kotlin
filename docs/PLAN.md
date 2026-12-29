@@ -258,61 +258,11 @@ that returns one. None has a fix planned yet.
   object: `IllegalAccessError`.
 - Two classes whose names differ only in case overwrite each other on a disk that
   ignores case, as on macOS.
-- In the lambda of a builder such as `buildList`, the arguments of a call can't be
-  tried on a function. A library's function can then be called in place of the
-  program's of the same name, `with(make(null)) { }` or `with([1, 2]) { }`, if the
-  program's only takes the argument once its type is inferred.
-- A call with a lambda in it is no known argument when a function of the program is
-  chosen before a library's of the same name: `with(Implicit { }) { }` calls the
-  program's `with`, and is refused if that doesn't take an `Implicit`.
-- In `fun read(t: A) = if (t is B) t.x else 0`, where `A` and `B` each have an `x`
-  that can be read and only one has context parameters, JetBrains' reads that of the
-  smart cast, also if `A` is one of the bounds of a type parameter. Ours refuses it as
-  ambiguous.
-- Whether `t.x` is ambiguous between a property with context parameters and one
-  without isn't checked everywhere. `t.message` of a `T : Throwable` that also has a
-  `context(_: String) val message` is accepted, and so is a plain `x` in an
-  interface that inherits both. JetBrains' refuses both.
-- `run { if (c) { s = null; error("") } }` ends the smart cast of `s`, though no way
-  past it assigns `s`. So does `p?.let { if (c) return@let; s = null; return }`.
-  kotlinc keeps it.
-- An assignment in a lambda that runs in place and gives an `if`, `when`, `?:` or `try` its
-  value isn't always seen by kotlinc: it keeps the smart cast of `s` after
-  `if (s == null) return else run { s = null; 1 }`, `noInt() ?: run { s = null; 1 }` and
-  `try { run { s = null; 1 } } finally { }`, and that of `n.next` after `run { n = other }`
-  in a loop. Ours refuses to use them, as `s` can be null then. The same goes for a `when (e)`
-  without `E.X` after `if (e == E.X) return`, and in the second branch of
-  `when (s !is A) { run { s = f(); c } -> 1; true -> when (s) { is B -> 2; is C -> 3 }; else -> 4 }`.
-- After `f(run { e = E.Y; 1 }, 2)`, `e` is another name of `E.Y` for kotlinc, so a `when (e)`
-  needs no `E.X`. Ours asks for it. After `v = b; run { v = b }`, `v` has the type of the
-  parameter `b` for kotlinc, and its declared one for ours.
-- `s?.equals(if (c) { s = "a"; "b" } else "d") == true` says for kotlinc that `s` isn't
-  null, and `val ok = (if (c) { n = other; true } else b) && n.next != null` that
-  `n.next` isn't where `ok` is true. Ours refuses both.
-- `fun g(x: Int = run { s = "a"; 2 }) { if (s != null) s.length }`, a local function whose
-  default value assigns `var s = first`, is refused. So is
-  `class C { constructor() { s = "a" }; fun g() { if (s != null) s.length }; constructor(x: Int) }`,
-  whose constructors are checked together after `g`. JetBrains' accepts both.
-- After `val w = s; later { s = "a" }`, where `later` may run its lambda at any time, a
-  check of `w` tells kotlinc that `s` isn't null, and so does `ok` after
-  `val ok = s != null; later { s = "a" }`. Ours refuses `s.length` then. It also refuses it
-  after `try { s!! } finally { later { s = "a" } }`, and in
-  `for (i in 1..2) later { if (s != null) { later { s = "a" }; s.length } }`.
-- In `object { init { val o = object { init { if (s != null) s.length } } } }`, kotlinc lets
-  code after the outer object assign `s`. Ours refuses that.
-- kotlinc keeps the smart casts of `n` at a `break` that runs
-  `finally { p?.x = run { n = other; 1 } }`, though `n` is another value then. Ours
-  refuses to use them.
-- `p.x` is refused as ambiguous where the class has a `private` or `protected val x`
-  that the code can't see and a public `context(_: String) val x`. JetBrains' reads
-  the public one.
-- A delegated extension property isn't taken for the same property of a second
-  interface if only the delegate's type argument makes the bounds of their type
-  parameters equal: `class C(i: I<String>) : I<String> by i, J` for `<U : T> U.n` in
-  `I<T>` and `<U : String> U.n` in `J`. JetBrains' compiles it.
-- Of the properties `x` that a class inherits with different context parameters,
-  `a.x` always means the first supertype's. It is refused if only another one's
-  context argument is there.
+- A public `suspend inline` function whose own lambda calls its `crossinline` one, passed
+  on by another inline function of a library: `suspend inline fun f(crossinline a: suspend
+  () -> Int): Any? { val g: suspend () -> Any? = { "g${a()}" }; return g() }` and `suspend
+  inline fun h(crossinline a: suspend () -> Int) = f(a)`. If we compiled that library, a
+  caller of `h` that JetBrains' compiled ends in a `VerifyError`.
 - A public inline function that calls an inline member of its own object, which
   calls the function's lambda: from another package, the call of a library that
   ours compiled ends in an `IllegalAccessError`.
@@ -325,9 +275,6 @@ that returns one. None has a fix planned yet.
 - An inline `suspend` member of a value class has no `$$forInline` method. A caller
   that kotlinc compiles then fails with a `VerifyError`, or never ends if the member
   has a local `suspend` function.
-- A copy of a library's inline `suspend` function that calls its lambda among the
-  arguments of another call, as in `listOf(f(a()), b())`: if the lambda suspends, its
-  result is `COROUTINE_SUSPENDED`, or the program fails.
 - `super.f()` where `f` is an inline member: code generation fails.
 - `override fun f(): Unit? = null` for a `fun f(): T?` of an `I<Unit>` is refused.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.

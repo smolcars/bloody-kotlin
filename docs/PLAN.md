@@ -332,12 +332,10 @@ that returns one. None has a fix planned yet.
   object, and a lambda that reads it and is called in place: `object { private val
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
   the library, a caller that JetBrains' compiled ends in a `NoSuchMethodError`.
-- `f()` in an inner class calls the outer class's `f` where JetBrains' calls a
-  property or function `f` of a superclass's companion, an extension property `f` of
-  a receiver, or a property that is smart cast to a function type from another:
-  `if (f is Function0<*>) f()` for an `Any`. The same goes for a property `f` of the
-  class if an argument is a reference, an anonymous function, an object or a call
-  with a lambda, for a `V?` property with a `V?.invoke()`, for an `invoke` with type
+- `f()` in an inner class calls the outer class's `f` where JetBrains' calls an
+  extension property `f` of a receiver, or a property that is smart cast to a
+  function type from another: `if (f is Function0<*>) f()` for an `Any`. The same goes for a property `f` of the
+  class of type `V?` with a `V?.invoke()`, for one whose `invoke` has type
   parameters and for a function type with context parameters.
 - `f()` in an inner class `N` of an inner class `M` invokes a property of `M` with a
   top-level `invoke` where JetBrains' calls the function `f` of the class around `M`.

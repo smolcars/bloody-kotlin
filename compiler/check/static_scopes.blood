@@ -1,0 +1,155 @@
+/// What a name alone means without an instance in the classes around the code: a static member in Java, a member or an extension of a companion or an object. In K2 the static scope of a
+/// class comes after the members and extensions of its `this`, its superclasses' after its own, and all of them before the receivers and classes further out. The first of these places
+/// with something that fits decides, so what finds it also says what it is.
+namespace check
+
+/// What a call by name alone means
+@derive(Copy)
+enum CalleeByName {
+    /// A member or an extension of a receiver, which the call then names. If it doesn't take the arguments, a function further out may.
+    Member
+    /// The same of an object, which takes them for sure
+    MemberOfObject
+    /// A static method of the class
+    Static(types.ClassSymPtr)
+    /// A constructor of the class
+    Constructor(types.ClassSymPtr)
+    /// Nothing that is known here. Another step may find it.
+    Unknown
+}
+
+/// The first place in the static scopes of the superclasses of `class` that takes the call, or none. `outer` is the next receiver outside of `class`, if there is one.
+fn CheckerPtr.callee_above(c: check.CheckerPtr, mut call: NamedCall, class: types.ClassSymPtr, outer: Option<check.ImplicitRecv>) -> Option<CalleeByName> needs { arena.Memory } {
+    let next = class.get().super
+    let is_below_java = true
+    while next is .Some(current) {
+        current.ensure()
+        // The scope of a class of Java has the static methods of all above it. A call names the first one, as a class above may not be public.
+        if is_below_java && is_java_class(current) {
+            is_below_java = false
+            if c.static_methods_take(mut call, current) { return .Some(.Static(current)) }
+        }
+        if c.callee_in_static_scope(mut call, current, current.get().companion, outer) is .Some(found) { return .Some(found) }
+        next = current.get().super
+    }
+    .None
+}
+
+/// The same for all the classes around the code, from the innermost one, each with its superclasses
+fn CheckerPtr.callee_of_classes_around(c: check.CheckerPtr, mut call: NamedCall) -> Option<CalleeByName> needs { arena.Memory } {
+    if !c.sees_objects() { return .None }
+    for class in c.enclosing_classes().view() {
+        class.ensure()
+        // A companion extension of the class comes before the members of its companion.
+        if c.has_companion_extensions() && c.companion_exts_of(class, call.name).len() > 0 { return .Some(.Unknown) }
+        // The members of `this` and its extensions were looked at before.
+        let object = if c.get().state.class == .Some(class) { class.get().companion } else { object_of(class) }
+        if c.callee_in_static_scope(mut call, class, object, .None) is .Some(found) { return .Some(found) }
+        if c.callee_above(mut call, class, .None) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Whether the code sees the companions and objects around it. An extension of a companion doesn't, and for annotations `object_member` decides.
+priv fn CheckerPtr.sees_objects(c: check.CheckerPtr) -> bool needs { arena.Memory } { !c.get().state.is_in_companion_extension && c.get().state.annotated_class.is_none() }
+
+/// Whether the code can use the members of `object`, which may be a private companion
+fn CheckerPtr.sees_members_of(c: check.CheckerPtr, object: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    c.class_visible(.Some(object)) && !(object.get().external && c.is_not_public_here(object))
+}
+
+/// What takes the call in the static scope of `class` alone. `object` is the companion or the class itself if that is an object.
+priv fn CheckerPtr.callee_in_static_scope(c: check.CheckerPtr, mut call: NamedCall, class: types.ClassSymPtr, object: Option<types.ClassSymPtr>, outer: Option<check.ImplicitRecv>) -> Option<CalleeByName> needs { arena.Memory } {
+    let (x, name) = (call.x, call.name)
+    // `valueOf` of an enum and the members of a companion block
+    if !is_java_class(class) && c.any_may_take(class.get().statics.get(name), x) { return .Some(.Unknown) }
+    if c.find_class(name) is .Some(nested) && !nested.get().inner && nested.get().outer is .Some(around) && (around == class || object == .Some(around)) {
+        if c.ctors_take(.Some(nested), x) && c.any_takes_types(c.callable_constructors(nested), x, call.all_argument_types(c)) { return .Some(.Constructor(nested)) }
+        // An operator `invoke` of the nested object
+        if object_of(nested) is .Some(invoked) && c.companion_invokes(invoked, x) { return .Some(.Unknown) }
+    }
+    let object = object ?? { return .None }
+    let callee = c.member_of_object(mut call, object, outer) ?? { return .None }
+    x.update { it => it.fun = .Some(check.member_of(check.implicit_object(object, call.callee.get().expr_base.p), call.callee).as_node()) }
+    .Some(callee)
+}
+
+/// Whether the static methods of `class`, one of Java, take the arguments of the call, also those that it inherits.
+priv fn CheckerPtr.static_methods_take(c: check.CheckerPtr, mut call: NamedCall, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    let functions = c.accessible(.Some(class), java_statics(class, call.name), arena.Row<types.ClassSymPtr> {}).duplicate().remove_matching({ f => !c.may_take(f, call.x) })
+    if functions.len() == 0 || call.x.get().from_ref && !c.any_fits_reference(functions, types.INVALID_TYPE, 0) { return false }
+    let ts = call.all_argument_types(c)
+    c.any_takes_types(functions, call.x, ts) && c.infer_takes(method_callees(functions), with_new_references(call.x), ts)
+}
+
+/// What the call is if a member of `object` takes its arguments, a function or a property that is invoked, or else an extension of it. A reference may still not fit an extension.
+priv fn CheckerPtr.member_of_object(c: check.CheckerPtr, mut call: NamedCall, object: types.ClassSymPtr, outer: Option<check.ImplicitRecv>) -> Option<CalleeByName> needs { arena.Memory } {
+    let (x, name, t) = (call.x, call.name, object.this())
+    // The code can't use the members of a private companion, but its extensions.
+    if c.sees_members_of(object) {
+        let functions = c.accessible(.Some(object), c.java_methods(object, name), arena.Row<types.ClassSymPtr> {}).duplicate().remove_matching({ f => deprecated_hidden(f) || !c.may_take(f, x) })
+        if functions.len() > 0 && (!x.get().from_ref || c.any_fits_reference(functions, t, 0)) {
+            let (ts, callees) = (call.all_argument_types(c), c.member_callees(functions, t))
+            if functions.any_match({ f => c.does_member_take(f, t, x, ts) }) && !c.refs_miss_all(callees, x) && c.infer_takes(callees, with_new_references(x), ts) { return .Some(.MemberOfObject) }
+        }
+        if !call.is_reference && c.own_property_takes(mut call, t, outer) { return .Some(.MemberOfObject) }
+    }
+    let extensions = c.ext_callees_for(name, t, .Some(x)).duplicate().remove_matching({ callee => !c.may_take(callee.f, x) })
+    if extensions.len() == 0 || x.get().from_ref && !c.any_fits_reference(callee_funs(extensions), t, 0) || c.refs_miss_all(extensions, x) { return .None }
+    let is_taken = c.infer_takes(extensions, with_new_references(x), call.all_argument_types(c)) && !c.wrong_recv_exts_give_way(t, name, x) && !c.recv_gives_way(t, name, x)
+    if !is_taken { return .None }
+    .Some(if x.get().args.any_match({ argument => is_reference(argument) }) { CalleeByName.Member } else { .MemberOfObject })
+}
+
+/// Checks the name `x` as a property in the static scopes of the superclasses of `class`, and returns its type. It becomes the member of `x`. None if they have no such property.
+fn CheckerPtr.property_above(c: check.CheckerPtr, x: syntax.IdentPtr, class: types.ClassSymPtr) -> Option<types.Type> needs { arena.Memory } {
+    let next = class.get().super
+    let is_below_java = true
+    while next is .Some(current) {
+        current.ensure()
+        // The first class of Java has the fields of all others above it.
+        if is_below_java && is_java_class(current) {
+            is_below_java = false
+            if c.static_field_named(x, current) is .Some(t) { return .Some(t) }
+        }
+        if current.get().companion is .Some(companion) {
+            if c.sees_objects() && c.property_of_object(x, companion) is .Some(t) { return .Some(t) }
+            // A constant of a protected companion in a library is a field of the class around that.
+            if current.get().external && c.sees_members_of(companion) && c.static_field_named(x, current) is .Some(t) { return .Some(t) }
+        }
+        next = current.get().super
+    }
+    .None
+}
+
+/// The same for all the classes around the code, from the innermost one, each with its superclasses
+fn CheckerPtr.property_of_classes_around(c: check.CheckerPtr, x: syntax.IdentPtr) -> Option<types.Type> needs { arena.Memory } {
+    for class in c.enclosing_classes().view() {
+        class.ensure()
+        if is_java_class(class) && c.static_field_named(x, class) is .Some(t) { return .Some(t) }
+        if c.sees_objects() && object_of(class) is .Some(object) && c.property_of_object(x, object) is .Some(t) { return .Some(t) }
+        if c.property_above(x, class) is .Some(t) { return .Some(t) }
+    }
+    .None
+}
+
+/// Checks `x` as a static field that `class`, one of Java or of a library, has or inherits: `RESULT_OK` in the code of an `Activity`. A field of a Java interface that a class of the program implements isn't in its scope,
+/// but one that a Java superclass inherits is.
+priv fn CheckerPtr.static_field_named(c: check.CheckerPtr, x: syntax.IdentPtr, class: types.ClassSymPtr) -> Option<types.Type> needs { arena.Memory } {
+    if c.visible_static_fields(class, x.get().name).len() == 0 { return .None }
+    let name = syntax.IdentPtr.new_(syntax.Ident { name: class.display_name(), implicit: true })
+    name.update { it => it.expr_base.p = x.get().expr_base.p }
+    let member = check.member_of(name, x)
+    x.update { it => it.member = .Some(member) }
+    let t = c.static_field(member, class)
+    member.base().set_type(t)
+    .Some(t)
+}
+
+/// Checks `x` as a property of `object` or an extension property of it.
+priv fn CheckerPtr.property_of_object(c: check.CheckerPtr, x: syntax.IdentPtr, object: types.ClassSymPtr) -> Option<types.Type> needs { arena.Memory } {
+    let name = x.get().name
+    let is_member = c.member_prop_of(object, name)
+    if !(is_member && c.sees_members_of(object)) && (is_member || !c.has_ext_prop(name, object.this())) { return .None }
+    c.property_named(x, check.member_of(check.implicit_object(object, x.get().expr_base.p), x))
+}

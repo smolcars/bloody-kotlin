@@ -341,8 +341,6 @@ that returns one. None has a fix planned yet.
   modules of the two compilers ends in a `ClassCastException`.
 - A library function with `java.lang.String` or `java.lang.Object` in its signature: our
   metadata says `kotlin.String` and `kotlin.Any`, so callers can't pass such a value.
-- A member of a library's value class with parameters of function types of different
-  arity, `fun f(a: (Int) -> Int, b: () -> Int)`: "unresolved reference: f".
 - `null as T` for a type parameter: the message says `T`, and JetBrains' `T of <root>.MainKt.f`.
 - `super.f()` where `f` is an inline member: code generation fails.
 - A public inline function that calls an `internal` inline member: kotlinc refuses it.

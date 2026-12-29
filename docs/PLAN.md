@@ -293,6 +293,8 @@ that returns one. None has a fix planned yet.
 - `if (this is C) object { fun z() = f() }.z()`, where the class has a private `f()` and `C` another
   one, calls the private one, also in a local class and as `this@S.f()`. JetBrains' keeps the smart cast
   in the object.
+- `interface R : JG<Int?> { fun p(x: Int) = "R" }` for a Java `interface JG<T> { default String p(T x) … }`: `p` is
+  another function for ours, and with JetBrains' it overrides Java's, so `p(null)` there fails.
 - `if (this is Collection<*>) size` in a class with a `private val size` of the same type reads the private
   one, and JetBrains' that of the collection. `s.size` is right.
 - `s.g(1)` for an `s: Any` that is cast to `S` and to `J`, where `S` has a `private val g: (Int) -> String` and
@@ -647,6 +649,9 @@ that returns one. None has a fix planned yet.
   `super<Aa>.n() + super<BB>.n()` in an `internal inline fun` (the names have the
   same hash), and `C(n, f())` in one, for a
   `class C(val n: Int = 0) { private constructor(a: Int, b: Int) : this(a + b) }`.
+- The type of an `override val` that is an extension property isn't compared with that of the overridden one:
+  `override val String.e get() = 7` for a `val String.e get() = ""`. A call through the supertype then fails with
+  a `ClassCastException`.
 - `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`:
   JetBrains' reports a "platform declaration clash". Ours calls the `p` of `I` for both.
 - `abstract class C : J, K` with Java's `List<String> m()` that overrides Kotlin's

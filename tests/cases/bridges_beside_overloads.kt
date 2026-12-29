@@ -32,8 +32,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -83,8 +86,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -132,8 +138,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -213,8 +222,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -241,8 +253,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -287,8 +302,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -321,8 +339,11 @@ fun main() {
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -337,6 +358,8 @@ interface J : Base<String> { override fun p(x: String) = "J"; fun p(x: Number) =
 interface K : Base<Int> { fun p(x: Number) = "Kn"; override fun p(x: Int) = "K" }
 interface L : Base<Int> { fun p(x: Number) = "Ln"; override fun p(x: Int): String }
 interface M : Comparable<Int> { override fun compareTo(other: Int) = 1; fun compareTo(other: String) = 2 }
+interface N : Comparator<Int> { override fun compare(a: Int, b: Int) = 1; fun compare(a: String, b: String) = 2 }
+interface One : Comparable<Int> { override fun compareTo(other: Int) = 3 }
 open class S : Base<String>
 open class SI : Base<Int>
 // FILE: Main.kt
@@ -353,6 +376,8 @@ class H : K
 abstract class LA : L
 class LB : LA() { override fun p(x: Int) = "LB" }
 class MA : M
+class NA : N
+class OneA : One
 fun main() {
     for (c in listOf(A(), B(), C())) said({ c.p("") }, { c.p(1) }, { (c as Base<String>).p("") }, { c.q() }, { (c as Base<String>).q() })
     for (c in listOf(D(), E(), F())) said({ c.p("") }, { c.p(1) }, { (c as Base<String>).p("") })
@@ -360,12 +385,17 @@ fun main() {
     val (l, m) = LB() to MA()
     said({ l.p(1.5) }, { l.p(1) }, { (l as Base<Int>).p(1) }, { m.compareTo(1) }, { m.compareTo("") }, { (m as Comparable<Int>).compareTo(1) })
     show(A::class.java, B::class.java, C::class.java, D::class.java, E::class.java, F::class.java, G::class.java, H::class.java)
-    show(LA::class.java, LB::class.java, MA::class.java)
+    val (n, one) = NA() to OneA()
+    said({ n.compare(1, 1) }, { n.compare("", "") }, { (n as Comparator<Int>).compare(1, 1) }, { one.compareTo(1) }, { (one as Comparable<Int>).compareTo(1) })
+    show(LA::class.java, LB::class.java, MA::class.java, NA::class.java, OneA::class.java)
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }
@@ -384,29 +414,45 @@ public interface JG<T> { default String p(T x) { return "JG"; } }
 // FILE: lib/JGS.java
 package lib;
 public class JGS implements JG<String> { }
+// FILE: lib/JGI.java
+package lib;
+public class JGI implements JG<Integer> { }
 // FILE: Main.kt
 import lib.*
 interface I : JB { fun p(x: Number) = "I" }
 interface G : JG<String> { fun p(x: Number) = "G" }
 interface O : JG<String> { override fun p(x: String) = "O"; fun p(x: Number) = "On" }
 open class KS : JB
+interface P : JG<Int> { override fun p(x: Int) = "P"; fun p(x: String) = "Ps" }
+interface Q : JG<Int> { fun p(x: String) = "Q" }
 open class KGS : JG<String>
+open class KGI : JG<Int>
 class A : JS(), I
 class B : KS(), I
 class C : JGS(), G
 class D : KGS(), G
 class E : JGS(), O
 class F : KGS(), O
+class GP : JGI(), P
+class HP : KGI(), P
+class IQ : KGI(), Q
 fun main() {
     for (c in listOf(A(), B())) said({ c.p("") }, { c.p(1) }, { (c as JB).p("") })
     for (c in listOf(C(), D())) said({ c.p("") }, { c.p(1) }, { (c as JG<String>).p("") })
     for (c in listOf(E(), F())) said({ c.p("") }, { c.p(1) }, { (c as JG<String>).p("") })
+    for (c in listOf(GP(), HP())) said({ c.p("") }, { c.p(1) }, { (c as JG<Int>).p(1) })
+    val q = IQ()
+    said({ q.p("") }, { q.p(1) }, { (q as JG<Int>).p(1) })
     show(A::class.java, B::class.java, C::class.java, D::class.java, E::class.java, F::class.java)
+    show(GP::class.java, HP::class.java, IQ::class.java)
 }
 fun show(vararg classes: Class<*>) {
     for (c in classes) {
-        val methods = c.declaredMethods.filter { '$' !in it.name }.map { m ->
-            "${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}${m.parameterTypes.map { it.simpleName }}"
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
         }
         println(c.simpleName + methods.sorted())
     }

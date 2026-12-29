@@ -27,25 +27,26 @@ pub fn CheckerPtr.check_lambda1(c: check.CheckerPtr, x: syntax.LambdaPtr, w: che
     let variables = x.get().ctx.clipped()
     if x.get().recv is .Some(recv) { variables.push(recv) }
     variables.push_all(inputs.parameters)
+    let changes = c.get().flow.alias_changes.len()
     let loop_variables = c.begin_repeated_body(x)
     if !x.get().inline {
         // The body of an inlined lambda is a part of the function around it, which `return`, `break` and `continue` can leave.
-        c.update { it => it.state.loops_outside = c.get().state.loops_outside || c.get().state.loops.len() > 0 }
+        c.update { it => it.state.has_loop_outside = c.get().state.has_loop_outside || c.get().state.loops.len() > 0 }
         c.update { it =>
-            it.state.ret_allowed = false
+            it.state.allows_return = false
             it.state.loops = arena.Row<arena.Ref<check.LoopCtx>> {}
         }
     }
-    c.update { it => it.state.allow_range = false }
+    c.update { it => it.state.allows_range = false }
     // The `Unit!` of a Java `Function0<Unit>`, or that of `bare_unit_result`. The result is dropped, but K2 doesn't call the last expression unused.
     let is_platform_unit = w.ret.is_platform && check.is_unit_class(w.ret)
     if is_platform_unit { w.ret = types.UNIT_TYPE }
     let results = c.results_of(x, w)
-    c.update { it => it.state.lrets = c.get().state.lrets.clipped().with(results) }
+    c.update { it => it.state.lambda_results = c.get().state.lambda_results.clipped().with(results) }
     x.update { it => it.unit_coerced = w.ret.kind == .Unit && !w.ret.is_nullable && x.get().ref.is_none() && !x.get().anon && !is_platform_unit }
     // What the body makes the variables outside of it the same as holds after a call that runs it at least once, as in K2: `x.length` after `run { y = x }; if (y is String)` (see `keep_aliases`).
-    let outer_watch = c.get().flow_vars.exit_watch
-    c.update { it => it.flow_vars.exit_watch = .None }
+    let outer_watch = c.get().watched_exit
+    c.update { it => it.watched_exit = .None }
     let exit: Option<arena.Ref<check.BranchExit>> = if x.get().once || x.get().at_least_once { .Some(c.watch_exit()) } else { .None }
     let t = c.type_of_lambda_body(x, w, results)
     c.check_postponed_results(x, results, t)
@@ -54,17 +55,15 @@ pub fn CheckerPtr.check_lambda1(c: check.CheckerPtr, x: syntax.LambdaPtr, w: che
         let _ = c.tail_below_returns(tail, t, results.get().types)
     }
     c.end_loop(loop_variables)
+    if runs_at_any_time(x) { c.leave_code(changes) }
     c.update { it => it.state = outer }
     c.forget_assigned(x)
-    // The code after it has the values that they were aliases of. As in K2, a check there says nothing of a variable that this may assign at any time.
-    if runs_at_any_time(x) {
-        for v in loop_variables.were_aliases.view() { c.get().flow_vars.alias_vars.set(v, true) }
-    } else if c.get().flow_vars.alias_vars.len() > 0 && check.returns_to(x) {
+    if !runs_at_any_time(x) && c.get().flow.aliased.len() > 0 && check.returns_to(x) {
         // A block in it that ends with `return@label` doesn't leave the code after.
         for v in c.assigned_in_place(arena.Row.of_known([syntax.BlockPtr.node_of(x.get().body)])).view() { c.end_alias(v) }
     }
     if exit is .Some(end) { c.keep_aliases(x, end.get()) }
-    c.update { it => it.flow_vars.exit_watch = outer_watch }
+    c.update { it => it.watched_exit = outer_watch }
     let is_unit = w.ret.kind == .Unit
     let is_wanted = w.check && w.ret.kind != .Invalid
     let result = if !is_wanted { c.inferred_result(x, results, is_unit, t) } else if is_unit { types.UNIT_TYPE } else { w.ret }
@@ -82,8 +81,8 @@ priv fn runs_at_any_time(x: syntax.LambdaPtr) -> bool needs { arena.Memory } { !
 priv fn CheckerPtr.note_modifiers(c: check.CheckerPtr, x: syntax.LambdaPtr, w: check.LambdaWant) needs { arena.Memory } {
     x.update { it => it.suspend = w.suspend || it.suspend_mod }
     if x.get().suspend && c.get().file.get().annotated.len() > 0 && c.get().file.get().annotated.find(x.as_node()) is .Some(annotations) { c.synchronized_lambda(x, annotations) }
-    x.update { it => it.composable = c.get().u.get().config.compose && (w.composable || it.annotated) }
-    if w.composable && !c.get().u.get().config.compose { c.unsupported(x.get().expr_base.p, "compose", "composable lambdas need -compose") }
+    x.update { it => it.composable = c.get().u.get().library.compose && (w.composable || it.annotated) }
+    if w.composable && !c.get().u.get().library.compose { c.unsupported(x.get().expr_base.p, "compose", "composable lambdas need -compose") }
 }
 
 /// Reports `x` if no type is expected of it and its result is a lambda that needs the types of its parameters: `{ { it } }`. K2 can't infer the `it` of `x` then, and the parameters of the inner ones count as those of a call's lambda.
@@ -113,13 +112,13 @@ priv fn CheckerPtr.wanted_result(c: check.CheckerPtr, x: syntax.LambdaPtr, input
     w
 }
 
-/// Notes the parameters whose types are variables of a builder that stay unfixed in the body: as in K2, a use of their members doesn't fix them (see `frozen_stubs`).
+/// Notes the parameters whose types are variables of a builder that stay unfixed in the body: as in K2, a use of their members doesn't fix them (see `frozen`).
 priv fn CheckerPtr.freeze_parameters(c: check.CheckerPtr, x: syntax.LambdaPtr, parameters: arena.Row<types.VarSymPtr>) needs { arena.Memory } {
-    let frozen = c.get().pcla_state.frozen_stubs.get(x)
+    let frozen = c.get().builders.frozen.get(x)
     for v in parameters.view() {
         let t = v.get().type
         if t.kind != .TypeVar || t.is_nullable || !frozen.any_match({ stub => stub == t.param() }) { continue }
-        c.update { it => it.pcla_state.frozen_syms.put(v, true) }
+        c.update { it => it.builders.frozen_parameters.put(v, true) }
     }
 }
 
@@ -140,8 +139,8 @@ priv fn CheckerPtr.enter_lambda(c: check.CheckerPtr, x: syntax.LambdaPtr, parame
     let class = if x.get().class.is_empty() { x.get().serial_class } else { x.get().class }
     if !class.is_empty() {
         c.update { it =>
-            it.state.lambda_class = class
-            it.state.decl_name = arena.Bytes {}
+            it.state.suspend_lambda_class = class
+            it.state.declaration_name = arena.Bytes {}
         }
     }
     c.update { it => it.state.lambdas = c.get().state.lambdas.clipped().with(x) }
@@ -159,7 +158,7 @@ priv fn CheckerPtr.enter_lambda(c: check.CheckerPtr, x: syntax.LambdaPtr, parame
     for p in x.get().anon_ctx.view() { if !p.get().name.is("_") && p.get().sym is .Some(sym) && !c.get().state.r#scope.declare(sym) { c.refuse_lambda(p.get().p, .SameName, [p.get().name.to_str()]) } }
     c.anon_modifiers(x.get().anon_mods)
     c.push_contexts(x.get().ctx, x.as_node())
-    if x.get().recv is .Some(recv) { c.update { it => it.state.recvs = c.get().state.recvs.clipped().with(check.ImplicitRecv { sym: recv, label: x.get().label, depth: c.get().state.lambdas.len(), owner: .Some(x.as_node()) }) } }
+    if x.get().recv is .Some(recv) { c.update { it => it.state.receivers = c.get().state.receivers.clipped().with(check.ImplicitRecv { sym: recv, label: x.get().label, depth: c.get().state.lambdas.len(), owner: .Some(x.as_node()) }) } }
 }
 
 /// Drops the smart casts that don't hold in the body of `x` if it runs again. As in K2, a lambda that may run more than once is a loop: the variables that it assigns have no smart cast at its start, but those that it only increments, decrements or assigns with an operation do. Call `end_loop` with the result after the body.
@@ -207,7 +206,7 @@ priv fn CheckerPtr.keep_casts(c: check.CheckerPtr, variables: arena.Row<types.Va
     let ended = arena.Row<types.VarSymPtr> {}
     for v in variables.view() {
         let t = c.get().state.r#scope.narrowed(v)
-        if types.Type.same(t, v.get().type) || c.get().flow_vars.nested_assigns.get(v).len() == 0 {
+        if types.Type.same(t, v.get().type) || c.get().flow.nested_assignments.get(v).len() == 0 {
             ended.push(v)
             continue
         }

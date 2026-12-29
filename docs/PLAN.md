@@ -14,7 +14,6 @@ and evidence are in the [archived docs](https://github.com/smolcars/bloody-kotli
 | [App copies](apps.tsv) | Each row gives the name, GitHub repository, commit, Gradle root and variant |
 | [kc](https://github.com/barteo/kotlin-compiler-go), the original compiler | `a7c399348f5bd04eb8757572908e6fdac9b75885` |
 | [go2blood and runtime](https://github.com/smolcars/bloody-tsc), used for the translation | `c59089960f0240dcc98a32bc10d7ecee98e83ffc` |
-| [Go](https://go.dev/), source of the adapted library code | 1.27.2 |
 
 Keep pins stable within a phase. Review upstream changes separately. The
 [patch list](https://github.com/smolcars/bloody-kotlin/tree/bfdb101/patches)
@@ -24,7 +23,7 @@ records the fixes to kc that are worth contributing upstream.
 
 Our fixes to the checker kept breaking other Kotlin code. Of 64 regressions
 we counted, reviewers found 30 and CI none, because CI compiled no Kotlin.
-The main cause is the design inherited from Go: the checker tries a type,
+The main cause is the design of the first version: the checker tries a type,
 drops the errors and tries again, while other state stays changed, and each
 kind of branch and number literal has rules of its own. The work now goes in
 this order:
@@ -53,30 +52,35 @@ this order:
 4. [x] **Mechanical cleanup.** Trace calls, string tables, numbered callbacks,
    reflection, deferred calls and the setters of single fields are gone.
 5. [ ] **Package-by-package rewrite**, from the leaves up.
-6. [ ] **Go's runtime.** The garbage collector is gone: the server restarts
-   instead. Channels, timers, stack frames, deferred calls and recovery are gone
-   too, and each piece of work runs on a thread of its own. What is left of the heap becomes a small typed arena.
+6. [x] **Runtime.** The garbage collector, channels, timers, stack frames,
+   deferred calls and recovery are gone. The server restarts instead of
+   collecting, each piece of work runs on a thread of its own, and what is left
+   of the heap is a typed arena.
 
 All of this is approved. Fixes for plugins and apps, the installer and a first
 release wait until it is done.
 
-### Until no Go is left
+### Values in place of shared memory
 
-Go is gone when `rt/` holds nothing that imitates it. No code has offsets of
-fields any more: reads take the whole record, `p.get().name`, changes happen in
-place, `p.update { it => it.name = name }`, and
+Nothing is left of Go's runtime or of code from its library: the
+last pieces were its tables of characters and its decoder of DEFLATE data. No code
+has offsets of fields. Reads take the whole record, `p.get().name`, changes happen
+in place, `p.update { it => it.name = name }`, and
 `p.part { it => rt.place(mut it.lock) }` finds a lock or table inside of a record.
-[`proof go-left`](../tools/proof/go_left.blood) counts what is left in each
-package: functions with wrapping arithmetic. CI fails when a package gets more,
-unless others lose as many.
+The functions with wrapping arithmetic that are left need it.
 
 Most functions still need the shared memory of the arena, in `check`, `codegen`
 and `lower` nearly all of them, and say so with `needs { arena.Memory }`. That
 ends only where code works on values instead of places in memory.
 
-Speed and memory have no limits per change until then, except that nothing may
-get about twice as slow, run out of memory or get slow with the size of the
-input. A speed pass comes at the end.
+### Speed
+
+No change may get about twice as slow, run out of memory or get slow with the
+size of the input. A speed pass comes at the end.
+
+For later, not needed for a release: about 95 small records in
+`compiler/check/types.blood`, such as `RvClass`, still have short names. Give them
+clear ones and move each to the file that it belongs to.
 
 For the speed pass: `p.get().name` is a single load, but where the field goes
 straight into a function that isn't inlined, as in `f(p.get().type)`, that
@@ -425,6 +429,9 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
+  arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
+  and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.
@@ -597,6 +604,28 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `IntArray(3) { x: String -> 5 }` with a star import's `class IntArray(n: Int, f: (String) -> Int)`:
+  the type that the lambda declares doesn't tell that the built-in class doesn't fit.
+- `x.length` for a `var x: String?` after `if (x == null) return` and
+  `val n = m ?: run { x = f(); 1 }`, or an `if` or a `when` whose branch ends with such a
+  lambda. JetBrains' overlooks the assignment, so this throws if `f()` returns `null`. It is
+  sound if the lambda checks `x` again. The same goes for a `when (e)` after `if (e == E.X) return`.
+- `o.x.length` after `if (o.x == null) return` and `run { o = next() }`, or an object whose
+  initializers assign `o`. JetBrains' overlooks that too, but only for properties of a variable.
+- `x` as an `A` after `try { if (x !is A) return } finally { if (c) { x = f(); if (x !is A) return } }`:
+  what the `try` found out ends with an assignment in the `finally` block, even if that checks `x` again.
+- `when (s) { null, is A -> when (s) { null -> 1; is A -> 2 }; else -> 3 }` for a sealed type.
+- `y.v.q()` after `if (y?.v !is Q?) return` and `if (y?.v != null)`, or after `val n = y?.v` and
+  `if (n !is Q) return`: ours keeps what it knows of `y?.v` only if that says that it isn't null.
+  JetBrains' also reads `y?.v` as a `Q?` then, but not as an argument, an operand of `?:` or `!!`,
+  or the value of an `if`, a `when` or a `try`.
+- `x()` and `x.p()` after `if (x !is P) return` and `if (x is Function0<*>)`: the check for a
+  function type ends the smart cast to the interface, and the other way round.
+- `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
+- `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
+- `x?.p()` for an `x: Any?` after `if (x != null) return` and `if (x is P?)` or `x as P?`: a check
+  that comes after it is known that `x` is `null` adds no members to it. Nor has `y` those of the
+  smart casts of `x` after a `val y = x` there.
 - `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
   `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
   `equals` of `x`, where JetBrains' compares by identity.

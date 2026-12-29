@@ -33,8 +33,8 @@ pub fn CheckerPtr.member_key(c: check.CheckerPtr, m: syntax.MemberPtr, t: types.
     let receiver = c.narrow_sym(m.get().receiver()) ?? { return .None }
     if !c.var_untouched(receiver) { return .None }
     // In an object expression the `this` around it became a captured variable. Its stable properties were narrowed as simple names in the scope around.
-    let around = c.context_of(c.get().state.cls)
-    let is_captured_this = around.outer == .Some(receiver) && property.get().owner == receiver.get().type.class
+    let around = c.context_of(c.get().state.class)
+    let is_captured_this = around.outer_this == .Some(receiver) && property.get().owner == receiver.get().type.class
     let declared = if is_captured_this { around.r#scope.narrowed_member(.None, property, t) } else { t }
     .Some(check.Narrow { recv: .Some(receiver), sym: property, t: c.get().state.r#scope.narrowed_member(.Some(receiver), property, declared) })
 }
@@ -107,18 +107,36 @@ priv fn CheckerPtr.shadow_member(c: check.CheckerPtr, x: syntax.Node, m: syntax.
     let receiver = c.narrow_sym(owner)
     if is_implicit || receiver.is_some() { return c.shadow_of(check.ShadowKey { receiver: receiver, member: member }, m.get().name, t) }
     // A property of one that isn't stable either: `pair.second.x` of a library's Pair
-    let around = c.shadow_key_of(owner) ?? { return .None }
+    while true {
+        match syntax.node(owner) {
+            .Checked(e) => { owner = e.get().x }
+            .NotNull(e) => { owner = e.get().x }
+            _ => break
+        }
+    }
+    let around = c.shadow_key_of(owner) ?? {
+        // Of a local whose smart cast doesn't hold here (see `can_narrow`): the `y.x` of `if (y?.x != null) y.x.f()` after a lambda that sets y to null
+        let .Ident(name) = syntax.node(owner) else { return .None }
+        let v = name.get().sym ?? { return .None }
+        return if check.is_var(v) { c.shadow_on_path(v, c.shadow_of(check.ShadowKey { receiver: .Some(v), member: member }, m.get().name, t)) } else { .None }
+    }
     let key = check.ShadowKey { receiver: .Some(around.sym), member: member }
-    if c.get().flow_vars.closure_shadows.get(around.sym) { c.closure_shadow_of(key, m.get().name, t) } else { c.shadow_of(key, m.get().name, t) }
+    c.shadow_on_path(c.start_of_path(around.sym), if c.get().flow.captured_variables.get(around.sym) { c.closure_shadow_of(key, m.get().name, t) } else { c.shadow_of(key, m.get().name, t) })
+}
+
+/// Notes that `shadow` stands for a property of the local `start`, or of a property of that, if it's a `var`: what is known of it ends with the next assignment of `start`.
+priv fn CheckerPtr.shadow_on_path(c: check.CheckerPtr, start: types.VarSymPtr, shadow: Option<check.Narrow>) -> Option<check.Narrow> needs { arena.Memory } {
+    if shadow is .Some(shadow) && check.is_var(start) { c.update { it => it.flow.paths.starts.put(shadow.sym, start) } }
+    shadow
 }
 
 /// The variable that stands for a property `name` that is declared as a `t`, with its type here.
 priv fn CheckerPtr.shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: arena.Bytes, t: types.Type) -> Option<check.Narrow> needs { arena.Memory } {
     if t.kind == .Invalid { return .None }
-    let known = c.get().flow_vars.shadow_syms.find(key)
+    let known = c.get().flow.property_variables.find(key)
     let shadow = if known is .Some(known) { known } else { types.VarSymPtr.new_(types.VarSym { name: name, type: t, kind: .Local, resolved: true }) }
     if known.is_none() {
-        c.update { it => it.flow_vars.shadow_syms.put(key, shadow) }
+        c.update { it => it.flow.property_variables.put(key, shadow) }
     }
     .Some(check.Narrow { sym: shadow, t: c.get().state.r#scope.narrowed(shadow) })
 }
@@ -126,7 +144,7 @@ priv fn CheckerPtr.shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: ar
 /// The same for a local variable that a closure assigns, or a property of one.
 priv fn CheckerPtr.closure_shadow_of(c: check.CheckerPtr, key: check.ShadowKey, name: arena.Bytes, t: types.Type) -> Option<check.Narrow> needs { arena.Memory } {
     let shadow = c.shadow_of(key, name, t) ?? { return .None }
-    c.update { it => it.flow_vars.closure_shadows.put(shadow.sym, true) }
+    c.update { it => it.flow.captured_variables.put(shadow.sym, true) }
     .Some(shadow)
 }
 
@@ -149,10 +167,10 @@ pub fn object_named(x: syntax.Node) -> Option<types.ClassSymPtr> needs { arena.M
 
 /// The variable that stands for an object in the smart casts of its properties, however the code names it: `Obj.y` and `example.Obj.y` are the same.
 pub fn CheckerPtr.object_sym(c: check.CheckerPtr, obj: types.ClassSymPtr) -> types.VarSymPtr needs { arena.Memory } {
-    let known = c.get().flow_vars.object_syms.find(obj)
+    let known = c.get().flow.objects.find(obj)
     if known is .Some(known) { return known }
     let v = types.VarSymPtr.new_(types.VarSym { name: obj.get().name, type: types.class_type(.Some(obj)), kind: .Global })
-    c.update { it => it.flow_vars.object_syms.put(obj, v) }
+    c.update { it => it.flow.objects.put(obj, v) }
     v
 }
 
@@ -170,9 +188,9 @@ pub fn CheckerPtr.entry_sym(c: check.CheckerPtr, x: syntax.Node) -> Option<types
     let owner = entry.get().owner ?? { return .None }
     if !check.is_enum_entry(owner, entry.get().name) { return .None }
     let key = owner.get().name.concat(arena.text(".")).concat(entry.get().name)
-    let known = c.get().flow_vars.entry_syms.find(key)
+    let known = c.get().flow.entries.find(key)
     if known is .Some(known) { return .Some(known) }
     let v = types.VarSymPtr.new_(types.VarSym { name: key, type: entry.get().type, kind: .Global })
-    c.update { it => it.flow_vars.entry_syms.put(key, v) }
+    c.update { it => it.flow.entries.put(key, v) }
     .Some(v)
 }

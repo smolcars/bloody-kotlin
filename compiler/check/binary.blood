@@ -23,13 +23,14 @@ pub fn CheckerPtr.binary_logic(c: check.CheckerPtr, x: syntax.BinaryPtr) -> type
     let (when_true, when_false) = c.narrowing(x.get().x)
     let (when_run, when_skipped) = if is_and { (when_true, when_false) } else { (when_false, when_true) }
     let were_aliases = c.aliases_assigned_in(x.get().y)
+    let changes = c.get().flow.alias_changes.len()
     c.push()
     c.get().state.r#scope.set_narrows(when_run)
     let given = c.get().state.r#scope.narrows().len()
     let right = c.value(x.get().y, types.BOOL_TYPE)
     let casts = c.get().state.r#scope.narrows()
     let added = casts.from(std.num.min(given, casts.len())).duplicate()
-    if c.end_of_right_side(x.get().y, were_aliases) is .Some(end) { c.get().flow_vars.right_sides.set(x, end) }
+    if c.end_of_right_side(x.get().y, were_aliases) is .Some(end) { c.get().flow.right_sides.set(x, end) }
     c.pop()
     if right.kind != .Nothing {
         // What `b` assigns ends smart casts, too: `q || r.also { r = null }!!`
@@ -41,6 +42,7 @@ pub fn CheckerPtr.binary_logic(c: check.CheckerPtr, x: syntax.BinaryPtr) -> type
     if right.kind == .Nothing {
         // After `a || return` `a` is true.
         c.add_narrows(when_skipped)
+        c.restore_aliases(changes)
     } else if is_and && check.ends_true(x.get().y) || !is_and && check.ends_false(x.get().y) {
         // After `a || (b && throw E())` either `a` is true or `b` is false.
         let known = c.after_right_side(x, when_run)
@@ -48,7 +50,7 @@ pub fn CheckerPtr.binary_logic(c: check.CheckerPtr, x: syntax.BinaryPtr) -> type
         c.get().state.r#scope.set_narrows(known)
         let (right_true, right_false) = c.narrowing(x.get().y)
         c.pop()
-        c.add_narrows(c.narrows_of_either(c.get().flow_vars.right_sides.find(x), when_skipped, known, if is_and { right_true } else { right_false }))
+        c.add_narrows(c.narrows_of_either(c.get().flow.right_sides.find(x), when_skipped, known, if is_and { right_true } else { right_false }))
     }
     types.BOOL_TYPE
 }
@@ -215,14 +217,14 @@ pub fn CheckerPtr.binary_equality(c: check.CheckerPtr, x: syntax.BinaryPtr) -> t
     x.update { it => it.op_type = value }
     if x.get().op_type.kind != .Invalid && c.get().diagnostics.errs.len() == errors && c.get().diagnostics.warns.len() == warnings { c.equality_bound_warnings(x) }
     c.note_ident_types(x, left, right)
-    if c.get().pcla_state.pcla_runs.len() > 0 { c.pcla_failed_equality(x) }
+    if c.get().builders.runs.len() > 0 { c.pcla_failed_equality(x) }
     types.BOOL_TYPE
 }
 
 /// The type that is expected of the right side of `x`, an equality whose left one has the type `left`. It is the argument of `equals`, an `Any?`, for
 /// branches and calls: `list == listOf()` doesn't infer the type argument. But the code of a compiler plugin compares a property with its default value.
 priv fn CheckerPtr.want_of_compared(c: check.CheckerPtr, x: syntax.BinaryPtr, left: types.Type) -> types.Type needs { arena.Memory } {
-    let is_written = !c.get().state.plugin
+    let is_written = !c.get().state.is_from_plugin
     // `3` is an `Int` in `x == 3`, which is an error for a `Long` as `3 == x` is.
     if check.signed_int_lit(.Some(x.get().y)) && is_written { return check.NO_WANT }
     match syntax.node(x.get().y) {
@@ -250,18 +252,18 @@ pub fn binary_op_name(k: u8) -> arena.Bytes needs { arena.Memory } {
     if is_comparison(k) { arena.text("compareTo") } else if is_arithmetic(k) { check.operator_function(k) } else { arena.Bytes {} }
 }
 
-/// The type that an arithmetic operator computes in, the type of its result, and whether it is built in. `Byte` and `Short` are computed as `Int`. A `Char`
+/// The type that an arithmetic operator computes in and the type of its result, or none if it isn't built in. `Byte` and `Short` are computed as `Int`. A `Char`
 /// plus or minus an `Int` is a `Char`, and the difference of two is an `Int`.
-pub fn arith(k: u8, xt: types.Type, yt: types.Type) -> (types.Type, types.Type, bool) needs { arena.Memory } {
+pub fn arith(k: u8, xt: types.Type, yt: types.Type) -> Option<(types.Type, types.Type)> needs { arena.Memory } {
     if xt.is_numeric() && yt.is_numeric() {
         let wider = types.wider(xt, yt)
-        return (wider, wider, true)
+        return .Some((wider, wider))
     }
     if types.Type.same(xt, types.CHAR_TYPE) {
-        if (k == syntax.PLUS || k == syntax.MINUS) && types.Type.same(yt, types.INT_TYPE) { return (types.INT_TYPE, types.CHAR_TYPE, true) }
-        if k == syntax.MINUS && types.Type.same(yt, types.CHAR_TYPE) { return (types.INT_TYPE, types.INT_TYPE, true) }
+        if (k == syntax.PLUS || k == syntax.MINUS) && types.Type.same(yt, types.INT_TYPE) { return .Some((types.INT_TYPE, types.CHAR_TYPE)) }
+        if k == syntax.MINUS && types.Type.same(yt, types.CHAR_TYPE) { return .Some((types.INT_TYPE, types.INT_TYPE)) }
     }
-    (types.INVALID_TYPE, types.INVALID_TYPE, false)
+    .None
 }
 
 /// Checks `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=` and `>=`.
@@ -376,7 +378,7 @@ priv fn CheckerPtr.report_unsafe_operator(c: check.CheckerPtr, x: syntax.BinaryP
 
 /// Whether the operand `y` of the type `t` doesn't fit only because it may be null. A smart cast that ended doesn't count.
 priv fn CheckerPtr.is_nullable_operand(c: check.CheckerPtr, y: syntax.Node, t: types.Type) -> bool needs { arena.Memory } {
-    types.may_be_null(t) && !(syntax.node(y) is .Ident(name) && c.get().flow_vars.unstable_casts.has(name))
+    types.may_be_null(t) && !(syntax.node(y) is .Ident(name) && c.get().flow.unstable_casts.has(name))
 }
 
 /// The type of `x`, an arithmetic operator between a built-in type `left` and a `right`.
@@ -390,8 +392,7 @@ priv fn CheckerPtr.arithmetic(c: check.CheckerPtr, x: syntax.BinaryPtr, left: ty
             return types.STRING_TYPE
         }
     }
-    let (computed, result, is_builtin) = check.arith(x.get().op, left, right)
-    if is_builtin {
+    if check.arith(x.get().op, left, right) is .Some((computed, result)) {
         x.update { it => it.op_type = computed }
         return result
     }
@@ -408,8 +409,7 @@ priv fn CheckerPtr.arithmetic(c: check.CheckerPtr, x: syntax.BinaryPtr, left: ty
     }
     let is_char = types.Type.same(left, types.CHAR_TYPE)
     if (left.is_numeric() || is_char) && c.is_nullable_operand(x.get().y, right) {
-        let (computed, result, is_builtin) = check.arith(x.get().op, left, right.non_null())
-        if is_builtin {
+        if check.arith(x.get().op, left, right.non_null()) is .Some((computed, result)) {
             c.report_operand(x.get().y, right, right.non_null())
             x.update { it => it.op_type = computed }
             return result
@@ -428,9 +428,8 @@ priv fn CheckerPtr.arithmetic(c: check.CheckerPtr, x: syntax.BinaryPtr, left: ty
     }
     c.report_unsafe_operator(x, left, right)
     // `x + 1` is still an `Int` for an `Int?`.
-    let (_, of_values, is_known) = check.arith(x.get().op, left.non_null(), right.non_null())
-    if !is_known { return types.INVALID_TYPE }
-    if !check.arith(x.get().op, left.non_null(), right).2 && c.is_nullable_operand(x.get().y, right) { c.report_operand(x.get().y, right, right.non_null()) }
+    let (_, of_values) = check.arith(x.get().op, left.non_null(), right.non_null()) ?? { return types.INVALID_TYPE }
+    if check.arith(x.get().op, left.non_null(), right).is_none() && c.is_nullable_operand(x.get().y, right) { c.report_operand(x.get().y, right, right.non_null()) }
     of_values
 }
 
@@ -440,7 +439,7 @@ priv fn CheckerPtr.comparison(c: check.CheckerPtr, x: syntax.BinaryPtr, left: ty
     } else if types.Type.same(left, right) && (types.Type.same(left, types.CHAR_TYPE) || types.Type.same(left, types.STRING_TYPE)) {
         x.update { it => it.op_type = left }
     } else if c.is_comparable_to(left, right) {
-        x.update { it => it.op_type = types.class_type(c.get().u.get().ext.class(arena.text("java/lang/Comparable"))) }
+        x.update { it => it.op_type = types.class_type(c.get().u.get().library.classes.class(arena.text("java/lang/Comparable"))) }
     } else if left.is_param() || c.op_extension(left, arena.text("compareTo"), arena.Row.of<syntax.Node>([check.checked(x.get().y, right).as_node()])) {
         // An `Int.compareTo(Char)`, or a `T.compareTo` of a context parameter
         x.update { it => it.y = check.checked(x.get().y, right).as_node() }
@@ -451,7 +450,7 @@ priv fn CheckerPtr.comparison(c: check.CheckerPtr, x: syntax.BinaryPtr, left: ty
 
 /// Whether a `left` is a `Comparable` of a `right`, and not null.
 priv fn CheckerPtr.is_comparable_to(c: check.CheckerPtr, left: types.Type, right: types.Type) -> bool needs { arena.Memory } {
-    let class = c.get().u.get().ext.class(arena.text("java/lang/Comparable")) ?? { return false }
+    let class = c.get().u.get().library.classes.class(arena.text("java/lang/Comparable")) ?? { return false }
     if types.may_be_null(left) { return false }
     let comparable = c.as_super(left, .Some(class)) ?? { return false }
     if comparable.args.len() != 1 { return false }

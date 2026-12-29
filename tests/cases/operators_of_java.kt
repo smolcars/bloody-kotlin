@@ -199,3 +199,190 @@ fun a12(j: J) { val (b) = j; val (_, d: Int, e) = j }
 fun a13(j: J) { listOf(j).forEach { (a, b) -> } }
 fun a14(j: J) { for ((a, b) in listOf(j)) { } }
 fun a15(j: J) { when (1) { in j -> {}; !in j -> {} } }
+
+// CASE: suspend operators that Java overrides
+// FILE: lib/K.kt
+interface K {
+    suspend operator fun contains(x: Int): Boolean
+    suspend operator fun compareTo(x: Int): Int
+    suspend operator fun plusAssign(x: Int)
+}
+interface G<T> { suspend operator fun contains(x: T): Boolean }
+interface I<T> { suspend operator fun hasNext(): Boolean; suspend operator fun next(): T; operator fun iterator(): I<T> }
+// FILE: lib/J.java
+import kotlin.coroutines.Continuation;
+public class J implements K {
+    public Object contains(int x, Continuation<? super Boolean> c) { return x == 1; }
+    public Object compareTo(int x, Continuation<? super Integer> c) { return x; }
+    public Object plusAssign(int x, Continuation<? super kotlin.Unit> c) { System.out.println(x); return kotlin.Unit.INSTANCE; }
+}
+// FILE: lib/Below.java
+public class Below extends J { public Object contains(int x, kotlin.coroutines.Continuation<? super Boolean> c) { return x == 2; } }
+// FILE: lib/Texts.java
+public class Texts implements G<String> { public Object contains(String x, kotlin.coroutines.Continuation<? super Boolean> c) { return x.isEmpty(); } }
+// FILE: lib/Two.java
+import kotlin.coroutines.Continuation;
+public class Two implements I<Integer> {
+    int n;
+    public Object hasNext(Continuation<? super Boolean> c) { return n < 2; }
+    public Object next(Continuation<? super Integer> c) { return n++; }
+    public Two iterator() { return this; }
+}
+// FILE: Main.kt
+import kotlin.coroutines.*
+class Own : J() { override suspend fun compareTo(x: Int) = 7 }
+suspend fun of(j: J) {
+    println("${j > 1} ${1 in j} ${1 !in j}")
+    j += 4
+    println(when (1) { in j -> "in"; else -> "out" })
+}
+suspend fun others() {
+    println("${"" in Texts()} ${"a" in Texts()}")
+    for (x in Two()) println(x)
+}
+fun main() {
+    suspend { of(J()); of(Below()); of(Own()); others() }.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
+}
+
+// CASE: suspend functions of Java that override none of Kotlin's
+// NAMES:
+// FILE: lib/K.kt
+interface K<T> { suspend operator fun contains(x: Int): Boolean?; suspend operator fun compareTo(x: Int): T }
+// FILE: lib/U.java
+import kotlin.coroutines.Continuation;
+public class U {
+    public Object contains(int x, Continuation<? super Boolean> c) { return true; }
+    public Object plus(int x, Continuation<? super Integer> c) { return 1; }
+    public Object compareTo(int x, Continuation<Integer> c) { return 1; }
+}
+// FILE: Main.kt
+suspend fun f(u: U) { println(1 in u) }
+suspend fun g(u: U) { println(u + 1) }
+suspend fun h(u: U) { println(u > 1) }
+
+// CASE: steps that return the receiver
+// FILE: lib/L.java
+public abstract class L<T extends L<T>> { public int n; public abstract T inc(); public abstract T dec(); }
+// FILE: lib/A.java
+public class A extends L<A> { public A inc() { n++; return this; } public A dec() { n--; return this; } }
+// FILE: lib/V.java
+public class V { public int n; public V inc(int... x) { n++; return this; } }
+// FILE: lib/B.java
+public class B<T> { public int n; public B<T> inc() { n++; return this; } public Sub<T> dec() { return new Sub<T>(); } }
+// FILE: lib/Sub.java
+public class Sub<T> extends B<T> { }
+// FILE: lib/C.java
+public interface C { int n(); D inc(); }
+// FILE: lib/D.java
+public class D implements C { int n; public int n() { return n; } public D inc() { n++; return this; } }
+// FILE: Main.kt
+fun a(x: L<*>) { var y = x; y++; ++y; y-- }
+fun <T : L<T>> b(x: L<T>) { var y = x; y++ }
+fun main() {
+    val a = A(); a(a); b(a); println(a.n)
+    var v = V(); v++; ++v; println(v.n)
+    var b = B<String>(); b++; println(b.n); b--; println(b.n)
+    var c: C = D(); ++c; c++; println(c.n())
+}
+
+// CASE: steps that return something else
+// NAMES:
+// FILE: lib/W.java
+public class W { public String inc() { return ""; } public Comparable<String> dec() { return ""; } }
+// FILE: lib/X.java
+public class X { public W inc() { return null; } public Object dec() { return this; } }
+// FILE: lib/B.java
+public class B<T> { public B<String> inc() { return null; } public B<? extends T> dec() { return this; } }
+// FILE: lib/R.java
+public class R<T> { public R inc() { return this; } }
+// FILE: lib/S.java
+public class S<T extends Number, U extends S<T, U>> { public T inc() { return null; } public U dec() { return null; } }
+// FILE: Main.kt
+fun a(x: W) { var y: Any = x; if (y is W) y++ }
+fun b(x: W) { var y: Any = x; if (y is W) y-- }
+fun c(x: X) { var y: Any = x; if (y is X) y++ }
+fun d(x: X) { var y: Any = x; if (y is X) --y }
+fun e(x: B<String>) { var y = x; y++ }
+fun f(x: B<out String>) { var y = x; y-- }
+fun g(x: R<String>) { var y = x; y++ }
+fun h(x: S<Int, *>) { var y = x; y++ }
+fun i(x: S<Int, *>) { var y = x; y-- }
+
+// CASE: the properties that delegates of Java take
+// NAMES:
+// FILE: lib/S.java
+public class S<T> { public T getValue(Object o, kotlin.reflect.KProperty<T> p) { return null; } }
+// FILE: lib/S1.java
+public class S1 { public <T> T getValue(Object o, kotlin.reflect.KProperty<T> p) { return null; } }
+// FILE: lib/S2.java
+public class S2 { public String getValue(Object o, kotlin.reflect.KProperty<String> p) { return ""; } }
+// FILE: lib/S3.java
+public class S3 { public String getValue(Object o, kotlin.reflect.KProperty<Object> p) { return ""; } }
+// FILE: lib/S4.java
+public class S4 { public String getValue(Object o, kotlin.reflect.KCallable<? extends Object> p) { return ""; } }
+// FILE: Main.kt
+class A { val a: String by S<String>() }
+class A1 { val a: String by S1() }
+class A2 { val a: String by S2() }
+class A3 { val a: String by S3() }
+class A4 { val a: String by S4() }
+
+// CASE: a provideDelegate that takes the property of a String
+// FILE: lib/P.java
+import kotlin.reflect.KProperty;
+public class P {
+    public String getValue(Object o, KProperty<?> p) { return "P"; }
+    public String provideDelegate(Object o, KProperty<String> p) { return "S"; }
+}
+// FILE: Main.kt
+class A { val a by P() }
+fun main() { val b by P(); println(A().a + b) }
+
+// CASE: extensions of another bound beside members without the modifier
+// FILE: lib/J.java
+public class J { public Boolean contains(int x) { return false; } public String plus(String... x) { return "member"; } }
+// FILE: Main.kt
+interface Un
+class JU : J(), Un
+open class K { fun plus(x: String) = "member"; fun minus(x: String) = "member" }
+class KU : K(), Un
+operator fun <T : Un> T.contains(x: Int) = true
+operator fun <T : Un> T.plus(x: String) = "ext"
+infix fun <T : Un> T.minus(x: String) = "ext"
+fun <T> bounds(j: T) where T : J, T : Un = "${1 in j} ${j + "a"}"
+fun <T> second(j: T) where T : Un, T : J = "${1 in j} ${j + "a"}"
+fun cast(j: J) = if (j is Un) "${1 in j} ${j + "a"}" else ""
+fun <T> ofKotlin(k: T) where T : K, T : Un = "${k + "a"} ${k minus "a"} ${k.minus("a")}"
+fun castOfKotlin(k: K) = if (k is Un) "${k + "a"} ${k minus "b"} ${k.plus("a")}" else ""
+fun main() {
+    println(bounds(JU()))
+    println(second(JU()))
+    println(cast(JU()))
+    println(ofKotlin(KU()))
+    println(castOfKotlin(KU()))
+}
+
+// CASE: results of contains that aren't a Boolean
+// NAMES:
+// FILE: lib/N.java
+public class N { public java.math.BigInteger contains(int x) { return null; } }
+// FILE: Main.kt
+class K { fun contains(x: Int): Boolean? = true }
+class L { fun contains(x: Int) = 1 }
+class M { fun contains(x: Int) = M(); operator fun not() = true }
+class O { fun contains(x: Int): Nothing = TODO() }
+fun a(j: K) { val b = 1 in j; val c = 1 !in j; when (1) { in j -> {}; !in j -> {} } }
+fun b(j: L) { val b = 1 in j; val c = 1 !in j; when (1) { in j -> {}; !in j -> {} } }
+fun c(j: M) { val b = 1 in j; val c = 1 !in j; when (1) { in j -> {}; !in j -> {} } }
+fun d(j: N) { val b = 1 in j; val c = 1 !in j; when (1) { in j -> {}; !in j -> {} } }
+
+// CASE: places of errors about the modifier
+// NAMES:
+class J { fun plusAssign(x: Int) {}; fun component1() = 1; fun component2() = 2 }
+fun a(j: J) { (j) += 1; ((j)) += 1; j += 1 }
+fun b(j: J) { val (@Suppress("x") a, b) = j }
+fun c(j: J) { for ((@Suppress("x") a, b) in listOf(j)) { } }
+
+// CASE: the operator inv
+class A { operator fun inv() = 1 }
+fun main() { println(A().inv()) }

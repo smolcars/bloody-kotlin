@@ -18,6 +18,8 @@ pub enum Origin {
     TypeArgument
     DeclaredBound
     ExpectedType
+    /// The Unit of a lambda whose body gives nothing.
+    EmptyBody
     Fixed { var: VarId }
 }
 
@@ -32,6 +34,8 @@ pub struct Constraint {
     pub through_bound: bool = false
     /// It is an equality made of a lower and an upper bound.
     pub merged: bool = false
+    /// Its type is one that the call gets: that of an argument, one written or the expected one.
+    pub is_input: bool = false
 }
 
 @derive(Copy)
@@ -62,6 +66,8 @@ pub enum Fault {
     Reference { expected: TypeId }
     /// The type found for the variable isn't within a bound that mentions it.
     OutOfBound { var: VarId, ty: TypeId }
+    /// The type found for a variable for `@OnlyInputTypes` is none that the call gets.
+    NoInput { var: VarId, ty: TypeId }
 }
 
 @derive(Copy)
@@ -70,6 +76,8 @@ pub struct VarOptions {
     /// The variable is in an invariant or contravariant place of the call's
     /// result, where `T` and `T & Any` make a difference.
     pub exact_in_result: bool = false
+    /// The type parameter is annotated `@OnlyInputTypes`.
+    pub only_input: bool = false
 }
 
 priv struct Variable {
@@ -91,6 +99,8 @@ pub struct System {
     priv queue: Vec<Pending>
     priv origin: Origin = Origin.Argument
     priv through_bound: bool = false
+    /// A solution is compared with the bounds of its own variable that mention it.
+    checks_own_bound: bool = false
     priv trials: u64 = 0
     /// Captured types whose bounds are being widened.
     priv widening: Vec<TypeId> = []
@@ -106,11 +116,13 @@ pub struct System {
     /// What `System.widen` and `System.narrow` made of a type. Types share their parts, so
     /// without these the work could double with each level of type arguments.
     widened: Map<(TypeId, Remove), TypeId>
+    /// What the captured types met on the way there were widened to.
+    widened_captures: Map<(TypeId, Remove), TypeId>
     narrowed: Map<(TypeId, Remove), TypeId>
 }
 
 pub fn System.new() -> System {
-    System { types: Types.new(), vars: [], faults: [], forks: [], open: [], queue: [], nested: Map.new(), widened: Map.new(), narrowed: Map.new() }
+    System { types: Types.new(), vars: [], faults: [], forks: [], open: [], queue: [], nested: Map.new(), widened: Map.new(), widened_captures: Map.new(), narrowed: Map.new() }
 }
 
 /// Adds a type variable. Its declared bounds are required like any other
@@ -251,6 +263,7 @@ pub fn System.add(mut s: System, var: VarId, kind: Kind, ty: TypeId, only_null: 
         origin: s.origin,
         only_null,
         through_bound: s.through_bound,
+        is_input: s.origin is .Argument | .TypeArgument | .ExpectedType,
     }
     let pending = Pending { var, constraint }
     let forks = s.open.len()
@@ -311,7 +324,7 @@ priv fn System.store(mut s: System, var: VarId, new: Constraint) -> Option<Const
         }
         if old.kind != new.kind && new.kind != .Equal {
             let from = if new.origin == .DeclaredBound { old } else { new }
-            merged = Constraint { kind: .Equal, ty: new.ty, origin: from.origin, through_bound: from.through_bound, merged: true }
+            merged = Constraint { kind: .Equal, ty: new.ty, origin: from.origin, through_bound: from.through_bound, merged: true, is_input: old.is_input || new.is_input }
         }
     }
     s.vars[var.index()].constraints.push(merged)
@@ -402,19 +415,33 @@ pub fn System.fix(mut s: System, var: VarId, ty: TypeId) {
     let broken = s.types.node(ty) is .Error
     if !broken {
         // What only bounds give isn't within those that mention it: the `B : Builder<B>` that nothing else is known of is a `Builder<*>`.
-        let is_given = s.constraints(var).any({ c => c.kind != .Upper })
+        // With another bound it is an intersection, which is no `Enum<E>` for K2.
+        // Nor is a `Builder<*>` that is expected: it isn't the one that the bound alone gives.
+        let own = [c.ty for c in s.constraints(var) if c.origin == .DeclaredBound && s.types.contains(c.ty, .Var(var))]
+        let is_given = s.constraints(var).any({ c => c.kind != .Upper || !s.types.has_var(c.ty) && (c.origin == .DeclaredBound || s.types.head(c.ty) is .Class(class) && own.any({ bound => s.types.is_class(bound, class) })) })
         s.require_equal(var, ty, .Fixed(var))
         if is_given { s.check_own_bounds(var, ty) }
     }
     let replaced = s.take_mentions(var, ty)
     s.vars[var.index()].fixed = .Some(ty)
-    if broken {
-        return
+    if !broken {
+        for pending in replaced {
+            s.origin = .Fixed(var)
+            s.queue.push(pending)
+            s.settle()
+        }
     }
-    for pending in replaced {
-        s.origin = .Fixed(var)
-        s.queue.push(pending)
-        s.settle()
+    if s.vars.all({ v => v.fixed.is_some() }) { s.check_inputs() }
+}
+
+/// Adds a fault for each variable that has to be one of the types that the call gets for it, and isn't. As in K2, only once all are known: the
+/// `if (on) 1u else a` in `(if (on) 1u else a) in 1..aLong` has a variable of its own.
+priv fn System.check_inputs(mut s: System) {
+    for i in 0..s.vars.len() {
+        if !s.vars[i].options.only_input { continue }
+        s.vars[i].options.only_input = false
+        let var = VarId { raw: i.to_u32() }
+        if s.vars[i].fixed is .Some(ty) && !(s.types.node(ty) is .Error) && !s.is_input(var, ty) { s.faults.push(.NoInput { var, ty }) }
     }
 }
 
@@ -426,9 +453,37 @@ priv fn System.check_own_bounds(mut s: System, var: VarId, ty: TypeId) {
         if bound.kind == .Lower || !s.types.contains(bound.ty, .Var(var)) { continue }
         s.origin = .Fixed(var)
         let edited = s.types.edit(bound.ty, edits)
+        s.checks_own_bound = true
         if !s.relate(.Constrain, ty, edited, false) { s.faults.push(.OutOfBound { var, ty }) }
+        s.checks_own_bound = false
         s.settle()
     }
+}
+
+/// Whether `ty` is one of the types that the call gets for `var`, or a part of an intersection that is.
+priv fn System.is_input(mut s: System, var: VarId, ty: TypeId) -> bool {
+    // `System.constraints` leaves out those that say no more than the solution.
+    let all = s.vars[var.index()].constraints.clone()
+    all.any({ c =>
+        if !c.is_input { return false }
+        let given = s.resolve(c.ty)
+        s.is_same_input(c.kind, given, ty) || (if s.types.node(given) is .Meet { parts } { [s.types.member(parts, i) for i in 0..parts.len()].any({ part => s.is_same_input(c.kind, part, ty) }) } else { false })
+    })
+}
+
+/// Whether `ty` is the `given` type without what was captured, as the constraint of that `kind` leads to it.
+priv fn System.is_same_input(mut s: System, kind: Kind, given: TypeId, ty: TypeId) -> bool {
+    let settled = s.types.settle_literal(given, .Some(ty))
+    if s.is_equal(.Strict, settled, ty) { return true }
+    let seen = settled
+    for remove in [Remove.Internal, .Temporary] {
+        seen = match kind {
+            .Lower => s.widen(seen, remove)
+            .Upper => s.narrow(seen, remove)
+            .Equal => seen
+        }
+    }
+    s.is_equal(.Strict, seen, ty)
 }
 
 /// Removes the constraints that mention `var` from the other variables, and

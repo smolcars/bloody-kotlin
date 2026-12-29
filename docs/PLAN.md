@@ -229,6 +229,10 @@ that returns one. None has a fix planned yet.
 - After `val b = a`, `var u = b` is an `E` for ours, and an `Any?` with a smart cast for
   JetBrains'. In a loop that assigns `u`, and after `run { u = E.B }`, `f(u)` can call another
   `f`, and `u = null` is refused.
+- A friend module's call of an `internal inline` function that returns a lambda of a
+  `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
+  `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
+  which only its package sees, so `g(1)` ends in an `IllegalAccessError`. A `suspend` lambda does too.
 - A public inline function's object with a private property that holds another
   object, and a lambda that reads it and is called in place: `object { private val
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
@@ -362,6 +366,13 @@ that returns one. None has a fix planned yet.
   the same value doesn't have to be exhaustive:
   `when (s) { A -> 1; else -> when (s) { A -> 2 } }`. A value that no branch takes
   throws a `NoWhenBranchMatchedException`. Enums and `if` are right.
+- After `if (s is A) return`, a `when` on `s` without `is A` if a condition with `&&` or
+  `||`, a `try`, or a single branch of another `when`, has checked `s` for a second class in
+  between. JetBrains' forgets there that `s` isn't an A. So it does with a Boolean `b` after
+  `if (b == true) return` and `if (c && (b == false || d)) f()`, or a `try` or a loop that
+  compares `b` again. It runs correctly. So does a `when (o.e)` without `E.X` after
+  `var o = p`, `if (o.e == E.X) return` and `if (c) { o = q; if (o.e == E.X) return }`:
+  JetBrains' knows the first `o.e` as `p.e`, and needs the branch.
 - What a Java class or function gives for a type parameter that can be null, where no
   null fits: `fun <U> f(b: Box<U>): Any = b.get()` for a Java `class Box<T>`. The `U!`
   can be null for kotlinc, so it refuses this. For a `Box<String?>` ours does too.
@@ -379,8 +390,6 @@ that returns one. None has a fix planned yet.
   checks and then stops with an error of another kind.
 - `q += 1` in an object expression or a local class after `q = Q()` for a `var q: Q?`,
   which needs the smart cast of a variable that nested code changes. It runs correctly.
-- `if (c) e++` after `if (e == E.X) return`, and then a `when (e)` without `E.X`. It can
-  throw a `NoWhenBranchMatchedException`.
 - `-language-version` only changes the rules for `return` in a function with an
   expression body. With 2.2, context parameters and `@all:` still compile.
 - Internal members of a library's classes stay refused in code with
@@ -527,6 +536,9 @@ that returns one. None has a fix planned yet.
   `equals` of `x`, where JetBrains' compares by identity.
 - `Liar() == this` for a class `Liar` in an extension of `Any?` after `this is E`, an
   enum: "operator '==' cannot be applied to Liar and E".
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

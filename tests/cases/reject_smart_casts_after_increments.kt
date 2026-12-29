@@ -83,3 +83,28 @@ fun number(p: Int?): Int { var q = p; if (q == null) return 0
         q + 1 }
     return 1 }
 fun main() {}
+// CASE: in a try after calls with lambdas
+// REJECT: nullable receiver of type P?
+class P(val n: Int) { operator fun plus(o: Int) = P(n + o); operator fun inc() = P(n + 1) }
+fun followed(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q += 1 }; println() } catch (e: Exception) { q.n }
+    return q.n }
+fun counted(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q++ }; println() } finally { q.n }
+    return q.n }
+fun assigned(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q = P(1) }; println() } catch (e: Exception) { q.n }
+    return q.n }
+fun value(p: P?): Int { var q = p; if (q == null) return 0
+    try { val z = run { q = P(1); 1 } } finally { q.n }
+    return q.n }
+fun receiver(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q += 1; 1 }.hashCode() } finally { q.n }
+    return q.n }
+fun left(p: P?): Int { var q = p; if (q == null) return 0
+    try { run { q += 1 }; if (q == null) return 1 } finally { q.n }
+    return 1 }
+fun inCatch(p: P?): Int { var q = p; if (q == null) return 0
+    try { println() } catch (e: Exception) { run { q += 1 }; println() } finally { q.n }
+    return q.n }
+fun main() {}

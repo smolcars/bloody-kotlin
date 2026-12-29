@@ -50,6 +50,7 @@ fun e7(b: Boolean, f: () -> Unit) { val x: () -> Unit = if (b) f else { { g(); 5
 fun main() { d3(true); d4(true); d5(true); d6(true); d7(true); d8(true, null); d9(true, {}); e1(true, {}); e2(true, null); e3(true, null); e4(null)(); e5(null)(); e6(true, {})(); e7(true, {}) }
 // CASE: results that do not fit
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 fun g() {}
 fun h() = 1
 fun use(f: () -> Unit) = f()
@@ -80,6 +81,7 @@ fun x() = use(made() ?: { 5 })
 fun main() {}
 // CASE: results that do not fit in nested branches
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY JETBRAINS: Main.kt:10:40: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:10:62: warning: UNUSED_EXPRESSION
 fun g() {}

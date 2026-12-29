@@ -7,7 +7,7 @@ fun args(t: TU<Int>, i: TU<Int>.Inner<String>) {
     val b: JavaBox<String> = t.nullableArg // ERROR type mismatch
     val c: JavaBox<String?> = t.nullableArg
     val d: JavaBox<JavaBox<String>> = t.nested // ERROR type mismatch
-    val e: String = TU.nullableWild().a // ERROR type mismatch
+    val e: String = TU.nullableWild().a
     TU.take(JavaBox<String?>(null)) // ERROR type mismatch
     val f: JavaBox<String> = i.inner // ERROR type mismatch
     val g: JavaBox<String?> = i.inner

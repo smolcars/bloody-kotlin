@@ -134,11 +134,12 @@ build with each, which starts the daemons, the two take turns:
    the time while a compile task ran.
 
 JetBrains' daemon gets faster over the first builds. So the two take more
-turns, up to twice as many, until the last five or three runs of each differ
-by at most 10%, or by what `--within` says. The command tells when they still
-don't. A small app then needs more `--rounds`. The medians are those of the
-last runs. The command prints each run and the medians, and keeps the runs in
-`runs.jsonl` in its folder under `results`.
+turns, up to twice as many, until the last five or three runs of each differ by
+at most 10%, or by what `--within` says. The command tells when they still
+don't. A small app then needs more `--rounds`. The CPU time of the daemon can
+still be falling when the times agree. The medians are those of the last runs.
+The command prints each run and the medians, and keeps the runs in `runs.jsonl`
+in its folder under `results`.
 
 CPU time and peak memory are those of the compiler alone: Kotlin's daemon, or
 all our processes that run at the same time. The daemon keeps its heap, so its

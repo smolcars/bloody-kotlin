@@ -132,6 +132,7 @@ class Program:
         """reads the files; those in `only` have changed in function bodies alone, so what they declare is known"""
         if only is None:
             s.w = w or g.World(s.texts, g.lex); s.pos = {}; s.fns = {}; only = s.w.toks
+            for x, n in MUST.items(): r = x.rsplit('.', 1)[0]; s.w.fns[r, n] = ([('v', ('n', r, []))], T0)
         else:
             for f in only:
                 T = []; nl = set(); new = False
@@ -166,7 +167,9 @@ class Program:
                 a, b = p[i][0], p[j - 1][1] if j > i else p[i][0]
                 if any(a < d and c < b or (a, b) == (c, d) for c, d, *_ in taken): continue
                 taken.append((a, b, new, what))
-            for a, b, new, what in sorted(taken, key=lambda e: -e[0]): t = t[:a] + new + t[b:]; s.done[what] += 1; n += 1
+            for a, b, new, what in sorted(taken, key=lambda e: -e[0]):
+                if not new and t[a - 1] == ' ' == t[b:b + 1]: b += 1
+                t = t[:a] + new + t[b:]; s.done[what] += 1; n += 1
             if out is not None and taken: s.texts[f] = t; s.touched.add(f); s.last.add(f)
         return n
     def functions(s, words, only=None):
@@ -381,6 +384,18 @@ class Program:
             while T[e][1] != '}': e += 1
             edits[f].append((k, e + 1, 'Option<' + s.text(f, k, j) + '> = .None', 'declaration'))
         else: edits[f].append((k, j, 'Option<' + s.text(f, k, j) + '>', 'declaration'))
+    def accessors(s):
+        """the functions of --must, behind the records, and what they stop with"""
+        for x, name in MUST.items():
+            space, record, field = x.split('.'); has = s.w.fields[space + '.' + record]
+            what = '${v.name.to_str()}' if (has.get('name') or (0, 0))[1] == 'arena.Bytes' else 'in line ${v.p.line}' if 'p' in has else 'in line ${v.expr_base.p.line}' if 'expr_base' in has else ''
+            for f, t in s.texts.items():
+                if not re.search(r'^namespace ' + space + '$', t, re.M): continue
+                m = re.search(r'^pub struct ' + record + r' \{.*?^\}\n', t, re.M | re.S)
+                if not m: continue
+                s.texts[f] = t[:m.end()] + '/// The `%s` where there has to be one\npub fn %s.%s(v: %s) -> %s needs { arena.Memory } { v.%s ?? rt.known(v.%s, "%s of %s%s") }\n' % (
+                    field, record, name, record, TYPE, field, field, field, record, ' ' + what if what else '') + t[m.end():]
+                s.touched.add(f)
     def handle(s):
         """the handle is one that is never 0"""
         ns = SPACE
@@ -388,10 +403,12 @@ class Program:
             t = s.texts[f]
             if not re.search(r'\b' + SHORT + r'\b', t): continue
             u = t
-            if re.search(r'^namespace ' + re.escape(SPACE) + r'$', t, re.M):
-                u = re.sub(r'(struct ' + SHORT + r' \{ h: )u32 = 0 \}', r'\1std.NonZeroU32 }', u)
+            own = re.search(r'^namespace ' + re.escape(SPACE) + r'$', t, re.M)
+            if own:
+                # transparent, its Option would take 8 bytes and not 4
+                u = re.sub(r'(?:@repr\(transparent\)\n)?((?:@.*\n)*pub struct ' + SHORT + r' \{ h: )u32 = 0 \}', r'\1std.NonZeroU32 }', u)
                 u = re.sub(r'pub fn ' + SHORT + r'\.is_nil\(p: ' + SHORT + r'\) -> bool \{ p\.h == 0 \}\n', '', u)
-            u = re.sub(r'(?<!struct )(\b(?:' + re.escape(SPACE) + r'\.)?' + SHORT + r' \{ h: )(?!std\.)((?:[^{}]|\{[^{}]*\})*?) \}', r'\1std.NonZeroU32(\2) }', u)
+            u = re.sub(r'(?<!struct )(?<![\w.])((?:' + re.escape(SPACE) + r'\.)' + ('?' if own else '') + SHORT + r' \{ h: )(?!std\.)((?:[^{}]|\{[^{}]*\})*?) \}', r'\1std.NonZeroU32(\2) }', u)
             if s.done['as_node']:
                 u = re.sub(r'(?<=\n)(@inline\(always\)\n)?pub fn ' + SHORT + r'\.as_node\(', '/// The node of `p`, or none.\npub fn ' + SHORT + '.node_of(p: Option<' + SHORT + '>) -> Node { if p is .Some(p) { p.as_node() } else { Node {} } }\n\n\\g<0>', u)
             if u != t: s.texts[f] = u; s.touched.add(f); s.done['handle'] += 1
@@ -426,6 +443,8 @@ class Program:
                 for c in calls[todo.pop()] - s.setters[n]: s.setters[n].add(c); todo.append(c)
 DEEP = '--deep' in sys.argv
 # fields that are always there, says who runs it: --real syntax.If.then
+# fields that have a value wherever it is read without a check: --must syntax.Lambda.body=code makes `Lambda.code`, which stops without one
+MUST = dict(sys.argv[i + 1].split('=') for i, a in enumerate(sys.argv) if a == '--must')
 REAL = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == '--real']
 
 class Rewriter(Program):
@@ -466,10 +485,21 @@ class Rewriter(Program):
             out += r[0]; busy = r[1]
 
     def never(s, F, d):
-        """drops the test of a value that can't be nil where something else is asked with it"""
+        """drops the test of a value that a pattern gives or that --real names, where something else is asked with it. Any other test may matter for a nil that isn't seen here, so the checker is to refuse it"""
+        x = s.slot(F, d)
+        if not (s.by_pattern(F, d) or x and x[0] == 'field' and '.'.join(x[1:]) in REAL): return None
         a = F.start(d); z = d + 4; no = F.tx(a - 1) == '!'; a -= no; op = '&&' if no else '||'; other = '||' if no else '&&'
         if F.tx(z) == op and F.tx(a - 1) != other: return (a, z + 1, '', 'test of a value that is never nil')
         if F.tx(a - 1) == op: return (a - 1, z, '', 'test of a value that is never nil')
+
+    def by_pattern(s, F, d):
+        """whether the name before d is one that a pattern binds: `is .Block(b)`, `.Block(b) =>`"""
+        if F.start(d) != d - 1: return False
+        for k in range(d - 2, F.a, -1):
+            if F.tx(k) != F.tx(d - 1) or F.tx(k - 1) == '.': continue
+            if F.tx(k - 1) == 'let' or F.tx(k + 1) == ':': return False
+            if F.tx(k - 1) == '(' and F.tx(k + 1) == ')' and F.tx(k - 3) == '.' and (F.tx(k - 4) == 'is' or F.tx(k + 2) in ('=>', '|')): return True
+        return False
 
     def negated(s, F, i, j):
         """the opposite of the condition i..j"""
@@ -641,7 +671,7 @@ class Rewriter(Program):
                 n = F.tx(i + 1)
                 if n in ('get', 'update', 'h', 'as_node') and is_opt(F.before(i)):
                     if n == 'as_node': a = F.start(i); out.append((a, i + 4, TYPE + '.node_of(' + F.text(a, i) + ')', 'as_node'))
-                    else: s.leave(F, i, 'read', '.' + n + ' without a check'); s.source(F, i)
+                    elif not s.must(F, i, out): s.leave(F, i, 'read', '.' + n + ' without a check'); s.source(F, i)
             n = s.nil_at(F, i) if t in (SHORT, SPACE.split('.')[0]) else 0
             if n:
                 slot = s.target(F, i, i + n)
@@ -696,6 +726,19 @@ class Rewriter(Program):
             k += 1
         if F.tx(last) in ('return', 'let', 'for', 'while', 'continue', 'break') or F.toks(last, last + 3) == ['rt', '.', 'panic']: return
         s.fit(F, last, e, want, out)
+    def must(s, F, d, out, deep=0):
+        """the value before d comes from a field of --must: reads it with the function that stops without one"""
+        x = s.slot(F, d)
+        if not x or not MUST: return False
+        if x[0] == 'field' and '.'.join(x[1:]) in MUST:
+            out.append((d - 1, d, MUST['.'.join(x[1:])] + '()', 'read that must have a value')); return True
+        if x[0] == 'local' and deep < 5:
+            for k in range(d - 2, F.a, -1):
+                if F.tx(k) == x[2] and F.tx(k - 1) == 'let' and F.tx(k + 1) == '=':
+                    # not if the local is asked for a value somewhere
+                    if any(F.tx(j) == x[2] and F.tx(j - 1) != '.' and (F.toks(j + 1, j + 3) in (['.', 'is_some'], ['.', 'is_none']) or F.tx(j + 1) in ('is', '??')) for j in range(k + 1, F.b)): return False
+                    return s.must(F, F.end(k + 2, ()), out, deep + 1)
+        return False
     def source(s, F, d, deep=0):
         """notes the slot that the value before d comes from, behind the locals that hold it"""
         x = s.slot(F, d)
@@ -732,7 +775,8 @@ class Rewriter(Program):
         got = F.expr(a) if not (F.T[a][0] == 'id' and b == a + 1) else s.var(F, a)
         if s.nil_at(F, a) == b - a: return
         if is_opt(want) and is_t(got): out.append((a, b, '.Some(' + F.text(a, b) + ')', '.Some'))
-        elif is_t(want) and is_opt(got): s.leave(F, a, 'value', 'an Option where the handle is wanted'); s.source(F, b)
+        elif is_t(want) and is_opt(got):
+            if not s.must(F, b, out): s.leave(F, a, 'value', 'an Option where the handle is wanted'); s.source(F, b)
         elif got is None and s.unknown(F, a, b): s.leave(F, a, 'type', 'type not known')
     def unknown(s, F, a, b): return F.tx(a) not in ('.', 'return')
 
@@ -759,7 +803,7 @@ def main():
         on = {x for x in p.wanted if x not in never and x not in passing and p.passes_on(x)}
         if not more and not on: break
         never |= more; passing |= on
-    p.pos = {}; p.handle()
+    p.pos = {}; p.handle(); p.accessors()
     print('may be nil:', len(p.nil)); 
     if '-v' in sys.argv: 
         for x, why in sorted(p.nil.items(), key=str): print('  ', x, dict(why))

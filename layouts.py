@@ -14,10 +14,11 @@ def argument(text, start):
         elif c == '\n': return None
         i += 1
     inner = text[start:i].rstrip()
+    if inner.startswith('std.NonZeroU32(') and inner.endswith(')'): inner = inner[15:-1]
     return (inner[:-2], i + 1) if inner.endswith('.h') and re.fullmatch(r'[\w.]+(\([^{}]*\)[\w.()]*)?', inner[:-2]) else None
 
 METHOD = {'ModifiersPtr': 'modifiers()', 'ExprBasePtr': 'base()', 'CalleePtr': 'callee()'}
-PRIMARY = re.compile(r'(?:syntax\.)?ModifiersPtr \{ h: (\w+)\.part \{ it => rt\.place\(mut it\.ctor_mods\) \} \}')
+PRIMARY = re.compile(r'(?:syntax\.)?ModifiersPtr \{ h: (?:std\.NonZeroU32\()?(\w+)\.part \{ it => rt\.place\(mut it\.ctor_mods\) \}\)? \}')
 count = 0
 for path in subprocess.run(['git', 'ls-files', 'compiler/*.blood'], capture_output=True, text=True, check=True).stdout.split():
     if path in ('compiler/syntax/types.blood', 'compiler/syntax/expression.blood', 'compiler/syntax/modifiers.blood'): continue

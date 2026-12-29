@@ -675,3 +675,41 @@ fun main() {
     val c = C()
     println(c.one(c) + "\n" + c.arguments(c) + "\n" + c.names(c) + "\n" + c.own() + "\n" + c.inside(c) + "\n" + c.generic(D()) + "\n" + c.fromJ(c) + "\n" + c.both(c))
 }
+// CASE: calls of private values whose types differ in what only their declarations say
+// FILE: Main.kt
+typealias Click = (id: Int) -> String
+class Box<T>
+val top: (id: Int) -> String = { "S" }
+fun named(x: Int) = "S$x"
+interface J {
+    val a: (Int) -> String get() = { "J" }
+    val b: (Int) -> String get() = { "J" }
+    val c: (Int) -> String get() = { "J" }
+    val d: (Int) -> String get() = { "J" }
+    val e: (Int) -> String get() = { "J" }
+    val f: (List<*>) -> String get() = { "J" }
+    val g: (Int) -> List<*> get() = { listOf("J") }
+    val h: (Box<out Any?>) -> String get() = { "J" }
+    val i: (Array<*>) -> String get() = { "J" }
+    val j: (List<Click>) -> String get() = { "J" }
+    val k: (Int.() -> Int) -> String get() = { "J" }
+}
+open class S(private val a: Click) {
+    private val b = { x: Int -> "S" }
+    private val c = top
+    private val d = ::named
+    private val e = fun(x: Int): String { return "S" }
+    private val f: (List<Any?>) -> String = { "S" }
+    private val g: (Int) -> List<Any?> = { listOf("S") }
+    private val h: (Box<*>) -> String = { "S" }
+    private val i: (Array<out Any?>) -> String = { "S" }
+    private val j: (List<(Int) -> String>) -> String = { "S" }
+    private val k: ((Int) -> Int) -> String = { "S" }
+    fun functions(s: S) = if (s is J) "a" + s.a(1) + " b" + s.b(1) + " c" + s.c(1) + " d" + s.d(1) + " e" + s.e(1) else ""
+    fun parts(s: S) = if (s is J) "f" + s.f(listOf(1)) + " g" + s.g(1) + " h" + s.h(Box<Int>()) + " i" + s.i(arrayOf(1)) + " j" + s.j(listOf()) + " k" + s.k { 1 } else ""
+}
+class C : S({ "S" }), J
+fun main() {
+    val c = C()
+    println(c.functions(c) + "\n" + c.parts(c))
+}

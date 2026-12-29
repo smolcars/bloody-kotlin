@@ -302,6 +302,12 @@ that returns one. None has a fix planned yet.
 - `s.g(1)` for an `s: Any` that is cast to `S` and to `J`, where `S` has a `private val g: (Int) -> String` and
   `J` a `val g: (Any) -> String`, calls the one of `J`, and JetBrains' the one of `S`. An `s: S` or a `T : S` that is
   a `J` is right.
+- `s.f()` for an `s: S` that is a `J`, where both have an `f` with a function in it, and the one of `S` is private,
+  calls the one of `J` in these cases, and JetBrains' that of `S`: the type of one is written with a typealias, comes from
+  a library or from another property. Both have a class with one `invoke`, such as `Inv` and a `Sub : Inv`. `s` is also a
+  `K` whose `f` has a wider type. Or `s` is cast outside of the `s.run { f("") }` that calls it, and the `f` of `J` takes
+  a `CharSequence`. If `S<T>` has the `f: (T) -> String` and the one of `J` takes an `Int`, ours calls the one of `S`
+  for a `C : S<Int>(), J`, and JetBrains' that of `J`.
 - `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with
   a `VerifyError` when it's used.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
@@ -868,6 +874,7 @@ that returns one. None has a fix planned yet.
   and `Z` a `val g: (String) -> String`. JetBrains' calls the function.
 - `if (this is J) k(1)` in a class with a `private val k: (Int) -> String`, where `J` has a `val k: (String) -> String`.
   `this.k(1)` works.
+- `s.k(::two)` and `s.k(fun(): Int { return 3 })` for a private `k` of `S`, where `s` is a `J` with a `k` that doesn't take them.
 - `h.a` in the `else` branch of `when (h?.a) { is Int? -> 0; else -> h.a }`.
 - `class Both : A, B()`, where the interface A has `val foo: Int? get() = 1` and
   the class B has `fun getFoo(): Int?`, also in Java. JetBrains' gives `Both` a

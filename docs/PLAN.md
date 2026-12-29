@@ -308,6 +308,10 @@ that returns one. None has a fix planned yet.
   `K` whose `f` has a wider type. Or `s` is cast outside of the `s.run { f("") }` that calls it, and the `f` of `J` takes
   a `CharSequence`. If `S<T>` has the `f: (T) -> String` and the one of `J` takes an `Int`, ours calls the one of `S`
   for a `C : S<Int>(), J`, and JetBrains' that of `J`.
+- The same with other receivers: for a `T : J, T : S`, ours always calls the one of `J`, and JetBrains' that of `S` if
+  the types differ. For `if (this is J) f(1)`, where the types differ only in a parameter's name, `*` and `Any?`, a projection
+  or `Int?` and `Int`, ours calls the one of `S`, and JetBrains' that of `J`. A `Function1<Int, String>` is an
+  `(Int) -> String` for JetBrains', which ours doesn't know here, nor the type of `{ x: Int -> { y: Int -> "S" } }`.
 - `class U : ArrayList<UInt>()`, and the same for another collection over a value class, fails with
   a `VerifyError` when it's used.
 - After `val name = J.get<Name>()`, a null `name.s` is null, where JetBrains' throws a
@@ -514,6 +518,12 @@ that returns one. None has a fix planned yet.
   throws. So do a parameter of `T : Named?` and a list's `add`.
 - `println(b.fold { it?.length })` for a Java `<R> R fold(Function<T, R> f)`: JetBrains'
   chooses `println(Int)` and throws for null, ours prints `null`.
+- A parameter `x` of the type `Nothing`, which only an unchecked cast or reflection can give a
+  value. Where a suspend or private function or a suspend lambda reads it, as in `h(x)` for a
+  `fun h(x: Any?)`, ours throws a `KotlinNothingValueException`, and JetBrains' uses the value.
+  In other functions and lambdas JetBrains' refuses a `null` with a `NullPointerException`, also
+  if nothing reads `x`, and ours doesn't then. A lambda given another object throws a
+  `ClassCastException` with JetBrains' and runs with ours if nothing reads `x`.
 
 **Accepted, but refused by JetBrains'**
 

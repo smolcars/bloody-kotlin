@@ -75,8 +75,8 @@ pub fn Scope.find_classifier_past(s: check.Scope, name: arena.Bytes, is_skipped:
             if syntax.node(class.get().decl) is .ClassDecl(d) && d.get().name.eq(name) && !is_skipped(check.Classifier { cls: class }) { return check.Classifier { cls: class } }
         }
         for i in 0..place.aliases().len() {
-            let k = check.Classifier { alias: place.aliases().at(i) }
-            if k.alias.get().name.eq(name) && !is_skipped(k) { return k }
+            let k = check.Classifier { alias: .Some(place.aliases().at(i)) }
+            if place.aliases().at(i).get().name.eq(name) && !is_skipped(k) { return k }
         }
         place = place.parent()
     }
@@ -111,14 +111,14 @@ pub fn Scope.find(s: check.Scope, name: arena.Bytes) -> (types.VarSymPtr, i64) n
 }
 
 /// The last thing that is known about the property `v` of the unchanging value `recv`, or about the variable `v` if `recv` is nil, and the scope in which
-/// it was found out. With `is_type`, what only says which values it isn't doesn't count.
-priv fn Scope.last_known(s: check.Scope, recv: types.VarSymPtr, v: types.VarSymPtr, is_type: bool) -> Option<(check.Narrow, check.Scope)> needs { arena.Memory } {
+/// it was found out, of what `counts`.
+priv fn Scope.last_known(s: check.Scope, recv: types.VarSymPtr, v: types.VarSymPtr, counts: (check.Narrow) -> bool) -> Option<(check.Narrow, check.Scope)> needs { arena.Memory } {
     let place = s
     while !place.is_nil() {
         let i = place.narrows().len() - 1
         while i >= 0 {
             let known = place.narrows().at(i)
-            if known.sym == v && known.recv == recv && !(is_type && known.only_not) { return .Some((known, place)) }
+            if known.sym == v && known.recv == recv && counts(known) { return .Some((known, place)) }
             i -= 1
         }
         place = place.parent()
@@ -131,24 +131,55 @@ pub fn Scope.narrowed(s: check.Scope, v: types.VarSymPtr) -> types.Type needs { 
 
 /// The type after smart casts of the property `v` of the unchanging value `recv`, or of the variable `v` if `recv` is nil.
 pub fn Scope.narrowed_member(s: check.Scope, recv: types.VarSymPtr, v: types.VarSymPtr, declared: types.Type) -> types.Type needs { arena.Memory } {
-    let .Some((known, _)) = s.last_known(recv, v, true) else { return declared }
+    let .Some((known, _)) = s.last_known(recv, v, { known => !known.only_not }) else { return declared }
     let t = known.t
     if !t.is_intersection() || t.param().get().unbounded.kind == .Invalid || types.Type.same(t, declared) { return t }
     if t.is_nullable { t.param().get().unbounded.nullable() } else { t.param().get().unbounded }
 }
 
-/// The values that the property `v` of `recv`, or the variable `v`, can't have, if any are known. The last thing that is known about it decides: an assignment
-/// forgets them.
-pub fn Scope.excluded(s: check.Scope, recv: types.VarSymPtr, v: types.VarSymPtr) -> Option<arena.Ref<check.Coverage>> needs { arena.Memory } { if s.last_known(recv, v, false) is .Some((known, _)) { known.not } else { .None } }
+/// The last smart cast of the variable `v`
+priv fn Scope.last_cast(s: check.Scope, v: types.VarSymPtr) -> Option<(check.Narrow, check.Scope)> needs { arena.Memory } { s.last_known(types.VarSymPtr {}, v, { known => !known.only_not }) }
+
+/// The values that the property `v` of `recv`, or the variable `v`, can't have, if any are known. A smart cast keeps them, but an assignment forgets them.
+pub fn Scope.excluded(s: check.Scope, recv: types.VarSymPtr, v: types.VarSymPtr) -> Option<arena.Ref<check.Coverage>> needs { arena.Memory } {
+    if s.last_known(recv, v, { known => known.is_reassigned || known.not.is_some() }) is .Some((known, _)) { known.not } else { .None }
+}
+
+/// Whether the variable `v` has the value of an assignment, not the one that it was declared with. Where paths meet or a loop starts it isn't known which it has.
+fn Scope.is_assigned(s: check.Scope, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if s.last_known(types.VarSymPtr {}, v, { known => known.is_reassigned }) is .Some((known, _)) { known.is_assigned } else { false }
+}
+
+/// What is known here of the local `v`, which may have been assigned
+fn Scope.known_of(s: check.Scope, v: types.VarSymPtr) -> check.Narrow needs { arena.Memory } {
+    let excluded = s.excluded(types.VarSymPtr {}, v)
+    if s.last_cast(v) is .Some((known, _)) { check.Narrow { not: excluded, is_reassigned: true, ..known } } else { check.Narrow { sym: v, t: v.get().type, not: excluded, is_reassigned: true } }
+}
+
+/// What each variable or property is known not to be here
+fn Scope.exclusions(s: check.Scope) -> arena.Table<check.FlowKey, arena.Ref<check.Coverage>> needs { arena.Memory } {
+    let found = arena.Table<check.FlowKey, arena.Ref<check.Coverage>> {}
+    let place = s
+    while !place.is_nil() {
+        for n in place.narrows().view() {
+            if n.not.is_none() || found.has(flow_key(n)) { continue }
+            let .Some(excluded) = s.excluded(n.recv, n.sym) else { continue }
+            if found.is_nil() { found = arena.Table.new<check.FlowKey, arena.Ref<check.Coverage>>() }
+            found.set(flow_key(n), excluded)
+        }
+        place = place.parent()
+    }
+    found
+}
 
 /// The smart cast that a variable would have if it were stable (see `Narrow.unstable`).
-pub fn Scope.narrowed_unstable(s: check.Scope, v: types.VarSymPtr) -> types.Type needs { arena.Memory } { if s.last_known(types.VarSymPtr {}, v, true) is .Some((known, _)) { known.unstable } else { types.Type {} } }
+pub fn Scope.narrowed_unstable(s: check.Scope, v: types.VarSymPtr) -> types.Type needs { arena.Memory } { if s.last_cast(v) is .Some((known, _)) { known.unstable } else { types.Type {} } }
 
 /// Whether the smart cast of a variable no longer holds.
-pub fn Scope.narrowed_stale(s: check.Scope, v: types.VarSymPtr) -> bool needs { arena.Memory } { if s.last_known(types.VarSymPtr {}, v, true) is .Some((known, _)) { known.stale } else { false } }
+pub fn Scope.narrowed_stale(s: check.Scope, v: types.VarSymPtr) -> bool needs { arena.Memory } { if s.last_cast(v) is .Some((known, _)) { known.stale } else { false } }
 
 /// The depth of the scope that a variable is smart cast in, or -1.
-pub fn Scope.narrowed_depth(s: check.Scope, v: types.VarSymPtr) -> i64 needs { arena.Memory } { if s.last_known(types.VarSymPtr {}, v, true) is .Some((_, place)) { place.depth() } else { -1 } }
+pub fn Scope.narrowed_depth(s: check.Scope, v: types.VarSymPtr) -> i64 needs { arena.Memory } { if s.last_cast(v) is .Some((_, place)) { place.depth() } else { -1 } }
 
 /// The functions with a name that the scope itself declares.
 fn Scope.own_functions(s: check.Scope, name: arena.Bytes) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {

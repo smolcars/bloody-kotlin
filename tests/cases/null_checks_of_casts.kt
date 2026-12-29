@@ -38,6 +38,12 @@ fun cast29(x: H?): Int { requireNotNull(x?.v as? Q); return x.v.q() }
 fun cast30(x: H?): Int = when (x?.v as? Q) { null -> 2; else -> x.v.q() }
 fun cast31(x: H?): Int = if (x?.v is P && (x?.v as? Q) != null) x.v.p() + x.v.q() else 2
 fun cast32(x: H?): Int { (x?.v as? Q)!!; return x.v.q() }
+fun cast33(x: H?): Int { x?.v as Q; return x.v.q() }
+fun cast34(x: H?): Int = g(x?.v as Q) + x.v.q()
+fun cast35(x: H?): Int { x?.v as Any; return g(x.v) }
+fun cast36(x: H?): Int { val n = x?.v as Q; return n.q() + x.v.q() }
+fun cast37(x: H?): Int { x?.v?.hashCode() as Int; return g(x.v) }
+fun cast38(x: Any?): Int = if (g(x as Q) == 1 && x.q() == 1) x.q() else 2
 
 fun tried(f: () -> Any?): Any? = try { f() } catch (e: Exception) { e::class.simpleName }
 
@@ -47,6 +53,7 @@ fun main() {
         println(listOf(tried { cast9(x) }, tried { cast10(x as Q?) }, tried { cast11(x) }, tried { cast12(x, x ?: 1) }, tried { cast13(x) }, tried { cast14(x) }, tried { cast15(x) }, tried { cast16(x) }))
         println(listOf(tried { cast17(x) }, tried { cast18(x) }, tried { cast19(x) }, tried { cast20(x) }, tried { cast21(x) }, tried { cast22(x) }, tried { cast23(H(x)) }, tried { cast24(H(x)) }))
         println(listOf(tried { cast25(H(x)) }, tried { cast26(H(x)) }, tried { cast27(H(x)) }, tried { cast28(H(x)) }, tried { cast29(H(x)) }, tried { cast30(H(x)) }, tried { cast31(H(x)) }, tried { cast32(H(x)) }))
+        println(listOf(tried { cast33(H(x)) }, tried { cast34(H(x)) }, tried { cast35(H(x)) }, tried { cast36(H(x)) }, tried { cast37(H(x)) }, tried { cast38(x) }))
     }
     println(listOf(cast24(null), cast25(null), cast26(null), cast27(null), cast28(null), cast30(null), cast31(null)))
 }

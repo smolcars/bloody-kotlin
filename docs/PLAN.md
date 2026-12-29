@@ -789,8 +789,6 @@ that returns one. None has a fix planned yet.
   `import kotlin.contracts.InvocationKind.EXACTLY_ONCE` isn't noticed, so
   `val x: Int; once { x = 1 }; println(x)` is refused. With
   `InvocationKind.EXACTLY_ONCE` it works.
-- `repeat(3) { }` beside `import m.Util.repeat` for an `object Util` with a
-  `repeat(c: Char, n: Int)`: ours doesn't go on to Kotlin's.
 - `a += 1` for a `var a: Collection<Int>` after `if (a is MutableList<Int>)`:
   "assignment operators ambiguity", where JetBrains' calls `plusAssign`.
 - `run { q += 1 }` after `q = Q()` for a `var q: Q? = null` and a `Q` with a
@@ -828,7 +826,6 @@ that returns one. None has a fix planned yet.
   `<T> requireNotNull(p: (T) -> Boolean)`: ours doesn't go on to Kotlin's.
 - `u[Col<Long>()] = 0` where `Col<S>, S` and `Col<Id<S>>, S` both have a `set`:
   "ambiguous call". Tables of the Exposed library have such overloads.
-- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.

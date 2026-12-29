@@ -85,3 +85,29 @@ import org.jspecify.annotations.*;
 @NullMarked public class Tight<T> {}
 // FILE: Plain.java
 public class Plain<T> {}
+// CASE: projections of a type that may be null
+import java.util.concurrent.atomic.AtomicReference
+fun <T> put(r: AtomicReference<T>, v: T) = r.set(v)
+fun <T : Any> putPresent(r: AtomicReference<T>, v: T) = r.set(v)
+fun <T> read(r: AtomicReference<T>): T = r.get()
+fun <T> inT(r: AtomicReference<in T>, t: T) = put(r, t)
+fun <T> inPresent(r: AtomicReference<in T>, t: T & Any) = putPresent(r, t)
+fun inNull(r: AtomicReference<in String?>, s: String?) { put(r, s); put(r, null) }
+fun out(r: AtomicReference<out String?>) = read(r)
+fun outRead(r: AtomicReference<out String?>) {
+    val x = read(r)
+    if (x == null) println("null")
+    val y: String? = x
+    println(y)
+}
+fun outLength(r: AtomicReference<out String?>): Int = read(r).length
+fun main() {
+    val r = AtomicReference<String?>("a")
+    inT(r, "b"); println(r.get())
+    inPresent(r, "c"); println(r.get())
+    inT<String?>(r, null); println(r.get())
+    inNull(r, "d"); println(r.get())
+    outRead(AtomicReference<String?>(null))
+    println(out(AtomicReference<String?>(null)))
+    println(outLength(AtomicReference("abc")))
+}

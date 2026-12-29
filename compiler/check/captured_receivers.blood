@@ -132,7 +132,7 @@ pub fn CheckerPtr.same_capture_arg(c: check.CheckerPtr, x: syntax.CallPtr, calle
     let p = callee.param(i)
     if p.get().vararg { return false }
     let declared = p.get().type
-    if declared.is_param() && f.get().type_params.any_match({ own => own == declared.param() }) { return c.shares_capture_with_argument(x, callee, i, declared.param()) }
+    if declared.is_param() && f.get().type_params.any_match({ own => own == declared.param() }) { return c.shares_capture(x, callee, i, declared.param(), x.get().args.len()) }
     let owner = f.get().owner ?? { return false }
     if !is_type_parameter_or_flexible(declared) { return false }
     let .Some((read, captured)) = c.read_of_same_receiver(x, callee, i) else { return false }
@@ -175,32 +175,67 @@ pub fn CheckerPtr.same_capture_type_arg(c: check.CheckerPtr, x: syntax.CallPtr, 
     expected.has({ part => captured.has_argument(part) }) && c.same_type(expected, c.type_of_read(read, captured))
 }
 
-/// Whether argument `i` of `x` has the same captures as another argument for each of the function's type parameters that are in the type of its parameter: `v.values` for a `List<T>` beside `v.serializer`, see `shares_capture_with_argument`.
+/// Whether argument `i` of `x`, whose captures are other types than those of the arguments before it, has the same ones after all: `v.values` for a `List<T>` behind `v.serializer`, see `shares_capture`.
 pub fn CheckerPtr.shares_captures(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> bool needs { arena.Memory } {
-    let t = callee.param(i).get().type
-    !callee.param(i).get().vararg && !callee.get().f.get().type_params.any_match({ own => t.has({ part => part.is_param() && part.param() == own }) && !c.shares_capture_with_argument(x, callee, i, own) })
+    let p = callee.param(i)
+    !p.get().vararg && !callee.get().f.get().type_params.any_match({ own => type_mentions(p.get().type, own) && !c.shares_capture(x, callee, i, own, i) })
 }
 
-/// Whether argument `i` of `x` fits a parameter of the function's own type parameter `own`, or with it in its type arguments, because another argument reads the same value and has the same capture for it. An example is
-/// `encodeToString(v.serializer, v.value)` for an `S<*>` with a `Foo<T>` and a T, and `fun <T> encodeToString(serializer: Foo<T>, value: T)`.
-priv fn CheckerPtr.shares_capture_with_argument(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64, own: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
-    let .Some(read) = member_read(x.get().args.at(i)) else { return false }
-    let declared = callee.param(i).get().type
-    if declared.is_param() && !is_type_parameter_or_flexible(read.declared) { return false }
+priv fn type_mentions(t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { t.has({ part => part.is_param() && part.param() == p }) }
+
+/// Whether argument `i` of `x` fits a parameter with the function's own type parameter `own` in its type, because it reads a value and `own` is a capture of that value's type. An example is
+/// `encodeToString(v.serializer, v.value)` for an `S<*>` with a `Foo<T>` and a T, and `fun <T> encodeToString(serializer: Foo<T>, value: T)`. The first `count` arguments that say what `own` is have to fit that too.
+priv fn CheckerPtr.shares_capture(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64, own: types.TypeParamSymPtr, count: i64) -> bool needs { arena.Memory } {
+    let arguments = x.get().args
+    let .Some(read) = member_read(arguments.at(i)) else { return false }
     let value = c.stable_value(read.receiver) ?? { return false }
-    if check.is_var(value) && is_assigned_in(value, x.get().args) { return false }
+    if check.is_var(value) && is_assigned_in(value, arguments) { return false }
     let t = syntax.node(read.receiver).type().non_null()
-    let .Some(captured) = captured_type(t) else { return false }
-    let got = type_at_parameter(declared.non_null(), c.type_of_read(read, captured).non_null(), own) ?? { return false }
-    if !captured.has_argument(got) { return false }
-    for j in 0..x.get().args.len() {
-        let p = callee.param(j)
-        if j == i { continue }
-        let .Some(other) = member_read(x.get().args.at(j)) else { continue }
-        if c.stable_value(other.receiver) != .Some(value) || !c.same_type(syntax.node(other.receiver).type().non_null(), t) { continue }
-        if type_at_parameter(p.get().type.non_null(), c.type_of_read(other, captured).non_null(), own) is .Some(found) && found.is_param() && got.is_param() && found.param() == got.param() { return true }
+    let captured = captured_with_bounds(t) ?? (captured_type(t) ?? { return false })
+    let declared = callee.param(i).get().type
+    let found = type_at_parameter(declared.non_null(), c.type_of_read(read, captured).non_null(), own) ?? { return false }
+    if !captured.has_argument(found) { return false }
+    let capture = types.param_type(found.param())
+    // A value for a `T` doesn't say itself what `T` is.
+    let is_shared = !declared.is_param()
+    for j in 0..arguments.len() {
+        let (argument, p) = (arguments.at(j), callee.param(j).get().type)
+        let is_asked = j == i || j < count && !p.is_param() && type_mentions(p, own)
+        if !is_asked || syntax.node(argument) is .Lambda(_) || syntax.node(argument) is .Checked(_) { continue }
+        let given = syntax.node(argument).type()
+        if member_read(argument) is .Some(other) && c.stable_value(other.receiver) == .Some(value) && c.same_type(syntax.node(other.receiver).type().non_null(), t) {
+            given = c.type_of_read(other, captured)
+            if j != i && type_mentions(given, found.param()) { is_shared = true }
+        }
+        if !c.fits_with(given, p, own, capture, false) { return false }
     }
-    false
+    is_shared
+}
+
+/// Whether a `t` fits `declared` in the places of the type parameter `own`, if that is the type `capture`. With `is_equal` only the same type fits, as in the type argument of a `MutableList`.
+priv fn CheckerPtr.fits_with(c: check.CheckerPtr, t: types.Type, declared: types.Type, own: types.TypeParamSymPtr, capture: types.Type, is_equal: bool) -> bool needs { arena.Memory } {
+    if !type_mentions(declared, own) || t.kind == .TypeVar { return true }
+    let substitution = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    substitution.set(own, types.Arg { t: capture })
+    if declared.is_param() {
+        let want = types.subst_apply(substitution, declared)
+        return c.subtype(t, want) && (!is_equal || c.subtype(want, t))
+    }
+    if declared.kind != .Class || is_equal && t.class != declared.class { return false }
+    let held = c.as_super(t.non_null(), declared.class) ?? { return false }
+    if held.args.len() != declared.args.len() { return false }
+    for i in 0..declared.args.len() {
+        let (a, b) = (declared.args.at(i), held.args.at(i))
+        if !type_mentions(a.t, own) { continue }
+        let variance = if a.variance == .Invariant { types.declared_var(declared.class_symbol(), i) } else { a.variance }
+        let is_right = match variance {
+            .Out => (b.variance == .Invariant || b.variance == .Out) && c.fits_with(b.t, a.t, own, capture, false)
+            .In => (b.variance == .Invariant || b.variance == .In) && c.subtype(types.subst_apply(substitution, a.t), b.t)
+            _ => b.variance == .Invariant && c.fits_with(b.t, a.t, own, capture, true)
+        }
+        if !is_right { return false }
+    }
+    true
 }
 
 /// What argument `i` reads from the value that the member call `x` is on, and that value's captured type. For a member extension it's the `this` of its class: `c.with(c.value())` in `with(o) { }`.

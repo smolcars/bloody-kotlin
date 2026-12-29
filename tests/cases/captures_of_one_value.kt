@@ -62,3 +62,19 @@ fun <T> pick(x: Open<T>, all: List<T>): Int { all.forEach { x.value = it }; retu
 fun <T> last(all: List<T>, x: Open<T>): Int { x.value = all.last(); return all.size }
 fun f(x: Open<in Number>, all: List<Number>, ints: List<Int>) = pick(x, all) + pick(x, ints) + last(all, x) + last(ints, x)
 fun main() { val o = Open<Any>("a"); println(f(o, listOf(1, 2.5), listOf(3))); println(o.value) }
+// CASE: several arguments of one value
+class Shower<T>(val show: (T) -> String)
+class Saved<T>(val shower: Shower<T>, val value: T, val values: List<T>, val definite: List<T & Any>, val same: Pair<T, T>)
+fun <T> two(s: Shower<T>, a: List<T>, b: List<T>) = s.show(a.first()) + s.show(b.last())
+fun <T> around(a: List<T>, s: Shower<T>, b: List<T>) = s.show(a.first()) + s.show(b.last())
+fun <T> bare(s: Shower<T>, a: T, b: T) = s.show(a) + s.show(b)
+fun <T> first(a: T, b: List<T>, s: Shower<T>) = s.show(a) + s.show(b.first())
+fun <T> both(s: Shower<T>, p: Pair<T, T>) = s.show(p.second)
+fun <T> compared(s: Shower<T>, v: T, c: Comparator<in T>) = s.show(v) + c.compare(v, v)
+fun <T> each(s: Shower<T>, l: List<T>, f: (T) -> String) = s.show(l.first()) + f(l.first())
+fun all(v: Saved<*>, c: Comparator<Any?>) {
+    println(two(v.shower, v.values, v.values) + around(v.values, v.shower, v.values) + bare(v.shower, v.value, v.value) + first(v.value, v.values, v.shower))
+    println(both(v.shower, v.same) + compared(v.shower, v.value, c) + two(v.shower, v.definite, v.values) + each(v.shower, v.values) { "$it" })
+    println(two(b = v.values, a = v.definite, s = v.shower))
+}
+fun main() { all(Saved(Shower<Int> { "<$it>" }, 1, listOf(2, 3), listOf(4), 5 to 6), compareBy { it.hashCode() }) }

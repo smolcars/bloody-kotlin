@@ -59,4 +59,7 @@ fun x(x: Open<in Number>, all: List<*>) = pick(x, all)
 fun y(x: Open<in Int>, all: List<Number>) = last(all, x)
 fun z(c: Class<*>) = names(c)
 fun aa(d: Class<in String>) = chars(d)
+fun <T : Any> anyRef(x: java.util.concurrent.atomic.AtomicReference<T>, y: T): Int = 1
+fun <T> bb(x: java.util.concurrent.atomic.AtomicReference<in T>, t: T) = anyRef(x, t)
+fun cc(x: java.util.concurrent.atomic.AtomicReference<in String?>, t: String?) = anyRef(x, t)
 fun main() {}

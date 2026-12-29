@@ -63,3 +63,67 @@ class T {
 }
 class U { private fun Reader(s: String): Reader { val all = s.map { it - '0' }; return Reader(all) }; fun f() = Reader("34").n }
 fun main() { println(T().f()); println(U().f()) }
+// CASE: classes and companions around the code before an import
+// FILE: m/Obj.kt
+package m
+object Obj {
+    fun Reader(n: List<Int>) = "import"
+    fun f(n: Long) = "import"
+}
+// FILE: Main.kt
+import m.Obj.Reader
+import m.Obj.f
+fun n() = 1L
+class Around {
+    class Reader(val n: List<Int>) { override fun toString() = "nested" }
+    fun direct(): Any = Reader(listOf(1))
+    class Member { fun Reader(s: String) = "member"; fun t(): Any = Reader(listOf(1)) }
+    class Companied {
+        companion object { fun Reader(s: String) = "companion" }
+        fun t(): Any = Reader(list())
+    }
+    companion object { fun list() = listOf(1) }
+}
+class Own {
+    class Reader(val n: List<Int>) { override fun toString() = "nested" }
+    fun Reader(s: String) = Reader(listOf(1))
+    fun t(): Any = Reader("")
+}
+open class Above { class Reader(val n: List<Int>) { override fun toString() = "above" } }
+class Below : Above() { fun Reader(s: String) = "member"; fun t(): Any = Reader(listOf(1)) }
+class A {
+    companion object { fun f(n: Long) = "A" }
+    class B {
+        fun f(s: String) = "member"
+        companion object { fun f(s: Int) = "B" }
+        fun t() = f(n())
+    }
+    class C {
+        companion object { fun f(s: String) = "C" }
+        fun t() = f(n())
+    }
+    class D {
+        companion object { fun f(s: String) = "D" }
+        class E {
+            companion object { fun f(n: Long, s: String = "") = "E" }
+            fun t() = f(n())
+        }
+    }
+}
+class Z { companion object { fun f(s: String) = "Z" }; fun t() = f(n()) }
+fun main() {
+    println("${Around().direct()} ${Around.Member().t()} ${Around.Companied().t()} ${Own().t()} ${Below().t()}")
+    println("${A.B().t()} ${A.C().t()} ${A.D.E().t()} ${Z().t()}")
+}
+// CASE: an import before a class of the package
+// FILE: m/Obj.kt
+package m
+object Obj { fun Reader(n: List<Int>) = "import" }
+// FILE: Main.kt
+import m.Obj.Reader
+class Reader(val n: List<Int>) { override fun toString() = "package" }
+class A {
+    fun Reader(s: String): Any = Reader(listOf(1))
+    fun t(): Any = Reader("")
+}
+fun main() = println(A().t())

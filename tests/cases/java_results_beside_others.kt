@@ -208,6 +208,7 @@ fun h(x: H) { string(x.foo("")); string(x.foo(null)) }
 fun main() {}
 // CASE: results of other types beside those of Java
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: JS.java
 public class JS { public String s() { return null; } public String t() { return null; } public String u() { return null; } public java.util.List<String> l() { return null; } }
 // FILE: Main.kt

@@ -142,6 +142,9 @@ abstract class First : Kotlins(), Below { abstract override fun foo(name: String
 abstract class Second : Below, Kotlins() { abstract override fun foo(name: String?): Below }
 abstract class Third : Kotlins(), Below { abstract override fun foo(name: String): Below }
 abstract class Neither : Kotlins(), Below
+abstract class Other { open fun foo(name: String): Any = this }
+abstract class Fourth : Other(), Below { abstract override fun foo(name: String?): Below }
+fun useOther(a: Fourth) { val t: Unit = a.foo("") }
 fun use(a: First, b: Below, c: Second) { a.foo(null); b.foo(null); c.foo(null); a.foo(""); c.foo(""); val t: Unit = a.foo("") }
 fun main() {}
 // CASE: results in a supertype that implements another interface

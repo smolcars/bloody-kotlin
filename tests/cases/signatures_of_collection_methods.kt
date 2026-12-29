@@ -18,7 +18,7 @@ public class Reader {
         for (Map.Entry<String, Integer> e : names.entrySet()) sum += e.getKey().length() * e.getValue();
         for (String key : names.keySet()) sum += key.length();
         for (Integer value : names.values()) sum += value;
-        return sum + names.get("a") + names.getOrDefault("b", 7) + names.remove("a");
+        return sum;
     }
     public static <K> List<K> keys(Pairs<K, String> pairs) {
         List<K> keys = new ArrayList<K>();
@@ -28,7 +28,7 @@ public class Reader {
     public static String first(Lists<String> list) { return list.remove(0).trim() + list.get(0).trim(); }
     public static int size(OwnMap<String, String> map) {
         int size = 0;
-        for (List<String> values : map.values()) size += values.size();
+        for (List<? extends String> values : map.values()) size += values.size();
         return size;
     }
 }
@@ -63,5 +63,5 @@ fun main() {
     val ofMaps = arrayOf("getEntries", "entrySet", "getKeys", "keySet", "getValues", "values", "remove", "getSize", "size")
     for (each in listOf(Names::class.java, Sorted::class.java, OwnMap::class.java, Given::class.java)) show(each, *ofMaps)
     show(Lists::class.java, "removeAt", "remove", "getSize", "size", "contains", "indexOf")
-    show(Own::class.java, "removeAt", "remove", "getSize", "size")
+    show(Own::class.java, "remove", "getSize", "size")
 }

@@ -60,3 +60,23 @@ fun e17() { same({ x: MutableList<Any> -> println(x) }, { mutableListOf<Int>(1) 
 fun e18() { same({ x: Array<String> -> println(x) }, { arrayOf(1) }) }
 fun e19() { same({ x: Boolean -> println(x) }, { 'c' }) }
 fun e20() { same({ x: UInt -> println(x) }, { 1 }) }
+// CASE: values of several types that never fit
+// NAMES:
+// ONLY JETBRAINS: Main.kt:7:57: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:8:53: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:9:54: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:10:67: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:7:22: TYPE_MISMATCH
+// ONLY OURS: Main.kt:8:12: TYPE_MISMATCH
+// ONLY OURS: Main.kt:9:12: TYPE_MISMATCH
+// ONLY OURS: Main.kt:10:12: TYPE_MISMATCH
+fun <T> same(f: (T) -> Unit, g: () -> T) { f(g()) }
+abstract class Animal
+interface Loud
+class Dog : Animal(), Loud
+class Cat : Animal(), Loud
+open class Stone
+fun x1(c: Boolean) { same({ x: Stone -> println(x) }, { if (c) Dog() else Cat() }) }
+fun x2() { same({ x: List<Stone> -> println(x) }, { listOf(Dog(), Cat()) }) }
+fun x3() { same({ x: List<Number> -> println(x) }, { listOf(1, "a") }) }
+fun x4() { same({ x: Map<String, List<Number>> -> println(x) }, { mapOf("a" to listOf(1, "q")) }) }

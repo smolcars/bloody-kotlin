@@ -222,6 +222,13 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
+  the `equals` of `x`, where JetBrains' compares by identity.
+- A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,
+  also if it assigns an `E`: `f(u)` can call another `f` then, and `u.only()` is refused.
+- After `val b = a`, `var u = b` is an `E` for ours, and an `Any?` with a smart cast for
+  JetBrains'. In a loop that assigns `u`, and after `run { u = E.B }`, `f(u)` can call another
+  `f`, and `u = null` is refused.
 - A friend module's call of an `internal inline` function that returns a lambda of a
   `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
   `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
@@ -578,6 +585,11 @@ that returns one. None has a fix planned yet.
 
 **Refused, but valid**
 
+- `h?.any` has no smart cast: `if (h?.any !is E) return null; return h?.any` for an
+  `Any?` in an `H?` is refused. With an enum `E`, `x == h?.any` after it asks the
+  `equals` of `x`, where JetBrains' compares by identity.
+- `Liar() == this` for a class `Liar` in an extension of `Any?` after `this is E`, an
+  enum: "operator '==' cannot be applied to Liar and E".
 - A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
   Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
   function casts most objects that it loads.

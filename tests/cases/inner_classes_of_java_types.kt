@@ -134,9 +134,14 @@ public class Lacks {
     public List<Nope<String>> list() { return null; }
     public Nope<String>[] array() { return null; }
     public Nope<String> field;
+    public Nope<String>[] fields;
+    public static Nope<String> shared;
+    public static List<Nope<String>> all;
     public void takes(Nope<String> x) {}
     public int fine() { return 1; }
 }
+// FILE: LacksBase.java
+public class LacksBase extends Nope<String> { public static int count = 1; public int own = 1; }
 // FILE: LacksSuper.java
 public class LacksSuper implements java.util.Comparator<Nope<String>> { public int compare(Nope<String> a, Nope<String> b) { return 1; } public int fine() { return 1; } }
 // FILE: Main.kt
@@ -146,6 +151,12 @@ fun f(l: Lacks, s: LacksSuper) {
     val b = l.list()
     val c = l.array()
     val d = l.field
+    l.field = null
+    l.field.length
+    println(l.fields)
+    println(Lacks.shared)
+    println(Lacks.all)
+    println(LacksBase.count)
     l.takes(null)
     l.takes("")
     println(l.fine() + s.fine())

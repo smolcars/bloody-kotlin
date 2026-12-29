@@ -431,11 +431,17 @@ that returns one. None has a fix planned yet.
   that returns one, a value class `Size` over a number or `Any?` and a
   `class Any1<T> { fun take(value: T) }` passes the `null` on, where JetBrains'
   throws. So do a parameter of `T : Named?` and a list's `add`.
+- `println(b.fold { it?.length })` for a Java `<R> R fold(Function<T, R> f)`: JetBrains'
+  chooses `println(Int)` and throws for null, ours prints `null`.
 
 **Accepted, but refused by JetBrains'**
 
 - `c.q(null)` for a Java class `C extends J implements K` that doesn't declare `q`, where
   `J` has a `void q(String x)` and Kotlin's `K` a `fun q(x: String)`.
+- `J.same(t).length` for a `t: T` with `T : CharSequence?` and a Java
+  `static <T> T same(T t)`, where the bound is an interface. With `T : String?` ours
+  refuses it, too.
+- `c::isOpen.get()` for a Java method `isOpen()`, whose property has no reference in Kotlin.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
@@ -711,7 +717,7 @@ that returns one. None has a fix planned yet.
   `Class<out T>` or a `Class<in T>` and the called function has a `T : Any`.
 - `with(o) { isDefault(c.value()) }` for an `o: Over<*>` whose interface
   `Over<T>` has a `fun C.value(): T` and a `fun isDefault(v: T)`.
-- `for (c in codePoints())` in an extension of `String`. `s.codePoints()` works.
+- `buildList { this += J.same(4u) }` for a Java `static <T> T same(T t)`: "ambiguous call".
 - `with(cached ?: mutableListOf("a")) { }` for a `cached: MutableList<String>?`
   beside a function of the program `with(x: MutableList<Any>, f: () -> Unit)`:
   ours doesn't go on to Kotlin's. The same holds for a `try`.

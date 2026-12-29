@@ -77,30 +77,62 @@ needs Kotlin's All-open plugin.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img src="docs/images/benchmark-light.svg" width="760" alt="Bar charts for 301 files. Compile time: Blood 1.7 s started fresh and 2.5 s kept running, JetBrains 21.6 s and 16.2 s. Peak memory: Blood 1,000 MiB and 3,249 MiB, JetBrains 1,872 MiB and 2,559 MiB.">
+  <img src="docs/images/benchmark-light.svg" width="760" alt="Bar charts. Seconds with Blood and with JetBrains. Kotlin alone: Tasks 7.0 and 45.8, noah 2.7 and 20.9, Wikipedia 2.7 and 19.7, Mihon 3.3 and 16.9, LibreTube 0.88 and 5.2, Now in Android 1.2 and 4.0, Fossify Gallery 0.39 and 2.5. Whole clean build: Tasks 30.2 and 51.7, noah 8.1 and 22.6, Wikipedia 15.0 and 31.4, Mihon 12.8 and 25.7, LibreTube 6.3 and 11.1, Fossify Gallery 6.0 and 7.5.">
 </picture>
+
+### Android apps on an Apple M4
+
+| App | Kotlin alone: JetBrains | Blood | Peak memory: JetBrains | Blood | Clean build: JetBrains | Blood |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tasks | 45.8 s | **7.0 s** | 5,193 MiB | **1,531 MiB** | 51.7 s | **30.2 s** |
+| noah | 20.9 s | **2.7 s** | 3,775 MiB | **1,118 MiB** | 22.6 s | **8.1 s** |
+| Wikipedia | 19.7 s | **2.7 s** | 4,293 MiB | **1,645 MiB** | 31.4 s | **15.0 s** |
+| Mihon | 16.9 s | **3.3 s** | 3,591 MiB | **1,240 MiB** | 25.7 s | **12.8 s** |
+| LibreTube | 5.2 s | **0.88 s** | 2,404 MiB | **559 MiB** | 11.1 s | **6.3 s** |
+| Now in Android | 4.0 s | **1.2 s** | 4,198 MiB | **173 MiB** | – | – |
+| Fossify Gallery | 2.5 s | **0.39 s** | 3,816 MiB | **353 MiB** | 7.5 s | **6.0 s** |
+
+"Kotlin alone" compiles all Kotlin of the app and its unit tests again, and
+nothing else. JetBrains' compiler was warmed up in Kotlin's daemon, with the heap
+that the app gives it. Ours started fresh for each task, as our Gradle hook does
+by default. A clean build gains less, as much of it is other work. Those of Now
+in Android took between 11 and 50 seconds, too random to compare.
+
+Everything was compiled each time. We didn't measure builds after a small
+change, where JetBrains' compiler only compiles a part again.
+
+### Libraries and tools on a Ryzen 9 7900X
+
+| Project | Kotlin alone: JetBrains | Blood | Peak memory: JetBrains | Blood | Clean build: JetBrains | Blood |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ktlint, 29 of 34 modules | 3.8 s | **0.58 s** | 3,626 MiB | **355 MiB** | 9.9 s | **7.8 s** |
+| OkHttp, 38 of 42 modules | 2.6 s | **0.70 s** | 4,050 MiB | **104 MiB** | – | – |
+| KotlinPoet | 2.6 s | **0.37 s** | 2,796 MiB | **286 MiB** | 3.1 s | **0.9 s** |
+| ktfmt | 2.0 s | **0.24 s** | 2,350 MiB | **133 MiB** | 4.4 s | **2.9 s** |
+
+In ktlint and OkHttp, the projects' own compiler built the other modules both
+times. They aren't in these numbers, but in the time of the clean build.
+OkHttp's clean builds were too random to compare.
+
+### Generated programs, without Gradle
 
 | Program | Compiler | Compile time | CPU time | Peak memory |
 | --- | --- | ---: | ---: | ---: |
-| 31 files, started fresh | **Blood** | 0.21 s | 0.40 s | 280 MiB |
-| | JetBrains 2.5.0 | 6.23 s | 22.8 s | 676 MiB |
-| 31 files, kept running | **Blood** | 0.32 s | 0.58 s | 717 MiB |
-| | JetBrains 2.5.0 | 1.36 s | 3.9 s | 1,066 MiB |
-| 301 files, started fresh | **Blood** | 1.74 s | 2.97 s | 1,000 MiB |
-| | JetBrains 2.5.0 | 21.6 s | 77.5 s | 1,872 MiB |
-| 301 files, kept running | **Blood** | 2.52 s | 4.65 s | 3,249 MiB |
-| | JetBrains 2.5.0 | 16.2 s | 55.9 s | 2,559 MiB |
+| 31 files, started fresh | **Blood** | 0.09 s | 0.28 s | 123 MiB |
+| | JetBrains 2.5.0 | 6.83 s | 28.7 s | 919 MiB |
+| 31 files, kept running | **Blood** | 0.08 s | 0.25 s | 279 MiB |
+| | JetBrains 2.5.0 | 1.27 s | 3.5 s | 1,263 MiB |
+| 301 files, started fresh | **Blood** | 0.76 s | 2.30 s | 826 MiB |
+| | JetBrains 2.5.0 | 21.2 s | 89.6 s | 2,122 MiB |
+| 301 files, kept running | **Blood** | 0.75 s | 2.32 s | 828 MiB |
+| | JetBrains 2.5.0 | 10.5 s | 21.3 s | 2,598 MiB |
 
-Our Gradle hook starts a fresh compiler for each task by default. JetBrains'
-compiler normally stays running between builds. Ours collected garbage between
-compiles when these numbers were measured. Now it
-[ends when its memory is large](docs/RUNTIME.md#server-mode) and starts again.
+These ran on the Apple M4 too, with four threads and a heap limit of 2 GiB for
+JetBrains' compiler. Each program ran correctly afterwards.
 
-These are medians of 4 to 10 runs on an Apple M4 with 24 GB of memory,
-measured on 25 December 2026 at `a9e927d`. The programs are generated, both
-compilers used four threads, and JetBrains had a 2 GiB heap limit. Every
-result ran correctly on the JVM. Full Android builds gain much less, because
-they spend most of their time on other work.
+All numbers are medians, measured on 29 December 2026 at `f90baa115`. [Every
+run, the settings and what limits these numbers](docs/BENCHMARKS.md) are
+written down, and [how to repeat them](docs/APPS.md#measure).
 
 ## Compiler plugins
 

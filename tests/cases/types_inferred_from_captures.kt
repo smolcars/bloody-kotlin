@@ -38,6 +38,9 @@ class C(x: Inv<out CharSequence>, y: Optional<*>, z: Optional<in String>) {
     val i get() = a.map { inv(it) }
 }
 fun inside(x: Inv<out CharSequence>): Any = x.map { y -> object { val a = y; fun b() = inv(y); fun c() = y } }.e
+fun starInside(x: Inv<*>): Any = x.map { y -> object { val a = y; fun b() = inv(y); fun c() = y } }.e
+fun localInside(x: Inv<out List<CharSequence>>) = x.map { y -> fun f(z: List<String>) = object { fun c() = y.size + z.size }
+    f(listOf("")) as Any }.e
 // FILE: Main.kt
 import lib.*
 import java.util.Optional
@@ -47,7 +50,7 @@ fun show(k: Class<*>) {
     for (m in k.declaredFields.sortedBy { it.name }) println(m.name + ": " + m.genericType)
 }
 fun main() {
-    show(Class.forName("lib.LibKt")); show(C::class.java); show(inside(Inv("abc")).javaClass)
+    show(Class.forName("lib.LibKt")); show(C::class.java); show(inside(Inv("abc")).javaClass); show(starInside(Inv(1)).javaClass); show(localInside(Inv(listOf("a"))).javaClass)
     val o: Optional<Any> = f1(Optional.of("f1")); println(o.get())
     val c: CharSequence = f2(CompletableFuture.completedFuture("f2")).get(); println(c)
     val l: List<Any> = f3(Optional.of("f3")).get(); println(l)
@@ -87,6 +90,7 @@ fun h(x: Inv<out CharSequence>) = x.self { it }
 fun main() { val x = Inv("abc"); println(a(x)); println(b(x)); println(c(x)); println(d(x)); println(e(x)); println(f(x)); println(g(x)); println(h(x).e) }
 // CASE: values that are no captures any more
 // NAMES:
+// OTHER COLUMNS: Main.kt:15:51 Main.kt:16:55 Main.kt:17:56 Main.kt:21:80
 class Inv<E>(val e: E) {
     fun foo(f: (E) -> E) = f(e)
     fun <R> map(f: (E) -> R): Inv<R> = Inv(f(e))

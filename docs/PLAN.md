@@ -654,7 +654,17 @@ that returns one. None has a fix planned yet.
   a `ClassCastException`.
 - `interface I : Base<List<String>> { fun p(x: List<Int>) = "I" }` for an `interface Base<T> { fun p(x: T) = "B" }`,
   and the same with `Base<String?>` and `fun p(x: String)`: JetBrains' reports a "platform declaration clash", as both
-  need an `access$p$jd`. Ours calls the `p` of `I` for both.
+  need an `access$p$jd`. Ours calls the `p` of `I` for both. For `interface I : Base<Number> { fun Number.p() = "I" }`
+  and a `class C : S(), I`, with an `open class S : Base<Number>`, ours stops with an internal error that has no place.
+- A class that delegates to an interface, or has its members from a `DefaultImpls`, keeps the `T` of a `Base<T>` in the
+  bounds of a `<U : T> id(x: U)`: it has an `id(Object)` where JetBrains' has an `id(Number)`, with a generic
+  signature that Java can't read. Calls of it can't infer `U`.
+- `super<S>.mk()` for an `open class S : J` that JetBrains' compiled, with `interface Base<T> { fun mk(): T? = null }`
+  and `interface J : Base<V>` for a value class `V`: it calls the bridge `mk()` of `S` and not its `mk-…()`, and so
+  the override again, without an end. A class that ours compiled has no `mk-…()`, so that JetBrains' code for that call
+  fails with a `NoSuchMethodError`.
+- With `-jvm-default=disable`, `super<S>.two(1, 2)` in a `class C : S(), JJ` calls the `two` of `JJ` for an
+  `open class S : J<Int>` that JetBrains' compiled, where `JJ : J<Int>` overrides a `<U : T> two(x: U, y: T)`.
 - `class C : S<Number>(), K<Number>` for an `open class S<T> : Base<T>` and an
   `interface K<U> : Base<U> { fun p(x: Number) = "K" }`: `C` has to override `p`, says JetBrains'.
 - With `interface M : MutableMap<Int, String> { override fun remove(key: Int): String? = null }` and a class

@@ -779,3 +779,48 @@ fun show(vararg classes: Class<*>) {
     }
 }
 fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: names that look as if they had the hash of a value class
+// FILE: lib/Lib.kt
+package lib
+@JvmInline value class V(val s: String)
+interface Base<T> {
+    fun get(x: T): Any = "B"
+    fun `get-default`(x: T): Any = "Bd"
+    fun `get-default`(x: V): Any = "Bv"
+    val a: Any get() = "Ba"
+    val `a-bcdefgh`: Any get() = "Bab"
+}
+interface I : Base<String> { override fun `get-default`(x: String): Any = "Id"; override val `a-bcdefgh`: Any get() = "Iab" }
+interface J : Base<String> { override fun get(x: String): String = "J"; override val a: String get() = "Ja" }
+interface K : Base<String> { override fun `get-default`(x: String): String = "K"; override fun `get-default`(x: V): String = "Kv" }
+open class S : Base<String>
+// FILE: Main.kt
+import lib.*
+interface I2 : Base<String> { override fun `get-default`(x: String): Any = "I2d"; override val `a-bcdefgh`: Any get() = "I2ab" }
+interface J2 : Base<String> { override fun get(x: String): String = "J2"; override val a: String get() = "J2a" }
+interface K2 : Base<String> { override fun `get-default`(x: String): String = "K2"; override fun `get-default`(x: V): String = "K2v" }
+class A1 : I
+class A2 : J
+class A3 : K
+class A4 : S(), I
+class A5 : S(), J
+class A6 : S(), K
+class A7 : I, J
+class B1 : I2
+class B2 : J2
+class B3 : K2
+class B4 : S(), I2
+class B5 : S(), J2
+class B6 : S(), K2
+class B7 : I2, J2
+@JvmInline value class W(val i: Int) : I
+@JvmInline value class W2(val i: Int) : K2
+fun main() {
+    for (c in listOf(A1(), A2(), A3(), A4(), A5(), A6(), A7(), B1(), B2(), B3(), B4(), B5(), B6(), B7(), W(1), W2(2))) {
+        said({ c.get("") }, { c.`get-default`("") }, { c.`get-default`(V("")) }, { c.a }, { c.`a-bcdefgh` })
+    }
+    said({ A4().get("") }, { A4().`get-default`("") }, { A6().`get-default`(V("")) }, { B5().a }, { B5().`a-bcdefgh` }, { W(1).get("") }, { W(1).`get-default`("") }, { W2(1).`get-default`(V("")) })
+    show(A1::class.java, A4::class.java, B1::class.java, B4::class.java, W::class.java)
+}
+fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+fun show(vararg classes: Class<*>) { for (c in classes) println(c.simpleName + c.declaredMethods.map { m -> (if (m.isBridge) "~" else "") + m.name + m.parameterTypes.map { it.simpleName } + m.returnType.simpleName }.sorted()) }

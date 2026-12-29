@@ -222,6 +222,10 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A friend module's call of an `internal inline` function that returns a lambda of a
+  `private inline` one: `private inline fun f(n: Int): () -> Int = { n + 1 }` and
+  `internal inline fun g(n: Int) = f(n)`. Ours uses the library's class for the lambda,
+  which only its package sees, so `g(1)` ends in an `IllegalAccessError`. A `suspend` lambda does too.
 - A public inline function's object with a private property that holds another
   object, and a lambda that reads it and is called in place: `object { private val
   o = object {}; fun f() = { "$o${b()}" }() }` for a `crossinline b`. If we compiled
@@ -537,6 +541,9 @@ that returns one. None has a fix planned yet.
   function type ends the smart cast to the interface, and the other way round.
 - `y.p()` after `val b = x is P; val y = x; x = f()` and `if (b)`. `b` still says that `y` is a P.
 - `x.q()` for an `x: Q?` that is known to be `null` after `if (x is P)`, which never runs.
+- A function that is close to the JVM's limit of 64 KB: 500 times `x += a.map { it + 1 }.size`.
+  Each takes 136 bytes with ours and 120 with JetBrains', since the copy of an inline
+  function casts most objects that it loads.
 - `java.lang.Throwable::getMessage` and `java.lang.Throwable("x").getMessage()`. For ours both
   names stand for Kotlin's `Throwable`. `(e as java.lang.Throwable).getMessage()` works.
 - `override fun getMessage(): Int` for a Kotlin interface, in an exception below a Java class

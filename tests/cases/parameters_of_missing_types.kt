@@ -1,4 +1,6 @@
 // NAMES:
+// ONLY JETBRAINS: Main.kt:2:20: warning: RETURN_VALUE_NOT_USED
+// ONLY JETBRAINS: Main.kt:4:20: warning: RETURN_VALUE_NOT_USED
 // The methods of Java sources that take a class which isn't there.
 // FILE: M.java
 public class M {

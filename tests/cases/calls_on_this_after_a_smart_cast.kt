@@ -227,3 +227,125 @@ class M : L(), I {
     var v = 1
 }
 fun main() { println(M().f()); println(M().k()); println(M().m()); M().n(); println(M().In().f()) }
+// CASE: functions that the code can't call or that don't take the arguments, before those of the companion object
+// FILE: Main.kt
+fun <T> id(x: T) = x
+open class L {
+    fun t() = if (this is M) c(1) else "L"
+    fun a() = if (this is M) a(id(1.0)) + b(id(1.0)) else "L"
+    companion object {
+        fun c(x: Int) = "co "
+        fun a(x: Double) = "co "
+        fun b(x: Double) = "co "
+    }
+}
+open class M : L() {
+    protected fun c(x: Int) = "M "
+    fun a(x: Int) = "M "
+    fun b(x: Any) = "M "
+    open class In : M() { fun n(m: M) = if (this is Deep) c(1) else "In" }
+}
+class Deep : M.In()
+fun main() { println(M().t() + M().a() + Deep().n(M())) }
+// CASE: functions whose results differ, and the call of a private value
+// FILE: Main.kt
+interface Loud {
+    fun o(): Any
+    fun n(): String?
+    fun w(): String
+    fun p(x: Any) = "loud"
+}
+abstract class Named {
+    fun o(): String = "named"
+    fun n(): String = "n"
+    open fun w(): Any = "w"
+    fun t() = if (this is Loud) o().length + n().length + this.o().length + w().toString().length else 0
+}
+class Both : Named(), Loud { override fun w() = "both" }
+fun a(x: Named) = if (x is Loud) x.o().length + x.n().length + x.w().length else 0
+fun b(x: Loud) = if (x is Named) x.o().length + x.n().length + x.w().length else 0
+fun c(x: Any) = if (x is Loud && x is Named) x.o().length + x.n().length + x.w().length else 0
+fun d(x: Any) = if (x is Named && x is Loud) x.o().length + x.n().length + x.w().length else 0
+fun <T> e(x: T) where T : Loud, T : Named = x.o().length + x.n().length + x.w().length
+fun <T> f(x: T) where T : Named, T : Loud = x.o().length + x.n().length + x.w().length
+
+open class Node {
+    private fun p(x: String) = "node"
+    private fun q(x: Int) = "node"
+    fun <T> f(t: T) where T : Hum, T : Node = t.p("") + t.q(1)
+    fun <T> g(t: T) where T : Node, T : Hum = t.p("") + t.q(1)
+    fun h(a: Any) = if (a is Hum && a is Node) a.p("") + a.q(1) else "n"
+    fun i(a: Any) = if (a is Node && a is Hum) a.p("") + a.q(1) else "n"
+    fun j(a: Hum) = if (a is Node) a.p("") + a.q(1) else "n"
+    fun k(a: Node) = if (a is Hum) a.p("") + a.q(1) else "n"
+    fun l(a: Hum?) = if (a is Node) a?.p("") else "n"
+}
+interface Hum {
+    fun p(x: Any) = "hum"
+    fun q(x: Any) = "hum"
+}
+class Leaf : Node(), Hum
+
+open class S {
+    private val f: () -> String = { "S" }
+    private val g = "S"
+    fun a(): Any = if (this is C) f() else ""
+    fun b(): Any = if (this is C) f else ""
+    fun c(): Any = if (this is C) g() else ""
+    fun d(): Any = if (this is C) g else ""
+}
+class C : S() {
+    val f: () -> Int = { 1 }
+    val g: () -> Int = { 2 }
+}
+fun main() {
+    val both = Both()
+    println(listOf(both.t(), a(both), b(both), c(both), d(both), e(both), f(both)))
+    val leaf = Leaf()
+    println(Node().run { listOf(f(leaf), g(leaf), h(leaf), i(leaf), j(leaf), k(leaf), l(leaf)) })
+    println(listOf(C().a(), (C().b() as () -> Any)(), C().c(), (C().d() as () -> Any)()))
+}
+// CASE: a property written as a member of the type of a smart cast
+// FILE: Main.kt
+var top = 1
+open class A {
+    fun f() { if (this is B) { v = 5; v += 2; v++; top = 7; top++; only = 3; only-- } }
+    fun g() = if (this is B) listOf(v, top, only, Companion.v) else emptyList()
+    companion object { var v = 1 }
+}
+class B : A() {
+    var v = 1
+    var top = 1
+    var only = 1
+}
+fun main() {
+    val b = B()
+    b.f()
+    println(b.g())
+    println(listOf(b.v, b.top, b.only, A.v, top))
+}
+// CASE: a private function of a class that can be null
+// NAMES:
+// FILE: Main.kt
+open class S {
+    private fun p(x: String) = "S"
+    private fun q(x: String) = "S"
+    fun t(s: S?) = if (s is C) s.p("a") else "n"
+    fun u(s: S) = if (s is C) s.p("a") else "n"
+    fun v(s: S?) = if (s is C) s.q("a") else "n"
+    fun w(s: S?) = if (s != null && s is C) s.p("a") else "n"
+}
+class C : S() { fun p(x: String) = "C" }
+// CASE: a value written through a smart cast that can't be
+// NAMES:
+// FILE: Main.kt
+open class A {
+    fun f() { if (this is B) { v = 5; w = 3; u = 1 } }
+    companion object { var v = 1; var w = 1; var u = 1 }
+}
+class B : A() {
+    val v = 1
+    private var w = 2
+    var u = 1
+        private set
+}

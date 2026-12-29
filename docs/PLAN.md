@@ -919,6 +919,8 @@ that returns one. None has a fix planned yet.
 
 **Missing warnings**
 
+- The unused value of `i.compareTo(null)` for a Java source's `C implements Comparable<Gone>`, where the class
+  `Gone` isn't there. The error about that class is given.
 - A type that needs an opt-in isn't reported where it is an inferred type
   argument, as for `l.forEach { }` on a list of that type.
 - A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of

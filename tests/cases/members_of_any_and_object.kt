@@ -74,3 +74,21 @@ fun main() {
     println(runCatching { K().g() }.exceptionOrNull())
     println(listOf(a, a.toString(), a == a))
 }
+// CASE: super in a class inside one that extends Object
+// NAMES:
+// FILE: Main.kt
+@Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+open class Out : java.lang.Object() {
+    fun f() { super.notify() }
+    inner class In {
+        fun f() { super.notify() }
+        fun g() { super@Out.notify() }
+        fun h() { super.toString() }
+    }
+    val o = object { fun f() { super.wait() } }
+    fun later() = { super.notifyAll() }
+}
+class Plain {
+    inner class Sub : java.lang.Object() { fun f() { super.notify(); super@Plain.notify() } }
+}
+class Copied : Cloneable { inner class In { fun f() = super.clone(); fun g() = super@Copied.clone() } }

@@ -136,3 +136,25 @@ fun main() {
     show("u1") { u1(u()) }; show("u2") { u2(u()) }; show("u3") { u3(u()) }
     show("n1") { n1(i()) }; show("b1") { b1(java.util.ArrayDeque<Boolean>()) }; show("b2") { b2(java.util.ArrayDeque<Boolean>()) }; show("b3") { b3(java.util.ArrayDeque<Boolean>()) }
 }
+// CASE: get of a map that is of another type too
+// FILE: Main.kt
+interface Look { operator fun get(k: CharSequence): String = "L" }
+class LM : HashMap<String, Int>(), Look
+class Own : HashMap<String, Int>() { operator fun get(i: Int) = "own$i" }
+class Full : HashMap<String, Int>() { override fun get(key: String): Int = super.get(key) ?: 7 }
+fun a(m: Look): String = if (m is LM) m[StringBuilder("a")] else ""
+fun b(m: LM): String = m[StringBuilder("a")]
+fun c(m: Own): String = m[1]
+fun d(m: Full): Int = m["zz"]
+fun e(m: Map<String, Int>): Int? = if (m is Look) m["zz"] else 0
+fun main() { println(listOf(a(LM()), b(LM()), c(Own()), d(Full()), e(LM()))) }
+// CASE: a value of a map that isn't there
+// NAMES:
+// FILE: Main.kt
+interface Look { operator fun get(k: CharSequence): String = "L" }
+class LM : HashMap<String, Int>(), Look
+fun g(m: Map<String, Int>): Int = if (m is Look) m["zz"] else 0
+fun h(m: Look): Int = if (m is Map<*, *>) (m as Map<String, Int>)["zz"] else 0
+fun i(m: LM): Int = m["zz"]
+fun j(m: Look): Int = if (m is LM) m["zz"] else 0
+fun <T> k(m: T): Int where T : Look, T : Map<String, Int> = m["zz"]

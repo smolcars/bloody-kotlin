@@ -1,5 +1,5 @@
 // CASE: inherited ones
-// REJECT: a member of a private companion object of 'Base'
+// REJECT: it is private in 'Base'
 open class V { fun f() = 1; val p = 1; var q = 1; fun String.e() = 1; val String.x get() = 1 }
 open class Base { private companion object : V() }
 class Sub : Base() {
@@ -12,10 +12,12 @@ class Sub : Base() {
     fun h() = ::f
     val i = f()
     init { p.toString() }
+    fun j() = Base.f()
+    fun k() = Base.p
+    fun l() { Base.q = 2 }
 }
 fun main() {}
 // CASE: its own ones
-// REJECT: a member of a private companion object of 'Base'
 // REJECT: it is private in 'Base'
 open class Base { private companion object { fun f() = 1; val p = 1; var q = 1; fun String.e() = 1; val String.x get() = 1 } }
 class Sub : Base() {
@@ -25,6 +27,9 @@ class Sub : Base() {
     fun d() = "".e()
     fun e() = "".x
     fun g() = { f() + p }
+    fun h() = ::f
+    fun i() = Base.f()
+    fun j() = Base.p
 }
 fun main() {}
 // CASE: of a receiver

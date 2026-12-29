@@ -16,6 +16,16 @@ program's variables and the heap.
 The compiler only allocates and never collects. Each thread takes
 memory from its own chunk, and the process returns everything on exit.
 
+## Threads and locks
+
+[Threads](../rt/thread.blood) and [locks](../rt/lock.blood) are our own,
+not those of Blood's library. A lock is a word inside a record of the heap,
+which other threads reach through a handle, while a `Mutex` of the library
+belongs to one owner that lends it. A thread needs its own chunk of the heap
+and a large stack, because the compiler recurses as deep as its input is
+nested. The runtime also counts the threads that aren't waiting, so that the
+output is written before all of them wait.
+
 ## Services and build time
 
 Don't `provide` a service inside a circle of calls that goes through most of

@@ -106,3 +106,35 @@ fun <T> w3(x: T): T & Any { if (x is I?) { if (x == null || x is N) { val y = x;
 fun <T> w4(x: T): T { var y: T? = x; when (y) { null -> print(1); is N -> print(2); else -> return x }; val z = y; return z }
 fun <T> w5(x: T): N { if (x is I?) { if (x == null || x is N) { val y = x; return y } }; throw Error() }
 fun main() {}
+// CASE: properties that aren't a T for this receiver
+// REJECT: type mismatch: inferred type is
+interface I
+class H<Y>(val v: Y)
+class Outer<X>(val h: H<X>) {
+    fun bad(o: Outer<X?>): X { if (o.h.v == null || o.h.v is I) { val y = o.h.v; return y }; throw Error() }
+    fun bad1(o: Outer<X?>): X { when (o.h.v) { null -> print(1); is I -> print(2); else -> throw Error() }; val y = o.h.v; return y }
+    fun bad2(o: Outer<X?>): X { if (o.h.v != null) print(1); val y = o.h.v; return y }
+}
+fun <T> bad3(g: H<T>, k: H<T?>, c: Boolean): T { var h: H<out T?> = k; h = g; if (c) { h = k; if (h.v != null && h.v !is I) throw Error() } else throw Error(); val y = h.v; return y }
+fun <T> bad4(g: H<T>, k: H<T?>, c: Boolean): T { var h: H<out T?> = k; h = g; if (h.v is I?) { if (c) { h = k; if (h.v == null) print(1) } else throw Error(); val y = h.v; return y }; throw Error() }
+open class P<X>(val v: X) {
+    inner class Q : P<X?>(null) {
+        fun bad5(): X { if (this.v == null || this.v is I) { val y = this.v; return y }; throw Error() }
+        fun bad6(): X { if (v == null || v is I) { val y = v; return y }; throw Error() }
+        fun bad7(): X { if (v != null) print(1); val y = v; return y }
+    }
+    fun bad8(o: P<X?>): X = with(o) { if (v == null || v is I) { val y = v; return y }; throw Error() }
+    fun bad9(o: P<X?>): X = with(o) { if (v != null) print(1); val y = v; return y }
+}
+fun <X> P<X?>.bad10(): X { if (v == null || v is I) { val y = v; return y }; throw Error() }
+fun <X> P<X?>.bad11(): X { if (v != null) print(1); val y = v; return y }
+abstract class Base<X>
+class HB<X>(val v: X) : Base<X>() {
+    fun bad12(b: Base<X?>): X { if ((b is HB<X?> && b.v == null) || (b is HB<X?> && b.v is I)) { val y = b.v; return y }; throw Error() }
+    fun bad13(b: Base<X?>): X { if (b !is HB<X?>) throw Error(); if (b.v == null || b.v is I) { val y = b.v; return y }; throw Error() }
+    fun bad14(b: Base<X?>): X { if (b !is HB<X?>) throw Error(); if (b.v != null) print(1); val y = b.v; return y }
+}
+class OB<X>(val b: Base<X>, val v: X) {
+    fun bad15(o: OB<X?>): X { if (o.b is HB<X?> && (o.b.v == null || o.b.v is I)) { val y = o.b.v; return y }; throw Error() }
+}
+fun main() {}

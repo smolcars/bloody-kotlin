@@ -41,20 +41,20 @@ fn InlinerPtr.copy_finally_mark(r: codegen.InlinerPtr, g: codegen.GenPtr, mark: 
     }
 }
 
-/// The class that a handler of the body catches. For `catch (e: E)` with a `reified` one, it is the type argument.
-fn InlinerPtr.caught_class(r: codegen.InlinerPtr, h: classfile.Handler) -> arena.Bytes needs { arena.Memory } {
+/// The class that a handler of the body catches, or none if it catches all. For `catch (e: E)` with a `reified` one, it is the type argument.
+fn InlinerPtr.caught_class(r: codegen.InlinerPtr, h: classfile.Handler) -> Option<arena.Bytes> needs { arena.Memory } {
     let (use, is_reified) = r.get().b.catch_reified(h)
     let class = r.get().reified.get(use.param)
-    if is_reified && !class.view().starts_with("?") { class } else { h.Catch }
+    if is_reified && !class.view().starts_with("?") { .Some(class) } else if h.class.is_empty() { .None } else { .Some(h.class) }
 }
 
 /// The ranges of the caller's code from `start` to `end` that a handler of the body protects: not the code that restores locals, nor the copies of
 /// `finally` blocks that the handler doesn't protect in the body.
 fn InlinerPtr.protected_ranges(r: codegen.InlinerPtr, h: classfile.Handler, start: i64, end: i64) -> arena.Row<[i64; 2]> needs { arena.Memory } {
-    let (handlers, gaps) = (r.get().b.get().method.get().Handlers, r.get().gaps.get().gaps)
+    let (handlers, gaps) = (r.get().b.get().method.get().handlers, r.get().gaps.get().gaps)
     for copy in r.get().copies.view() {
         // A handler can have several ranges in the body, with the block in another one than the jump.
-        let is_protected = handlers.view().any({ o => o.Handler == h.Handler && o.Catch.eq(h.Catch) && o.Start <= copy.block && copy.block < o.End })
+        let is_protected = handlers.view().any({ o => o.target == h.target && o.class.eq(h.class) && o.start <= copy.block && copy.block < o.end })
         if !is_protected { gaps.push([copy.start, copy.end]) }
     }
     codegen.TryCtxPtr.new_(codegen.TryCtx { gaps: gaps }).ranges(start, end)
@@ -65,17 +65,16 @@ fn InlinerPtr.protected_ranges(r: codegen.InlinerPtr, h: classfile.Handler, star
 /// Of the body's handlers, only those around the block protect the copy, and the block's own ones protect their ranges in it. The copy has labels of its
 /// own. Their frames come from the jumps to them, since the body's have the exception that the block's handler caught in a local.
 fn InlinerPtr.copy_finally(r: codegen.InlinerPtr, g: codegen.GenPtr, block: inline.Finally) needs { arena.Memory } {
-    let code = g.get().code
     // After a `finally` block inside of it that throws.
-    if !code.Reachable() { return }
+    if !g.is_reachable() { return }
     // After a suspending call the stack is empty. The jump doesn't need the values above the base.
-    let below = arena.Row<i64> {}
+    let below = arena.Row<Option<u64>> {}
     let suspends = r.suspends_in(block)
     if suspends || r.may_empty_stack(block) {
-        code.PopTo(g.spillBase())
-        let (slots, is_complete) = code.Spill()
-        if !is_complete && suspends { rt.panic(arena.text("a jump through a suspending finally block in the arguments of a constructor call")) }
-        below = slots
+        g.pop_to(g.spillBase())
+        if g.store_above(0) is .Some(slots) { below = slots } else if suspends {
+            rt.panic(arena.text("a jump through a suspending finally block in the arguments of a constructor call"))
+        }
     }
     let (held, labels, finals) = (r.get().refs.duplicate(), r.get().labels, r.get().finals)
     r.update { it => it.finals = arena.Table<i64, i64> {} }
@@ -92,7 +91,7 @@ fn InlinerPtr.copy_finally(r: codegen.InlinerPtr, g: codegen.GenPtr, block: inli
     g.update { it => it.tries = g.get().tries.sub(0, g.get().tries.len() - 1) }
     r.update { it => it.gaps = body }
     body.update { it => it.protects = protects }
-    code.Unspill(below)
+    g.load_back(below)
     r.update { it =>
         it.refs = held
         it.labels = labels
@@ -101,37 +100,36 @@ fn InlinerPtr.copy_finally(r: codegen.InlinerPtr, g: codegen.GenPtr, block: inli
 }
 
 /// New labels for the frames in a `finally` block.
-priv fn InlinerPtr.finally_labels(r: codegen.InlinerPtr, block: inline.Finally) -> arena.Table<i64, classfile.LabelPtr> needs { arena.Memory } {
-    let labels = arena.Table.new<i64, classfile.LabelPtr>()
+priv fn InlinerPtr.finally_labels(r: codegen.InlinerPtr, block: inline.Finally) -> arena.Table<i64, classfile.Label> needs { arena.Memory } {
+    let labels = arena.Table.new<i64, classfile.Label>()
     for k in block.start..block.end {
-        let at = r.get().b.get().insns.at(k).Off
-        if r.get().b.get().method.get().Frames.get(at).is_nil() { continue }
+        let at = r.get().b.get().insns.at(k).offset
+        if r.get().b.get().method.get().frames.get(at).is_nil() { continue }
         let stack = r.stack_at(at).view()
-        let is_handler = block.handlers.view().any({ h => h.Handler == at })
+        let is_handler = block.handlers.view().any({ h => h.target == at })
         // Jumps can come here with objects of different classes on top, as in `println(if (b) x else y)`.
-        let is_join = !is_handler && !stack.is_empty() && stack[stack.len() - 1].Tag() == OBJECT
-        labels.set(at, if is_join { classfile.NewJoin(descriptor_on_stack(stack[stack.len() - 1])) } else { classfile.NewLabel() })
+        labels.set(at, if !is_handler && !stack.is_empty() && stack[stack.len() - 1] is .Object(class) { classfile.Label.join(.Object(class)) } else { classfile.Label.new() })
     }
     labels
 }
 
 priv fn InlinerPtr.copy_finally_instructions(r: codegen.InlinerPtr, g: codegen.GenPtr, block: inline.Finally) needs { arena.Memory } {
-    let (code, handlers) = (g.get().code, block.handlers)
+    let handlers = block.handlers
     // The ranges of the block's own handlers that have begun, by the handler's index.
     let starts = arena.Table.new<i64, codegen.TryStart>()
     for k in block.start..block.end {
-        let at = r.get().b.get().insns.at(k).Off
+        let at = r.get().b.get().insns.at(k).offset
         // A range ends before its handler's code, which can only be reached once the handler is added.
         for i in 0i64..handlers.len() {
             let h = handlers.at(i)
-            if h.End == at && starts.find(i) is .Some(start) {
-                code.Catch(start.snap, r.protected_ranges(h, start.pos, code.Pos()), r.get().labels.get(h.Handler), r.caught_class(h))
+            if h.end == at && starts.find(i) is .Some(start) {
+                g.handle(start.snap, r.protected_ranges(h, start.pos, g.position().to_i64()).view(), r.label(h.target), r.caught_class(h))
                 starts.remove(i)
             }
         }
-        if !r.get().b.get().method.get().Frames.get(at).is_nil() { r.place_frame(at) }
+        if !r.get().b.get().method.get().frames.get(at).is_nil() { r.place_frame(at) }
         for i in 0i64..handlers.len() {
-            if handlers.at(i).Start == at { starts.set(i, codegen.TryStart { snap: code.Snapshot(), pos: code.Pos() }) }
+            if handlers.at(i).start == at { starts.set(i, codegen.TryStart { snap: g.snapshot(), pos: g.position().to_i64() }) }
         }
         r.get().gaps.update { it => it.protects = r.get().b.covered(at) }
         if r.get().b.get().finals.find(k) is .Some(mark) { r.copy_finally_mark(g, mark) }

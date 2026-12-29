@@ -71,4 +71,3 @@ fun <T> bad(x: T): T? {
     return null
 }
 // NAMES:
-// OTHER COLUMNS: Main.kt:70:37

@@ -431,10 +431,10 @@ class Program:
             what = '${v.name.to_str()}' if (has.get('name') or (0, 0))[1] == 'arena.Bytes' else 'in line ${v.p.line}' if 'p' in has else 'in line ${v.expr_base.p.line}' if 'expr_base' in has else ''
             for f, t in s.texts.items():
                 if not re.search(r'^namespace ' + space + '$', t, re.M): continue
-                m = re.search(r'^pub struct ' + record + r' \{.*?^\}\n', t, re.M | re.S)
+                m = re.search(r'^(pub |priv |)struct ' + record + r' \{.*?^\}\n', t, re.M | re.S)
                 if not m: continue
-                s.texts[f] = t[:m.end()] + '/// The `%s` where there has to be one\npub fn %s.%s(v: %s) -> %s needs { arena.Memory } { v.%s ?? rt.known(v.%s, "%s of %s%s") }\n' % (
-                    field, record, name, record, TYPE, field, field, field, record, ' ' + what if what else '') + t[m.end():]
+                s.texts[f] = t[:m.end()] + '/// The `%s` where there has to be one\n%sfn %s.%s(v: %s) -> %s needs { arena.Memory } { v.%s ?? rt.known(v.%s, "%s of %s%s") }\n' % (
+                    field, m[1], record, name, record, TYPE, field, field, field, record, ' ' + what if what else '') + t[m.end():]
                 s.touched.add(f)
     def handle(s):
         """the handle is one that is never 0"""

@@ -359,6 +359,9 @@ that returns one. None has a fix planned yet.
 
 **Accepted, but refused by JetBrains'**
 
+- `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
+  arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
+  and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.
 - `j.foo(p = 1)` for a Java method `foo(int p)` that overrides Kotlin functions whose
   parameter has other names. With `-Xexplicit-context-arguments`, also the name of a
   context parameter that the overridden functions don't agree on.

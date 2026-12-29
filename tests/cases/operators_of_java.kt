@@ -474,6 +474,7 @@ fun main() {
 
 // CASE: nullable results that overrides take from what they override
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // FILE: org/jetbrains/annotations/NotNull.java
 package org.jetbrains.annotations;
 public @interface NotNull {}
@@ -586,3 +587,41 @@ class Z { fun contains(x: Int) = Z() }
 operator fun Z.not() = true
 fun f(z: Z) = 1 !in z
 fun g(z: Z): String = 1 !in z
+
+// CASE: operators of a library's interface with results that are boxed on the JVM
+// FILE: lib/lib.kt
+interface Base<T> { fun contains(x: Int): T; fun compareTo(x: Int): T; fun other(x: Int): T }
+interface KI : Base<Boolean> { override operator fun contains(x: Int): Boolean }
+interface KC : Base<Int> { override operator fun compareTo(x: Int): Int; override fun other(x: Int): Int }
+interface KU : Base<Unit> { override fun other(x: Int) }
+abstract class Counts : Iterator<Int> { abstract override fun next(): Int; override fun hasNext() = true }
+// FILE: Main.kt
+class C(val n: Int) : KC, Counts() {
+    override fun compareTo(x: Int) = n - x
+    override fun contains(x: Int) = n
+    override fun other(x: Int) = n + x
+    override fun next() = n
+}
+class I : KI { override fun contains(x: Int) = x == 1; override fun compareTo(x: Int) = true; override fun other(x: Int) = false }
+class U : KU { override fun contains(x: Int) {}; override fun compareTo(x: Int) {}; override fun other(x: Int) {} }
+class D(c: KC) : KC by c
+fun <T : KC> generic(c: T): Int = c.other(1) + c.compareTo(2)
+fun main() {
+    val c: KC = C(5)
+    println("${c > 1} ${c <= 4} ${c.compareTo(1).toLong() + 1} ${c.other(2) + c.other(3)}")
+    val x = c.other(1)
+    val y: Any = c.other(1)
+    val z: Int? = c.other(1)
+    println("$x $y $z ${x == z} ${listOf(c.other(4), 1).max()}")
+    val i: KI = I()
+    println("${1 in i} ${2 !in i} ${if (i.contains(1)) "yes" else "no"} ${when (2) { in i -> "in"; else -> "out" }}")
+    println(D(c).other(1) + D(c).compareTo(1))
+    println(generic(c))
+    val u: KU = U()
+    println(u.other(1))
+    val counts: Counts = C(7)
+    var sum = counts.next()
+    sum += counts.next()
+    println(sum)
+    println(c::other.invoke(3) + KC::other.invoke(c, 4))
+}

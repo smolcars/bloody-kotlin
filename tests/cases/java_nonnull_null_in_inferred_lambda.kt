@@ -81,6 +81,10 @@ fun main() {
     t("j3") { val a: String = if (c) run { J.nn() } else "s"; a }
     t("j4") { val a: String = 1.takeIf { true }.let { J.nn() }; a }
     t("j5") { val a: String = synchronized("k") { J.nn() }; a }
+    // A type that the lambda takes is known before.
+    t("k1") { listOf(1).fold("") { a, _ -> J.nn() } }
+    t("k2") { listOf("a").reduce { a, _ -> J.nn() } }
+    t("k3") { listOf("a", "b").reduce { a, _ -> J.nn() } }
 }
 // FILE: org/jetbrains/annotations/NotNull.java
 package org.jetbrains.annotations;

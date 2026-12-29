@@ -12,7 +12,7 @@ fn without_cast(key: check.FlowKey) -> types.Type needs { arena.Memory } { if ke
 fn CheckerPtr.add_narrow(c: check.CheckerPtr, narrow: check.Narrow) needs { arena.Memory } { c.get().state.r#scope.set_narrows(c.get().state.r#scope.narrows().with(narrow)) }
 
 /// What is known in the current scope.
-pub fn CheckerPtr.flow_state(c: check.CheckerPtr) -> check.FlowState needs { arena.Memory } { check.FlowState { is_reached: true, casts: c.casts_here(), excluded: c.get().state.r#scope.exclusions(), aliases: c.aliases_here() } }
+pub fn CheckerPtr.flow_state(c: check.CheckerPtr) -> check.FlowState needs { arena.Memory } { check.FlowState { is_reached: true, casts: c.casts_here(), excluded: c.get().state.r#scope.exclusions(), links: c.get().state.links } }
 
 /// The smart casts in the current scope.
 priv fn CheckerPtr.casts_here(c: check.CheckerPtr) -> arena.Table<check.FlowKey, types.Type> needs { arena.Memory } {
@@ -59,11 +59,13 @@ struct OptionalCode {
     does_assign: bool
     /// The ways to the code after it, if it does: first the one past it
     exits: arena.Row<arena.Ref<check.BranchExit>>
+    /// The links before it
+    links: check.Links
 }
 
 /// Opens a scope for `code`, where `narrows` hold.
 fn CheckerPtr.enter_optional(c: check.CheckerPtr, code: arena.Row<syntax.Node>, narrows: arena.Row<check.Narrow>) -> OptionalCode needs { arena.Memory } {
-    let optional = OptionalCode { does_assign: c.watched_vars(code).len() > 0, exits: arena.Row<arena.Ref<check.BranchExit>> {} }
+    let optional = OptionalCode { does_assign: c.watched_vars(code).len() > 0, exits: arena.Row<arena.Ref<check.BranchExit>> {}, links: c.get().state.links }
     if optional.does_assign { optional.exits.push(c.start_exit(arena.Row<check.Narrow> {})) }
     check.CheckerPtr.push(c)
     c.get().state.r#scope.set_narrows(narrows)
@@ -73,36 +75,35 @@ fn CheckerPtr.enter_optional(c: check.CheckerPtr, code: arena.Row<syntax.Node>, 
 /// Closes the scope. The variables that the code assigns have the join of their types with and without it, unless it always jumps. What it says of others doesn't outlast it.
 fn CheckerPtr.leave_optional(c: check.CheckerPtr, code: OptionalCode, does_jump: bool) needs { arena.Memory } {
     let exits = if code.does_assign && !does_jump { code.exits.with(arena.Ref.new(c.exit_here(types.UNIT_TYPE))) } else { code.exits }
+    let end = c.get().state.links
     check.CheckerPtr.pop(c)
-    c.merge(exits)
+    c.set_links(code.links)
+    if code.does_assign { c.merge(exits) } else if !does_jump { c.set_links(c.links_of_one(code.links, arena.Row.of([code.links, end]))) }
 }
 
-/// Ends the current scope, which the source doesn't have. What has become known in it since it had `start` smart casts still holds, and so do its aliases.
+/// Ends the current scope, which the source doesn't have. What has become known in it since it had `start` smart casts still holds.
 fn CheckerPtr.pop_keeping(c: check.CheckerPtr, start: i64) needs { arena.Memory } {
-    let scope = c.get().state.r#scope
-    let (found, aliased) = (scope.narrows().from(start).duplicate(), scope.aliased())
-    scope.set_aliased(arena.Row<types.VarSymPtr> {})
+    let found = c.get().state.r#scope.narrows().from(start).duplicate()
     check.CheckerPtr.pop(c)
-    for v in aliased.view() { let _ = c.branch_alias(v) }
     c.add_narrows(found)
 }
 
 /// Whether the block has ended and the code after it is reached.
 fn BranchExit.does_complete(exit: check.BranchExit) -> bool { !exit.jumped && exit.state.is_reached }
 
-/// Adds the smart casts that hold after those of `exits` that don't jump, where they meet, for the rest of the current scope. If all jump, the code after is unreachable.
+/// Adds the smart casts that hold after those of `exits` that don't jump, where they meet, for the rest of the current scope, and takes the links there. The current links are those before the
+/// ways to them. If all jump, the code after is unreachable.
 pub fn CheckerPtr.merge(c: check.CheckerPtr, exits: arena.Row<arena.Ref<check.BranchExit>>) needs { arena.Memory } {
     let states = arena.Row<check.FlowState> {}
     for end in exits.view() {
-        let exit = end.get()
-        if !exit.does_complete() { continue }
-        for v in exit.ended_aliases.view() { c.end_alias(v) }
-        states.push(exit.state)
+        if end.get().does_complete() { states.push(end.get().state) }
     }
     if states.len() == 0 { return }
     c.add_narrows(c.join_flows(states))
-    c.merge_aliases(states)
+    c.set_links(c.links_of_one(c.get().state.links, links_at(states)))
 }
+
+fn links_at(states: arena.Row<check.FlowState>) -> arena.Row<check.Links> needs { arena.Memory } { arena.Row.of<check.Links>([state.links for state in states.view()]) }
 
 /// Records what the values aren't where paths meet that end in `states`: after `if (c) e++`, an `e` may be the `E.X` that `if (e == E.X) return` had ruled out before.
 fn CheckerPtr.join_exclusions(c: check.CheckerPtr, states: arena.Row<check.FlowState>) needs { arena.Memory } { c.add_narrows(c.joined_exclusions(states)) }
@@ -204,7 +205,6 @@ pub fn CheckerPtr.reset(c: check.CheckerPtr, variables: arena.Row<types.VarSymPt
         let v = variables.at(i)
         c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true, unstable: c.get().state.r#scope.narrowed_unstable(v) })
         c.drop_members(v)
-        c.unalias(v)
     }
 }
 
@@ -216,7 +216,6 @@ pub fn CheckerPtr.reset_unstable(c: check.CheckerPtr, variables: arena.Row<types
         let cast = before.find(v)
         c.add_narrow(check.Narrow { sym: v, t: v.get().type, is_reassigned: true, unstable: if cast is .Some(was) && !types.Type.same(was, v.get().type) { was } else { c.get().state.r#scope.narrowed_unstable(v) } })
         c.drop_members(v)
-        c.unalias(v)
     }
 }
 
@@ -232,18 +231,18 @@ pub fn CheckerPtr.smart_casts(c: check.CheckerPtr, variables: arena.Row<types.Va
     casts
 }
 
-/// Notes how many assignments in nested code are known of each variable and frame, and how often a variable became an alias or ended to be one.
+/// Notes how many assignments in nested code are known of each variable and frame, and the links.
 pub fn CheckerPtr.mark_flow(c: check.CheckerPtr) -> check.FlowMark needs { arena.Memory } {
-    let mark = check.FlowMark { nested: arena.Table.with_room<types.VarSymPtr, i64>(c.get().flow.nested_assignments.len()), frame: arena.Table.with_room<check.VarFrame, i64>(c.get().flow.frame_assignments.len()), alias_changes: c.get().flow.alias_changes.len() }
+    let mark = check.FlowMark { nested: arena.Table.with_room<types.VarSymPtr, i64>(c.get().flow.nested_assignments.len()), frame: arena.Table.with_room<check.VarFrame, i64>(c.get().flow.frame_assignments.len()), links: c.get().state.links }
     note_counts(c.get().flow.nested_assignments, mark.nested)
     note_counts(c.get().flow.frame_assignments, mark.frame)
     mark
 }
 
 /// Forgets the assignments that were recorded since `mark`, those of the lambdas in a collection literal that was only checked to see whether it fits a type. They don't make the smart
-/// casts after it unstable, nor do they end aliases.
+/// casts after it unstable, nor do they change the links.
 pub fn CheckerPtr.reset_flow(c: check.CheckerPtr, mark: check.FlowMark) needs { arena.Memory } {
-    c.restore_aliases(mark.alias_changes)
+    c.set_links(mark.links)
     cut_to_counts(c.get().flow.nested_assignments, mark.nested)
     cut_to_counts(c.get().flow.frame_assignments, mark.frame)
 }

@@ -132,10 +132,29 @@ pub fn CheckerPtr.same_capture_arg(c: check.CheckerPtr, x: syntax.CallPtr, calle
     let p = callee.param(i)
     if p.get().vararg { return false }
     let declared = p.get().type
-    if declared.is_param() && f.get().type_params.any_match({ own => own == declared.param() }) { return c.shares_capture_with_argument(x, callee, i) }
+    if declared.is_param() && f.get().type_params.any_match({ own => own == declared.param() }) { return c.shares_capture_with_argument(x, callee, i, declared.param()) }
     let owner = f.get().owner ?? { return false }
     if !is_type_parameter_or_flexible(declared) { return false }
-    let .Some((read, captured)) = c.read_of_same_receiver(x, i) else { return false }
+    let .Some((read, captured)) = c.read_of_same_receiver(x, callee, i) else { return false }
+    c.reads_capture(read, captured, declared, owner)
+}
+
+/// The same for the receiver of a member extension: `c.value().shown()` in `with(o) { }` for an `Over<*>` with `fun T.shown()`.
+pub fn CheckerPtr.same_capture_receiver(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr) -> bool needs { arena.Memory } {
+    let owner = callee.get().f.get().owner ?? { return false }
+    let this = callee.get().dispatch_recv ?? { return false }
+    let .Member(called) = syntax.node(x.get().fun) else { return false }
+    let declared = callee.get().f.get().recv
+    if called.get().x.is_none() || !is_type_parameter_or_flexible(declared) { return false }
+    let read = member_read(called.get().receiver()) ?? { return false }
+    let t = c.get().state.r#scope.narrowed(this.sym).non_null()
+    if c.stable_value(read.receiver) != .Some(this.sym) || !c.same_type(t, syntax.node(read.receiver).type().non_null()) { return false }
+    let captured = captured_type(t) ?? { return false }
+    c.reads_capture(read, captured, declared, owner)
+}
+
+/// Whether what is read is of the capture that `declared`, a type parameter of `owner`, stands for in the captured type.
+priv fn CheckerPtr.reads_capture(c: check.CheckerPtr, read: MemberRead, captured: CapturedType, declared: types.Type, owner: types.ClassSymPtr) -> bool needs { arena.Memory } {
     if !is_type_parameter_or_flexible(read.declared) { return false }
     let want = types.subst_apply(c.member_subst(captured.t, .Some(owner)), declared)
     let got = c.type_of_read(read, captured)
@@ -150,23 +169,29 @@ pub fn CheckerPtr.same_capture_type_arg(c: check.CheckerPtr, x: syntax.CallPtr, 
     if !want.has({ part => part.kind == .Nothing }) || c.subtype(t, want) { return false }
     let p = callee.param(i)
     if p.get().vararg || p.get().type.is_param() || !p.get().type.has_params() { return false }
-    let .Some((read, captured)) = c.read_of_same_receiver(x, i) else { return false }
+    let .Some((read, captured)) = c.read_of_same_receiver(x, callee, i) else { return false }
     if read.declared.is_param() { return false }
     let expected = types.subst_apply(c.member_subst(captured.t, .Some(owner)), p.get().type)
     expected.has({ part => captured.has_argument(part) }) && c.same_type(expected, c.type_of_read(read, captured))
 }
 
-/// Whether argument `i` of `x` fits a parameter of the function's own type parameter T, because another argument reads the same value and has the same capture for T. An example is
+/// Whether argument `i` of `x` has the same captures as another argument for each of the function's type parameters that are in the type of its parameter: `v.values` for a `List<T>` beside `v.serializer`, see `shares_capture_with_argument`.
+pub fn CheckerPtr.shares_captures(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> bool needs { arena.Memory } {
+    let t = callee.param(i).get().type
+    !callee.param(i).get().vararg && !callee.get().f.get().type_params.any_match({ own => t.has({ part => part.is_param() && part.param() == own }) && !c.shares_capture_with_argument(x, callee, i, own) })
+}
+
+/// Whether argument `i` of `x` fits a parameter of the function's own type parameter `own`, or with it in its type arguments, because another argument reads the same value and has the same capture for it. An example is
 /// `encodeToString(v.serializer, v.value)` for an `S<*>` with a `Foo<T>` and a T, and `fun <T> encodeToString(serializer: Foo<T>, value: T)`.
-priv fn CheckerPtr.shares_capture_with_argument(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> bool needs { arena.Memory } {
-    let own = callee.param(i).get().type.param()
+priv fn CheckerPtr.shares_capture_with_argument(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64, own: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
     let .Some(read) = member_read(x.get().args.at(i)) else { return false }
-    if !is_type_parameter_or_flexible(read.declared) { return false }
+    let declared = callee.param(i).get().type
+    if declared.is_param() && !is_type_parameter_or_flexible(read.declared) { return false }
     let value = c.stable_value(read.receiver) ?? { return false }
     if check.is_var(value) && is_assigned_in(value, x.get().args) { return false }
     let t = syntax.node(read.receiver).type().non_null()
     let .Some(captured) = captured_type(t) else { return false }
-    let got = c.type_of_read(read, captured)
+    let got = type_at_parameter(declared.non_null(), c.type_of_read(read, captured).non_null(), own) ?? { return false }
     if !captured.has_argument(got) { return false }
     for j in 0..x.get().args.len() {
         let p = callee.param(j)
@@ -178,15 +203,20 @@ priv fn CheckerPtr.shares_capture_with_argument(c: check.CheckerPtr, x: syntax.C
     false
 }
 
-/// What argument `i` reads from the value that the member call `x` is on, and that value's captured type.
-priv fn CheckerPtr.read_of_same_receiver(c: check.CheckerPtr, x: syntax.CallPtr, i: i64) -> Option<(MemberRead, CapturedType)> needs { arena.Memory } {
+/// What argument `i` reads from the value that the member call `x` is on, and that value's captured type. For a member extension it's the `this` of its class: `c.with(c.value())` in `with(o) { }`.
+priv fn CheckerPtr.read_of_same_receiver(c: check.CheckerPtr, x: syntax.CallPtr, callee: check.CalleePtr, i: i64) -> Option<(MemberRead, CapturedType)> needs { arena.Memory } {
     let .Member(called) = syntax.node(x.get().fun) else { return .None }
-    if called.get().safe { return .None }
-    let value = c.stable_value(called.get().receiver()) ?? { return .None }
+    let is_extension = callee.get().f.get().ext
+    if called.get().safe && !is_extension { return .None }
+    let (value, t) = if is_extension {
+        let this = callee.get().dispatch_recv?
+        (this.sym, c.get().state.r#scope.narrowed(this.sym).non_null())
+    } else {
+        (c.stable_value(called.get().receiver())?, syntax.node(called.get().x).type().non_null())
+    }
     let read = member_read(x.get().args.at(i))?
     // A `var` may have another value once the argument is read.
     if c.stable_value(read.receiver) != .Some(value) || check.is_var(value) && is_assigned_in(value, x.get().args.sub(0, i + 1)) { return .None }
-    let t = syntax.node(called.get().x).type().non_null()
     if !c.same_type(t, syntax.node(read.receiver).type().non_null()) { return .None }
     .Some((read, captured_type(t)?))
 }
@@ -221,6 +251,8 @@ priv fn read_by_call(call: syntax.CallPtr) -> Option<MemberRead> needs { arena.M
     let .Member(called) = syntax.node(call.get().fun) else { return .None }
     if called.get().safe { return .None }
     let x = called.get().x ?? { return .None }
+    // `c.value()` of an extension that is a member of a class reads from the `this` of that class.
+    if called.get().dispatch_this is .Some(this) { x = this.as_node() }
     // `outer.Inner()` is a member of the outer class that returns an Inner, whose type parameters are those of the outer class if it has none of its own.
     let inner = call.get().ctor
     if inner is .Some(inner) && inner.get().inner && inner.get().outer is .Some(outer) {

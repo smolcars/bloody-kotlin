@@ -292,8 +292,7 @@ priv fn SystemPtr.constrain_out(s: check.SystemPtr, given: types.Type, b: types.
         return
     }
     s.sub_nested(match arg.variance {
-        .Star => check.star_arg_bound(given, i)
-        .In => types.Type.nullable(types.ANY_TYPE)
+        .Star | .In => check.star_arg_bound(given, i)
         _ => arg.t
     }, wanted)
 }
@@ -307,16 +306,19 @@ priv fn SystemPtr.capture(s: check.SystemPtr, given: types.Type, wanted: types.A
     let is_top = s.get().nest == 0
     let is_plain = !wanted.t.is_not_null
     let .Some(v) = s.unfixed_var(wanted.t.flex()) else { return false }
+    if is_top && is_plain && (is_star || is_known) {
+        v.update { it => it.captures += 1 }
+        given.class_symbol().ensure()
+        if v.get().v.get().bounds.len() > 0 && !s.is_capture_within_bounds(v, given, i) { return false }
+        if !is_star && !can_capture_null(given.class_symbol(), i) { arg.t = arg.t.non_null() }
+    }
     // One within a type argument isn't captured: the T of `foo(Array<Array<T>>)` for an `Array<Array<out Int>>`. A star gives T no bound then: the R of `choose3(c: Inv<Inv<R>>)` for an `Inv<Inv<*>>` is unknown, too
     // (constraintFromVariantTypeWithNestedProjection.kt).
     if !is_top && s.get().arg_params > 0 && (is_star || is_known) { return false }
     // A `T & Any` captures an `out` of a type that isn't null as T does: the T of `KClass<T & Any>.java` for the `KClass<out F>` of `f::class` is an `out F`.
     if is_top && !is_star && is_known && (is_plain || arg.variance == .Out && !types.may_be_null(arg.t)) { v.update { it => it.capt = arg } }
-    if is_top && is_plain && (is_star || is_known) {
-        // T can't be two captures, as in `cp(a, b)` for a `<T> cp(a: MutableList<T>, b: MutableList<T>)` with two `MutableList<out Number>`.
-        v.update { it => it.captures += 1 }
-        if v.get().captures > 1 { return false }
-    }
+    // T can't be two captures, as in `cp(a, b)` for a `<T> cp(a: MutableList<T>, b: MutableList<T>)` with two `MutableList<out Number>`.
+    if is_top && is_plain && (is_star || is_known) && v.get().captures > 1 { return false }
     match arg.variance {
         .Out => {
             // As in K2, the capture of an `out X` for the variable X of a builder, which K2 can't approximate, can't be inferred: `capture(getOut())` for an `Inv<out R>`.
@@ -329,8 +331,6 @@ priv fn SystemPtr.capture(s: check.SystemPtr, given: types.Type, wanted: types.A
         }
         .In => {
             v.update { it => it.proj = true }
-            // The capture of an `in X` is below the bound of the class, not of the variable: a `T : Any` of `bar(Array<T>)` for an `Array<in Int>`.
-            if is_top && is_plain && !s.does_capture_fit(v, given.class_symbol().get().type_params.at(i)) { return false }
             s.add_upper(v, arg.t)
         }
         _ => {
@@ -351,12 +351,38 @@ priv fn SystemPtr.capture(s: check.SystemPtr, given: types.Type, wanted: types.A
     true
 }
 
-/// Whether the capture of an `in` projection of the class parameter `p`, whose upper bound is that of `p`, is within the declared bounds of `v`.
-priv fn SystemPtr.does_capture_fit(s: check.SystemPtr, v: check.TvarPtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
-    let above = p.bound()
-    above.has_params() || !v.get().v.get().bounds.any_match({ declared =>
-        let bound = s.apply(declared)
-        !bound.has_vars() && !s.get().c.subtype(above, bound)
+/// Whether type parameter `i` of `class` can stand for a type with null. One of a Java class without a bound of its own has `Any!`, so a `Class<out T>` captures a `T & Any`.
+priv fn can_capture_null(class: types.ClassSymPtr, i: i64) -> bool needs { arena.Memory } {
+    if i >= class.get().type_params.len() { return true }
+    let p = class.get().type_params.at(i)
+    let bounds = p.get().bounds
+    // Not `Any!` if Java says `T extends @Nullable Object`.
+    if bounds.len() == 0 { return p.get().java_nullable_bound || !check.is_java_class(class) }
+    !bounds.any_match({ bound => bound.is_platform || !types.may_be_null(bound) })
+}
+
+/// Whether the capture of argument `i` of `given`, a projection or a star, is within the declared bounds of `v`. As in K2, it's below the type of an `out` projection and the bounds of the class's type parameter: an `Open<*>` isn't an `Open<T>` for a `T : Any`, but a
+/// `Class<*>` is a `Class<T>`.
+priv fn SystemPtr.is_capture_within_bounds(s: check.SystemPtr, v: check.TvarPtr, given: types.Type, i: i64) -> bool needs { arena.Memory } {
+    let class = given.class_symbol()
+    let parameters = class.get().type_params
+    if parameters.len() != given.args.len() { return true }
+    let p = types.TypeParamSymPtr.new_(types.TypeParamSym { name: arena.text("Captured"), var: .Invariant })
+    let capture = types.param_type(p)
+    let above = arena.Row<types.Type> {}
+    if given.args.at(i).variance == .Out { above.push(given.args.at(i).t) }
+    if !can_capture_null(class, i) { above.push(types.ANY_TYPE) }
+    let instance = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for k in 0..parameters.len() { instance.set(parameters.at(k), if k == i { types.Arg { t: capture } } else { given.args.at(k) }) }
+    for bound in parameters.at(i).get().bounds.view() { above.push(types.subst_apply(instance, if bound.is_platform { bound.flex().non_null() } else { bound })) }
+    if above.any_match({ bound => bound.has_vars() }) { return true }
+    p.update { it => it.bounds = above }
+    // K2 takes a `Class<out Enum<*>>` for the `Class<E>` of an `E : Enum<E>`.
+    let captured = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    captured.set(v.get().v, types.Arg { variance: .Star })
+    !v.get().v.get().bounds.any_match({ declared =>
+        let bound = types.subst_apply(captured, s.apply(declared))
+        !bound.has_vars() && !s.get().c.subtype(capture, bound)
     })
 }
 

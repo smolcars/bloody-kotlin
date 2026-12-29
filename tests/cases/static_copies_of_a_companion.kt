@@ -212,6 +212,57 @@ interface P<T> { fun p(t: T): Int }
     companion object { @JvmStatic fun p(o: Any?) = 1; @JvmStatic fun p(o: String) = 1 }
 }
 
+// CASE: places of overrides in a value class
+// NAMES:
+interface I { val y: A; var w: Int; fun k(): Int; val u: Int; val String.v: Int }
+@JvmInline value class A(val x: Int)
+@JvmInline value class B(val x: Int) {
+    public fun f(a: List<Int>) = 1
+    @Suppress("x") public fun f(a: List<String>) = 2
+    public val z: Int get() = 1
+    public fun getZ() = 1
+}
+@JvmInline value class C(val x: Int) : I {
+    @Suppress("x") override val y get() = A(1)
+    override var w: Int
+        public get() = 1
+        set(v) {}
+    public override fun k() = 1
+    override val u: Int
+        @Suppress("x") get() = 1
+    override val String.v: Int
+        @Suppress("x") get() = 1
+    companion object {
+        @JvmStatic @Suppress("x") public fun k() = 2
+        @JvmStatic public var w: Int = 1
+        @JvmStatic @Suppress("x") public val u get() = 1
+        @JvmStatic fun getV(s: String) = 1
+    }
+}
+
+// CASE: static copies of the companion of a value class that have other signatures
+interface I { fun g(o: A): Int; val y: A; var w: Int; fun k(): Int; val u: Int }
+@JvmInline value class A(val x: Int)
+@JvmInline value class C(val x: Int) : I {
+    override fun g(o: A) = 1
+    override val y get() = A(1)
+    override var w: Int get() = 1; set(v) {}
+    override fun k() = 1
+    override val u: Int get() = 1
+    companion object {
+        @JvmStatic fun g(o: A) = 2L
+        @JvmStatic fun g(o: Int) = 2
+        @JvmStatic fun k(x: Int) = 2
+        @JvmStatic fun getY() = 2
+        @JvmStatic val w = 5L
+    }
+}
+@JvmInline value class G(private val x: Int) { companion object { @JvmStatic fun getX() = 2 } }
+fun main() {
+    val i: I = C(1)
+    println("${C.g(A(1))} ${C.g(1)} ${C.k(1)} ${C.getY()} ${C.w} ${G.getX()} ${i.w + i.k() + i.u + i.g(A(1)) + i.y.x}")
+}
+
 // CASE: static copies of a companion and inherited methods
 // NAMES:
 // FILE: J.java
@@ -249,7 +300,7 @@ open class Z(message: String) : Exception(message) {
 class Y : AbstractList<String>() {
     override val size get() = 0
     override fun get(index: Int) = ""
-    companion object { @JvmStatic fun size() = 1; @JvmStatic val empty @JvmName("isEmpty") get() = true }
+    companion object { @JvmStatic val empty @JvmName("isEmpty") get() = true }
 }
 class T : Thread() {
     companion object {

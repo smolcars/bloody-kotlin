@@ -108,59 +108,153 @@ up. The first full build with each compiler comes before them and isn't counted.
 | Fossify Gallery | JetBrains 2.5.0 | 4.5, 3.7, 3.4, 3.2, 3.0, 2.8, 3.0, 2.5, 2.5, 2.5 | 11.0, 7.6, 7.2, 7.5 |
 | Fossify Gallery | Blood | 0.40, 0.39, 0.46, 0.38, 0.40, 0.39, 0.43, 0.39, 0.40, 0.38 | 6.3, 6.3, 6.0, 6.0 |
 
-## Libraries and tools on a Ryzen 9 7900X
+## Apps, libraries and tools on a Ryzen 9 7900X
 
 12 cores and 24 threads, 29 GiB of memory, Linux 7.0, in a container with Ubuntu
 24.04. The Gradle hook was that of
-[#596](https://github.com/smolcars/bloody-kotlin/pull/596). Six more projects
-are being measured there. Every single run follows with them.
+[#596](https://github.com/smolcars/bloody-kotlin/pull/596). The compile tasks
+are medians of the last five runs, or of three for Element X and Pocket Casts.
+Clean builds are medians of the last three.
 
 | Project | Compiler | Kotlin compile tasks, s | CPU time, s | Peak memory, MiB | Clean build, s |
 | --- | --- | ---: | ---: | ---: | ---: |
-| ktlint, 29 of 34 modules | JetBrains 2.5.0 | 3.79 (3.71–3.88) | 12.2 | 3,626 | 9.9 (9.8–10.3) |
-| | **Blood** | 0.58 (0.58–0.59) | 3.7 | 355 | 7.8 (7.7–8.4) |
-| OkHttp, 38 of 42 modules | JetBrains 2.5.0 | 2.64 (2.55–2.83) | 9.8 | 4,050 | – |
-| | **Blood** | 0.70 (0.67–0.75) | 2.8 | 104 | – |
-| KotlinPoet, all 7 modules | JetBrains 2.5.0 | 2.60 (2.49–2.71) | 7.8 | 2,796 | 3.1 (3.1–3.2) |
-| | **Blood** | 0.37 (0.36–0.38) | 1.9 | 286 | 0.9 (0.9–1.0) |
-| ktfmt, all 3 modules | JetBrains 2.5.0 | 1.95 (1.85–2.05) | 4.9 | 2,350 | 4.4 (4.3–4.7) |
-| | **Blood** | 0.24 (0.23–0.26) | 0.8 | 133 | 2.9 (2.6–3.3) |
+| Element X, all 371 tasks | JetBrains 2.5.0 | 40.49 (39.40–41.52) | 249.6 | 6,264 | – |
+| | **Blood** | 11.42 (11.19–11.55) | 50.9 | 628 | – |
+| Pocket Casts, 74 of 78 tasks | JetBrains 2.5.0 | 40.13 (38.60–40.67) | 139.0 | 5,858 | – |
+| | **Blood** | 6.45 (6.32–6.64) | 28.0 | 506 | – |
+| Maestro, 19 of 20 modules | JetBrains 2.5.0 | 19.99 (19.91–20.37) | 22.9 | 2,406 | 26.89 (26.84–27.16) |
+| | **Blood** | 11.38 (11.21–11.45) | 5.1 | 251 | 18.92 (18.74–18.96) |
+| Suwayomi, 6 of 8 modules | JetBrains 2.5.0 | 9.53 (9.18–9.66) | 16.6 | 3,706 | 26.40 (26.28–26.73) |
+| | **Blood** | 1.35 (1.34–1.40) | 4.7 | 814 | 18.51 (18.32–18.55) |
+| Blixt Wallet, all modules | JetBrains 2.5.0 | 4.35 (4.22–4.39) | 14.2 | 4,742 | 19.18 (18.62–20.01) |
+| | **Blood** | 0.95 (0.91–1.23) | 3.6 | 182 | 16.02 (15.99–16.27) |
+| ktlint, 29 of 34 modules | JetBrains 2.5.0 | 3.79 (3.71–3.88) | 12.2 | 3,626 | 9.95 (9.82–10.30) |
+| | **Blood** | 0.58 (0.58–0.59) | 3.7 | 355 | 7.81 (7.74–8.43) |
+| OkHttp, 38 of 42 modules | JetBrains 2.5.0 | 2.64 (2.55–2.83) | 9.8 | 4,050 | 20.00 (19.98–20.35) |
+| | **Blood** | 0.70 (0.67–0.75) | 2.8 | 104 | 17.24 (15.47–17.43) |
+| KotlinPoet, all 7 modules | JetBrains 2.5.0 | 2.60 (2.49–2.71) | 7.8 | 2,796 | 3.12 (3.09–3.23) |
+| | **Blood** | 0.37 (0.36–0.38) | 1.9 | 286 | 0.93 (0.93–0.95) |
+| Nextcloud, 2 of 3 modules | JetBrains 2.5.0 | 1.96 (1.88–2.25) | 4.1 | 3,251 | 60.72 (60.56–61.02) |
+| | **Blood** | 0.62 (0.61–0.66) | 1.0 | 192 | 59.53 (58.82–62.05) |
+| ktfmt, all 3 modules | JetBrains 2.5.0 | 1.95 (1.85–2.05) | 4.9 | 2,350 | 4.43 (4.34–4.75) |
+| | **Blood** | 0.24 (0.23–0.26) | 0.8 | 133 | 2.85 (2.59–3.33) |
 
-- **OkHttp and ktlint are partial.** Only the modules that both compile are
-  measured. The project's own compiler builds the others, both times.
-- **OkHttp has no time for a clean build.** The four modules left out have 515
-  of its 727 files. The build took 17 to 43 seconds with ours and 20 to 44 with
-  JetBrains' compiler, at random.
+- **Six projects are partial.** The table says how many of their modules are
+  measured, or compile tasks for Pocket Casts: those that ours compiles. In
+  ktlint the others need the compiler plugin Poko, which ours doesn't have, and
+  in the rest ours refuses valid code. The project's own version of JetBrains'
+  compiler builds them, both times. They aren't in the first three columns, but
+  in the clean build. [README](../README.md#tested-apps) has the number of
+  files.
+- **Nextcloud** is measured with 81 of its 1,184 files. Ours refuses the app's
+  main module, which has the other 1,103. So its clean build says little about
+  the two compilers.
+- **Maestro** packs a jar for about ten seconds between two Kotlin tasks, with
+  both compilers. A compile task really ran for 9.98 seconds (9.92–10.36) with
+  JetBrains' compiler and 1.23 (1.21–1.30) with ours. In Nextcloud such other
+  work takes 0.3 of the 0.62 seconds with ours. The other projects weren't
+  affected that much.
+- **Element X and Pocket Casts** have only three runs, so JetBrains' daemon had
+  less time to warm up, as in Tasks.
+- **No time for a clean build** of Element X and Pocket Casts: those builds
+  reached the container's memory limit of 18 GB, with either compiler.
+- **The heap of Gradle's daemon** was 5 GB for Element X and Pocket Casts and 8
+  GB for OkHttp's clean builds, with both compilers. With 4 GB, Element X ran
+  out of memory and OkHttp's clean builds took 18 to 47 seconds with either
+  compiler. We don't use those.
+- **OkHttp's clean builds ended early**, after the three that count: JetBrains'
+  compiler failed once in `:mockwebserver3-junit5`, with "Symbol is declared in
+  an unnamed module which is not read by current module".
+- **Blixt's clean builds** don't build its C++ and JavaScript again. A first
+  build made those, with each compiler. The compile tasks and the clean builds
+  of Blixt, Suwayomi, Nextcloud and OkHttp are from two series each.
 - **ktlint** applies Poko's compiler plugin to every module. Ours leaves it out
   of the 29 measured ones, which don't use it. JetBrains' compiler loads it.
 - **Not within 10% at the end:** the compile tasks of OkHttp (12%) and ktfmt
-  (11%), and ktfmt's clean builds with ours (28%, still getting faster).
-- **The desktop's file indexer** used one core at the lowest priority during all
-  runs, with both compilers. So other programs could use two cores there before
-  a run.
+  (11%), of Nextcloud with JetBrains' compiler (20%, after 13 runs) and of Blixt
+  with ours (35%, one run of five was slower), and the clean builds of ktfmt
+  (29%, still getting faster) and OkHttp (13%) with ours.
+- **The files of the other compiler** were dropped from Linux's cache of files
+  before each run of Element X and of Blixt's clean builds, but not a compiler's
+  own ones. A compiler that ran twice in a row could find them there. Those runs
+  were at most 3% faster. Later, for Pocket Casts, Nextcloud and OkHttp's clean
+  builds, the files of both were dropped. Before, for the others, none were.
+- **The desktop's file indexer** used about one core at the lowest priority
+  during many runs, with both compilers. So other programs could use two cores
+  there before a run.
+
+### Runs of these series
+
+In the order in which they ran, after a first full build. The medians are those
+of the last five or three. Series that we repeated aren't here: some reached the
+memory limit, OkHttp's clean builds varied at random with 4 GB, and others had
+too few runs or were too far apart.
+
+| Project | Compiler | Kotlin compile tasks, s | Clean builds, s |
+| --- | --- | --- | --- |
+| Element X | JetBrains 2.5.0 | 41.52, 40.49, 39.40 | – |
+| Element X | Blood | 11.42, 11.19, 11.55 | – |
+| Pocket Casts | JetBrains 2.5.0 | 40.67, 40.13, 38.60 | – |
+| Pocket Casts | Blood | 6.64, 6.45, 6.32 | – |
+| Maestro | JetBrains 2.5.0 | 22.62, 24.56, 23.28, 20.37, 20.27, 19.99, 19.91, 19.98 | 26.84, 27.16, 26.89 |
+| Maestro | Blood | 11.68, 11.61, 14.07, 11.43, 11.45, 11.38, 11.30, 11.21 | 18.74, 18.96, 18.92 |
+| Suwayomi | JetBrains 2.5.0 | 12.41, 10.05, 10.49, 9.66, 9.59, 9.34, 9.53, 9.18 | 25.81, 26.54, 26.73, 26.40, 26.28 |
+| Suwayomi | Blood | 1.88, 1.38, 1.34, 1.34, 1.40, 1.35, 1.39, 1.35 | 18.34, 18.31, 18.32, 18.55, 18.51 |
+| Blixt Wallet | JetBrains 2.5.0 | 6.21, 4.86, 4.77, 4.72, 4.19, 4.28, 4.39, 4.22, 4.37, 4.35 | 22.62, 19.18, 18.62, 20.01 |
+| Blixt Wallet | Blood | 1.02, 0.93, 0.98, 0.91, 0.87, 1.23, 0.95, 1.05, 0.91, 0.91 | 17.78, 16.27, 16.02, 15.99 |
+| ktlint | JetBrains 2.5.0 | 5.46, 4.46, 4.11, 3.85, 3.88, 3.79, 3.71, 3.71 | 13.24, 10.30, 9.95, 9.82 |
+| ktlint | Blood | 0.64, 0.63, 0.59, 0.58, 0.59, 0.58, 0.58, 0.58 | 9.57, 8.43, 7.81, 7.74 |
+| OkHttp | JetBrains 2.5.0 | 3.97, 3.32, 2.88, 3.03, 2.68, 2.64, 2.66, 2.83, 2.62, 2.55 | 36.89, 22.56, 20.00, 19.98, 20.35 |
+| OkHttp | Blood | 0.72, 0.67, 0.80, 0.68, 0.69, 0.70, 0.75, 0.68, 0.70, 0.67 | 35.21, 32.89, 15.52, 17.24, 17.43, 15.47 |
+| KotlinPoet | JetBrains 2.5.0 | 4.07, 3.04, 2.93, 2.70, 2.60, 2.71, 2.50, 2.49 | 3.12, 3.09, 3.23 |
+| KotlinPoet | Blood | 0.38, 0.38, 0.37, 0.38, 0.37, 0.37, 0.36, 0.37 | 0.95, 0.93, 0.93 |
+| Nextcloud | JetBrains 2.5.0 | 3.58, 2.76, 2.35, 2.77, 2.23, 2.92, 2.19, 2.24, 1.98, 1.96, 1.94, 2.25, 1.88 | 60.56, 60.72, 61.02 |
+| Nextcloud | Blood | 0.75, 0.87, 0.63, 0.64, 0.65, 0.65, 0.62, 0.62, 0.62, 0.64, 0.66, 0.61, 0.62 | 62.99, 62.05, 58.82, 59.53 |
+| ktfmt | JetBrains 2.5.0 | 3.34, 2.77, 2.30, 2.33, 2.06, 1.96, 1.92, 1.95, 1.85, 2.05 | 8.63, 4.84, 5.12, 4.75, 4.34, 4.43 |
+| ktfmt | Blood | 0.23, 0.23, 0.24, 0.23, 0.23, 0.23, 0.24, 0.26, 0.23, 0.24 | 4.03, 3.61, 3.12, 3.33, 2.85, 2.59 |
+
+### Adjustments, the same for both compilers
+
+- **Suwayomi:** one cast in `DocumentationDsl.kt`, as JetBrains' 2.5.0 refuses
+  the original. A generator gets one more module on its class path, and the task
+  `ktlintFormat` is left out.
+- **Blixt:** one line of the build, so that it packs the JavaScript.
+- **OkHttp:** language and API version 2.2 instead of 2.1, which 2.5.0 doesn't
+  take any more.
+- **Suwayomi and Maestro:** the standard library 2.5.0 when they run.
 
 ### Unit tests of these projects
 
-They ended the same with both compilers, one by one, but with ours at
-`741b4d031`. The only difference between the compiler there and at the measured
-commit is [#600](https://github.com/smolcars/bloody-kotlin/pull/600), which
-fixes a class in OkHttp's `:okhttp-testing-support` that the JVM refuses to
-load. We didn't run the tests at the measured commit. Some of OkHttp's probably
-fail there: with a `main` from an hour before it, 14 did, and one test process
-hung.
+They ended the same with both compilers, one by one, but except in Element X and
+Blixt with ours at `741b4d031`. The only difference between the compiler there
+and at the measured commit is
+[#600](https://github.com/smolcars/bloody-kotlin/pull/600), which fixes a class
+in OkHttp's `:okhttp-testing-support` that the JVM refuses to load. We didn't
+run these tests at the measured commit. Some of OkHttp's probably fail there:
+with a `main` from an hour before it, 14 did, and one test process hung.
 
 | Project | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |
-| OkHttp | 4,686 | 0 | 207 |
-| KotlinPoet | 1,150 | 0 | 67 |
-| ktfmt | 1,642 | 0 | 0 |
+| Element X | 5,031 | 0 | 16 |
 | ktlint | 4,972 | 1 | 9 |
+| OkHttp | 4,686 | 0 | 207 |
+| Pocket Casts | 4,494 | 0 | 0 |
+| ktfmt | 1,642 | 0 | 0 |
+| Maestro | 1,539 | 0 | 8 |
+| KotlinPoet | 1,150 | 0 | 67 |
+| Nextcloud | 807 | 0 | 3 |
+| Suwayomi | 624 | 0 | 11 |
+| Blixt Wallet | 8 | 0 | 0 |
 
+- **Partial projects:** JetBrains' compiler built the modules left out here too.
+  In Nextcloud that's the app that the tests run against, and in Suwayomi the
+  test code of `:server`.
 - **OkHttp:** 942 of the passed tests and 28 of the skipped ones are in the
   measured modules. The rest are those of `:okhttp`. JetBrains' compiler built
   that module and its tests both times.
 - **ktlint:** ours compiled all tests. They ran against the five modules left
   out as JetBrains' compiler built them. The one that fails does so with both.
+- **Android apps:** only the debug variant that is measured.
 - **Not run with either:** OkHttp's `java9Test`, ktlint's `testOnJdk17` and
   `testOnJdk21`, ktfmt's `traceNativeImageTests` and tests that need a device.
 

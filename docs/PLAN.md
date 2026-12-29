@@ -223,6 +223,9 @@ that returns one. None has a fix planned yet.
 
 **Different results at run time**
 
+- A property named like a field that the compiler adds, such as `this$0` in an inner class,
+  `$$delegate_0` beside a delegation or `$$delegatedProperties` beside a delegated property,
+  gives a class with two such fields, which can't be loaded. JetBrains' renames one of them.
 - `{ q: Any -> q is E && x == q }(b)`, a lambda called at once with a `b` of an enum `E`, asks
   the `equals` of `x`, where JetBrains' compares by identity.
 - A loop that assigns `var u = a`, with `a` smart cast to an enum `E`, ends the smart cast of `u`,

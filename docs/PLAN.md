@@ -493,6 +493,9 @@ that returns one. None has a fix planned yet.
   RETURN_TYPE_MISMATCH_ON_INHERITANCE.
 - `x.a().size` for an `x` of a class that inherits `String[] a()` from Java and `fun a(): Array<out String?>?`
   from a Kotlin interface.
+- `x.l()[0].length` for a Java interface that overrides `fun l(): MutableList<String?>` of a
+  Kotlin one with `List<String> l()`. The elements are `String?` for JetBrains' and `String!`
+  for ours. The same for an iterator, a map and an array.
 - `x[0]` as a `String` for an `x: Collection<String>` after `if (x is List<*>)`. Ours takes the
   arguments from `x`, as for `is List`, where JetBrains' has a `List<*> & Collection<String>`
   and reads an `Any?`. A cast of `x` to a `List<String>` is redundant to ours.

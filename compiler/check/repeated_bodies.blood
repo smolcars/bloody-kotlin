@@ -1,0 +1,163 @@
+/// Checks the body of a lambda again. The inference in infer/ checks one before it knows whether it can solve the call. If it can't, the older rules may want another type of the body.
+/// A check rewrites the tree and notes what it finds, so the next one starts from how the body was written and from what was known then. Otherwise it would miss errors, or give wrong code.
+namespace check
+
+/// What a check of a body started from, and what it made
+@derive(Copy)
+struct FirstCheck {
+    known: KnownThere
+    body: Option<syntax.BlockPtr>
+    made: MadeByCheck
+}
+
+/// What is known of the variables at a place in the code
+@derive(Copy)
+struct KnownThere {
+    narrows: arena.Row<ScopeNarrows>
+    /// Only for a body that assigns variables of the code around it. No other one changes this.
+    values: Option<KnownValues>
+}
+
+/// Which variables share values, and what is assigned to them
+@derive(Copy)
+struct KnownValues {
+    aliased: arena.Table<types.VarSymPtr, bool>
+    alias_changes: arena.Row<check.AliasChange>
+    same_as: arena.Table<check.FlowKey, arena.Row<check.Narrow>>
+    implied: arena.Table<types.VarSymPtr, arena.Row<check.Narrow>>
+    conditions: arena.Table<types.VarSymPtr, [arena.Row<check.Narrow>; 2]>
+    nested_assignments: arena.Table<types.VarSymPtr, arena.Row<types.Type>>
+    frame_assignments: arena.Table<check.VarFrame, arena.Row<types.Type>>
+}
+
+@derive(Copy)
+struct ScopeNarrows { place: check.Scope, narrows: arena.Row<check.Narrow> }
+
+/// What a check adds to the file and to the function around
+@derive(Copy)
+struct MadeByCheck {
+    classes: arena.Row<syntax.ClassDeclPtr> = arena.Row {}
+    calls: arena.Row<check.LocalCall> = arena.Row {}
+    /// The names that it numbered, and how many names were numbered at its end
+    names: arena.Row<arena.Bytes> = arena.Row {}
+    all_names: i64 = 0
+}
+
+/// How much there was of that
+@derive(Copy)
+struct MadeBefore { classes: i64, calls: i64, names: i64 }
+
+/// Keeps how the body of `l` is written and what is known before its first check. None if it was checked before.
+fn CheckerPtr.start_first_check(c: CheckerPtr, l: syntax.LambdaPtr) -> Option<FirstCheck> needs { arena.Memory } {
+    let notes = c.call_notes().get()
+    if notes.first_checks.has(l) { return .None }
+    notes.written.keep(body_parts(l))
+    let does_assign = c.assigned_vars(arena.Row.of_known([syntax.BlockPtr.node_of(l.get().body)])).len() > 0
+    .Some(FirstCheck { known: c.known_here(does_assign).duplicate(), body: l.get().body, made: MadeByCheck {} })
+}
+
+/// Checks the body of `x` again, which `first` tells of.
+fn CheckerPtr.check_as_written(c: CheckerPtr, x: syntax.LambdaPtr, w: check.LambdaWant, first: FirstCheck) -> check.CheckedLambda needs { arena.Memory } {
+    c.drop_old_captures(x)
+    x.update { it => it.body = first.body }
+    c.forget_records(c.call_notes().get().written.restore(body_parts(x)))
+    c.call_notes().get().bodies.remove(x)
+    c.get().lambda_notes.unit_results.remove(x)
+    c.forget_made(first.made)
+    // Other code may have been checked since, so what is known after both isn't what this check leaves.
+    let known = c.known_here(first.known.values.is_some())
+    c.set_known(first.known.duplicate())
+    let before = c.made_before()
+    let checked = c.check_lambda1(x, w)
+    c.set_known(known)
+    c.call_notes().get().first_checks.set(x, FirstCheck { made: c.made_since(before), ..first })
+    checked
+}
+
+/// The parameters and the body of `l`
+priv fn body_parts(l: syntax.LambdaPtr) -> Vec<(syntax.RecordKind, u32)> needs { arena.Memory } {
+    let parts: Vec<(syntax.RecordKind, u32)> = []
+    for p in l.get().params.view() {
+        let h: u32 = p.h
+        parts.push((.LambdaParam, h))
+    }
+    if l.get().body is .Some(body) { parts.push((.Block, body.as_node().id())) }
+    parts
+}
+
+priv fn CheckerPtr.known_here(c: CheckerPtr, with_values: bool) -> KnownThere needs { arena.Memory } {
+    let narrows = arena.Row<ScopeNarrows> {}
+    let place = c.get().state.r#scope
+    while !place.is_empty() {
+        narrows.push(ScopeNarrows { place, narrows: place.narrows().clipped() })
+        place = place.parent()
+    }
+    if !with_values { return KnownThere { narrows, values: .None } }
+    let flow = c.get().flow
+    let values = KnownValues {
+        aliased: flow.aliased, alias_changes: flow.alias_changes.clipped(), same_as: flow.same_as, implied: flow.implied, conditions: flow.conditions,
+        nested_assignments: flow.nested_assignments, frame_assignments: flow.frame_assignments
+    }
+    KnownThere { narrows, values: .Some(values) }
+}
+
+/// The same with tables of its own.
+priv fn KnownThere.duplicate(k: KnownThere) -> KnownThere needs { arena.Memory } {
+    let .Some(v) = k.values else { return k }
+    // An assignment removes elements of these lists in place.
+    let same_as = v.same_as.duplicate()
+    let walk = v.same_as.walk()
+    while walk.next() is .Some((key, same)) { same_as.set(key, same.duplicate()) }
+    let values = KnownValues {
+        aliased: v.aliased.duplicate(), same_as, implied: v.implied.duplicate(), conditions: v.conditions.duplicate(),
+        nested_assignments: v.nested_assignments.duplicate(), frame_assignments: v.frame_assignments.duplicate(), ..v
+    }
+    KnownThere { narrows: k.narrows, values: .Some(values) }
+}
+
+priv fn CheckerPtr.set_known(c: CheckerPtr, known: KnownThere) needs { arena.Memory } {
+    for of_scope in known.narrows.view() { of_scope.place.set_narrows(of_scope.narrows) }
+    let .Some(values) = known.values else { return }
+    c.update { it =>
+        it.flow.aliased = values.aliased
+        it.flow.alias_changes = values.alias_changes
+        it.flow.same_as = values.same_as
+        it.flow.implied = values.implied
+        it.flow.conditions = values.conditions
+        it.flow.nested_assignments = values.nested_assignments
+        it.flow.frame_assignments = values.frame_assignments
+    }
+}
+
+fn CheckerPtr.made_before(c: CheckerPtr) -> MadeBefore needs { arena.Memory } {
+    MadeBefore { classes: c.get().file.get().anon.len(), calls: c.local_calls_here().len(), names: c.call_notes().get().numbered.len() }
+}
+
+fn CheckerPtr.made_since(c: CheckerPtr, before: MadeBefore) -> MadeByCheck needs { arena.Memory } {
+    let numbered = c.call_notes().get().numbered
+    MadeByCheck {
+        classes: c.get().file.get().anon.from(before.classes).duplicate(), calls: c.local_calls_here().from(before.calls).duplicate(),
+        names: numbered.from(before.names).duplicate(), all_names: numbered.len()
+    }
+}
+
+priv fn CheckerPtr.local_calls_here(c: CheckerPtr) -> arena.Row<check.LocalCall> needs { arena.Memory } { if c.get().state.local_calls is .Some(calls) { calls.get() } else { arena.Row {} } }
+
+/// Takes what an earlier check of a body made from the file and the function around.
+priv fn CheckerPtr.forget_made(c: CheckerPtr, made: MadeByCheck) needs { arena.Memory } {
+    if made.classes.len() > 0 {
+        let left = c.get().file.get().anon.duplicate().remove_matching({ d => made.classes.contains(d) })
+        c.get().file.update { it => it.anon = left }
+    }
+    if made.calls.len() > 0 && c.get().state.local_calls is .Some(calls) {
+        calls.set(calls.get().duplicate().remove_matching({ call => made.calls.any_match({ old => old.frame == call.frame && old.chain.at == call.chain.at }) }))
+    }
+    // Names that were numbered after these keep their numbers, and so do these then.
+    if made.all_names != c.call_notes().get().numbered.len() { return }
+    for name in made.names.view() {
+        let number = c.get().anonymous_counts.get(name)
+        c.get().file.get().named.remove(arena.Bytes.of("${name.to_str()}$$${number}"))
+        c.get().anonymous_counts.set(name, number - 1)
+    }
+    c.call_notes().update({ mut notes => notes.numbered.truncate(made.all_names - made.names.len()) })
+}

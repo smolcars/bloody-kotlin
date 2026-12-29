@@ -11,7 +11,7 @@ pub struct SuspendPoint {
     /// Nil in the copy of an inline function.
     function: types.FunSymPtr = types.FunSymPtr {}
     /// The locals with the values that were on the stack before the call.
-    stack: arena.Row<i64> = arena.Row<i64> {}
+    stack: arena.Row<Option<u64>> = arena.Row {}
     /// The code around puts these values back itself.
     restores_late: bool = false
     /// The call has its last argument already.
@@ -78,16 +78,9 @@ pub fn GenPtr.suspendStart(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSym
     let point = SuspendPoint { sm, call: x, function: f }
     match sm.get().form() {
         .Tail => { if x.is_nil() || !sm.get().tails.get(x) { rt.panic(arena.Bytes.of("suspension point ${f.get().name.to_str()} is not a tail call")) } }
-        .StateMachine => {
-            let (stack, is_moved) = g.get().code.Spill()
-            if !is_moved { rt.panic(arena.Bytes.of("a suspension point in the arguments of a constructor call")) }
-            point.stack = stack
-        }
-        .ForInliners => {
-            // The state machine that kotlinc's inliner makes needs an empty stack too.
-            let (stack, is_moved) = g.get().code.Spill()
-            if is_moved { point.stack = stack }
-        }
+        .StateMachine => { point.stack = required(g.store_above(0), "a suspension point in the arguments of a constructor call") }
+        // The state machine that kotlinc's inliner makes needs an empty stack too.
+        .ForInliners => { point.stack = g.store_above(0) ?? arena.Row {} }
     }
     let p = arena.Ref.new(point)
     sm.update({ mut s => s.points = s.points.with(p) })
@@ -159,24 +152,24 @@ pub fn GenPtr.suspendEnd(g: codegen.GenPtr, p: arena.Ref<SuspendPoint>) needs { 
 /// Follows each call of a method. If a suspension point waits for its call, then what comes after that comes right behind it.
 fn GenPtr.called(g: codegen.GenPtr) needs { arena.Memory } {
     let .Some(p) = g.get().waiting else { return }
-    if !g.get().code.Reachable() { return }
+    if !g.is_reachable() { return }
     g.update { it => it.waiting = .None }
     g.suspended(p)
 }
 
 /// Calls a method.
 pub fn GenPtr.invoke(g: codegen.GenPtr, op: u8, owner: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
-    g.get().code.Invoke(op, owner, name, descriptor)
+    g.write_call(op, owner.view(), name.view(), descriptor.view())
     g.called()
 }
 
 /// Calls a method of an interface: a virtual one or a static one.
 pub fn GenPtr.invokeInterface(g: codegen.GenPtr, owner: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
-    g.get().code.InvokeInterface(owner, name, descriptor)
+    g.write_interface_call(jvm.INVOKEINTERFACE, owner.view(), name.view(), descriptor.view())
     g.called()
 }
 pub fn GenPtr.invokeStaticInterface(g: codegen.GenPtr, owner: arena.Bytes, name: arena.Bytes, descriptor: arena.Bytes) needs { arena.Memory } {
-    g.get().code.InvokeStaticInterface(owner, name, descriptor)
+    g.write_interface_call(jvm.INVOKESTATIC, owner.view(), name.view(), descriptor.view())
     g.called()
 }
 
@@ -218,9 +211,9 @@ priv fn GenPtr.finish_suspension(g: codegen.GenPtr, p: SuspendPoint) needs { are
     if p.stack.len() > 0 && !p.restores_late {
         let result = g.new_local(OBJECT_DESCRIPTOR)
         g.local(jvm.ASTORE, result)
-        g.get().code.Unspill(p.stack)
+        g.load_back(p.stack)
         g.local(jvm.ALOAD, result)
-        g.get().code.Retire(result)
+        g.retire(result)
     }
     g.result_of(p)
 }
@@ -259,10 +252,10 @@ fn GenPtr.fromObject(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
 pub fn GenPtr.ret(g: codegen.GenPtr, t: types.Type) needs { arena.Memory } {
     if g.get().compose is .Some(compose) && !g.in_lambda() {
         g.endGroups(0)
-        if !compose.get().end.is_nil() {
+        if compose.get().end is .Some(end) {
             // Goes to the end of the restart group with nothing else on the stack.
-            g.get().code.PopTo(0)
-            return g.get().code.Jump(jvm.GOTO, compose.get().end)
+            g.pop_to(0)
+            return g.branch(jvm.GOTO, end)
         }
     }
     let .Some(sm) = g.get().sm else { return g.op(returnOp(t)) }
@@ -321,10 +314,9 @@ pub fn GenPtr.inlineSuspend(g: codegen.GenPtr, kind: i64, p: Option<arena.Ref<Su
         .Tail => { return .None }
         .StateMachine => {}
     }
-    let code = g.get().code
-    if !code.Reachable() { rt.panic(arena.Bytes.of("a suspension point of an inlined function outside a state machine")) }
+    if !g.is_reachable() { rt.panic(arena.Bytes.of("a suspension point of an inlined function outside a state machine")) }
     if kind == BEFORE_SUSPENSION {
-        let started = arena.Ref.new(SuspendPoint { sm, before: code.Assigned() })
+        let started = arena.Ref.new(SuspendPoint { sm, before: g.assigned() })
         g.save_locals(started)
         return .Some(started)
     }
@@ -336,10 +328,10 @@ pub fn GenPtr.inlineSuspend(g: codegen.GenPtr, kind: i64, p: Option<arena.Ref<Su
     // The code of an intrinsic such as suspendCoroutine has locals of its own between the markers, which the frames behind it still describe. They get a value on resuming, but nothing may read it (see check_dropped).
     let point = started.get()
     let before = point.before.view()
-    for slot in code.Assigned().view() {
+    for slot in g.assigned().view() {
         if before.any({ s => s == slot }) { continue }
         point.temporaries = point.temporaries.with(slot)
-        point.zeroed = point.zeroed.with(ZeroedLocal { slot, descriptor: code.LocalDesc(slot) })
+        point.zeroed = point.zeroed.with(ZeroedLocal { slot, descriptor: g.descriptor_of(slot) })
     }
     started.set(point)
     g.resume_here(started)
@@ -349,7 +341,7 @@ pub fn GenPtr.inlineSuspend(g: codegen.GenPtr, kind: i64, p: Option<arena.Ref<Su
 /// Ends the call of an inline suspend function that was copied in place of `x`. Its result, an object, is on the stack.
 pub fn GenPtr.inlinedSuspend(g: codegen.GenPtr, x: syntax.CallPtr) needs { arena.Memory } {
     let .Some(p) = g.point_of(x) else { return }
-    if !p.get().is_inline || !g.get().code.Reachable() { return }
+    if !p.get().is_inline || !g.is_reachable() { return }
     // The markers of the body stay in a copy for inliners.
     if p.get().sm.get().form() is .Tail { g.suspended(p) } else { g.finish_suspension(p.get()) }
 }
@@ -386,9 +378,9 @@ pub fn GenPtr.suspendIntrinsic(g: codegen.GenPtr, x: syntax.CallPtr) needs { are
     }
     g.pass_continuation(p)
     g.inlineLambda(lambda)
-    if g.get().code.Reachable() { g.suspended(p) }
+    if g.is_reachable() { g.suspended(p) }
     g.suspendEnd(p)
-    if g.get().code.Reachable() { g.coerce(types.jvm_ret(x.get().sym), x.get().expr_base.t) }
+    if g.is_reachable() { g.coerce(types.jvm_ret(x.get().sym), x.get().expr_base.t) }
 }
 
 /// Calls an operator function without parameters, such as `iterator()`, `hasNext()` and `next()` of a loop, on the receiver of type `t` that `load` pushes.

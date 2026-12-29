@@ -40,6 +40,7 @@ priv fn Member.new(owner: types.ClassSymPtr, f: types.FunSymPtr) -> Member needs
 }
 
 fn Member.synthetic(m: Member) -> u16 { if m.is_hidden { 4096 } else { 0 } }
+priv fn Member.varargs(m: Member) -> u16 needs { arena.Memory } { if m.f is .Some(f) { varargs_flag_of(f) } else { 0 } }
 priv fn Member.is_suspend(m: Member) -> bool needs { arena.Memory } { m.f is .Some(f) && f.get().suspend }
 priv fn Member.is_same_method(m: Member, other: Member) -> bool needs { arena.Memory } { m.name.eq(other.name) && m.descriptor.eq(other.descriptor) }
 priv fn Member.key(m: Member) -> Vec<u8> needs { arena.Memory } { joined([m.name.view(), m.descriptor.view()]) }
@@ -62,28 +63,29 @@ priv fn Member.parameter_types(m: Member) -> Vec<types.Type> needs { arena.Memor
     all
 }
 
+/// The name in Kotlin. A library's accessor has the hash of its value classes behind it.
+priv fn Member.written_name(m: Member) -> arena.Bytes needs { arena.Memory } {
+    let name = if m.f is .Some(f) { f.get().name } else { m.name }
+    if ends_with_hash(name.view()) { name.sub(0, name.len() - 8) } else { name }
+}
+
 /// Whether the member overrides `other`, one of the same name from an interface that its own extends: it does if both take the same types as `class` sees
 /// them. So a `p(x: String)` overrides the `p(x: T)` of a `Base<String>`, but a `p(x: Number)` is another function, and so is a `p(x: Int)` for a `Base<Int?>`.
 priv fn Member.overrides_in(m: Member, other: Member, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
-    // An accessor without a body, or a stub for Compose.
-    let f = m.f ?? { return true }
-    let g = other.f ?? { return true }
-    let known = supertype_arguments(class, m.owner)
-    let known_there = supertype_arguments(class, other.owner)
-    let own = f.get().type_params
-    let others = g.get().type_params
-    if own.len() == others.len() {
-        // The functions' own type parameters are the same if they have the same bounds, in any order.
-        let renamed = [types.Arg { t: types.param_type(p) } for p in others.view()]
-        known = known.with(Substitution.of(own.view(), renamed))
+    let (f, g) = (m.function(), other.function())
+    let (own, others) = (f.get().type_params.view(), g.get().type_params.view())
+    if own.len() != others.len() { return false }
+    // The functions' own type parameters are the same if they have the same bounds, in any order. Those of Java aren't what Kotlin sees.
+    let (copies, known) = supertype_arguments(class, m.owner).over(own)
+    let known_there = supertype_arguments(class, other.owner).with(Substitution.of(others, [types.Arg { t: types.param_type(p) } for p in copies]))
+    if !(other.owner is .Some(owner) && check.is_java_class(owner)) {
         for i in 0..own.len() {
-            let bounds = [known.apply(b) for b in own.at(i).get().bounds.view()]
-            let bounds_there = [known_there.apply(b) for b in others.at(i).get().bounds.view()]
+            let bounds = copies[i].get().bounds.view()
+            let bounds_there = [known_there.apply(b) for b in others[i].get().bounds.view()]
             if !are_bounds_among(bounds, bounds_there) || !are_bounds_among(bounds_there, bounds) { return false }
         }
     }
-    let taken = bridge_params(f)
-    let taken_there = bridge_params(g)
+    let (taken, taken_there) = (bridge_params(f), bridge_params(g))
     if taken.len() != taken_there.len() { return false }
     for i in 0..taken.len() {
         if !is_same_parameter(known.apply(taken.at(i).get().type), known_there.apply(taken_there.at(i).get().type)) { return false }
@@ -97,13 +99,17 @@ priv fn are_bounds_among(bounds: [types.Type], others: [types.Type]) -> bool nee
     true
 }
 
-/// Whether parameters of these types are the same for an override. Java's `T` of an `Int` is both an `Int` and an `Int?`.
+/// Whether parameters of these types are the same for an override. JetBrains' compiler refuses functions that differ only in what the JVM doesn't see, such as
+/// the `T` of a `List<T>`. But it keeps apart the types that have one descriptor beside others: a type parameter and its bound, a value class and what it
+/// holds, and arrays of these. Java's `T` of an `Int` is both an `Int` and an `Int?`.
 priv fn is_same_parameter(a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
-    if (a.is_platform || b.is_platform) && has_one_descriptor(a.non_null(), b.non_null()) { return true }
-    has_one_descriptor(a, b)
-}
-
-priv fn has_one_descriptor(a: types.Type, b: types.Type) -> bool needs { arena.Memory } {
+    if a.is_platform || b.is_platform { return is_same_parameter(a.non_null(), b.non_null()) }
+    if a.is_param() || b.is_param() { return a.is_param() && b.is_param() && a.param() == b.param() && a.is_nullable == b.is_nullable }
+    if (types.is_value(a) || types.is_value(b)) && (a.class != b.class || a.is_nullable != b.is_nullable) { return false }
+    if a.is_array() && b.is_array() {
+        let (items, others) = (arguments(a), arguments(b))
+        if items.len() == 1 && others.len() == 1 { return is_same_parameter(items[0].t.non_null(), others[0].t.non_null()) }
+    }
     let one = parameter_descriptor(a) ?? { return true }
     let other = parameter_descriptor(b) ?? { return true }
     one.eq(other)
@@ -179,9 +185,16 @@ priv fn add_default_interfaces(mut found: Vec<types.ClassSymPtr>, class: types.C
     }
 }
 
-/// The names and descriptors of the members, abstract or not, that an interface and those it inherits declare.
-priv fn add_declared(mut declared: Set<Vec<u8>>, class: types.ClassSymPtr) needs { arena.Memory } {
-    for i in with_default_interfaces(class) { for m in own_members(i) { let _ = declared.insert(m.key()) } }
+/// Adds the members, abstract or not, that an interface and those it inherits declare, by their names.
+priv fn add_declared(mut declared: Map<str, Vec<Member>>, class: types.ClassSymPtr) needs { arena.Memory } {
+    for i in with_default_interfaces(class) {
+        for m in own_members(i) {
+            let name = m.written_name().to_str()
+            let known = declared.get(name) ?? []
+            known.push(m)
+            declared.insert(name, known)
+        }
+    }
 }
 
 /// The members with bodies that an interface has as default methods: its own first, then those that it inherits and doesn't override.
@@ -203,13 +216,15 @@ priv fn has_other_result(own: [Member], m: Member) -> bool needs { arena.Memory 
     false
 }
 
-/// Whether an inherited member has, as `class` sees it, the descriptor of a declared one, which overrides it with the type arguments
-/// in place: `test(String)` in a subinterface of `Foo<String>` overrides `test(T)` of `Foo<T>`.
-priv fn is_overridden(declared: Set<Vec<u8>>, class: types.ClassSymPtr, m: Member) -> bool needs { arena.Memory } {
-    let f = m.f ?? { return false }
-    let owner = m.owner ?? { return false }
-    let descriptor = inherited_descriptor(class, owner, f, true)
-    !descriptor.eq(m.descriptor) && declared.contains(joined([m.name.view(), descriptor.view()]))
+/// The declared members that override the inherited `m` with another descriptor, as `class` sees them: `test(String)` in a subinterface of `Foo<String>`
+/// overrides `test(T)` of `Foo<T>`.
+priv fn overrides_of(m: Member, declared: Map<str, Vec<Member>>, class: types.ClassSymPtr) -> Vec<Member> needs { arena.Memory } {
+    let owner = m.owner ?? { return [] }
+    if m.f.is_none() { return [] }
+    [o for o in declared.get(m.written_name().to_str()) ?? [] if !o.descriptor.eq(m.descriptor) && (
+        // An abstract property has neither a function nor an owner here.
+        if o.owner is .Some(by) { by != owner && by.is_subclass_of(owner) && o.overrides_in(m, class) } else { o.descriptor.eq(m.descriptor_in(class, true)) }
+    )]
 }
 
 /// The descriptor of a member as a class that inherits it sees it.
@@ -247,9 +262,9 @@ pub fn GenPtr.compatible_default_impls(g: codegen.GenPtr, d: syntax.ClassDeclPtr
     if written.is_some() && !class.get().jvm_compat { return written }
     if !d.get().interface || !class.get().jvm_compat { return .None }
     let own = own_members(class)
-    let declared: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let declared = Map.new<str, Vec<Member>>()
     add_declared(mut declared, class)
-    let inherited = [m for m in members_with_bodies(class) if m.owner != .Some(class) && !has_other_result(own, m) && !is_overridden(declared, class, m)]
+    let inherited = [m for m in members_with_bodies(class) if m.owner != .Some(class) && !has_other_result(own, m) && overrides_of(m, declared, class).is_empty()]
     let has_bodies = !inherited.is_empty()
     let with_defaults = false
     for m in own {
@@ -307,7 +322,7 @@ priv fn GenPtr.default_impls_method(g: codegen.GenPtr, all: DefaultImpls, m: Mem
     }
     let accessor = joined(["access$", m.name.view(), "$$jd"])
     let accessor_descriptor = with_first_param(called.view(), this.view())
-    let _ = g.begin_in(all.interface, 4105, accessor, accessor_descriptor)
+    let _ = g.begin_in(all.interface, 4105 | m.varargs(), accessor, accessor_descriptor)
     g.local(jvm.ALOAD, g.new_local(this.view()))
     g.inherited_arguments(called.view(), m.descriptor.view())
     g.call_special_interface(interface, m.name.view(), m.descriptor.view())
@@ -315,7 +330,7 @@ priv fn GenPtr.default_impls_method(g: codegen.GenPtr, all: DefaultImpls, m: Mem
     g.return_as(jvm_result(called.view()))
     g.check()
     let with_this = with_first_param(descriptor.view(), this.view())
-    let method = g.begin_in(all.impls, 9 | m.synthetic(), m.name.view(), with_this)
+    let method = g.begin_in(all.impls, 9 | m.synthetic() | m.varargs(), m.name.view(), with_this)
     name_params(method, [this_parameter()])
     if !m.is_hidden && m.f is .Some(f) { g.sign_inherited(method, all.class, m.owner, f, descriptor.view()) }
     if m.line > 0 { g.start_line(m.line) }
@@ -389,7 +404,7 @@ pub fn GenPtr.write_default_impls(g: codegen.GenPtr, d: syntax.ClassDeclPtr, bod
         let own = fun_desc(f).view()
         let of = forwarder.of.get().name.view()
         let descriptor = inherited_descriptor(class, forwarder.of, f, true)
-        let method = g.begin_in(impls, 9, f.jvm().view(), with_first_param(descriptor.view(), this.view()))
+        let method = g.begin_in(impls, 9 | varargs_flag_of(f), f.jvm().view(), with_first_param(descriptor.view(), this.view()))
         g.sign_inherited(method, class, .Some(forwarder.of), f, descriptor.view())
         composable_mark(method, f)
         g.local(jvm.ALOAD, g.new_local(this.view()))
@@ -417,11 +432,11 @@ pub fn GenPtr.default_bridges(g: codegen.GenPtr, d: syntax.ClassDeclPtr, file: a
     let bridged = Bridged { class, file }
     let super = class.get().super
     let interfaces = [i for i in class.get().interfaces.view() if i.get().jvm_default]
-    let declared: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let declared = Map.new<str, Vec<Member>>()
     for i in interfaces { add_declared(mut declared, i) }
     let bodies = [members_with_bodies(i) for i in interfaces]
     let inherited: Vec<Member> = []
-    let overridden: Vec<Member> = []
+    let overridden: Vec<(Member, Member)> = []
     for i in 0..interfaces.len() {
         if super is .Some(super) && super.is_subclass_of(interfaces[i]) { continue }
         for m in bodies[i] {
@@ -429,8 +444,9 @@ pub fn GenPtr.default_bridges(g: codegen.GenPtr, d: syntax.ClassDeclPtr, file: a
             let is_hidden_by = false
             for j in 0..interfaces.len() { is_hidden_by = is_hidden_by || interfaces[j] != interfaces[i] && has_override(bodies[j], m) }
             if is_hidden_by { continue }
-            if is_overridden(declared, class, m) {
-                overridden.push(m)
+            let overrides = overrides_of(m, declared, class)
+            if !overrides.is_empty() {
+                for o in overrides { overridden.push((m, o)) }
                 continue
             }
             let descriptor = m.descriptor_in(class, true)
@@ -443,8 +459,8 @@ pub fn GenPtr.default_bridges(g: codegen.GenPtr, d: syntax.ClassDeclPtr, file: a
         }
     }
     // Callers through the interface use the erased descriptor of an overridden member.
-    for m in overridden {
-        let descriptor = inherited_descriptor(class, rt.known(m.owner, "interface of an inherited member"), m.function(), true)
+    for (m, o) in overridden {
+        let descriptor = o.descriptor_in(class, true)
         if bridged.has(m.name, descriptor) && !bridged.has(m.name, m.descriptor) { g.erased_bridge(bridged, m.name, m.descriptor, descriptor) }
     }
     inherited
@@ -460,14 +476,14 @@ priv fn has_override(bodies: [Member], m: Member) -> bool needs { arena.Memory }
 
 /// Writes a bridge that calls an interface's default method.
 priv fn GenPtr.default_bridge(g: codegen.GenPtr, b: Bridged, line: i64, interface: types.ClassSymPtr, m: Member, descriptor: arena.Bytes) needs { arena.Memory } {
-    let varargs = if m.f is .Some(f) { varargs_flag_of(f) } else { 0 }
-    let method = g.begin_in(b.file, 65 | m.synthetic() | varargs, m.name.view(), descriptor.view())
+    let method = g.begin_in(b.file, 65 | m.synthetic() | m.varargs(), m.name.view(), descriptor.view())
     let known = if m.owner is .Some(owner) { supertype_arguments(b.class, .Some(owner)) } else { Substitution {} }
     if !m.is_hidden && m.f is .Some(f) && m.owner.is_some() {
         g.sign_with(method, f, function_declaration(f), descriptor.view(), types.INVALID_TYPE, f.get().params.view(), known)
     }
     g.copy_member_annotations(method, m, 0)
     if !m.is_hidden {
+        if m.f is .Some(f) { known = known.over(f.get().type_params.view()).1 }
         write_nullness(.Member(method), if m.is_suspend() { types.Type.nullable(types.ANY_TYPE) } else { known.apply(m.result) })
         let all = m.parameter_types()
         for i in 0..all.len() { write_nullness(.Parameter(method, i), known.apply(all[i])) }
@@ -597,7 +613,8 @@ priv fn is_bridge_of_overload(owner: types.ClassSymPtr, m: Member, descriptor: a
         for other in own_members(s) {
             if !other.name.eq(m.name) || !other.descriptor.eq(descriptor) { continue }
             is_found = true
-            is_overridden = is_overridden || m.overrides_in(other, owner)
+            // Only an abstract property of the program has no function.
+            is_overridden = is_overridden || other.f.is_none() || m.overrides_in(other, owner)
         }
         !is_overridden
     })

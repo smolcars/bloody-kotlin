@@ -349,6 +349,268 @@ fun show(vararg classes: Class<*>) {
     }
 }
 fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: value classes beside what they hold
+// FILE: Main.kt
+@JvmInline value class V(val s: String)
+@JvmInline value class W(val v: V)
+interface Base<T> {
+    fun p(x: T) = "B"
+    fun two(a: Int, x: T) = "B2"
+    val T.e get() = "Be"
+    var T.w: Int get() = 1; set(v) { println("Base sets $v") }
+    fun array(x: Array<T>) = "Ba"
+    suspend fun s(x: T) = "Bs"
+    fun d(x: T, y: Int = 1) = "Bd$y"
+}
+interface I : Base<V> {
+    fun p(x: String) = "I"
+    fun two(a: Int, x: String) = "I2"
+    val String.e get() = "Ie"
+    var String.w: Int get() = 2; set(v) { println("I sets $v") }
+    fun array(x: Array<String>) = "Ia"
+    suspend fun s(x: String) = "Is"
+    fun d(x: String, y: Int = 1) = "Id$y"
+}
+interface J : Base<V> {
+    override fun p(x: V) = "J"
+    fun p(x: String) = "Js"
+    override val V.e get() = "Je"
+    val String.e get() = "Jes"
+    override fun array(x: Array<V>) = "Ja"
+    fun array(x: Array<String>) = "Jas"
+    override fun d(x: V, y: Int) = "Jd$y"
+    fun d(x: String, y: Int = 1) = "Jds$y"
+}
+interface K : Base<V?> { fun p(x: String?) = "K"; fun p(x: V) = "Kv" }
+interface L : Base<W> { fun p(x: V) = "L"; fun p(x: String) = "Ls" }
+interface M : Base<UInt> { override fun p(x: UInt) = "M"; fun p(x: Int) = "Mi" }
+interface N : Base<UByte> { fun p(x: Byte) = "N" }
+interface O : Base<String> { fun p(x: V) = "O" }
+open class S<T> : Base<T>
+open class SV : Base<V>
+class CI : SV(), I
+class CIG : S<V>(), I
+class CIN : I
+class CJ : SV(), J
+class CJG : S<V>(), J
+class CJN : J
+class CK : S<V?>(), K
+class CL : S<W>(), L
+class CM : S<UInt>(), M
+class CMN : M
+class CN : S<UByte>(), N
+class CO : S<String>(), O
+fun <T> all(b: Base<T>, x: T) = with(b) { said({ p(x) }, { two(1, x) }, { x.e }, { x.w }, { x.w = 3 }, { d(x) }, { d(x, 2) }) }
+fun main() {
+    all(CI(), V("")); all(CIG(), V("")); all(CIN(), V("")); all(CJ(), V("")); all(CJG(), V("")); all(CJN(), V(""))
+    all(CK(), V("")); all(CK(), null); all(CL(), W(V(""))); all(CM(), 1u); all(CMN(), 1u); all(CN(), 1.toUByte()); all(CO(), "")
+    for (c in listOf(CI(), CIG(), CIN())) with(c) { said({ p("") }, { p(V("")) }, { two(1, "") }, { "".e }, { V("").e }, { "".w = 4 }, { d("") }, { d(V("")) }, { array(arrayOf("")) }, { array(arrayOf(V(""))) }) }
+    for (c in listOf(CJ(), CJG(), CJN())) with(c) { said({ p("") }, { p(V("")) }, { "".e }, { V("").e }, { d("") }, { d(V("")) }, { array(arrayOf("")) }, { array(arrayOf(V(""))) }) }
+    said({ CK().p("") }, { CK().p(V("")) }, { CK().p(null as V?) }, { CL().p("") }, { CL().p(V("")) }, { CL().p(W(V(""))) }, { CM().p(1) }, { CM().p(1u) }, { CMN().p(1) }, { CN().p(1.toByte()) }, { CO().p(V("")) })
+    show(CI::class.java, CIG::class.java, CJ::class.java, CJG::class.java)
+    show(CK::class.java, CL::class.java, CM::class.java, CN::class.java, CO::class.java)
+}
+fun show(vararg classes: Class<*>) {
+    for (c in classes) {
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
+        }
+        println(c.simpleName + methods.sorted())
+    }
+}
+fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: a type parameter with a bound beside its bound
+// FILE: Main.kt
+interface Base<T> {
+    fun <U : T> g(x: U, y: T) = "B"
+    fun <U : T> h(x: T, y: U) = "Bh"
+    fun <U : T> array(x: Array<U>, y: T) = "Ba"
+    fun <U : T> U.e(y: T) = "Be"
+}
+interface I : Base<Number> {
+    fun g(x: Any, y: Number) = "I"
+    fun <U> h(x: Number, y: U) = "Ih"
+    fun <U> array(x: Array<U>, y: Number) = "Ia"
+    fun Any.e(y: Number) = "Ie"
+}
+interface J : Base<Number> {
+    override fun <U : Number> g(x: U, y: Number) = "J"
+    fun g(x: Any, y: Number) = "Ja"
+    override fun <U : Number> h(x: Number, y: U) = "Jh"
+    fun <U : Any> h(x: Number, y: U) = "Jha"
+}
+interface K : Base<Number> {
+    fun g(x: Any, y: Number) = "Ka"
+    override fun <U : Number> g(x: U, y: Number) = "K"
+    fun <U, W> h(x: Number, y: U) = "Kh2"
+    override fun <U : Number> h(x: Number, y: U) = "Kh"
+}
+interface L : Base<Number> { fun <U : Number> g(x: Any, y: Number) = "L" }
+open class S : Base<Number>
+open class SG<T> : Base<T>
+class CI : S(), I
+class CIG : SG<Number>(), I
+class CIN : I
+class CJ : S(), J
+class CJG : SG<Number>(), J
+class CJN : J
+class CK : S(), K
+class CKN : K
+class CL : S(), L
+fun main() {
+    for (c in listOf<Base<Number>>(CI(), CIG(), CIN(), CJ(), CJG(), CJN(), CK(), CKN(), CL())) with(c) { said({ g(1, 2) }, { h(1, 2) }, { array(arrayOf(1), 2) }, { 1.e(2) }) }
+    for (c in listOf(CI(), CIG(), CIN())) with(c) { said({ g("", 2) }, { h(1, "") }, { "".e(2) }, { array(arrayOf(""), 2) }) }
+    for (c in listOf(CJ(), CJG(), CJN())) with(c) { said({ g(1, 2) }, { g("", 2) }, { h(1, "") }) }
+    for (c in listOf(CK(), CKN())) with(c) { said({ g(1, 2) }, { g("", 2) }, { h<Int>(1, 2) }, { h<Int, String>(1, 2) }) }
+    said({ CL().g(1, 2) }, { CL().g<Int>("", 2) })
+    show(CI::class.java, CIG::class.java, CIN::class.java, CJ::class.java, CJG::class.java, CJN::class.java, CK::class.java, CKN::class.java, CL::class.java)
+}
+fun show(vararg classes: Class<*>) {
+    for (c in classes) {
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
+        }
+        println(c.simpleName + methods.sorted())
+    }
+}
+fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: an interface that overrides nothing comes first
+// FILE: Main.kt
+import kotlin.coroutines.*
+@JvmInline value class V(val s: String)
+interface Base<T> {
+    fun p(x: T) = "B"
+    fun T.e(y: List<T>) = "Be"
+    var T.w: T get() = this; set(v) { println("Base sets $v") }
+    var held: T? get() = null; set(v) { println("Base has $v") }
+    suspend fun s(x: T) = "Bs"
+    fun d(x: T, y: Int = 1) = "Bd$y"
+    fun array(x: Array<T>) = "Ba"
+    fun <U : T> own(x: U) = "Bo"
+    fun <W : U, U : T> chain(vararg x: W) = "Bc"
+    val <U : T> U.i get() = "Bi"
+}
+interface J<T> : Base<T>
+interface I : Base<Int> {
+    override fun p(x: Int) = "I"
+    override fun Int.e(y: List<Int>) = "Ie"
+    override var Int.w: Int get() = 5; set(v) { println("I sets $v") }
+    override var held: Int? get() = 6; set(v) { println("I has $v") }
+    override suspend fun s(x: Int) = "Is"
+    override fun d(x: Int, y: Int) = "Id$y"
+    override fun array(x: Array<Int>) = "Ia"
+    override fun <U : Int> own(x: U) = "Io"
+    override fun <W : U, U : Int> chain(vararg x: W) = "Ic"
+    override val <U : Int> U.i get() = "Ii"
+}
+interface IV : Base<V> {
+    override fun p(x: V) = "V"
+    override fun V.e(y: List<V>) = "Ve"
+    override var V.w: V get() = V("w"); set(v) { println("V sets $v") }
+    override suspend fun s(x: V) = "Vs"
+    override fun d(x: V, y: Int) = "Vd$y"
+    override fun array(x: Array<V>) = "Va"
+}
+interface I2 : I { override fun p(x: Int) = "I2" }
+interface IA : Base<Int> { override fun p(x: Int): String; override var held: Int?; override fun <U : Int> own(x: U): String }
+interface N : Base<CharSequence> { override fun <U : CharSequence> own(x: U) = "N"; fun <U : Number> own(x: U) = "Nn" }
+interface NA : Base<CharSequence> { override fun <U : CharSequence> own(x: U): String; fun <U : Number> own(x: U) = "Na" }
+class A : J<Int>, I
+class B : I, J<Int>
+class C : J<V>, IV
+class D : IV, J<V>
+class E : J<Int>, I, I2
+class F : J<Int>, I2
+class G : J<Int>, IA { override fun p(x: Int) = "G"; override var held: Int? = 3; override fun <U : Int> own(x: U) = "Go" }
+abstract class H : J<Int>, IA
+class K : H() { override fun p(x: Int) = "K"; override var held: Int? = 4; override fun <U : Int> own(x: U) = "Ko" }
+class L : J<CharSequence>, N
+class M : NA, N { override fun <U : CharSequence> own(x: U) = "M"; override fun <U : Number> own(x: U) = super<N>.own(x) + super<NA>.own(x) }
+object O : J<Int>, I
+enum class P : J<Int>, I { X, Y { override fun p(x: Int) = "Y" } }
+fun <T> all(b: Base<T>, x: T, array: Array<T>) = with(b) {
+    x.w = x; held = x
+    said({ p(x) }, { x.e(listOf()) }, { x.w }, { held }, { d(x) }, { d(x, 2) }, { array(array) }, { own(x) }, { x.i })
+    val block: suspend () -> String = { s(x) }
+    block.startCoroutine(Continuation(EmptyCoroutineContext) { said({ it.getOrThrow() }) })
+}
+fun main() {
+    for (b in listOf<Base<Int>>(A(), B(), E(), F(), G(), K(), O, P.X, P.Y, object : J<Int>, I {})) all(b, 1, arrayOf(1))
+    for (b in listOf<Base<V>>(C(), D())) all(b, V("x"), arrayOf(V("y")))
+    for (b in listOf<Base<CharSequence>>(L(), M())) all(b, "x", arrayOf("y"))
+    with(A()) { said({ p(1) }, { 1.e(listOf()) }, { 1.w }, { held }, { d(1) }, { array(arrayOf(1)) }, { own(1) }, { chain(1, 2) }, { 1.i }) }
+    with(C()) { said({ p(V("")) }, { V("").e(listOf()) }, { V("").w }, { held }, { d(V("")) }, { array(arrayOf(V(""))) }, { own(V("")) }) }
+    said({ L().own("") }, { L().own(1) }, { M().own("") }, { M().own(1) })
+}
+fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: an interface between with a bound for the type parameter
+// FILE: Main.kt
+interface Base<T> { fun p(x: T) = "B" }
+interface Bounded<T : Comparable<T>> : Base<T> { override fun p(x: T) = "C" }
+interface I : Bounded<String> { fun p(x: Int) = "I" }
+interface J : Bounded<String> { override fun p(x: String) = "J"; fun p(x: Int) = "Ji" }
+open class S : Bounded<String>
+open class SG<T : Comparable<T>> : Bounded<T>
+open class SB : Base<String>
+class A : I
+class B : S(), I
+class C : SG<String>(), I
+class D : SB(), I
+class E : J
+class F : S(), J
+class G : SG<String>(), J
+class H : SB(), J
+class K : Bounded<String>, I
+class L : Base<String>, J
+fun main() {
+    for (c in listOf<Base<String>>(A(), B(), C(), D(), E(), F(), G(), H(), K(), L())) said({ c.p("") }, { (c as Bounded<String>).p("") }, { if (c is I) c.p("") + c.p(1) else (c as J).p("") + c.p(1) })
+    show(A::class.java, B::class.java, C::class.java, D::class.java, E::class.java, F::class.java, G::class.java, H::class.java, K::class.java, L::class.java)
+}
+fun show(vararg classes: Class<*>) {
+    for (c in classes) {
+        val methods = ArrayList<String>()
+        for (m in c.declaredMethods) {
+            val parameters = ArrayList<String>()
+            for (p in m.parameterTypes) parameters.add(p.simpleName)
+            if ('$' !in m.name) methods.add("${Integer.toHexString(m.modifiers)} ${m.returnType.simpleName} ${m.name}$parameters")
+        }
+        println(c.simpleName + methods.sorted())
+    }
+}
+fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: descriptors and signatures of inherited functions
+// FILE: Main.kt
+interface Base<T> {
+    fun <U : T> g(x: U, y: T) = "B"
+    fun <W : U, U : T> h(x: W, vararg y: U) = "Bh"
+    fun <U : List<T>> l(x: U): U = x
+    val <U : T> U.p: U get() = this
+    fun <U : T?> n(x: U, y: U?) = "Bn"
+    fun all(vararg x: T) = "Ba"
+}
+interface J : Base<Number>
+interface JI : Base<Int>
+interface JL<A> : Base<List<A>>
+open class S : Base<Number>
+open class SI : Base<Int>
+open class SL<A> : Base<List<A>>
+class SJ : J
+class SJL : JL<String>
+fun main() {
+    val names = listOf("J", "JI", "JL", "J\$DefaultImpls", "JI\$DefaultImpls", "JL\$DefaultImpls", "S", "SI", "SL", "SJ", "SJL")
+    for (c in names.map { Class.forName(it) }) {
+        println(c.name)
+        for (m in c.declaredMethods.map { Integer.toHexString(it.modifiers) + " " + it.toGenericString().substringAfter(' ') }.sorted()) println("   $m")
+    }
+    with(SI()) { println(listOf(g(1, 2), h(1, 2, 3), l(listOf(4)), 5.p, n(6, null), all(9))) }
+    with(SJ()) { println(listOf(g(1, 2), h(1, 2, 3), l(listOf(4)), 5.p, n(6, null), all(9))) }
+}
 // CASE: interfaces of a library
 // FILE: lib/Lib.kt
 package lib
@@ -399,6 +661,62 @@ fun show(vararg classes: Class<*>) {
         }
         println(c.simpleName + methods.sorted())
     }
+}
+fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
+// CASE: value classes and bounded type parameters of a library
+// FILE: lib/Lib.kt
+package lib
+@JvmInline value class V(val s: String)
+interface Base<T> {
+    fun p(x: T) = "B"
+    var T.w: Any get() = "Bw"; set(v) { println("Base sets $v") }
+    fun <U : T> own(x: U, y: T) = "Bo"
+}
+interface OfV : Base<V> {
+    override fun p(x: V) = "V"
+    fun p(x: String) = "Vs"
+    override var V.w: Any get() = "Vw"; set(v) { println("V sets $v") }
+    var String.w: Any get() = "Vsw"; set(v) { println("V sets $v of a string") }
+}
+interface BesideV : Base<V> { fun p(x: String) = "Bs"; val String.w: Any get() = "Bsw" }
+interface OfInt : Base<UInt> { override fun p(x: UInt) = "U"; fun p(x: Int) = "Ui" }
+interface OfNumber : Base<Number> { override fun <U : Number> own(x: U, y: Number) = "N"; fun own(x: Any, y: Number) = "Na" }
+interface BesideNumber : Base<Number> { fun own(x: Any, y: Number) = "Ba" }
+interface Bounded<T : Comparable<T>> : Base<T> { override fun p(x: T) = "C" }
+interface OfBounded : Bounded<String> { override fun p(x: String) = "Cs"; fun p(x: Int) = "Ci" }
+interface BesideBounded : Bounded<String> { fun p(x: Int) = "Bi" }
+open class S<T> : Base<T>
+open class SV : Base<V>
+open class SB : Bounded<String>
+// FILE: Main.kt
+import lib.*
+interface J<T> : Base<T>
+class A : SV(), OfV
+class B : S<V>(), OfV
+class C : OfV
+class D : J<V>, OfV
+class E : SV(), BesideV
+class F : J<V>, BesideV
+class G : S<UInt>(), OfInt
+class H : J<UInt>, OfInt
+class I : S<Number>(), OfNumber
+class K : J<Number>, OfNumber
+class L : S<Number>(), BesideNumber
+class M : BesideNumber, J<Number>
+class N : SB(), OfBounded
+class O : S<String>(), OfBounded
+class P : SB(), BesideBounded
+class Q : J<String>, BesideBounded
+fun <T> all(b: Base<T>, x: T) = with(b) { said({ p(x) }, { x.w }, { x.w = "a" }, { own(x, x) }) }
+fun main() {
+    for (c in listOf<Base<V>>(A(), B(), C(), D(), E(), F())) all(c, V(""))
+    for (c in listOf<Base<UInt>>(G(), H())) all(c, 1u)
+    for (c in listOf<Base<Number>>(I(), K(), L(), M())) all(c, 1)
+    for (c in listOf<Base<String>>(N(), O(), P(), Q())) all(c, "")
+    for (c in listOf<OfV>(A(), B(), C(), D())) with(c) { said({ p(V("")) }, { p("") }, { V("").w }, { "".w }, { V("").w = "b" }, { "".w = "c" }) }
+    for (c in listOf<BesideV>(E(), F())) with(c) { said({ p(V("")) }, { p("") }, { V("").w }, { "".w }, { V("").w = "b" }) }
+    said({ G().p(1u) }, { G().p(1) }, { H().p(1u) }, { H().p(1) }, { I().own(1, 2) }, { I().own("", 2) }, { K().own(1, 2) }, { K().own("", 2) })
+    said({ L().own("", 2) }, { M().own("", 2) }, { N().p("") }, { N().p(1) }, { O().p(1) }, { P().p("") }, { P().p(1) }, { Q().p("") }, { Q().p(1) })
 }
 fun said(vararg calls: () -> Any?) = println(calls.map { call -> try { call() } catch (e: Throwable) { e.javaClass.simpleName } })
 // CASE: interfaces from Java

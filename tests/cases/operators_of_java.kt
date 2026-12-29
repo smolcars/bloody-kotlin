@@ -247,7 +247,7 @@ fun main() {
 // CASE: suspend functions of Java that override none of Kotlin's
 // NAMES:
 // FILE: lib/K.kt
-interface K<T> { suspend operator fun contains(x: Int): Boolean?; suspend operator fun compareTo(x: Int): T }
+interface K<T> { suspend fun contains(x: Int): Boolean?; suspend fun compareTo(x: Int): T }
 // FILE: lib/U.java
 import kotlin.coroutines.Continuation;
 public class U {
@@ -326,6 +326,10 @@ class A1 { val a: String by S1() }
 class A2 { val a: String by S2() }
 class A3 { val a: String by S3() }
 class A4 { val a: String by S4() }
+class Own { fun <T> getValue(o: Any?, p: kotlin.reflect.KProperty<T>): T = TODO() }
+class A5 { val a: String by Own() }
+class A6 { val a: String by Any() }
+fun Any.getValue(o: Any?, p: kotlin.reflect.KProperty<*>): Int = 1
 
 // CASE: a provideDelegate that takes the property of a String
 // FILE: lib/P.java

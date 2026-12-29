@@ -70,3 +70,25 @@ fun main() {
     println(Comparable(1, 2).b)
     println(Annotation())
 }
+
+// CASE: calls of names that java.lang has too
+import kotlin.collections.*
+
+fun text(s: String) = s
+fun main() {
+    val chars = charArrayOf('a', 'b', 'c')
+    println(text(String(chars)))
+    println(text(String(chars, 1, 2)))
+    println(text(String(byteArrayOf(65, 66), 0, 1)))
+    println(text(String(StringBuilder("sb"))))
+    println(text(String()))
+    println(Throwable("t").message)
+}
+
+// CASE: calls that the built-in types don't take
+// NAMES:
+fun main() {
+    println(Long(5))
+    println(Boolean("true"))
+    println(Comparable())
+}

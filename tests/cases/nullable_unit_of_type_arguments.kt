@@ -105,3 +105,93 @@ fun main() {
     println(listOf(h.a, null).filterNotNull())
     println(listOfNotNull(h.a, null).first().own())
 }
+// CASE: lambdas in the arguments of other calls
+// FILE: Main.kt
+fun <T> pair(a: T, f: (T) -> T?, g: List<(T?) -> T?>): List<T?> = g.map { it(f(a)) }
+fun main() {
+    println(pair(Unit, { null }, listOf({ it }, { Unit }, { x -> println(x); null })))
+    println(pair(Unit, { null }, listOf({ it })))
+    println(pair(Unit, { null }, listOf<(Unit?) -> Unit?>({ it })))
+}
+// CASE: a delegated property of a type parameter
+// FILE: Main.kt
+interface I<T> { val a: T?; fun b(): T? }
+class Im<T>(override val a: T?) : I<T> { override fun b() = a }
+class D(i: I<Unit>) : I<Unit> by i
+fun main() {
+    val d = D(Im(null))
+    val i: I<Unit> = d
+    println("${i.a} ${d.a} ${i.b()} ${d.b()}")
+}
+// CASE: written aliases
+// FILE: Main.kt
+typealias F<T> = (T?) -> T?
+typealias L<T> = List<T?>
+fun take(f: F<Unit>) = f(null)
+fun main() {
+    val a: F<Unit> = { it }
+    val b: L<Unit> = listOf(null, Unit)
+    println("${a(null)} $b ${take { null }} ${take { Unit }}")
+}
+// CASE: bound references
+// FILE: Main.kt
+class Bound<T>(var a: T?) { fun same(x: T?): T? = x; fun size(x: MutableList<T?>) = x.size }
+fun main() {
+    val h = Bound<Unit>(null)
+    val same = h::same
+    println("${same(h.a)} ${same(Unit)} ${(h::size)(mutableListOf(null, Unit))} ${(h::a)()}")
+}
+// CASE: null of a Java list
+// FILE: J.java
+import java.util.*;
+public class J<T> {
+    public T t; public J(T t) { this.t = t; }
+    public List<T> list() { return new ArrayList<>(Arrays.asList(t, null)); }
+    public interface F<A> { A f(A a); }
+}
+// FILE: Main.kt
+fun main() {
+    val j = J<Unit>(Unit)
+    println(j.list()[1])
+    println(j.list().get(1))
+    println(j.list().map { it })
+    J.F<Unit> { x -> println(x); x }.f(null)
+}
+// CASE: extensions on type parameters
+// FILE: Main.kt
+fun Unit?.either() = "either $this"
+fun Unit.sure() = "sure $this"
+val Unit?.property get() = "property $this"
+operator fun Unit?.plus(i: Int) = "plus $i"
+fun <T : Unit?> bound(t: T) = t.either() + t.property + (t + 1)
+fun <T : Unit> boundSure(t: T) = t.sure() + t.either()
+fun <T : U, U : Unit> further(t: T) = t.sure()
+fun <T> cast(t: T) = if (t is Unit?) t.either() + t.property else "no"
+fun <T> castSure(t: T) = if (t is Unit) t.sure() else "no"
+fun main() {
+    println(bound(null))
+    println(bound(Unit))
+    println(boundSure(Unit) + further(Unit))
+    println(cast<Any?>(Unit) + cast(null) + cast(1))
+    println(castSure<Any?>(Unit) + castSure(null) + castSure(1))
+}
+// CASE: values that are asserted not to be null
+// FILE: Main.kt
+fun Unit.own() = "own"
+fun Unit?.either() = "either"
+fun plain() { val h = H<Unit>(Unit); println(h.a!!.own() + h.a!!.either()) }
+fun assigned() { val h = H<Unit>(null); h.a = Unit; println(h.a!!.own()) }
+fun twice() { val h = H<Unit>(Unit); println(h.a!!.toString() + h.a!!.own() + h.a!!) }
+fun local(u: Unit?) { println(u!!.own()); val v = u!!; println(v) }
+fun result(h: H<Unit>): Unit = h.a!!
+fun any(h: H<Unit>): Any = h.a!!
+fun statement(h: H<Unit>) { h.a!! }
+fun main() {
+    for (f in listOf(::plain, ::assigned, ::twice)) f()
+    local(Unit)
+    println(result(H(Unit)))
+    println(any(H(Unit)))
+    statement(H(Unit))
+    try { statement(H(null)) } catch (e: NullPointerException) { println("null") }
+    try { result(H(null)) } catch (e: NullPointerException) { println("null") }
+}

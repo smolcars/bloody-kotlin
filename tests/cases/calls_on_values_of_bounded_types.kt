@@ -103,3 +103,36 @@ fun main() {
     println("ab".count())
     println("a".run { codePoints().findFirst().asInt })
 }
+// CASE: null from Java for a type parameter over a number or a Boolean
+// FILE: Main.kt
+fun <T : Int> next(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.plus(1) }
+fun <T : Int> next2(q: java.util.Queue<T>): Any? { val p = q.poll(); return p?.plus(1) }
+fun <T : Int> next3(q: java.util.Queue<T>): Any? = q.poll()?.plus(1)
+fun <T : Int> next4(q: java.util.Queue<T>): Any? = q.poll().plus(1)
+fun <T : Int> next5(q: java.util.Queue<T>): Any? = q.poll() + 1
+fun <T : Int> next6(q: java.util.Queue<T>): Any? = q.poll() ?: "none"
+fun <T : Int> next7(q: java.util.Queue<T>): Any? = q.poll()?.let { it + 1 }
+fun <T : Int> next8(q: java.util.Queue<T>): Any? = q.poll() == null
+fun <T : String> s1(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.plus(1) }
+fun <T : String> s2(q: java.util.Queue<T>): Any? { val p = q.poll(); return p?.length }
+fun <T : String> s3(q: java.util.Queue<T>): Any? = q.poll()?.length
+fun <T : String> s4(q: java.util.Queue<T>): Any? = q.poll() ?: "none"
+fun <T : UInt> u1(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.inc() }
+fun <T : UInt> u2(q: java.util.Queue<T>): Any? = q.poll()?.inc()
+fun <T : UInt> u3(q: java.util.Queue<T>): Any? = q.poll() == null
+fun <T : Number> n1(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.toInt() }
+fun <T : Boolean> b1(q: java.util.Queue<T>): Any? { var p: T? = null; p = q.poll(); return p?.not() }
+fun <T : Boolean> b2(q: java.util.Queue<T>): Any? = !q.poll()
+fun <T : Boolean> b3(q: java.util.Queue<T>): Any? = if (q.poll()) 1 else 2
+fun show(n: String, f: () -> Any?) = println("$n: " + try { f() } catch (e: NullPointerException) { "NPE" })
+fun i() = java.util.ArrayDeque<Int>()
+fun s() = java.util.ArrayDeque<String>()
+fun u() = java.util.ArrayDeque<UInt>()
+fun i1() = java.util.ArrayDeque(listOf(1))
+fun main() {
+    show("1") { next(i()) }; show("2") { next2(i()) }; show("3") { next3(i()) }; show("4") { next4(i()) }; show("5") { next5(i()) }; show("6") { next6(i()) }; show("7") { next7(i()) }; show("8") { next8(i()) }
+    show("1") { next(i1()) }; show("2") { next2(i1()) }; show("3") { next3(i1()) }; show("4") { next4(i1()) }; show("5") { next5(i1()) }; show("6") { next6(i1()) }; show("7") { next7(i1()) }; show("8") { next8(i1()) }
+    show("s1") { s1(s()) }; show("s2") { s2(s()) }; show("s3") { s3(s()) }; show("s4") { s4(s()) }
+    show("u1") { u1(u()) }; show("u2") { u2(u()) }; show("u3") { u3(u()) }
+    show("n1") { n1(i()) }; show("b1") { b1(java.util.ArrayDeque<Boolean>()) }; show("b2") { b2(java.util.ArrayDeque<Boolean>()) }; show("b3") { b3(java.util.ArrayDeque<Boolean>()) }
+}

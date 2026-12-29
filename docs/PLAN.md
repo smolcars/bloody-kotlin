@@ -263,6 +263,9 @@ that returns one. None has a fix planned yet.
 - A star import's function with the name and parameters of a built-in one or of
   a built-in class's constructor is called: kotlinc calls its own `List(2) { it }`,
   `Char(65)`, `Throwable("t")` and `Any()`.
+- A property named like a field that the compiler adds, such as `this$0` in an inner class,
+  `$$delegate_0` beside a delegation or `$$delegatedProperties` beside a delegated property,
+  gives a class with two such fields, which can't be loaded. JetBrains' renames one of them.
 - For a value class `Name(val s: String)`, `"${name as Any?}"` is the text of `s` with
   JetBrains' for a JVM target of 9 or later, even if `Name` has a `toString`, and ours
   calls `toString`, as both do for 1.8.

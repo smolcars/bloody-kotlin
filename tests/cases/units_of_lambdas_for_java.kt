@@ -128,3 +128,69 @@ fun main() {
     println(m.get(C()))
     println(java.util.concurrent.Callable(::w).call())
 }
+
+// CASE: null for the Unit? of a type argument
+// FILE: Main.kt
+import java.util.function.BiFunction
+import java.util.function.Supplier
+
+fun interface Make<T> { fun make(): T }
+fun interface MakeOrNull<T> { fun make(): T? }
+open class Holder<T>(var kept: Make<T?>) {
+    var last: T? = null
+    var next: () -> T? = { null }
+    fun take(f: Make<T?>) = f.make()
+    fun takeOrNull(f: MakeOrNull<T>) = f.make()
+    fun run(f: () -> T?) = f()
+    fun supply(f: Supplier<out T?>) = f.get()
+    fun all(f: List<Make<T?>>) = f.map { it.make() }
+    fun again() = kept
+}
+class UnitHolder : Holder<Unit>({ Unit }) {
+    fun change() {
+        kept = Make { null }
+        next = { null }
+        last = kept.make()
+        println(last)
+        last = null
+        last = next()
+        println(last)
+        last = Unit
+        println(last)
+    }
+}
+fun <T> beside(t: T, f: Make<T?>) = f.make()
+fun <T> list(vararg f: MakeOrNull<T>) = f.map { it.make() }
+
+fun main() {
+    val h = Holder<Unit> { null }
+    println(h.take { null })
+    println(h.takeOrNull { null })
+    println(h.run { null })
+    println(h.supply { null })
+    println(h.take { })
+    println(h.take(h.kept))
+    println(h.take(h.again()))
+    println(h.all(listOf(h.kept, Make { Unit })))
+    println(beside(Unit) { null })
+    println(list<Unit>({ null }, { }))
+    println(MakeOrNull<Unit> { null }.make())
+    println(Supplier<Unit> { null }.get())
+    h.kept = Make { }
+    println(h.kept.make())
+    h.kept = Make { null }
+    println(h.kept.make())
+    h.next = { null }
+    println(h.run(h.next))
+    println(h.next())
+    println(h?.next())
+    println(with(h) { next() })
+    println(listOf(h).map { it.next() })
+    h.last = null
+    println(h.last)
+    UnitHolder().change()
+    val m = hashMapOf("a" to Unit)
+    val drop = BiFunction<String, Unit, Unit?> { _, _ -> null }
+    println(m.computeIfPresent("a", drop))
+    println(m)
+}

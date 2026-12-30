@@ -263,6 +263,7 @@ fun g19(b: Box<*>) { both(b) { x -> buildList { add(1); add(if (size > 1) 1 else
 // ONLY OURS: Main.kt:21:52: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:22:66: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:14:59: warning: USELESS_ELVIS
+// OTHER ORDER: ours reports errors in the order in which it finds them, and kotlinc sorts them by place
 // The same for a builder beside another value.
 class Box<T>(var v: T)
 class Bd<T> { var l: T? = null; fun yield(x: T) { l = x } }

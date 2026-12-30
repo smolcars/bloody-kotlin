@@ -96,6 +96,39 @@ class Chain(val k: Int) {
     suspend inline fun callM(crossinline a: suspend () -> Int): Any? = m(a)
 }
 
+inline fun leafPlain(a: () -> Int): Int = a() + 1
+inline fun midPlain(a: () -> Int): Int = leafPlain(a)
+inline fun twicePlain(a: () -> Int): String {
+    val first = midPlain(a)
+    val second = midPlain { 5 }
+    return "$first:$second"
+}
+
+inline fun leafCross(crossinline a: () -> Int): Int {
+    val g = { a() + 1 }
+    return g()
+}
+inline fun midCross(crossinline a: () -> Int): Int = leafCross(a)
+inline fun twiceCross(crossinline a: () -> Int): String {
+    val first = midCross(a)
+    val second = midCross { 5 }
+    return "$first:$second"
+}
+
+suspend inline fun leafSusp(crossinline a: suspend () -> Int): Int = a() + 1
+suspend inline fun midSusp(crossinline a: suspend () -> Int): Int = leafSusp(a)
+suspend inline fun twiceSusp(crossinline a: suspend () -> Int): String {
+    val first = midSusp(a)
+    val second = midSusp { 42 }
+    return "$first:$second"
+}
+
+suspend inline fun twiceSuspStored(crossinline a: suspend () -> Int): String {
+    val first = h(a)
+    val second = h { 5 }
+    return "$first:$second"
+}
+
 // FILE: Main.kt
 import kotlin.coroutines.*
 import lib.*
@@ -112,11 +145,17 @@ suspend fun callChain(x: Int) = Chain(3).callM { later(x) }
 
 fun main() {
     val p: suspend () -> Int = { later(9) }
+    val pv: () -> Int = { 7 }
     go("h") { callH(1) }
     go("h2") { callH2(2) }
     go("hDef") { callHDef(3) }
     go("hVal") { h(p) }
     go("chain") { callChain(4) }
+    println("twicePlain: ${twicePlain { 1 }}:${twicePlain(pv)}")
+    println("twiceCross: ${twiceCross { 1 }}:${twiceCross(pv)}")
+    go("twiceSusp") { twiceSusp { later(4) } }
+    go("twiceSuspVal") { twiceSusp(p) }
+    go("twiceSuspStored") { twiceSuspStored { later(1) } }
 }
 
 // CASE: inline suspend member keeping crossinline suspend lambda in one of its own

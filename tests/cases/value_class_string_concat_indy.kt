@@ -81,6 +81,31 @@ fun sBangAs(s: Size): String { val fn: (Size) -> String = { "sba=${(it as Any?)!
 fun sVarCapAs(s: Size): String { var v = s; val fn: () -> String = { v = s; "svca=${v as Any}" }; return fn() }
 fun nParamAs(n: Name): String { val fn: (Name) -> String = { "npa=${it as Any}" }; return fn(n) }
 fun nnParamAs(n: NName): String { val fn: (NName) -> String = { "nnpa=${it as Any}" }; return fn(n) }
+inline fun sInlineRefOne(s: Size): String {
+    val f: (Size) -> String = { "ir1=${it as Any}" }
+    return f(s)
+}
+private inline fun sPrivInlineOne(s: Size): String {
+    val f: (Size) -> String = { "ip1=${it as Any}" }
+    return f(s)
+}
+inline fun <T : Size> sInlineGen(s: T): String {
+    val f: (T) -> String = { "ig=$it,${it as Any}" }
+    return f(s)
+}
+inline fun sMyRun(b: () -> String) = b()
+inline fun sInlineRefNested(s: Size): String {
+    val f: (Size) -> String = { x ->
+        val g: (Size) -> String = { "irg=${it as Any}" }
+        "irf=${x as Any}," + g(x)
+    }
+    return f(s)
+}
+fun sArity23(s: Size): String {
+    val f: (Size, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) -> String =
+        { a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> "a23=${a as Any}" }
+    return f(s, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)
+}
 fun mkName(): Name = Name("m")
 fun mkSize(): Size = Size(2.0)
 
@@ -208,6 +233,15 @@ fun main() {
     println("sVarCapAs: ${sVarCapAs(size)}")
     println("nParamAs: ${nParamAs(name)}")
     println("nnParamAs: ${nnParamAs(nname)}")
+    val refOne: (Size) -> String = ::sInlineRefOne
+    val refNested: (Size) -> String = ::sInlineRefNested
+    println("sInlineRefOne: ${refOne(size)}")
+    println("sInlineDirect: ${sInlineRefOne(size)}")
+    println("sPrivInlineDirect: ${sPrivInlineOne(size)}")
+    println("sInlineGen: ${sInlineGen(size)}")
+    println("sMyRun: ${sMyRun { val f: (Size) -> String = { "mr=${it as Any}" }; f(size) }}")
+    println("sInlineRefNested: ${refNested(size)}")
+    println("sArity23: ${sArity23(size)}")
     println("Bs: ${Bs(size).g()}")
     println("notNull as Any?: x=${(name as Any?)!!}")
     println("nn notNull as Any?: x=${(nn as Any?)!!}")
@@ -233,4 +267,21 @@ fun main() {
     println("x=${size as Any?}")
     println(tSize(size))
     println(tName(name))
+}
+
+// CASE: sam_default_disable
+// OPTIONS: -jvm-target 17 -jvm-default=disable
+@JvmInline value class Size(val value: Double) { override fun toString() = "Size:$value" }
+fun interface GSam<T> {
+    fun call(x: T): String
+    fun other() = 42
+}
+fun main() {
+    val f = GSam<Size> { "sam=${it as Any}" }
+    val nested = GSam<Size> { x ->
+        val g: (Size) -> String = { "g=${it as Any}" }
+        "f=${x as Any}," + g(x)
+    }
+    println(f.call(Size(1.5)))
+    println(nested.call(Size(1.5)))
 }

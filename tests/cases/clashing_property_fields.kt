@@ -69,6 +69,16 @@ class DelegByPrefixProp(val `$$delegate_foo`: I) : I by `$$delegate_foo` {
     companion object { const val `$$delegate_foo` = 2 }
 }
 
+class ImplI(val tag: String) : I { override fun f() = tag.length }
+
+class DelegSubType(
+    i: ImplI,
+    @JvmField val `$$delegate_0`: String,
+    val `$$delegate_0$1`: I,
+) : I by i {
+    fun check() = "${f()}:${`$$delegate_0`}:${`$$delegate_0$1`.f()}"
+}
+
 class DelegCompPrivate(i: I) : I by i {
     fun check() = "${f()}:${`$$delegate_0`.f()}"
     companion object { val `$$delegate_0`: I = object : I { override fun f() = 21 } }
@@ -188,6 +198,7 @@ fun main() {
     println(DelegByProp(object : I {}).check())
     println(DelegByDollarProp(object : I { override fun f() = 13 }).check())
     println(DelegByPrefixProp(object : I { override fun f() = 14 }).check())
+    println(DelegSubType(ImplI("sub"), "hi", ImplI("other")).check())
     println(DelegCompPrivate(object : I { override fun f() = 20 }).check())
     println(DelegThreeWay(object : I { override fun f() = 30 }).check())
     println(DelegProp().check())
@@ -334,4 +345,24 @@ class R {
 import l.R
 fun main() {
     println("${R.B == null}:${R.check()}:${R.`A$B`.check()}")
+}
+
+// CASE: clash_delegate_suffix_subtype
+// REJECT: platform declaration clash
+interface I { fun f(): String }
+class Impl : I { override fun f() = "ok" }
+class ClashDelegateSuffixSub(
+    i: Impl,
+    @JvmField val `$$delegate_0`: String,
+    val `$$delegate_0$1`: Impl,
+) : I by i
+
+// CASE: clash_delegated_properties_suffix
+// REJECT: platform declaration clash
+import kotlin.reflect.KProperty
+class D { operator fun getValue(t: Any?, p: KProperty<*>) = p.name }
+class ClashDelegatedPropsSuffix {
+    @JvmField val `$$delegatedProperties` = "taken"
+    @JvmField val `$$delegatedProperties$1`: Array<KProperty<*>> = emptyArray()
+    val x by D()
 }

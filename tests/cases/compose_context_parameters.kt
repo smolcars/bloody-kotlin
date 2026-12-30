@@ -17,13 +17,47 @@ class SubOpen : OpenM() {
     }
 }
 
+interface LocalHolder {
+    context(c: String)
+    @get:Composable val len: Int
+}
+
+class LocalHolderImpl : LocalHolder {
+    context(c: String)
+    @get:Composable override val len: Int get() = c.length
+}
+
+class LocalDelegatedWrap(d: DelegatedBig) : DelegatedBig by d
+
+context(c: String)
+val Int.next: Int get() = this + c.length
+
+context(c: String)
+@Composable fun readLocalHolder(h: LocalHolder) { println("localholder ${h.len}") }
+
+context(c: String)
+@Composable fun propChain(x: Int) {
+    val v = x.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next
+    println("chain $v")
+}
+
+class OpHost(val tag: String) {
+    operator fun V.plus(o: V) = "$tag:${n + o.n}"
+    @Composable fun showOp(v: V) { println("host ${v + v}") }
+}
+
 @Composable fun Screen() {
     val s = shown.value
     println("screen")
     val r = remember { IntCtxRenderer() }
     val holder = remember { PropHolder() }
+    val localHolder: LocalHolder = remember { LocalHolderImpl() }
     val openM = remember { OpenM() }
     val subOpen = remember { SubOpen() }
+    val delegated = remember { LocalDelegatedWrap(DelegatedImpl()) }
+    val libDelegated = remember { LibDelegatedWrap(DelegatedImpl()) }
+    val gbp: GenericBigProp<String> = remember { StringBigProp() }
+    val v = remember { V(2) }
     context(c: String)
     @Composable fun localShow(n: Int = 4) { println("local $c $n") }
 
@@ -32,17 +66,28 @@ class SubOpen : OpenM() {
         forward(3)
         readPropOnly()
         readMemPropOnly(holder)
+        readLocalHolder(localHolder)
+        propChain(0)
+        opPlus(v)
+        opUnary(v)
+        opIndex(v)
+        opWhenIn(v)
         withCtxDefault()
         openM.f()
         subOpen.f()
         localShow()
         inlineShow { show(9) }
+        delegated.many(1, 2, 3, 4, 5, 6, 7, 8, 9)
+        println("delprop ${delegated.dProp}")
+        libDelegated.many(1, 2, 3, 4, 5, 6, 7, 8, 9)
     }
+    OpHost(s).showOp(v)
     context("same") {
         show(2)
         with(M(7)) { "x".f(1, 2, 3, 4, 5, 6, 7) }
         with(openM) { "x".f11(1, 2, 3, 4, 5, 6, 7) }
         println("xy".bigProp)
+        println("gbp ${gbp.p}")
     }
     context("same", 9) {
         with(openM) { "r".g() }
@@ -50,6 +95,8 @@ class SubOpen : OpenM() {
     context(s.length) {
         r.render()
         r.render(6)
+        ValCtxRenderer(3).render()
+        ValCtxRenderer(3).render(7)
     }
     context(42) {
         r.render()
@@ -114,6 +161,32 @@ context(c: String)
 context(c: String)
 @Composable fun readMemPropOnly(h: PropHolder) { println("memprop ${h.memLen}") }
 
+data class V(val n: Int)
+
+context(c: String)
+operator fun V.plus(o: V) = V(n + o.n + c.length)
+
+context(c: String)
+operator fun V.unaryMinus() = V(-n - c.length)
+
+context(c: String)
+operator fun V.get(i: Int) = n + i + c.length
+
+context(c: String)
+operator fun V.contains(k: Int) = k == c.length
+
+context(c: String)
+@Composable fun opPlus(v: V) { println("op+ ${(v + v).n}") }
+
+context(c: String)
+@Composable fun opUnary(v: V) { println("op- ${(-v).n}") }
+
+context(c: String)
+@Composable fun opIndex(v: V) { println("op[] ${v[1]}") }
+
+context(c: String)
+@Composable fun opWhenIn(v: V) { println("opin ${when (2) { in v -> "y"; else -> "n" }}") }
+
 context(c: String)
 @Composable fun withCtxDefault(x: String = "[$c]") { println("def $x") }
 
@@ -153,6 +226,41 @@ interface CtxRenderer<T> {
 class IntCtxRenderer : CtxRenderer<Int> {
     context(c: Int)
     @Composable override fun render(n: Int) { println("iface $c $n") }
+}
+
+@JvmInline value class ValCtxRenderer(val v: Int) : CtxRenderer<Int> {
+    context(c: Int)
+    @Composable override fun render(n: Int) { println("valiface $v $c $n") }
+}
+
+interface DelegatedBig {
+    context(c: String)
+    @Composable fun many(a: Int, b: Int, c1: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int)
+
+    context(c: String)
+    @get:Composable val dProp: Int
+}
+
+class DelegatedImpl : DelegatedBig {
+    context(c: String)
+    @Composable override fun many(a: Int, b: Int, c1: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) {
+        println("del $c $a $i")
+    }
+
+    context(c: String)
+    @get:Composable override val dProp: Int get() = c.length + 20
+}
+
+class LibDelegatedWrap(d: DelegatedBig) : DelegatedBig by d
+
+interface GenericBigProp<T> {
+    context(c1: String, c2: String, c3: String, c4: String, c5: String, c6: String, c7: String, c8: String, c9: String, c10: String)
+    @get:Composable val p: T
+}
+
+class StringBigProp : GenericBigProp<String> {
+    context(c1: String, c2: String, c3: String, c4: String, c5: String, c6: String, c7: String, c8: String, c9: String, c10: String)
+    @get:Composable override val p: String get() = "$c1:${c10.length}"
 }
 
 @JvmInline value class Box(val x: Int)

@@ -173,12 +173,13 @@ pub fn destination(args: Vec<str>) -> str fails { work.Refused } {
     found[0].clone()
 }
 
-/// Acts as the compiler: `proof stand-in COMPILER FOLDER SUITE ROOT TMP ARGUMENTS...`.
+/// Acts as the compiler: `proof stand-in COMPILER FOLDER SUITE ROOT TMP EVERY ARGUMENTS...`. One in EVERY compiles is repeated, none if that is 0.
 pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
-    if args.len() < 5 { fail work.refuse("Only record-outputs starts this") }
+    if args.len() < 6 { fail work.refuse("Only record-outputs starts this") }
     let writer = Writer.new(args[1], args[2], Places { root: args[3].clone(), tmp: args[4].clone() })?
-    let rest = args.slice(5, args.len())
-    if rest == ["-serve"] { serve(args[0], mut writer)? } else { once(args[0], rest, mut writer)? }
+    let every = std.num.parse_u64(args[5]) catch { _ => fail work.refuse("Not a number: ${args[5]}") }
+    let (rest, choice) = (args.slice(6, args.len()), repeats.Choice.new(every))
+    if rest == ["-serve"] { serve(args[0], mut writer, mut choice)? } else { once(args[0], rest, mut writer, mut choice)? }
 }
 
 /// A runner kills this process when a compile takes too long, most with its group, which the compiler belongs to. It shouldn't
@@ -199,7 +200,8 @@ priv fn command(compiler: str, args: Vec<str>) -> std.sys.Command {
 /// A new file for the output of the compiler, which is gone once both have closed it.
 priv fn Writer.temporary(writer: Writer, name: str) -> str needs { std.sys.Process } { std.path.join(writer.places.tmp, "stand-in-${std.sys.Process.pid()}.$name") }
 
-priv fn once(compiler: str, args: Vec<str>, mut writer: Writer) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+priv fn once(compiler: str, args: Vec<str>, mut writer: Writer, mut choice: repeats.Choice) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let is_repeated = choice.take(args)?
     let row = writer.begin(args)?
     let (out, err) = (writer.temporary("out"), writer.temporary("err"))
     let printed = std.sys.Fs.open(out, .ReadWriteCreateTrunc)?
@@ -224,6 +226,10 @@ priv fn once(compiler: str, args: Vec<str>, mut writer: Writer) -> u8 needs { wo
     let (said, complained) = (from(printed, 0)?, from(errors, 0)?)
     let seconds = (used.user_ns + used.sys_ns).to_f64() / 1e9
     writer.end(row, args, Answer { code: "$code", out: writer.output(said), err: writer.output(complained), cpu: seconds, peak: (used.peak_rss_bytes ?? 0) / 1_048_576 })?
+    if is_repeated {
+        let want = repeats.outcome(args, code, "${std.text.from_utf8_lossy(said)}${std.text.from_utf8_lossy(complained)}")?
+        repeats.in_server(compiler, args, writer.temporary("again"), want)?
+    }
     std.sys.Stdio.write_out(said)?
     std.sys.Stdio.write_err_bytes(complained)?
     exit_code(code)
@@ -246,7 +252,7 @@ priv fn from(file: std.os.Fd, start: u64) -> Vec<u8> needs { std.sys.Fs } fails 
 }
 
 /// Passes compiles on to a server and writes down each before its answer, after which the runner may end this process.
-priv fn serve(compiler: str, mut writer: Writer) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+priv fn serve(compiler: str, mut writer: Writer, mut choice: repeats.Choice) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
     let err = writer.temporary("err")
     let errors = std.sys.Fs.open(err, .ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move errors)
@@ -255,7 +261,7 @@ priv fn serve(compiler: str, mut writer: Writer) -> u8 needs { work.System } fai
     let code = {
         errdefer std.sys.IoChild.abort(move child)
         std.sys.Fs.remove(err)?
-        let read = relay(mut child, errors, mut writer)?
+        let read = relay(compiler, mut child, errors, mut writer, mut choice)?
         let code = ended(mut child)?
         let late = from(errors, read)?
         if !late.is_empty() { fail work.refuse("The server ended with $code and ${std.text.fmt_quoted(std.text.from_utf8_lossy(late))}") }
@@ -273,7 +279,8 @@ priv fn ended(mut child: std.sys.IoChild) -> i64 needs { std.sys.Process } fails
 }
 
 /// Answers requests until there are no more, or the server has ended. Returns how much of its errors belongs to them.
-priv fn relay(mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer) -> u64 needs { work.System } fails { std.sys.IoError, work.Refused } {
+priv fn relay(compiler: str, mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer, mut choice: repeats.Choice) -> u64
+needs { work.System } fails { std.sys.IoError, work.Refused } {
     let input = std.bytes.Bytes.new()
     let (read, used) = (0u64, 0.0f64)
     while next_line(mut input)? is .Some(line) {
@@ -283,21 +290,16 @@ priv fn relay(mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer)
             continue
         }
         let args = try { std.json.decode<Vec<str>>(request)? } catch { bad => { fail work.refuse("The request: ${bad.format()}") } }
+        let is_repeated = choice.take(args)?
         let row = writer.begin(args)?
-        let reply = std.bytes.Bytes.new()
-        // It may have ended before it reads.
-        let sent = try {
-            child.write_all(line)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-        while sent && !reply.view_of().ends_with("\n") {
-            if child.read_stdout_some(mut reply)? == 0 { break }
-        }
+        let reply = answered(mut child, line)?
         let (cpu, peak) = usage(child.pid())
         let answer = Answer { code: "\"no valid answer\"", out: writer.output(reply), err: "", cpu: std.f64.max(0.0, cpu - used), peak }
         let leaves = reply.len() == 0
+        let valid: Option<server.Reply> = .None
         try {
             let given = std.json.decode_bytes<server.Reply>(reply)?
+            valid = .Some(given.clone())
             answer.code = "${given.code}"
             answer.out = writer.quoted(given.out)
             leaves = given.exit ?? false
@@ -313,10 +315,38 @@ priv fn relay(mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer)
         writer.end(row, args, answer)?
         used = cpu
         std.sys.Stdio.write_err_bytes(complained)?
+        if is_repeated && valid is .Some(given) {
+            let want = repeats.outcome(args, given.code, given.out)?
+            let folder = writer.temporary("again")
+            repeats.alone(compiler, args, folder, want)?
+            if !leaves && repeats.is_last(mut child, args, folder, want)? {
+                let _ = ended(mut child)?
+                // The runner has to know that the server is gone.
+                std.sys.Stdio.write_out("${std.json.encode(server.Reply { exit: .Some(true), ..given })}\n")?
+                return std.sys.Fs.stat_fd(errors)?.len
+            }
+            // What the second compile said and took isn't that of the next one.
+            read = std.sys.Fs.stat_fd(errors)?.len
+            used = usage(child.pid()).0
+        }
         std.sys.Stdio.write_out(reply)?
         if leaves { return read }
     }
     read
+}
+
+/// Sends a request and waits for the answer, which has no end if the server ends first.
+pub fn answered(mut child: std.sys.IoChild, line: [u8]) -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError } {
+    let reply = std.bytes.Bytes.new()
+    // It may have ended before it reads.
+    let sent = try {
+        child.write_all(line)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    while sent && !reply.view_of().ends_with("\n") {
+        if child.read_stdout_some(mut reply)? == 0 { break }
+    }
+    reply
 }
 
 /// The next line with its end, which the last one may lack.

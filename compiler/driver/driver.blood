@@ -4,23 +4,38 @@ namespace driver
 /// succeeded. The .java files among them are the module's Java sources, whose declarations the Kotlin code sees, as
 /// kotlinc's; javac compiles them. The warnings are those of the files checked, if they were, also if the compile fails.
 pub fn compile(given: arena.Row<arena.Bytes>, opts: driver.Options, mut warnings: Vec<syntax.ErrorPtr>) -> Vec<Problem> needs { arena.Memory } {
+    let found: Vec<syntax.ErrorPtr> = []
+    let has_notes = opts.timing || opts.lists_lost
+    let noted = if has_notes { opts.notes.get() } else { arena.Bytes {} }
+    // A shared library can turn out to have been read without a class that this compile has. It isn't shared with it again.
+    let problems = compile_once(given, opts, mut found) ?? {
+        found = []
+        if has_notes { opts.notes.set(noted) }
+        compile_once(given, opts, mut found) ?? stopped([b"a library on the class path was read wrong"])
+    }
+    warnings.append_copy(found)
+    problems
+}
+
+/// `compile`, or nothing if the library that it shared was read wrong for it (see `check.Library.is_misread`). Then it leaves none of its class files
+/// (see `ClassWriter.take_back`).
+priv fn compile_once(given: arena.Row<arena.Bytes>, opts: driver.Options, mut warnings: Vec<syntax.ErrorPtr>) -> Option<Vec<Problem>> needs { arena.Memory } {
     // Runs after everything else that is deferred.
     defer { rt.before_death(0) }
-    let major = classfile.target_major(opts.jvm_target.view()) ?? { return stopped([b"unsupported JVM target ", display.quote_bytes(opts.jvm_target.view()), b": 1.8, or 9 to 28"]) }
+    let major = classfile.target_major(opts.jvm_target.view()) ?? { return .Some(stopped([b"unsupported JVM target ", display.quote_bytes(opts.jvm_target.view()), b": 1.8, or 9 to 28"])) }
     // The class files are created while the sources are parsed and checked: first those of the last compile to the folder, if
-    // they are known. A compile that fails removes them, and so does a bug that ends the process.
+    // they are known (see `Opening.created`). A compile that fails removes them, and so does a bug that ends the process.
     let created = Ahead.new(opts.out_dir)
     parallel.before_death(.RemoveFiles(created))
     defer { created.finish(arena.Row<arena.Bytes> {}) }
-    if opts.libraries is .Some(all) && all.last_outputs(opts.out_dir) is .Some(last) { created.add(last.split(arena.text("\n"))) }
-    let sources = opts.sources(given) catch { e => return stopped([e.message()]) }
+    let sources = opts.sources(given) catch { e => return .Some(stopped([e.message()])) }
     let start = rt.monotonic()
     // The class path is indexed while the sources are parsed. Then the Kotlin standard library's default imports are read, also
     // in the background: checking waits for a package only if it is not read yet.
     let opening = Opening {
         options: opts, java_paths: sources.java, java_roots: sources.roots, java: javasrc.Outside.new(),
         opened: parallel.Group.new(), prefetched: parallel.Group.new(),
-        result: arena.Ref.new(ClassPath {}), prefetch: rt.shared.Counter.new(),
+        result: arena.Ref.new(ClassPath {}), prefetch: rt.shared.Counter.new(), created,
     }
     opening.opened.reserve()
     opening.prefetched.start(.OpenClassPath(rt.Ptr.new(opening)))
@@ -30,38 +45,43 @@ pub fn compile(given: arena.Row<arena.Bytes>, opts: driver.Options, mut warnings
         if opening.result.get().opened is .Some(opened) { opened.close() }
     }
     let (module, unread) = Module.parse(sources.kotlin, opts.jobs)
-    if !unread.is_empty() { return failed_with(unread) }
+    if !unread.is_empty() { return .Some(failed_with(unread)) }
     if opts.lists_lost { opts.list_lost(module.paths, module.files) }
     let clash = duplicate_class(module.files.view())
-    if !clash.is_empty() { return if module.is_broken() { in_order(module.syntax_errors()) } else { clash } }
+    if !clash.is_empty() { return .Some(if module.is_broken() { in_order(module.syntax_errors()) } else { clash }) }
     start = opts.phase("parse", start)
     let found = opening.wait()
     // Syntax errors are reported even if the class path can't be opened.
-    let opened = found.opened ?? { return if module.is_broken() { in_order(module.syntax_errors()) } else { failed_with(found.failures.view()) } }
+    let opened = found.opened ?? { return .Some(if module.is_broken() { in_order(module.syntax_errors()) } else { failed_with(found.failures.view()) }) }
     let (cp, library) = (opened.path, opened.library)
     // The classes that the Java sources name but don't declare. They have to be known before checking reads a Java source's class.
     opening.java.set_path(cp)
     if sources.java.len() > 0 { opening.java.set_kotlin(module.files.view()) }
     if opts.timing { opts.note_index(opened, rt.monotonic() - start) }
     start = rt.monotonic()
-    if module.is_broken() { return module.check_recovered(library, opts, major, mut warnings) }
+    if module.is_broken() {
+        let problems = module.check_recovered(library, opts, major, mut warnings)
+        return if library.is_misread() { .None } else { .Some(problems) }
+    }
     // Listed here, not as they are created: the checker changes the declarations.
     created.add(declared_classes(module.files))
     if opts.metro && !opts.metro_options.get(arena.text("enabled")).is("false") && check.uses_metro(module.files, opts.metro_options) {
         library.metro_options = opts.metro_options
         let problems = module.add_metro(mut library, opts)
-        if !problems.is_empty() { return problems }
+        if library.is_misread() { return .None }
+        if !problems.is_empty() { return .Some(problems) }
         start = opts.phase("metro", start)
     }
     let errors: Vec<syntax.ErrorPtr> = []
     for e in module.find_errors(library, opts, major).view() { if e.is_warning() { warnings.push(e) } else { errors.push(e) } }
-    if !errors.is_empty() { return in_order(errors) }
+    if library.is_misread() { return .None }
+    if !errors.is_empty() { return .Some(in_order(errors)) }
     start = opts.phase("check", start)
     if opts.timing {
         opening.prefetched.join()
         opts.note_library(opened, opening.prefetch.read())
     }
-    failed_with(module.generate(cp, opts, major, created, start))
+    .Some(failed_with(module.generate(library, opts, major, created, start)?))
 }
 
 /// The source files of a compile.
@@ -123,6 +143,9 @@ pub struct Opening {
     result: arena.Ref<ClassPath>
     /// How long the default imports took, in nanoseconds.
     prefetch: rt.shared.Counter
+    /// Gets the classes of the last compile to the output folder once the class path is open. The folder can be on it, and
+    /// a class that is gone from there would be on it again.
+    created: Ahead
 }
 
 /// The class path, or why there is none.
@@ -141,6 +164,8 @@ pub fn open_in_background(opening: rt.Ptr<Opening>) needs { arena.Memory } {
     o.result.set(ClassPath { opened: opened, failures: arena.Row.of(failed) })
     o.opened.finish()
     if opened is .Some(found) {
+        let opts = o.options
+        if opts.libraries is .Some(all) && all.last_outputs(opts.out_dir) is .Some(last) { o.created.add(last.split(arena.text("\n"))) }
         let start = rt.monotonic()
         found.library.prefetch()
         o.prefetch.set(rt.monotonic() - start)

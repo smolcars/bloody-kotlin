@@ -44,8 +44,10 @@ priv fn checked(compiler: str, scratch: std.test.TempDir) -> Vec<str> needs { wo
     check.failures()?
     check.served()?
     check.modules()?
+    check.named_by_jar()?
     check.emptied()?
     check.kept()?
+    check.deleted()?
     check.wrong
 }
 
@@ -118,12 +120,17 @@ priv fn Check.expect(mut check: Check, right: bool, wrong: str) {
     if !right { check.wrong.push(wrong.clone()) }
 }
 
-pub fn Check.same(mut check: Check, name: str, got: Outcome, want: Outcome) {
-    check.expect(got.code == want.code, "$name: the code is ${got.code}, not ${want.code}")
-    check.expect(got.output == want.output, "$name: the output is ${std.text.fmt_quoted(got.output)}, not ${std.text.fmt_quoted(want.output)}")
+pub fn Check.same(mut check: Check, name: str, got: Outcome, want: Outcome) { check.wrong.append_move(differences(name, got, want)) }
+
+/// How a compile differs from another one of the same program.
+pub fn differences(name: str, got: Outcome, want: Outcome) -> Vec<str> {
+    let found: Vec<str> = []
+    if got.code != want.code { found.push("$name: the code is ${got.code}, not ${want.code}") }
+    if got.output != want.output { found.push("$name: the output is ${std.text.fmt_quoted(got.output)}, not ${std.text.fmt_quoted(want.output)}") }
     let changes = trees.compare(got.files, want.files)
-    check.expect(changes.only_one.is_empty(), "$name: other files: ${std.text.join(changes.only_one, ", ")}")
-    for file in changes.different { check.expect(false, "$name: $file is different") }
+    if !changes.only_one.is_empty() { found.push("$name: other files: ${std.text.join(changes.only_one, ", ")}") }
+    for file in changes.different { found.push("$name: $file is different") }
+    found
 }
 
 /// A program is right if it compiles without a word, or, if it has a mistake, says that.
@@ -274,6 +281,45 @@ priv fn Check.modules(mut check: Check) needs { work.System } fails { std.sys.Io
     }
 }
 
+/// A library's jar names classes of a module that the build compiles, so what a server keeps of the jar isn't enough for a program over both.
+priv fn Check.named_by_jar(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let builds: Vec<str> = []
+    for text in same_programs.NAMED {
+        let module = check.folder()?
+        let made = check.alone(with(["-module-name", "n", "-cp", check.library.clone()], check.write([("n.kt", text.clone())])?), module, 120)?
+        check.answer("the module that a jar names", made, "")
+        std.sys.Fs.write("$module.jar", jar.pack(trees.read(module)?))?
+        builds.push(module)
+    }
+    let folder = check.folder()?
+    let made = check.alone(with(["-module-name", "l", "-cp", "${check.library}:${builds[0]}"], check.write([("l.kt", same_programs.NAMING.clone())])?), folder, 120)?
+    check.answer("the library that names a module", made, "")
+    let library = "$folder.jar"
+    std.sys.Fs.write(library, jar.pack(trees.read(folder)?))?
+    // The last ones don't have the module.
+    for kind in ["folder", "jar"] {
+        let running = server.Server.new(check.compiler, check.root)
+        {
+            errdefer server.Server.abort(move running)
+            for build in 0u64..3 {
+                for n in 0..same_programs.NAMERS.len() {
+                    let (text, mistake) = same_programs.NAMERS[n]
+                    let args: Vec<str> = if build == 2 {
+                        ["-j", "2", "-cp", "${check.library}:$library"]
+                    } else if kind == "folder" {
+                        ["-j", "2", "-cp", "${check.library}:$library:${builds[build]}"]
+                    } else {
+                        ["-j", "2", "-build-cp", "${builds[build]}.jar", "-cp", "${check.library}:$library:${builds[build]}.jar"]
+                    }
+                    let expected = if build == 2 { same_programs.ANYTHING } else { mistake }
+                    check.compare("program $n over a jar that names a class of a $kind, build $build", mut running, with(args, check.write([("p.kt", text.clone())])?), expected)?
+                }
+            }
+        }
+        server.Server.close(move running)?
+    }
+}
+
 priv fn Check.emptied(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
     let running = server.Server.new(check.compiler, check.root)
     {
@@ -311,6 +357,40 @@ priv fn Check.kept(mut check: Check) needs { work.System } fails { std.sys.IoErr
         check.answer("second program", got, "")
         let right = check.content(got, "p/Old.class") == .Some("") && check.content(got, "p/notes.txt") == .Some("kept")
         check.expect(right && (check.content(got, "p/A.class") ?? "") != "", "files that were there: ${std.text.join(got.files.map { file => file.path.clone() }, ", ")}")
+    }
+    server.Server.close(move running)?
+}
+
+/// A build deletes classes and compiles again over those that stay in the output folder. The last compile's names don't bring the deleted ones back.
+priv fn Check.deleted(mut check: Check) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let running = server.Server.new(check.compiler, check.root)
+    {
+        errdefer server.Server.abort(move running)
+        let first = with(["-j", "2", "-cp", check.library.clone()], check.write(same_programs.DELETED.to_vec())?)
+        for n in 0..same_programs.OVER_DELETED.len() {
+            let (text, mistake) = same_programs.OVER_DELETED[n]
+            let use = check.write([("Use.kt", text.clone())])?
+            for whole in [false, true] {
+                let name = "program $n after a build deleted ${if whole { "all classes" } else { "a class" }}"
+                let given: Vec<Outcome> = []
+                for in_server in [true, false] {
+                    let out = std.path.join(check.folder()?, "classes")
+                    let made = if in_server { check.in_server(mut running, first, out)? } else { check.alone(first, out, 120)? }
+                    check.answer("$name: before", made, "")
+                    if whole {
+                        std.sys.Fs.remove_tree(out)?
+                        std.sys.Fs.make_dir_all(out)?
+                    } else {
+                        std.sys.Fs.remove(std.path.join(out, "q/Gone.class"))?
+                    }
+                    let args = with(["-j", "2", "-cp", "${check.library}:$out"], use)
+                    let got = if in_server { check.in_server(mut running, args, out)? } else { check.alone(args, out, 120)? }
+                    check.answer(name, got, if whole && mistake.is_empty() { "unresolved" } else { mistake })
+                    given.push(got)
+                }
+                check.same(name, given[0], given[1])
+            }
+        }
     }
     server.Server.close(move running)?
 }

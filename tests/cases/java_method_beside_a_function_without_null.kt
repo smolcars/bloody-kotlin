@@ -260,6 +260,14 @@ interface U { val a: Unit get() = Unit }
 @JvmInline inline value class V2(val i: Int) : U
 fun main() { println(A().p("s") + (A() as B<String?>).p("s")); println((V(1) as U).a); println((V2(1) as U).a) }
 
+// CASE: a_mode_on_a_full_value_class
+// OPTIONS: -XXLanguage:+FullValueClasses
+// FILE: Main.kt
+typealias JvmInline = kotlin.jvm.JvmDefaultWithoutCompatibility
+interface U { val a: Unit get() = Unit }
+@JvmInline value class V(val i: Int) : U
+fun main() { println((V(1) as U).a) }
+
 // CASE: annotation_in_a_cycle
 // REJECT: cycle in the inheritance hierarchy
 // FILE: Main.kt

@@ -264,6 +264,23 @@ fun main() {
     println(Class.forName("K").declaredMethods.map { it.name }.sorted())
 }
 
+// CASE: annotation_in_a_cycle
+// REJECT: cycle in the inheritance hierarchy
+// FILE: Main.kt
+open class A : B() { @JvmDefaultWithoutCompatibility class Nested; @Deprecated("") class Other }
+open class B : A()
+fun main() {}
+
+// CASE: annotation_in_a_local_cycle
+// REJECT: cycle in the inheritance hierarchy
+// FILE: Main.kt
+fun main() {
+    class L {
+        open inner class A : D.B() { @JvmDefaultWithoutCompatibility inner class Nested }
+        inner class D { open inner class B : A() }
+    }
+}
+
 // CASE: aliased_and_local_modes
 // FILE: JG.java
 public interface JG<T> { default String p(T x) { return "J"; } }

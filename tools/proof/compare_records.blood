@@ -5,9 +5,12 @@ namespace compare_records
 priv const LISTED: u64 = 300
 priv const SHOWN: u64 = 40
 priv const LINES: u64 = 40
-/// How many differences and classes of each get explained. Each javap takes a fifth of a second.
+/// How many differences and classes of each get explained.
 priv const KEPT: u64 = 100
 priv const CLASSES: u64 = 10
+/// How many classes one javap prints and how many run at a time. A JVM takes longer to start than to print a class.
+priv const TOGETHER: u64 = 50
+priv const JOBS: u64 = 4
 /// A suite that takes this many times what it took, and more than these seconds or megabytes, gets a warning.
 priv const SLOW: f64 = 1.8
 priv const SECONDS: f64 = 5.0
@@ -210,8 +213,10 @@ priv fn show_different(mut report: str, old: records.Record, new: records.Record
 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let scratch = std.test.TempDir.with_prefix("records")?
     defer std.test.TempDir.close_quiet(move scratch)
+    let explained = different.slice(0, std.num.min(different.len(), if details.is_some() { KEPT } else { SHOWN }))
+    let texts = disassembled(old, new, explained, scratch.path())?
     let class = scratch.join("A.class")?
-    for i in 0..std.num.min(different.len(), if details.is_some() { KEPT } else { SHOWN }) {
+    for i in 0..explained.len() {
         let (a, b): (view records.Row, view records.Row) = (old.rows[different[i].old], new.rows[different[i].new])
         let folder: Option<str> = .None
         if details is .Some(all) {
@@ -219,7 +224,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
             std.text.push_u64_pad_start(mut name, i, 4, std.text.Char('0'))
             folder = .Some(std.path.join(all, "$name-${file_name(b.name)}"))
         }
-        let found = explain(a, b, folder, class)?
+        let found = explain(a, b, folder, class, texts)?
         if i >= SHOWN { continue }
         report.push("<details><summary>${b.name}</summary>\n\n`````diff\n")
         for j in 0..std.num.min(found.len(), LINES) { report.push("${lines.start(found[j], 300)}\n") }
@@ -241,7 +246,7 @@ priv fn file_name(name: str) -> str {
 }
 
 /// The differences of one program as text. Its class files go into the folder too.
-priv fn explain(old: records.Row, new: records.Row, folder: Option<str>, class: str) -> Vec<str>
+priv fn explain(old: records.Row, new: records.Row, folder: Option<str>, class: str, texts: Map<str, Vec<str>>) -> Vec<str>
 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let found: Vec<str> = []
     if old.code != new.code { found.push("exit code ${old.ending()} -> ${new.ending()}") }
@@ -251,7 +256,9 @@ needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
         let name = files[i].clone()
         let (before, after) = (old.content(name)?, new.content(name)?)
         if i < CLASSES {
-            let changes = differences.unified(disassemble(before, name, class)?, disassemble(after, name, class)?, "old $name", "new $name", 2)
+            let old_text = texts.lookup(old.digest(name)) ?? disassemble(before, name, class)?
+            let new_text = texts.lookup(new.digest(name)) ?? disassemble(after, name, class)?
+            let changes = differences.unified(old_text, new_text, "old $name", "new $name", 2)
             if changes.is_empty() { found.push("$name: only the order or the numbers of its constants differ") }
             found.append_move(changes)
         } else {
@@ -276,15 +283,65 @@ priv fn keep(folder: str, side: str, name: str, data: Option<Vec<u8>>) needs { s
     std.sys.Fs.write(file, content)?
 }
 
+/// The classes that get explained as text, by their digests. One is missing if javap can't read it or there is no JDK.
+priv fn disassembled(old: records.Record, new: records.Record, different: Vec<Pair>, folder: str) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (files, seen): (Vec<str>, Set<str>) = ([], Set.new())
+    for pair in different {
+        let (a, b): (view records.Row, view records.Row) = (old.rows[pair.old], new.rows[pair.new])
+        let names = changed_files(a, b)
+        for i in 0..std.num.min(names.len(), CLASSES) {
+            if !names[i].ends_with(".class") { continue }
+            for (digest, data) in [(a.digest(names[i]), a.content(names[i])?), (b.digest(names[i]), b.content(names[i])?)] {
+                let .Some(content) = data else { continue }
+                if !seen.insert(digest.clone()) { continue }
+                let file = std.path.join(folder, "$digest.class")
+                std.sys.Fs.write(file, content)?
+                files.push(file)
+            }
+        }
+    }
+    let commands: Vec<std.sys.Command> = []
+    for i in 0..files.len() {
+        if i % TOGETHER == 0 { commands.push(javap([])) }
+        commands[commands.len() - 1].args.push(files[i].clone())
+    }
+    let found: Map<str, Vec<str>> = Map.new()
+    let results = std.sys.run_batch(commands, JOBS) catch {
+        // Without a JDK, or it prints too much.
+        std.sys.IoError { .. } => return found
+    }
+    for done in results {
+        let text = done.stdout
+        let at = 0u64
+        while text.matches_at(at, HEADER) {
+            let end = text.find_from("\n$HEADER", at) ?? text.len()
+            let next = std.num.min(end + 1, text.len())
+            let line = text.find_from("\n", at) ?? text.len()
+            let name = std.path.file_name(text[at + HEADER.len()..line]) ?? ""
+            found.insert(scan.without_end(name, ".class"), printed(text[at..next].clone()))
+            at = next
+        }
+    }
+    found
+}
+
+/// How javap starts what it prints about a file.
+priv const HEADER: str = "Classfile "
+
+priv fn javap(files: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command("javap")
+    command.args = ["-p", "-c", "-v"]
+    command.args.append_cloned(files)
+    command
+}
+
 /// The class as text without the numbers of its constants, which move together.
 priv fn disassemble(data: Option<Vec<u8>>, name: str, file: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let .Some(content) = data else { return [] }
     let size = "${content.len()} bytes"
     if !name.ends_with(".class") { return [size] }
     std.sys.Fs.write(file, content)?
-    let command = std.sys.command("javap")
-    command.args = ["-p", "-c", "-v", file.clone()]
-    let done = try { std.sys.run_bytes(command, 0)? } catch {
+    let done = try { std.sys.run_bytes(javap([file.clone()]), 0)? } catch {
         // Without a JDK.
         std.sys.IoError { kind: .NotFound, .. } => { return [size] }
         _ => ?
@@ -305,7 +362,7 @@ priv fn printed(text: str) -> Vec<str> {
     }
     let found: Vec<str> = []
     for line in lines.split(body) {
-        if line.starts_with("Classfile ") || line.starts_with("  Last modified") || line.starts_with("  SHA-256") || line.starts_with("  Compiled from") { continue }
+        if line.starts_with(HEADER) || line.starts_with("  Last modified") || line.starts_with("  SHA-256") || line.starts_with("  Compiled from") { continue }
         found.push(without_numbers(line).trim_end())
     }
     // The text ended with a line feed already.

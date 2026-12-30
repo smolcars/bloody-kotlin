@@ -2,6 +2,7 @@
 # What earlier runs of CI left as artifacts. Any run can read them, unlike the caches of a pull request.
 #   key FOLDER       print the name of everything that the compiler of a clean checkout is built from
 #   get NAME FOLDER  unpack the newest artifact with this name there, or fail if there is none
+#   wait JOB         wait until this job of the same run has passed, or fail once it didn't
 #   passed NAME      print the number of a run of CI with this artifact in which every job passed, if there is one
 set -euo pipefail
 
@@ -27,10 +28,16 @@ case ${1:-} in
     gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$zip"
     unzip -qo "$zip" -d "$3"
     echo "$2 from run $run" ;;
+  wait)
+    # Few questions, as GitHub answers only 1,000 an hour for all runs together. If it doesn't, the next one may work.
+    until result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq ".jobs[] | select(.name == \"$2\") | .conclusion // empty") && [ -n "$result" ]; do
+      sleep "${WAIT:-10}"
+    done
+    [ "$result" = success ] || { echo "$2: $result" >&2; exit 1; } ;;
   passed)
     find_stored "$2" | while read -r _ run; do
       is_good=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '.conclusion == "success" and (.path | startswith(".github/workflows/ci.yml"))')
       if [ "$is_good" = true ]; then echo "$run"; break; fi
     done ;;
-  *) sed -n '2,5s/^# //p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,6s/^# //p' "$0" >&2; exit 2 ;;
 esac

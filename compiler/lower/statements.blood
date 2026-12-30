@@ -4,22 +4,17 @@ namespace lower
 /// A block in braces.
 pub fn Lowerer.block(mut l: Lowerer, n: psi.NodeRef) -> syntax.BlockPtr needs { arena.Memory } fails { Refused } {
     if !n.exists() { fail l.refused_at(l.position_at(l.tree.source().len()), "expected '{'") }
-    let (open, close) = (n.kid(.Lbrace), n.kid(.Rbrace))
+    let (open, close) = (l.tree.kid(n, .Lbrace), l.tree.kid(n, .Rbrace))
     if !open.exists() {
         // `finally x`: as FIR, the block of what follows. The parser starts it with an empty error element.
-        let error = n.first_kid()
-        if !l.recovering || error.kind() != .ErrorElement || error.first_kid().exists() { fail l.refused(n, "expected '{'") }
+        let error = l.tree.first_kid(n)
+        if !l.recovering || l.tree.kind(error) != .ErrorElement || l.tree.first_kid(error).exists() { fail l.refused(n, "expected '{'") }
     }
     if !close.exists() { l.missing_brace(n)? }
-    let block = syntax.BlockPtr.new_(syntax.Block {
-        p: l.position(either(open, n)), end: if close.exists() { l.position(close) } else { l.end(n) },
-    })
+    let p = l.position(either(open, n))
+    let end = if close.exists() { l.position(close) } else { l.end(n) }
     let (statements, lost_jump) = l.statements(n)?
-    block.update { it =>
-        it.stmts = statements
-        it.lost_jump = lost_jump
-    }
-    block
+    syntax.BlockPtr.new_(syntax.Block { p: p, end: end, stmts: statements, lost_jump: lost_jump })
 }
 
 /// For a node without its closing brace. A recovering lowering keeps the node, as FIR does.
@@ -30,23 +25,30 @@ pub fn Lowerer.missing_brace(mut l: Lowerer, n: psi.NodeRef) needs { arena.Memor
 
 /// The statements of a block, and whether one that is left out had a jump.
 pub fn Lowerer.statements(mut l: Lowerer, n: psi.NodeRef) -> (arena.Row<syntax.Node>, bool) needs { arena.Memory } fails { Refused } {
+    let node = l.tree.first_kid(n)
+    if !l.recovering {
+        let statements: Vec<syntax.Node> = []
+        while node.exists() {
+            if !(l.tree.kind(node) is .Lbrace | .Rbrace | .Semicolon) {
+                statements.push(l.statement(node)?)
+            }
+            node = l.tree.next_kid(node)
+        }
+        return (if statements.is_empty() { arena.Row<syntax.Node> {} } else { arena.Row.of<syntax.Node>(statements) }, false)
+    }
     let statements = arena.Row<syntax.Node> {}
     let lost_jump = false
-    let node = n.first_kid()
     while node.exists() {
-        if node.kind() is .Lbrace | .Rbrace | .Semicolon {
-        } else if !l.recovering {
-            statements.push(l.statement(node)?)
-        } else {
+        if !(l.tree.kind(node) is .Lbrace | .Rbrace | .Semicolon) {
             match try l.checked_statement(node) {
                 .Ok(statement) => statements = l.reference_arguments(node, statements.with(statement))
                 .Err(refused) => {
                     statements = l.lost_statement(node, refused, statements)
-                    lost_jump = lost_jump || has_jump(node)
+                    lost_jump = lost_jump || has_jump(l.tree, node)
                 }
             }
         }
-        node = node.next_kid()
+        node = l.tree.next_kid(node)
     }
     (statements, lost_jump)
 }
@@ -58,31 +60,31 @@ priv fn Lowerer.checked_statement(mut l: Lowerer, n: psi.NodeRef) -> syntax.Node
 }
 
 pub fn Lowerer.statement(mut l: Lowerer, n: psi.NodeRef) -> syntax.Node needs { arena.Memory } fails { Refused } {
-    match n.kind() {
+    match l.tree.kind(n) {
         .Property => return l.local_variable(n)?.as_node()
         .DestructuringDeclaration => return l.destructuring(n)?.as_node()
-        .Fun => if n.has(.Identifier) { return l.local_function(n)?.as_node() }
+        .Fun => if l.tree.has(n, .Identifier) { return l.local_function(n)?.as_node() }
         .Class | .ObjectDeclaration => return l.local_class(n)?.as_node()
         .Typealias => return l.local_type_alias(n)?.as_node()
         _ => {}
     }
     let annotations = l.statement_annotations(n)?
     let statement = l.annotated_statement(n)
-    let declaration = labeled_declaration_in(statement)
+    let declaration = labeled_declaration_in(l.tree, statement)
     if declaration.exists() {
         // shortcut: kotlinc makes this an expression with an annotation, whose names nothing after it can see.
         // Read it so if real code has one.
-        if annotations.len() > 0 && declaration.kind() == .DestructuringDeclaration {
+        if annotations.len() > 0 && l.tree.kind(declaration) == .DestructuringDeclaration {
             fail l.refused(n, "an annotation before the label of a destructuring declaration is not supported")
         }
         let made = l.labeled_declaration(statement, declaration)?
         l.annotate_declaration(made, annotations)
         return made
     }
-    let made = match statement.kind() {
+    let made = match l.tree.kind(statement) {
         .LabeledExpression => l.labeled_statement(statement)?
         .For | .While | .DoWhile => l.loop_statement(statement)?
-        .BinaryExpression => if assignment_operator(operator(statement)) is .Some(operator_) {
+        .BinaryExpression => if assignment_operator(operator(l.tree, statement)) is .Some(operator_) {
             l.assignment(statement, operator_)?
         } else {
             expression_statement(l.expression(statement)?)
@@ -103,11 +105,12 @@ pub fn block_of(statement: syntax.Node, at: syntax.Pos) -> syntax.BlockPtr needs
 }
 
 /// The declaration in `L@ val x = e`, or none.
-priv fn labeled_declaration_in(n: psi.NodeRef) -> psi.NodeRef needs { arena.Memory } {
+priv fn labeled_declaration_in(s: psi.Snapshot, n: psi.NodeRef) -> psi.NodeRef {
     let inner = n
-    while inner.kind() == .LabeledExpression { inner = inner.kid(.LabelQualifier).next_kid() }
-    let is_declaration = inner.kind() is .Property | .DestructuringDeclaration | .Class | .Typealias
-        || (inner.kind() == .Fun && inner.has(.Identifier))
+    while s.kind(inner) == .LabeledExpression { inner = s.next_kid(s.kid(inner, .LabelQualifier)) }
+    let kind = s.kind(inner)
+    let is_declaration = kind is .Property | .DestructuringDeclaration | .Class | .Typealias
+        || (kind == .Fun && s.has(inner, .Identifier))
     if inner != n && is_declaration { inner } else { psi.NodeRef {} }
 }
 
@@ -135,8 +138,8 @@ priv fn Lowerer.labeled_declaration(mut l: Lowerer, n: psi.NodeRef, declaration:
 /// `L@ for (...) ...`, or an expression with a label.
 priv fn Lowerer.labeled_statement(mut l: Lowerer, n: psi.NodeRef) -> syntax.Node needs { arena.Memory } fails { Refused } {
     let (labeled, outer_labels) = l.innermost_label(n)
-    let statement = expression_in(labeled)
-    if !(statement.kind() is .For | .While | .DoWhile) {
+    let statement = expression_in(l.tree, labeled)
+    if !(l.tree.kind(statement) is .For | .While | .DoWhile) {
         let made = l.expression(labeled)?
         l.dead_label(made, outer_labels)
         return expression_statement(made)
@@ -145,7 +148,7 @@ priv fn Lowerer.labeled_statement(mut l: Lowerer, n: psi.NodeRef) -> syntax.Node
     match syntax.node(made) {
         .For(for_) => {
             for_.update { it => it.label = l.label(labeled) }
-            if outer_labels.len() > 0 { for_.update { it => it.outer_label_p = l.position(n.kid(.LabelQualifier)) } }
+            if outer_labels.len() > 0 { for_.update { it => it.outer_label_p = l.position(l.tree.kid(n, .LabelQualifier)) } }
         }
         .While(while_) => while_.update { it => it.label = l.label(labeled) }
         _ => {}
@@ -165,11 +168,11 @@ priv fn Lowerer.statement_annotations(mut l: Lowerer, n: psi.NodeRef) -> arena.R
     let annotations = arena.Row<syntax.Annotation> {}
     let start = n
     loop {
-        while start.is_one_of(STARTS_WITH_OPERAND) && is_expression(start.first_kid()) { start = start.first_kid() }
-        if start.kind() != .AnnotatedExpression { return annotations }
+        while l.tree.is_one_of(start, STARTS_WITH_OPERAND) && is_expression(l.tree, l.tree.first_kid(start)) { start = l.tree.first_kid(start) }
+        if l.tree.kind(start) != .AnnotatedExpression { return annotations }
         annotations.push_all(l.annotations_of(start)?)
-        l.hoisted.set(start.id, true)
-        start = expression_in(start)
+        l.hoisted.put(start.id, true)
+        start = expression_in(l.tree, start)
     }
 }
 
@@ -177,17 +180,17 @@ priv fn Lowerer.statement_annotations(mut l: Lowerer, n: psi.NodeRef) -> arena.R
 /// `@Suppress("x") while (f()) {}`. Otherwise the statement itself.
 priv fn Lowerer.annotated_statement(mut l: Lowerer, n: psi.NodeRef) -> psi.NodeRef needs { arena.Memory } {
     let inner = n
-    while inner.kind() == .AnnotatedExpression && l.hoisted.get(inner.id) { inner = expression_in(inner) }
-    let is_statement = match inner.kind() {
+    while l.tree.kind(inner) == .AnnotatedExpression && l.hoisted.get(inner.id) { inner = expression_in(l.tree, inner) }
+    let is_statement = match l.tree.kind(inner) {
         .For | .While | .DoWhile | .LabeledExpression => true
-        .BinaryExpression => assignment_operator(operator(inner)) is .Some(_)
+        .BinaryExpression => assignment_operator(operator(l.tree, inner)) is .Some(_)
         _ => false
     }
     if is_statement { inner } else { n }
 }
 
 priv fn Lowerer.assignment(mut l: Lowerer, n: psi.NodeRef, operator_: u8) -> syntax.Node needs { arena.Memory } fails { Refused } {
-    let token = op_of(n)
+    let token = op_of(l.tree, n)
     let sides = match l.two_operands(n) {
         .Some(sides) => sides
         .None => fail l.refused_at(l.end(token), "expected an expression")
@@ -200,12 +203,13 @@ priv fn Lowerer.assignment(mut l: Lowerer, n: psi.NodeRef, operator_: u8) -> syn
 
 /// A `for`, `while` or `do` loop without its label.
 priv fn Lowerer.loop_statement(mut l: Lowerer, n: psi.NodeRef) -> syntax.Node needs { arena.Memory } fails { Refused } {
-    if n.kind() == .For { return l.for_loop(n)?.as_node() }
-    let is_do = n.kind() == .DoWhile
-    let condition = expression_in(n.kid(.Condition))
+    let kind = l.tree.kind(n)
+    if kind == .For { return l.for_loop(n)?.as_node() }
+    let is_do = kind == .DoWhile
+    let condition = expression_in(l.tree, l.tree.kid(n, .Condition))
     let (cond, body) = if is_do {
-        let body = n.kid(.Body)
-        let block = if body.exists() { l.body(body)? } else { syntax.BlockPtr.new_(syntax.Block { p: l.position(n.kid(.WhileKeyword)) }) }
+        let body = l.tree.kid(n, .Body)
+        let block = if body.exists() { l.body(body)? } else { syntax.BlockPtr.new_(syntax.Block { p: l.position(l.tree.kid(n, .WhileKeyword)) }) }
         (l.expression(condition)?, block)
     } else {
         let cond = l.expression(condition)?
@@ -215,25 +219,25 @@ priv fn Lowerer.loop_statement(mut l: Lowerer, n: psi.NodeRef) -> syntax.Node ne
 }
 
 priv fn Lowerer.for_loop(mut l: Lowerer, n: psi.NodeRef) -> syntax.ForPtr needs { arena.Memory } fails { Refused } {
-    let variable = n.kid(.ValueParameter)
+    let variable = l.tree.kid(n, .ValueParameter)
     if !variable.exists() { fail l.refused_at(l.end(n), "expected a name") }
-    let annotations = l.loop_annotations(variable.kid(.ModifierList))?
-    for keyword in variable.kids() {
+    let annotations = l.loop_annotations(l.tree.kid(variable, .ModifierList))?
+    for keyword in l.tree.kids(variable) {
         l.no_val_or_var(keyword, "loop")
     }
-    let destructuring = variable.kid(.DestructuringDeclaration)
-    let name = variable.kid(.Identifier)
+    let destructuring = l.tree.kid(variable, .DestructuringDeclaration)
+    let name = l.tree.kid(variable, .Identifier)
     let entries: Option<Entries> = .None
     let type_: Option<syntax.TypeRefPtr> = .None
     if destructuring.exists() {
         entries = .Some(l.entries(destructuring)?)
-    } else if variable.has(.TypeReference) {
-        type_ = .Some(l.type_reference(variable.kid(.TypeReference))?)
+    } else if l.tree.has(variable, .TypeReference) {
+        type_ = .Some(l.type_reference(l.tree.kid(variable, .TypeReference))?)
     }
-    let range = n.kid(.LoopRange)
+    let range = l.tree.kid(n, .LoopRange)
     // `for (x)` or `for (x in )`: as in kotlinc, a range of no type, whose `iterator()` the checker reports.
-    let has_no_range = l.recovering && (!range.exists() || range.first_kid().kind() == .ErrorElement)
-    let values = if has_no_range { syntax.invalid(l.position(n)) } else { l.expression(expression_in(range))? }
+    let has_no_range = l.recovering && (!range.exists() || l.tree.kind(l.tree.first_kid(range)) == .ErrorElement)
+    let values = if has_no_range { syntax.invalid(l.position(n)) } else { l.expression(expression_in(l.tree, range))? }
     let body = l.loop_body(n)?
     let loop_ = syntax.ForPtr.new_(syntax.For { p: l.position(n), type: type_, annotations: annotations, range: values, body: body, no_range: has_no_range })
     if entries is .Some(entries) {
@@ -246,9 +250,9 @@ priv fn Lowerer.for_loop(mut l: Lowerer, n: psi.NodeRef) -> syntax.ForPtr needs 
         }
     } else {
         loop_.update { it =>
-            it.var = ident(name)
+            it.var = ident(l.tree, name)
             it.var_p = l.position(name)
-            it.unnamed = name.text().is("_")
+            it.unnamed = l.tree.text(name).is("_")
         }
     }
     loop_
@@ -256,11 +260,12 @@ priv fn Lowerer.for_loop(mut l: Lowerer, n: psi.NodeRef) -> syntax.ForPtr needs 
 
 /// The annotations of a loop's variable, `for (@A x in xs)`. As in kotlinc, its modifiers are errors.
 priv fn Lowerer.loop_annotations(mut l: Lowerer, list: psi.NodeRef) -> arena.Row<syntax.Annotation> needs { arena.Memory } fails { Refused } {
-    for modifier in list.kids() {
-        if modifier.kind() is .AnnotationEntry | .Annotation { continue }
-        if modifier.is_leaf() {
-            l.report_word(l.position(modifier), "WRONG_MODIFIER_TARGET", NOT_FOR_VARIABLES, modifier.text())
-        } else if modifier.kind() == .ContextParameterList {
+    for modifier in l.tree.kids(list) {
+        let kind = l.tree.kind(modifier)
+        if kind is .AnnotationEntry | .Annotation { continue }
+        if l.tree.is_leaf(modifier) {
+            l.report_word(l.position(modifier), "WRONG_MODIFIER_TARGET", NOT_FOR_VARIABLES, l.tree.text(modifier))
+        } else if kind == .ContextParameterList {
             l.report(l.position(modifier), "UNSUPPORTED", NO_CONTEXTS)
         } else {
             fail l.unexpected(list)
@@ -273,16 +278,16 @@ pub const NOT_FOR_VARIABLES: str = "modifier '%s' is not applicable to 'local va
 pub const NO_CONTEXTS: str = "context parameters are unsupported in this position"
 
 priv fn Lowerer.loop_body(mut l: Lowerer, n: psi.NodeRef) -> syntax.BlockPtr needs { arena.Memory } fails { Refused } {
-    let body = n.kid(.Body)
+    let body = l.tree.kid(n, .Body)
     if !body.exists() { fail l.refused_at(l.end(n), "expected an expression") }
     l.body(body)?
 }
 
 /// The body of a loop or a branch of an `if`: a block or a single statement.
 pub fn Lowerer.body(mut l: Lowerer, n: psi.NodeRef) -> syntax.BlockPtr needs { arena.Memory } fails { Refused } {
-    let statement = n.first_kid()
-    let is_empty = !statement.exists() || statement.kind() == .Semicolon
-    if !is_empty && !(l.recovering && has_nothing(n)) { return l.body_of(statement)? }
+    let statement = l.tree.first_kid(n)
+    let is_empty = !statement.exists() || l.tree.kind(statement) == .Semicolon
+    if !is_empty && !(l.recovering && has_nothing(l.tree, n)) { return l.body_of(statement)? }
     // `while (f());` and `if (c) ; else x`: empty, at the semicolon. `if (c)` with nothing after it: as FIR, an
     // expression of no type.
     let block = if is_empty { syntax.BlockPtr.new_(syntax.Block { p: l.position(n) }) } else {
@@ -294,21 +299,21 @@ pub fn Lowerer.body(mut l: Lowerer, n: psi.NodeRef) -> syntax.BlockPtr needs { a
 /// A statement as a body.
 pub fn Lowerer.body_of(mut l: Lowerer, n: psi.NodeRef) -> syntax.BlockPtr needs { arena.Memory } fails { Refused } {
     let statement = n
-    match n.kind() {
+    match l.tree.kind(n) {
         .Block => return l.block(n)?
         .LabeledExpression => {
             statement = l.innermost_label(n).0
             // `while (c) a@ { ... }`: a block, whose label names no loop. A jump to it is an error.
-            if expression_in(statement).kind() == .Block {
+            if l.tree.kind(expression_in(l.tree, statement)) == .Block {
                 // For its errors
                 let _ = l.label(statement)
-                return l.block(expression_in(statement))?
+                return l.block(expression_in(l.tree, statement))?
             }
         }
         // `-> @Suppress("x") { ... }`: a block, which keeps only the annotations with targets.
-        .AnnotatedExpression => if expression_in(n).kind() == .Block {
+        .AnnotatedExpression => if l.tree.kind(expression_in(l.tree, n)) == .Block {
             let annotations = l.annotations_of(n)?
-            let block = l.block(expression_in(n))?
+            let block = l.block(expression_in(l.tree, n))?
             l.annotate(block.as_node(), syntax.use_site_annotations(annotations))
             return block
         }
@@ -330,10 +335,10 @@ priv struct LocalModifiers {
 
 priv fn Lowerer.local_modifiers(mut l: Lowerer, n: psi.NodeRef) -> LocalModifiers needs { arena.Memory } fails { Refused } {
     let annotations = arena.Row<syntax.Annotation> {}
-    let part = n.kid(.ModifierList).first_kid()
-    while part.kind() is .AnnotationEntry | .Annotation {
-        annotations = if part.kind() == .Annotation { annotations.with_all(l.bracket_annotations(part)?) } else { annotations.with(l.annotation(part)?) }
-        part = part.next_kid()
+    let part = l.tree.first_kid(l.tree.kid(n, .ModifierList))
+    while l.tree.kind(part) is .AnnotationEntry | .Annotation {
+        annotations = if l.tree.kind(part) == .Annotation { annotations.with_all(l.bracket_annotations(part)?) } else { annotations.with(l.annotation(part)?) }
+        part = l.tree.next_kid(part)
     }
     LocalModifiers { annotations: annotations, at: if part.exists() { l.position(part) } else { syntax.Pos {} }, rest: l.modifiers_from(part)? }
 }
@@ -341,44 +346,40 @@ priv fn Lowerer.local_modifiers(mut l: Lowerer, n: psi.NodeRef) -> LocalModifier
 pub fn Lowerer.local_variable(mut l: Lowerer, n: psi.NodeRef) -> syntax.VarStmtPtr needs { arena.Memory } fails { Refused } {
     let modifiers = l.local_modifiers(n)?
     if modifiers.rest.contexts.len() > 0 { l.report(modifiers.rest.context_p, "UNSUPPORTED", NO_CONTEXTS) }
-    let keyword = either(n.kid(.ValKeyword), n.kid(.VarKeyword))
-    let name = n.kid(.Identifier)
+    let keyword = either(l.tree.kid(n, .ValKeyword), l.tree.kid(n, .VarKeyword))
+    let name = l.tree.kid(n, .Identifier)
     if !name.exists() { fail l.refused_at(l.end(keyword), "expected a name") }
     l.reserved(name, true)
     let type_parameters = l.variable_type_parameters(n)?
-    let type_ = n.kid(.TypeReference)
-    let dot = name.previous_kid()
-    if dot.kind() == .Dot {
+    let type_ = l.tree.kid(n, .TypeReference)
+    let dot = l.tree.previous_kid(name)
+    if l.tree.kind(dot) == .Dot {
         // `val String.n = 1`: as in kotlinc, a local variable without the receiver. Its type is after the name.
-        let receiver = dot.previous_kid()
-        if receiver.kind() != .TypeReference { fail l.unexpected(dot) }
+        let receiver = l.tree.previous_kid(dot)
+        if l.tree.kind(receiver) != .TypeReference { fail l.unexpected(dot) }
         l.report(l.position(receiver), "LOCAL_EXTENSION_PROPERTY", "local extension properties are not allowed")
-        type_ = kid_after(name, .TypeReference)
+        type_ = kid_after(l.tree, name, .TypeReference)
     }
-    let variable = syntax.VarStmtPtr.new_(syntax.VarStmt {
-        p: l.position(keyword), name_p: l.position(name), name: ident(name), unnamed: name.text().is("_"), mutable: keyword.kind() == .VarKeyword,
+    let var_stmt = syntax.VarStmt {
+        p: l.position(keyword), name_p: l.position(name), name: ident(l.tree, name), unnamed: l.tree.text(name).is("_"), mutable: l.tree.kind(keyword) == .VarKeyword,
         type_params: type_parameters, lateinit: modifiers.rest.lateinit, lateinit_p: modifiers.at, mods: modifiers.rest.written,
-    })
-    if type_.exists() {
-        let new_value = l.type_reference(type_)?
-        variable.update { it => it.type = .Some(new_value) }
     }
-    let delegate = n.kid(.PropertyDelegate)
-    let equals = n.kid(.Eq)
+    if type_.exists() { var_stmt.type = .Some(l.type_reference(type_)?) }
+    let delegate = l.tree.kid(n, .PropertyDelegate)
+    let equals = l.tree.kid(n, .Eq)
     if delegate.exists() {
-        variable.update { it => it.by_p = l.position(delegate.kid(.ByKeyword)) }
-        let new_value = l.expression(expression_after(delegate, .ByKeyword))?
-        variable.update { it => it.delegate = .Some(new_value) }
+        var_stmt.by_p = l.position(l.tree.kid(delegate, .ByKeyword))
+        var_stmt.delegate = .Some(l.expression(expression_after(l.tree, delegate, .ByKeyword))?)
     } else if equals.exists() {
-        variable.update { it => it.eq_p = l.position(equals) }
-        let value = expression_after(n, .Eq)
-        if !value.exists() && l.recovering && is_kept_declaration(equals.next_kid()) { value = equals.next_kid() }
-        let new_value = l.expression(value)?
-        variable.update { it => it.init = .Some(new_value) }
+        var_stmt.eq_p = l.position(equals)
+        let value = expression_after(l.tree, n, .Eq)
+        if !value.exists() && l.recovering && is_kept_declaration(l.tree, l.tree.next_kid(equals)) { value = l.tree.next_kid(equals) }
+        var_stmt.init = .Some(l.expression(value)?)
     } else if !type_.exists() {
         l.report(l.position(name), "VARIABLE_WITH_NO_TYPE_NO_INITIALIZER", UNTYPED_VARIABLE)
-        variable.update { it => it.type = .Some(l.invalid_type(name)) }
+        var_stmt.type = .Some(l.invalid_type(name))
     }
+    let variable = syntax.VarStmtPtr.new_(var_stmt)
     l.annotate(variable.as_node(), modifiers.annotations.with_all(modifiers.rest.annotations))
     variable
 }
@@ -387,13 +388,13 @@ pub const UNTYPED_VARIABLE: str = "this variable must either have an explicit ty
 
 /// The type parameters of a local variable, an error that leaves the variable checked. Refuses one with a `where` or an accessor.
 priv fn Lowerer.variable_type_parameters(mut l: Lowerer, n: psi.NodeRef) -> arena.Row<syntax.TypeParamPtr> needs { arena.Memory } fails { Refused } {
-    let (list, constraints) = (n.kid(.TypeParameterList), n.kid(.TypeConstraintList))
+    let (list, constraints) = (l.tree.kid(n, .TypeParameterList), l.tree.kid(n, .TypeConstraintList))
     let parameters = arena.Row<syntax.TypeParamPtr> {}
     if list.exists() && !constraints.exists() {
         parameters = l.type_parameters(list)?
         l.report(l.position(list), "LOCAL_VARIABLE_WITH_TYPE_PARAMETERS", "local variables are not allowed to have type parameters")
     }
-    let unexpected = either(if parameters.len() == 0 { list } else { psi.NodeRef {} }, either(n.kid(.PropertyAccessor), constraints))
+    let unexpected = either(if parameters.len() == 0 { list } else { psi.NodeRef {} }, either(l.tree.kid(n, .PropertyAccessor), constraints))
     if unexpected.exists() { fail l.unexpected(unexpected) }
     parameters
 }
@@ -403,8 +404,8 @@ priv fn Lowerer.destructuring(mut l: Lowerer, n: psi.NodeRef) -> syntax.Destruct
     let modifiers = l.local_modifiers(n)?
     if modifiers.rest.contexts.len() > 0 { l.report(modifiers.rest.context_p, "UNSUPPORTED", NO_CONTEXTS) }
     // In `(val a, var b) = e` and `[val a] = e`, the entries have the keywords.
-    let keyword = either(either(n.kid(.ValKeyword), n.kid(.VarKeyword)), either(n.kid(.Lpar), n.kid(.Lbracket)))
-    let destructuring = syntax.DestructurePtr.new_(syntax.Destructure { p: l.position(keyword), mutable: keyword.kind() == .VarKeyword, init: syntax.invalid(l.end(n)), no_init: !n.has(.Eq) })
+    let keyword = either(either(l.tree.kid(n, .ValKeyword), l.tree.kid(n, .VarKeyword)), either(l.tree.kid(n, .Lpar), l.tree.kid(n, .Lbracket)))
+    let destructuring = syntax.DestructurePtr.new_(syntax.Destructure { p: l.position(keyword), mutable: l.tree.kind(keyword) == .VarKeyword, init: syntax.invalid(l.end(n)), no_init: !l.tree.has(n, .Eq) })
     let entries = l.entries(n)?
     destructuring.update { it =>
         it.names = entries.names
@@ -417,12 +418,12 @@ priv fn Lowerer.destructuring(mut l: Lowerer, n: psi.NodeRef) -> syntax.Destruct
     for i in 0..written.len() {
         l.report_word(written.at(i).p, "WRONG_MODIFIER_TARGET", "modifier '%s' is not applicable to 'destructuring declaration'", written.at(i).name)
     }
-    if n.has(.Eq) {
-        let value = l.expression(expression_after(n, .Eq))?
+    if l.tree.has(n, .Eq) {
+        let value = l.expression(expression_after(l.tree, n, .Eq))?
         destructuring.update { it => it.init = value }
     } else {
         // As in kotlinc, the declaration is checked with a value of no type. The syntax errors of its entries are enough.
-        if !l.recovering || !has_error(n) { l.report(l.position(n), "INITIALIZER_REQUIRED_FOR_DESTRUCTURING_DECLARATION", "initializer required for destructuring declaration") }
+        if !l.recovering || !has_error(l.tree, n) { l.report(l.position(n), "INITIALIZER_REQUIRED_FOR_DESTRUCTURING_DECLARATION", "initializer required for destructuring declaration") }
     }
     l.annotate(destructuring.as_node(), modifiers.annotations.with_all(modifiers.rest.annotations))
     destructuring
@@ -446,7 +447,7 @@ priv fn Lowerer.local_function(mut l: Lowerer, n: psi.NodeRef) -> syntax.LocalFu
 pub fn Lowerer.local_class(mut l: Lowerer, n: psi.NodeRef) -> syntax.LocalClassPtr needs { arena.Memory } fails { Refused } {
     let modifiers = l.local_modifiers(n)?
     let rest = l.without_contexts(modifiers.rest, "classes")
-    if rest.is_enum { l.report(l.position(n.kid(.ClassKeyword)), "NESTED_CLASS_NOT_ALLOWED", "local enum classes are not allowed") }
+    if rest.is_enum { l.report(l.position(l.tree.kid(n, .ClassKeyword)), "NESTED_CLASS_NOT_ALLOWED", "local enum classes are not allowed") }
     let class = l.class(n, rest)?
     class.update { it => it.local = true }
     l.file.update { it => it.no_locals = false }
@@ -478,12 +479,12 @@ pub struct Entries {
 pub fn Lowerer.entries(mut l: Lowerer, n: psi.NodeRef) -> Entries needs { arena.Memory } fails { Refused } {
     let form = syntax.DestructFormPtr.new_(syntax.DestructForm {})
     let entries = Entries { form: .Some(form) }
-    let bracket = n.kid(.Lbracket)
+    let bracket = l.tree.kid(n, .Lbracket)
     if bracket.exists() { form.update { it => it.bracket = l.position(bracket) } }
     let is_quoted = false
-    for node in n.kids() {
-        if node.kind() != .DestructuringDeclarationEntry { continue }
-        let name = node.kid(.Identifier)
+    for node in l.tree.kids(n) {
+        if l.tree.kind(node) != .DestructuringDeclarationEntry { continue }
+        let name = l.tree.kid(node, .Identifier)
         // `[` of `[val a]` in parentheses: FIR leaves the entry out.
         if !name.exists() && l.recovering { continue }
         l.reserved(name, true)
@@ -494,19 +495,19 @@ pub fn Lowerer.entries(mut l: Lowerer, n: psi.NodeRef) -> Entries needs { arena.
         if entry.eq.line != 0 && entry.kw.line == 0 { form.update { it => it.short = true } }
         form.update { it => it.entries = form.get().entries.with(entry) }
         entries.positions.push(l.position(name))
-        let modifiers = node.kid(.ModifierList)
+        let modifiers = l.tree.kid(node, .ModifierList)
         if modifiers.exists() {
             l.check_entry_modifiers(modifiers)?
             entries.annotations = padded(entries.annotations, entries.names.len()).with(l.annotations_of(modifiers)?)
         }
-        entries.names.push(ident(name))
-        let type_ = node.kid(.TypeReference)
+        entries.names.push(ident(l.tree, name))
+        let type_ = l.tree.kid(node, .TypeReference)
         entries.types.push(if type_.exists() { .Some(l.type_reference(type_)?) } else { .None })
     }
     if !form.get().full && !form.get().short && !bracket.exists() && !is_quoted { entries.form = .None }
-    if entries.names.len() == 0 && !(l.recovering && has_error(n)) {
+    if entries.names.len() == 0 && !(l.recovering && has_error(l.tree, n)) {
         if bracket.exists() { fail l.refused_at(l.end(bracket), "unexpected ']'") }
-        fail l.refused_at(l.end(n.kid(.Lpar)), "unexpected ')'")
+        fail l.refused_at(l.end(l.tree.kid(n, .Lpar)), "unexpected ')'")
     }
     if entries.annotations.len() > 0 { entries.annotations = padded(entries.annotations, entries.names.len()) }
     entries
@@ -514,17 +515,17 @@ pub fn Lowerer.entries(mut l: Lowerer, n: psi.NodeRef) -> Entries needs { arena.
 
 /// `a`, `val a`, `val a = p` or `a = p`
 priv fn Lowerer.entry_form(mut l: Lowerer, n: psi.NodeRef, name: psi.NodeRef) -> syntax.DestructEntry needs { arena.Memory } {
-    let entry = syntax.DestructEntry { p: l.position(name), quoted: is_in_backticks(name) }
-    let keyword = n.first_kid()
-    if keyword.kind() is .ValKeyword | .VarKeyword {
+    let entry = syntax.DestructEntry { p: l.position(name), quoted: is_in_backticks(l.tree, name) }
+    let keyword = l.tree.first_kid(n)
+    if l.tree.kind(keyword) is .ValKeyword | .VarKeyword {
         entry.kw = l.position(keyword)
-        entry.var = keyword.kind() == .VarKeyword
+        entry.var = l.tree.kind(keyword) == .VarKeyword
     }
-    if n.has(.Eq) {
-        entry.eq = l.position(n.kid(.Eq))
-        let property = n.kid(.ReferenceExpression)
+    if l.tree.has(n, .Eq) {
+        entry.eq = l.position(l.tree.kid(n, .Eq))
+        let property = l.tree.kid(n, .ReferenceExpression)
         if property.exists() {
-            entry.prop = ident(property.first_kid())
+            entry.prop = ident(l.tree, l.tree.first_kid(property))
             entry.prop_p = l.position(property)
         }
     }
@@ -533,10 +534,10 @@ priv fn Lowerer.entry_form(mut l: Lowerer, n: psi.NodeRef, name: psi.NodeRef) ->
 
 /// Reports the modifiers of an entry, but for `lateinit`, which kotlinc allows.
 priv fn Lowerer.check_entry_modifiers(mut l: Lowerer, list: psi.NodeRef) needs { arena.Memory } fails { Refused } {
-    for modifier in list.kids() {
-        if modifier.kind() is .AnnotationEntry | .Annotation | .LateinitKeyword { continue }
+    for modifier in l.tree.kids(list) {
+        if l.tree.kind(modifier) is .AnnotationEntry | .Annotation | .LateinitKeyword { continue }
         if !l.recovering { fail l.unexpected(list) }
-        l.report_word(l.position(modifier), "WRONG_MODIFIER_TARGET", NOT_FOR_VARIABLES, modifier.text())
+        l.report_word(l.position(modifier), "WRONG_MODIFIER_TARGET", NOT_FOR_VARIABLES, l.tree.text(modifier))
     }
 }
 

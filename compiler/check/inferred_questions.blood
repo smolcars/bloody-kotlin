@@ -1,0 +1,129 @@
+/// Collection literals and names whose meaning depends on the type that they are passed for, once the inference knows as much of that as it can. See `infer.Solver.question`.
+namespace check
+
+/// What waits for its type
+@derive(Copy)
+enum Asked {
+    /// The literal `[1]`, which calls a function of its class
+    Literal(check.ClAtom)
+    /// A name that can be a member of its class
+    Name(check.CsrAtom)
+}
+
+@derive(Copy)
+struct OpenQuestion {
+    question: infer.QuestionId
+    asked: Asked
+}
+
+/// How a question would be answered now
+@derive(Copy)
+priv struct QuestionPlan {
+    open: OpenQuestion
+    /// The type that is asked for, if it is more than a variable
+    by: types.Type
+    class: LiteralClass
+}
+
+/// The operand for `x` if it waits for its type in the system that is read, or None.
+fn CheckerPtr.question_operand(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, mut read: BranchReading) -> Option<infer.Operand> needs { arena.Memory } {
+    let sys = read.sys ?? { return .None }
+    let asked: Asked = match syntax.node(x) {
+        .Call(call) => .Literal(sys.get().cl_atoms.find({ literal => literal.x == call }) ?? { return .None })
+        .Ident(name) => .Name(sys.get().csr_atoms.find({ atom => atom.x == name }) ?? { return .None })
+        _ => { return .None }
+    }
+    let question = v.question()
+    read.questions.push(OpenQuestion { question, asked })
+    .Some(.Question(question))
+}
+
+/// Answers the one of `questions` of which most is known, or the first of those. `call` waits for that.
+fn CheckerPtr.answer_question(c: CheckerPtr, mut v: infer.Solver, call: infer.CallId, questions: [infer.QuestionId], mut read: BranchReading) needs { arena.Memory } {
+    let best: Option<QuestionPlan> = .None
+    for open in read.questions.clone() {
+        if !questions.any({ question => question == open.question }) { continue }
+        let answer = c.answer_for(mut v, open)
+        if best is .Some(other) && rank_of(other.class) <= rank_of(answer.class) { continue }
+        best = .Some(answer)
+    }
+    let answer = best ?? {
+        read.odd = true
+        return
+    }
+    let errors = c.get().diagnostics.errs.len()
+    let made = match answer.open.asked {
+        .Literal(literal) => c.literal_for(mut v, literal, answer, mut read)
+        .Name(name) => c.name_for(mut v, name, answer, mut read)
+    }
+    // What is wrong with it, the older rules report.
+    if made is .Some(made) && !read.odd && c.get().diagnostics.errs.len() == errors { v.answer_question(call, answer.open.question, made) } else { read.odd = true }
+}
+
+/// As kotlinc's `StateProducerForAtomWithExpectedTypeAsStaticReceiver`: the lower bounds of a variable each count, and of the upper ones the most specific class if there is one.
+priv fn CheckerPtr.answer_for(c: CheckerPtr, mut v: infer.Solver, open: OpenQuestion) -> QuestionPlan needs { arena.Memory } {
+    let bounds = v.asked_bounds(open.question)
+    if bounds.is_empty() {
+        let ty = v.asked_type(open.question)
+        return QuestionPlan { open, by: from_infer_known(c, mut v.system.types, ty) ?? check.NO_WANT, class: .OfType }
+    }
+    let found = arena.Row<types.ClassSymPtr> {}
+    for one in bounds {
+        let lower = c.classes_for_question(mut v, open.asked, one.lower)
+        let upper = c.classes_for_question(mut v, open.asked, one.upper)
+        if c.most_specific_class_in(upper) is .Some(narrowest) { upper = arena.Row.of<types.ClassSymPtr>([narrowest]) }
+        for class in arena.Row.joined<types.ClassSymPtr>([lower, upper]).view() { if !has_class(found, class) { found.push(class) } }
+    }
+    QuestionPlan { open, by: check.NO_WANT, class: class_among(found) }
+}
+
+/// The classes of `bounds` that can give what is `asked` a meaning, each once.
+priv fn CheckerPtr.classes_for_question(c: CheckerPtr, mut v: infer.Solver, asked: Asked, bounds: [infer.TypeId]) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
+    let known: Vec<types.Type> = []
+    for ty in bounds { if from_infer_known(c, mut v.system.types, ty) is .Some(t) { known.push(t) } }
+    let .Name(name) = asked else { return c.literal_classes(known) }
+    let found = arena.Row<types.ClassSymPtr> {}
+    for t in known {
+        if c.csr_class(t) is .Some(class) && !has_class(found, class) && c.probe(name.x, class).is_some() { found.push(class) }
+    }
+    found
+}
+
+/// Checks the literal as the call that `answer` says, whose variables the call around it solves.
+priv fn CheckerPtr.literal_for(c: CheckerPtr, mut v: infer.Solver, literal: check.ClAtom, answer: QuestionPlan, mut read: BranchReading) -> Option<infer.Operand> needs { arena.Memory } {
+    let sys = read.sys ?? { return .None }
+    let place = sys.get().cl_atoms.find_index({ other => other.x == literal.x }) ?? { return .None }
+    sys.update { it => it.cl_atoms = sys.get().cl_atoms.without(place, place + 1) }
+    let own = check.new_system(c)
+    c.plan_literal(LiteralPlan { literal: literal.x, by: answer.by, class: answer.class })
+    c.update { it => it.checking.sink = .Some(own) }
+    let t = c.value_in_place(literal, check.NO_WANT)
+    c.update { it => it.checking.sink = .None }
+    if t.kind == .Invalid { return .None }
+    // The call of the literal writes its results before those that it is an argument of.
+    let fixups = sys.get().fixups
+    sys.update { it => it.fixups = arena.Row<check.Fixup> {} }
+    sys.merge(own)
+    sys.update { it => it.fixups = sys.get().fixups.with_all(fixups) }
+    .Some(c.branch_operand(mut v, BranchValue { x: .Some(literal.x.as_node()) }, .Open, mut read))
+}
+
+/// Looks the name up in the class that `answer` says. Without a meaning there it is a name like any other.
+priv fn CheckerPtr.name_for(c: CheckerPtr, mut v: infer.Solver, name: check.CsrAtom, answer: QuestionPlan, mut read: BranchReading) -> Option<infer.Operand> needs { arena.Memory } {
+    let sys = read.sys ?? { return .None }
+    let classes: Vec<types.ClassSymPtr> = match answer.class {
+        .One(class) => [class]
+        .Several(classes) => [class for class in classes.view()]
+        .OfType => if c.csr_class(answer.by.non_null()) is .Some(class) { [class] } else { [] }
+        _ => []
+    }
+    let found: Option<types.Type> = if c.class_that_knows(name.x, classes) is .Some(class) { c.resolve_in(name.x, class) } else { .None }
+    let t = found ?? c.value(name.x.as_node(), check.NO_WANT)
+    if t.kind == .Invalid { return .None }
+    syntax.node(name.x.as_node()).set_type(t)
+    let place = sys.get().csr_atoms.find_index({ other => other.x == name.x }) ?? { return .None }
+    sys.update { it => it.csr_atoms = sys.get().csr_atoms.without(place, place + 1) }
+    let ty = to_infer(mut v.system.types, t, mut read.odd)
+    c.declare_missing(mut v.system.types, mut read.odd)
+    .Some(.Value { ty })
+}

@@ -299,3 +299,17 @@ class MyMap : HashMap<String, Int>() {
 class E(m: String) : Exception(m) { init { addSuppressed(this); println("fine") }; fun add(o: Throwable) { addSuppressed(o) } }
 class L : ArrayList<Int>() { fun forEach(f: (Int) -> Unit) { println("own") }; fun go() { forEach { println(it) }; this.forEach { println(it) } } }
 fun main() { val m = MyMap(); m["a"] = 1; m.go(); m.In().go(); val e = E("x"); e.add(e); e.add(Exception("y")); println(e.suppressed.size); val l = L(); l.add(4); l.go() }
+// CASE: extensions of the program for objects that implement a function type
+class Pred : (String) -> Boolean { override fun invoke(s: String) = true }
+fun MutableList<Int>.removeIf(p: Pred): Boolean { println("ext"); return p("") }
+class Show : (String) -> Unit { override fun invoke(s: String) { println("show") } }
+fun List<Int>.forEach(s: Show) { s("") }
+fun main() { mutableListOf(1, 2).removeIf(Pred()); val p = Pred(); mutableListOf(1, 2).removeIf(p); listOf(1, 2).forEach(Show()) }
+// CASE: extensions of the program for anonymous functions with another result or a receiver
+fun MutableList<Int>.removeIf(f: (Int) -> String): String = f(this[0])
+fun MutableSet<Int>.removeIf(f: (Int) -> Unit) { f(first()) }
+fun List<Int>.forEach(f: String.() -> Unit) { f("ok") }
+fun main() {
+    println(mutableListOf(1, 2).removeIf(fun(x: Int): String = "s=$x")); mutableSetOf(3).removeIf(fun(x: Int) { println(x) }); listOf(1).forEach(fun String.() { println(this) })
+    val xs = mutableListOf(1, 2); xs.forEach(fun(x: Int) { println(x) }); xs.forEach(fun Int.() { println(this) }); println(xs.removeIf(fun(x: Int): Boolean = x == 1)); println(xs)
+}

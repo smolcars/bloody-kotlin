@@ -62,6 +62,13 @@ fun retRunEarly(c: Boolean): Any? = run<Any?> { if (c) return@run 5; val u = lis
 fun retRunJavaUnit(c: Boolean): Any? = run<Any?> { if (c) return@run "early"; val u: Unit = J.get(); u }
 fun retRunEarlyUnit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; "other" }
 fun retRunAllUnit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; u }
+fun side() {}
+fun retRunUnitLit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; Unit }
+fun retRunSide(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run side(); u }
+fun retRunIfUnit(c: Boolean, d: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (d) return@run (if (c) u else u); "s" }
+fun retRunTryUnit(d: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (d) return@run null; try { u } finally { side() } }
+fun retRunIfNoElse(c: Boolean, d: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (d) return@run u; if (c) side() }
+fun retInUnitLit(c: Boolean): Any? = runIn { val u: Unit = J.get(); if (c) return@runIn u; Unit }
 fun retRunFinally(c: Boolean): Any? = run<Any?> {
     try { if (c) return@run "fin" } finally {}
     val u: Unit = J.get()
@@ -99,6 +106,18 @@ fun main() {
     println("retRunEarlyUnit-f: ${retRunEarlyUnit(false)}")
     println("retRunAllUnit-t: ${retRunAllUnit(true)}")
     println("retRunAllUnit-f: ${retRunAllUnit(false)}")
+    println("retRunUnitLit-t: ${retRunUnitLit(true)}")
+    println("retRunUnitLit-f: ${retRunUnitLit(false)}")
+    println("retRunSide-t: ${retRunSide(true)}")
+    println("retRunSide-f: ${retRunSide(false)}")
+    println("retRunIfUnit-t: ${retRunIfUnit(true, true)}")
+    println("retRunIfUnit-f: ${retRunIfUnit(true, false)}")
+    println("retRunTryUnit-t: ${retRunTryUnit(true)}")
+    println("retRunTryUnit-f: ${retRunTryUnit(false)}")
+    println("retRunIfNoElse-t: ${retRunIfNoElse(true, true)}")
+    println("retRunIfNoElse-f: ${retRunIfNoElse(true, false)}")
+    println("retInUnitLit-t: ${retInUnitLit(true)}")
+    println("retInUnitLit-f: ${retInUnitLit(false)}")
     println("retRunFinally-t: ${retRunFinally(true)}")
     println("retRunFinally-f: ${retRunFinally(false)}")
     println("retLetSafe-t: ${retLetSafe("x", true)}")
@@ -141,6 +160,11 @@ fun fTryFinLong(c: Boolean) { if (c) { try { kget() } finally {} } else 5L }
 fun fTryFinInt(c: Boolean) { if (c) { try { kget() } finally {} } else 5 }
 fun fTryFinChar(c: Boolean) { if (c) { try { kget() } finally {} } else 'c' }
 fun fTryFinDouble(c: Boolean) { if (c) { try { kget() } finally {} } else 1.5 }
+@JvmInline value class WI(val x: Int)
+fun fTryFinUInt(c: Boolean) { if (c) { try { kget() } finally {} } else 5u }
+fun fTryFinULong(c: Boolean) { if (c) { try { kget() } finally {} } else 5uL }
+fun fTryFinWI(c: Boolean) { if (c) { try { kget() } finally {} } else WI(1) }
+fun fWhenTryFinUnit(c: Boolean) { when { c -> { try { J.get() } finally {} } else -> Unit } }
 fun runSafe(name: String, f: () -> Unit) {
     val r = try { f(); "ok" } catch (e: Throwable) { e.javaClass.simpleName }
     println("$name: $r")
@@ -181,6 +205,16 @@ fun main() {
     J.value = null; runSafe("null try-fin-char") { fTryFinChar(true) }
     J.value = 5; runSafe("int try-fin-double") { fTryFinDouble(true) }
     J.value = null; runSafe("null try-fin-double") { fTryFinDouble(true) }
+    J.value = 3u; runSafe("uint try-fin-uint") { fTryFinUInt(true) }
+    J.value = null; runSafe("null try-fin-uint") { fTryFinUInt(true) }
+    J.value = 5; runSafe("int try-fin-uint") { fTryFinUInt(true) }
+    J.value = null; runSafe("null try-fin-ulong") { fTryFinULong(true) }
+    J.value = WI(4); runSafe("wi try-fin-wi") { fTryFinWI(true) }
+    J.value = null; runSafe("null try-fin-wi") { fTryFinWI(true) }
+    J.value = null; runSafe("null when-try-fin-unit") { fWhenTryFinUnit(true) }
+    J.value = Unit; runSafe("unit when-try-fin-unit") { fWhenTryFinUnit(true) }
+    J.value = 5; runSafe("int when-try-fin-unit") { fWhenTryFinUnit(true) }
+    J.value = "s"; runSafe("str when-try-fin-unit") { fWhenTryFinUnit(true) }
 }
 
 // CASE: Java generic call beside Unit branch
@@ -248,6 +282,14 @@ fun main() {
     runSafe("withLock-any") { val a: Any? = lock.withLock { J.nn() }; a }
     runSafe("returnRun-str") { val s: String = run { return@run J.nn() }; s }
     runSafe("returnRun-any") { val a: Any? = run { return@run J.nn() }; a }
+    // Null-tested enhanced lambda parameter/receiver strips @EnhancedNullability (C-16)
+    runSafe("let-eq-null-ret") { val s: String = J.nn().let l0@{ if (it == null) return@l0 it; it.trim() }; s }
+    runSafe("let-eq-null-branch") { val s: String = J.nn().let { if (it == null) it else it.trim() }; s }
+    runSafe("let-ne-null-ret") { val s: String = J.nn().let l0@{ if (it != null) return@l0 it; it }; s }
+    runSafe("let-eq-null-log-only") { val s: String = J.nn().let { if (it == null) print(""); it }; s }
+    runSafe("with-eq-null-branch") { val s: String = with(J.nn()) { if (this == null) this else trim() }; s }
+    runSafe("let-when-eq-null") { val s: String = J.nn().let { when { it == null -> it; else -> it.trim() } }; s }
+    runSafe("let-is-str-branch") { val s: String = J.nn().let { x -> if (x is String) x else x }; s }
     runSafe("elvis-null") { J.nnInt() ?: 3 }
     runSafe("elvis-ok") { J.nnIntOk() ?: 3 }
     runSafe("eq-null-1") { J.nnInt() == 1 }

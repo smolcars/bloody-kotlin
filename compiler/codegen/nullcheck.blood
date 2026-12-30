@@ -119,8 +119,26 @@ priv fn null_branch_with(x: syntax.Node, annotated: bool, extra: Option<types.Va
         memo.entries.insert(key, 1)
     }
     let result = match syntax.node(x) {
-        .If(x) => last_may_be_null_with(.Some(x.get().then), annotated, extra, mut memo) || last_may_be_null_with(x.get().otherwise, annotated, extra, mut memo)
-        .When(x) => x.get().branches.view().any({ b => last_may_be_null_with(.Some(b.get().body), annotated, extra, mut memo) })
+        .If(x) => {
+            let branch_extra: Option<types.VarSymPtr> = if extra is .Some(v) && is_null_test_of(x.get().cond, v) { .None } else { extra }
+            last_may_be_null_with(.Some(x.get().then), annotated, branch_extra, mut memo) || last_may_be_null_with(x.get().otherwise, annotated, branch_extra, mut memo)
+        }
+        .When(x) => {
+            let cur = extra
+            let any_null = false
+            for b in x.get().branches.view() {
+                let branch_extra = cur
+                if cur is .Some(v) && when_branch_null_test(x, b, v) {
+                    branch_extra = .None
+                    if b.get().guard.is_none() { cur = .None }
+                }
+                if last_may_be_null_with(.Some(b.get().body), annotated, branch_extra, mut memo) {
+                    any_null = true
+                    break
+                }
+            }
+            any_null
+        }
         .Try(x) => last_may_be_null_with(.Some(x.get().body), annotated, extra, mut memo) || x.get().catches.view().any({ c => last_may_be_null_with(.Some(c.get().body), annotated, extra, mut memo) })
         .Binary(x) => x.get().op == syntax.ELVIS && null_branch_with(x.get().y, annotated, extra, mut memo)
         _ if !annotated => false
@@ -225,25 +243,136 @@ priv fn converted_from(x: syntax.Node) -> Option<syntax.Node> needs { arena.Memo
     if syntax.node(x) is .Checked(c) && c.get().sam.is_none() && c.get().delegate.is_none() { .Some(c.get().x) } else { .None }
 }
 
-/// `null_branch_with` for the value of a block.
+/// Whether `x` is a direct read of variable or receiver `v` (unwrapping `Checked`).
+priv fn is_var_or_this(x: syntax.Node, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(inner) { return is_var_or_this(inner, v) }
+    match syntax.node(x) {
+        .Ident(id) => id.get().member.is_none() && id.get().getter.is_none() && id.get().sym == .Some(v)
+        .This(th) => th.get().recv == .Some(v)
+        _ => false
+    }
+}
+
+/// Whether `cond` is a direct null comparison of `v` (`v == null`, `v != null`, `v === null`, `v !== null`).
+/// In K2, such a check narrows `v` and strips `@EnhancedNullability` from both branches.
+priv fn is_null_test_of(cond: syntax.Node, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if converted_from(cond) is .Some(inner) { return is_null_test_of(inner, v) }
+    let .Binary(b) = syntax.node(cond) else { return false }
+    if !(b.get().op is syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ) { return false }
+    let is_null_x = syntax.node(converted_from(b.get().x) ?? b.get().x) is .NullLit(_)
+    let is_null_y = syntax.node(converted_from(b.get().y) ?? b.get().y) is .NullLit(_)
+    is_null_x && is_var_or_this(b.get().y, v) || is_null_y && is_var_or_this(b.get().x, v)
+}
+
+/// Whether a `when` branch condition tests `v` against `null`.
+priv fn when_branch_null_test(x: syntax.WhenPtr, b: syntax.WhenBranchPtr, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if b.get().conds.len() != 1 { return false }
+    let c = b.get().conds.at(0)
+    if c.is_type || c.not_is || c.is_in || c.not_in { return false }
+    let cond = c.x ?? { return false }
+    if x.get().subject.is_none() { return is_null_test_of(cond, v) }
+    is_var_or_this(x.get().subject_value(), v) && syntax.node(converted_from(cond) ?? cond) is .NullLit(_)
+}
+
+/// Whether block `b` never completes normally (ends with a jump or `Nothing` expression).
+priv fn block_always_exits(b: syntax.BlockPtr) -> bool needs { arena.Memory } {
+    if b.get().t.kind == .Nothing && !b.get().t.is_nullable { return true }
+    block_value(.Some(b)) is .Some(v) && (type_of(v).kind == .Nothing && !type_of(v).is_nullable || syntax.node(v) is .Jump(_))
+}
+
+/// Whether statement `s` is an `if (v == null)` / `if (v != null)` guard without `else` whose body exits,
+/// narrowing `v` for subsequent statements in the block.
+priv fn stmt_narrows_null_test(s: syntax.Node, v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    syntax.node(s) is .ExprStmt(es) && syntax.node(es.get().x) is .If(if_x) && if_x.get().otherwise.is_none() && is_null_test_of(if_x.get().cond, v) && block_always_exits(if_x.get().then)
+}
+
+/// `null_branch_with` for the value of a block, clearing `extra` after a narrowing null-test guard.
 priv fn last_may_be_null_with(b: Option<syntax.BlockPtr>, annotated: bool, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
-    block_value(b) is .Some(value) && null_branch_with(value, annotated, extra, mut memo)
+    let b = b ?? { return false }
+    let stmts = b.get().stmts.view()
+    if stmts.is_empty() { return false }
+    let cur = extra
+    for i in 0..stmts.len() - 1 {
+        if cur is .Some(v) && stmt_narrows_null_test(stmts[i], v) { cur = .None }
+    }
+    syntax.node(stmts[stmts.len() - 1]) is .ExprStmt(last) && null_branch_with(last.get().x, annotated, cur, mut memo)
 }
 
 /// Whether `l`'s body, or any `return@label` to `l`, returns a value that may be null from Java.
 priv fn lambda_body_may_give_null(l: syntax.LambdaPtr, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
-    if block_value(l.get().body) is .Some(value) && maybe_null_or_boxed(value, extra, mut memo) { return true }
-    let found = false
-    if l.get().body is .Some(body) {
-        syntax.inspect(.Some(body.as_node()), { n =>
-            if found { return false }
-            if syntax.node(n) is .Jump(j) && j.get().lambda == .Some(l) && j.get().x is .Some(v) && maybe_null_or_boxed(v, extra, mut memo) {
-                found = true
-                return false
-            }
-            true
-        })
+    let body = l.get().body ?? { return false }
+    block_returns_may_be_null(l, body, extra, true, mut memo)
+}
+
+priv fn block_returns_may_be_null(l: syntax.LambdaPtr, b: syntax.BlockPtr, extra: Option<types.VarSymPtr>, is_tail: bool, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    let cur = extra
+    let stmts = b.get().stmts.view()
+    for i in 0..stmts.len() {
+        let s = stmts[i]
+        let last = is_tail && i + 1 == stmts.len()
+        if last && syntax.node(s) is .ExprStmt(es) && maybe_null_or_boxed(es.get().x, cur, mut memo) { return true }
+        if node_returns_may_be_null(l, s, cur, mut memo) { return true }
+        if cur is .Some(v) && stmt_narrows_null_test(s, v) { cur = .None }
     }
+    false
+}
+
+priv fn node_returns_may_be_null(l: syntax.LambdaPtr, root: syntax.Node, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    let found = false
+    syntax.inspect(.Some(root), { n =>
+        if found { return false }
+        match syntax.node(n) {
+            .Jump(j) => {
+                if j.get().lambda == .Some(l) {
+                    if j.get().x is .Some(v) && maybe_null_or_boxed(v, extra, mut memo) { found = true }
+                } else if j.get().x is .Some(v) && node_returns_may_be_null(l, v, extra, mut memo) {
+                    found = true
+                }
+                false
+            }
+            .If(x) => {
+                if node_returns_may_be_null(l, x.get().cond, extra, mut memo) {
+                    found = true
+                    return false
+                }
+                let branch_extra: Option<types.VarSymPtr> = if extra is .Some(v) && is_null_test_of(x.get().cond, v) { .None } else { extra }
+                if block_returns_may_be_null(l, x.get().then, branch_extra, false, mut memo) {
+                    found = true
+                    return false
+                }
+                if x.get().otherwise is .Some(o) && block_returns_may_be_null(l, o, branch_extra, false, mut memo) { found = true }
+                false
+            }
+            .When(x) => {
+                if x.get().subject is .Some(s) && node_returns_may_be_null(l, s, extra, mut memo) {
+                    found = true
+                    return false
+                }
+                let cur = extra
+                for b in x.get().branches.view() {
+                    let branch_extra = cur
+                    if cur is .Some(v) && when_branch_null_test(x, b, v) {
+                        branch_extra = .None
+                        if b.get().guard.is_none() { cur = .None }
+                    }
+                    if b.get().guard is .Some(g) && node_returns_may_be_null(l, g, branch_extra, mut memo) {
+                        found = true
+                        return false
+                    }
+                    if block_returns_may_be_null(l, b.get().body, branch_extra, false, mut memo) {
+                        found = true
+                        return false
+                    }
+                }
+                false
+            }
+            .Block(b) => {
+                if block_returns_may_be_null(l, b, extra, false, mut memo) { found = true }
+                false
+            }
+            _ => true
+        }
+    })
     found
 }
 
@@ -531,10 +660,17 @@ pub fn is_unit_value(t: types.Type) -> bool needs { arena.Memory } {
     t.kind == .Unit || t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && (!t.is_nullable || t.is_platform)
 }
 
-/// Whether `x` has non-platform non-nullable `kotlin/Unit` type (such as `val u: Unit = J.get(); u`).
-priv fn is_unit_expr(x: syntax.Node) -> bool needs { arena.Memory } {
-    let t = type_of(x)
+/// Whether `t` is non-platform non-nullable `kotlin/Unit` object (e.g. a local `val u: Unit = J.get()`).
+pub fn is_strict_unit_obj(t: types.Type) -> bool needs { arena.Memory } {
     t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && !t.is_nullable && !t.is_platform
+}
+
+/// Whether `x` is a non-platform non-nullable `Unit` expression (including statements with no value such as `if` without `else`).
+priv fn is_unit_expr(x: syntax.Node) -> bool needs { arena.Memory } {
+    if syntax.node(x) is .If(i) && i.get().otherwise.is_none() { return true }
+    if syntax.node(x) is .When(w) && w.get().expr_base.t.kind == .Invalid { return true }
+    let t = type_of(x)
+    t.kind == .Unit || is_strict_unit_obj(t)
 }
 
 /// Whether a lambda `l` returns `Unit.INSTANCE` in kotlinc on every exit: either its return type is `Unit`/`Unit!`,

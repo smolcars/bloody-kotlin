@@ -28,6 +28,8 @@ pub enum Operand {
     Lambda { lambda: LambdaId }
     /// One that isn't passed to anything goes to `Solver.reference_alone`.
     Reference { reference: ReferenceId }
+    /// One that isn't passed to anything has its answer in the first place.
+    Question { question: QuestionId }
 }
 
 struct Call {
@@ -69,6 +71,7 @@ pub struct Solver {
     priv calls: Vec<Call>
     priv lambdas: Vec<Lambda>
     priv references: Vec<Reference>
+    priv questions: Vec<Question>
     /// The calls that wait for a lambda's body, each inside the one before.
     priv pauses: Vec<Pause>
     /// `decide` is trying one of the functions.
@@ -76,7 +79,7 @@ pub struct Solver {
 }
 
 pub fn Solver.new() -> Solver {
-    Solver { system: System.new(), calls: [], lambdas: [], references: [], pauses: [] }
+    Solver { system: System.new(), calls: [], lambdas: [], references: [], questions: [], pauses: [] }
 }
 
 pub fn CallId.index(call: CallId) -> u64 {
@@ -99,6 +102,7 @@ pub fn Solver.type_of(v: Solver, operand: Operand) -> TypeId {
         .Call { call } => v.calls[call.index()].ty
         .Lambda { lambda } => v.lambdas[lambda.index()].interface ?? v.lambdas[lambda.index()].ty
         .Reference { reference } => v.references[reference.index()].ty
+        .Question { question } => if v.questions[question.index()].answer is .Some(answer) { v.type_of(answer) } else { v.questions[question.index()].ty }
     }
 }
 
@@ -303,6 +307,11 @@ pub fn Solver.pass_to(mut v: Solver, operand: Operand, param: TypeId) -> Operand
             v.system.fail_reference(wanted)
             operand
         }
+        // The host answers it by the type before it passes it.
+        .Question { .. } => {
+            v.system.fail_shape(wanted)
+            operand
+        }
     }
 }
 
@@ -324,6 +333,7 @@ priv fn Solver.pass(mut v: Solver, call: CallId, i: u64) {
             v.open_lambda(passed, param)
         }
         .Reference { .. } => {}
+        .Question { question } => v.questions[question.index()].ty = param
         _ => {
             v.pass_open(operand, param)
             if v.calls[c].exact.contains(i) && !v.system.types.is_literal(v.type_of(operand)) {
@@ -417,6 +427,7 @@ struct Unsolved {
 enum Late {
     Lambda { lambda: LambdaId }
     Reference { reference: ReferenceId }
+    Question { question: QuestionId }
 }
 
 /// The call and the unsolved calls and lambdas nested in it.
@@ -455,14 +466,20 @@ priv fn Solver.add_unsolved(v: Solver, operand: Operand, mut into: Unsolved) {
                 into.late.push(.Reference(reference))
             }
         }
+        .Question { question } => if v.questions[question.index()].answer is .Some(answer) {
+            v.add_unsolved(answer, mut into)
+        } else {
+            into.late.push(.Question(question))
+        }
     }
 }
 
 fn Solver.solve(mut v: Solver, call: CallId, mode: Mode) {
     let ty = v.calls[call.index()].ty
+    if mode == .Open { return }
     let extent = match mode {
         .Independent | .Expected { forced: true, .. } => Extent.Full
-        .Dependent | .Expected { .. } => v.system.extent_for(ty, v.waiting(call))
+        .Dependent | .Open | .Expected { .. } => v.system.extent_for(ty, v.waiting(call))
     }
     if v.outer_variables() is .Some(outer) { extent = if extent == .Full { .Postponed(outer) } else { .Partial(outer) } }
     v.advance(call, extent)
@@ -475,6 +492,10 @@ priv fn Solver.waiting(mut v: Solver, call: CallId) -> Vec<Waiting> {
         found.push(match one {
             .Lambda { lambda } => v.lambdas[lambda.index()].to_waiting()
             .Reference { reference } => v.reference_to_waiting(reference)
+            .Question { question } => {
+                let ty = v.questions[question.index()].ty
+                Waiting { ty, inputs: [], output: v.system.types.nothing(), is_question: true }
+            }
         })
     }
     found
@@ -492,7 +513,7 @@ fn Solver.order_of(v: Solver, call: CallId) -> Vec<VarId> {
 /// Completes the call, or stops at the next lambda whose body has to be checked.
 fn Solver.advance(mut v: Solver, call: CallId, extent: Extent) {
     if v.next_stop(call, extent) is .Some(stop) {
-        v.pause(call, extent, stop)
+        v.pause(call, extent, move stop)
         return
     }
     match extent {
@@ -525,12 +546,14 @@ priv fn Solver.conclude(mut v: Solver, call: CallId) {
     }
 }
 
-/// A lambda whose body has to be checked.
-@derive(Copy)
-struct Stop {
-    lambda: LambdaId
-    /// The body has to say what variables in the lambda's parameters are.
-    is_builder: bool = false
+/// What the host has to do before a call can go on.
+enum Stop {
+    /// Check the body of a lambda.
+    Body { lambda: LambdaId }
+    /// The same, and the body has to say what variables in the lambda's parameters are.
+    Builder { lambda: LambdaId }
+    /// Answer one of these.
+    Questions { questions: Vec<QuestionId> }
 }
 
 /// Completes the call up to the next lambda whose body has to be checked. None at the end.
@@ -539,23 +562,28 @@ fn Solver.next_stop(mut v: Solver, call: CallId, extent: Extent) -> Option<Stop>
     loop {
         match v.system.complete(ty, v.order_of(call), v.waiting(call), extent) {
             .Done => return .None
-            .Builder { i } => if v.unsolved(call).late[i] is .Lambda { lambda } { return .Some(Stop { lambda, is_builder: true }) }
+            .Builder { i } => if v.unsolved(call).late[i] is .Lambda { lambda } { return .Some(.Builder(lambda)) }
+            .Question { i } => if v.unsolved(call).late[i] is .Question { question } { return .Some(.Questions([question])) }
+            .Questions => return .Some(.Questions([question for one in v.unsolved(call).late if one is .Question { question }]))
             .Body { i } => match v.unsolved(call).late[i] {
-                .Lambda { lambda } => return .Some(Stop { lambda })
+                .Lambda { lambda } => return .Some(.Body(lambda))
                 .Reference { reference } => {
                     v.system.resume(v.order_of(call))
                     v.settle_reference(reference, call)
                 }
+                .Question { .. } => {}
             }
             .Revised { i, made } => match v.unsolved(call).late[i] {
                 .Lambda { lambda } => v.take_revised(lambda, made)
                 .Reference { reference } => v.revise_reference(reference, made)
+                .Question { .. } => {}
             }
             .Shape { i } => {
                 v.system.resume(v.order_of(call))
                 match v.unsolved(call).late[i] {
                     .Lambda { lambda } => v.shape_open(lambda)
                     .Reference { reference } => v.settle_reference(reference, call)
+                    .Question { .. } => {}
                 }
             }
         }
@@ -611,6 +639,9 @@ fn Solver.finish_operand(mut v: Solver, operand: Operand, wanted: TypeId) -> Ope
             return .Lambda(v.lambdas[lambda.index()].repeats ?? lambda)
         }
         .Reference { reference } => v.finish_reference(reference)
+        .Question { question } => if v.questions[question.index()].answer is .Some(answer) {
+            v.questions[question.index()].answer = .Some(v.finish_operand(answer, wanted))
+        }
     }
     operand
 }

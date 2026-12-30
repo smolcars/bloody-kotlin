@@ -220,3 +220,55 @@ fun main() {
     for (i in X) println(i)
     X[1] += "b"
 }
+
+// CASE: star-imported functions with the name of a built-in function or constructor
+// FILE: p/StarFuns.kt
+package p
+
+fun <T> List(size: Int, init: (Int) -> T): kotlin.String = "p.List($size)"
+fun <T> MutableList(size: Int, init: (Int) -> T): kotlin.String = "p.MutableList($size)"
+fun Char(code: Int): kotlin.String = "p.Char($code)"
+fun Throwable(message: kotlin.String?): kotlin.String = "p.Throwable($message)"
+fun Any(): kotlin.String = "p.Any"
+fun IntArray(size: Int): kotlin.String = "p.IntArray($size)"
+fun IntRange(start: Int, end: Int): kotlin.String = "p.IntRange($start,$end)"
+fun String(): kotlin.String = "p.String()"
+fun String(chars: CharArray): kotlin.String = "p.String(chars)"
+fun listOf(x: Int): kotlin.String = "p.listOf($x)"
+
+// FILE: Main.kt
+import p.*
+
+fun main() {
+    println(List(2) { it })
+    println(MutableList(2) { it + 1 })
+    println(Char(65))
+    println(Throwable("t").message)
+    println(Any()::class.java.name)
+    println(IntArray(2).size)
+    println(IntRange(1, 3))
+    println("'" + String() + "'")
+    println(String(charArrayOf('a', 'b')))
+    println(listOf(1))
+}
+
+// CASE: built-in functions before star imports even when the file's package declares another overload
+// FILE: p/StarFuns.kt
+package p
+
+fun Char(code: Int): kotlin.String = "p.Char($code)"
+fun <T> List(size: Int, init: (Int) -> T): kotlin.String = "p.List($size)"
+
+// FILE: q/Main.kt
+package q
+import p.*
+
+fun Char(name: kotlin.String): kotlin.String = "q.Char($name)"
+fun List(name: kotlin.String): kotlin.String = "q.List($name)"
+
+fun main() {
+    println(Char(65))
+    println(Char("hi"))
+    println(List(2) { it })
+    println(List("hi"))
+}

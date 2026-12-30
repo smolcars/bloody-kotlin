@@ -21,6 +21,20 @@ class N : Nullable(), PlainBesideGeneric
 class O : JavaBox(), Low
 class P : JavaBox(), LowWithBody
 class Q : JavaGeneric<Double>(), LowOverBox
+interface KBody { fun setX(v: Double) { println("KBody $v") } }
+class R : JavaBox(), KBody
+abstract class MidAbs : k.KAbs
+class S : MidAbs(), JDef
+abstract class MidJavaAbs : JavaBox(), k.KAbs
+class SJava : MidJavaAbs(), JDef
+interface Sink<T> { fun put(x: T) }
+open class BasePut { fun put(x: Int) { println("BasePut $x") } }
+abstract class MidSink : BasePut(), Sink<Int>
+class LeafSink : MidSink()
+open class GenBox<T> { open fun setX(v: T) { println("GenBox $v") } }
+interface KA { fun setX(v: Double) }
+abstract class MidGen : GenBox<Double>(), KA
+class LeafGen : MidGen()
 fun <T> call(g: Generic<T>, v: T) = g.setX(v)
 fun main() {
     Use.box(A()); Use.box(B()); call(C(), 1.0); call(D(), 1.0); Use.plain(E()); Use.plain(F())
@@ -31,6 +45,11 @@ fun main() {
     Use.of(K(), 5.0); Use.of(L(), 5.0)
     Use.of(M(), 7.0); Use.beside(M()); Use.of(N(), 7.0); Use.beside(N())
     Use.of(O(), 9.0); Use.of(P(), 9.0); Use.abstractBox(Q())
+    R().setX(3.0); (R() as KBody).setX(4.0); (R() as JavaBox).setX(5.0)
+    S().setX(6.0); Use.jdef(S())
+    SJava().setX(7.0); Use.jdef(SJava())
+    val sink: Sink<Int> = LeafSink(); sink.put(1)
+    val ka: KA = LeafGen(); ka.setX(1.5)
 }
 // FILE: lib/l/Java.java
 package l;
@@ -77,12 +96,16 @@ public interface LowWithBody extends k.MidWithBody { @Override default void setX
 // FILE: lib/l/LowOverBox.java
 package l;
 public interface LowOverBox extends k.MidOverBox { @Override default void setX(double v) { System.out.println("LowOverBox " + v); } }
+// FILE: lib/l/JDef.java
+package l;
+public interface JDef extends k.KAbs { @Override default void setX(double v) { System.out.println("JDef " + v); } }
 // FILE: lib/l/Use.java
 package l;
-public class Use { public static void box(Box b) { b.setX(3.0); } public static void abstractBox(AbstractBox b) { b.setX(5.0); } public static <T> void of(Of<T> o, T v) { o.setX(v); } public static void beside(PlainBesideGeneric p) { p.setX(8.0); } public static void plain(Plain p) { p.setX(4.0); } }
+public class Use { public static void box(Box b) { b.setX(3.0); } public static void abstractBox(AbstractBox b) { b.setX(5.0); } public static <T> void of(Of<T> o, T v) { o.setX(v); } public static void beside(PlainBesideGeneric p) { p.setX(8.0); } public static void plain(Plain p) { p.setX(4.0); } public static void jdef(JDef j) { j.setX(7.0); } }
 // FILE: lib/Lib.kt
 package k
 import l.*
 interface Mid : Of<Double> { override fun setX(v: Double) }
 interface MidWithBody : Of<Double> { override fun setX(v: Double) { println("MidWithBody $v") } }
 interface MidOverBox : AbstractBox { override fun setX(v: Double) }
+interface KAbs : Of<Double> { override fun setX(v: Double) }

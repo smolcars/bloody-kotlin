@@ -129,4 +129,11 @@ class O : A() {
     fun local(): String { class L : B() { fun r() = a() + b() + p; inner class LL { fun r() = a() + b() + p } }; return L().r() + L().LL().r() }
 }
 fun O.ext() = object : B() { fun r() = a() + b() + p + s("") }.r()
-fun main() { val o = O(); println(o.I().D().r()); println(o.I().r()); println(o.N().r()); println(o.N().M().r()); println(o.local()); println(o.ext()) }
+open class Printed {
+    companion object {
+        fun println(x: String) { kotlin.io.println("co:$x") }
+        fun listOf(x: Int): String = "list:$x"
+    }
+}
+class Printer : Printed() { fun run() { println(listOf(1)) } }
+fun main() { val o = O(); println(o.I().D().r()); println(o.I().r()); println(o.N().r()); println(o.N().M().r()); println(o.local()); println(o.ext()); Printer().run() }

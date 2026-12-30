@@ -43,5 +43,6 @@ fun main() {
     println(null ?: mutableListOf("elvis"))
     println(list)
     print(mutableListOf("bound"))
+    print(try { mutableListOf("try") } catch (e: Exception) { mutableListOf("catch") })
     print("text\n")
 }

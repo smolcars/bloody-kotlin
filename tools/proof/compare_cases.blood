@@ -2,7 +2,8 @@
 ///
 /// A file is one case, or several if lines `// CASE: name` divide it. Each starts with what is before the first of them.
 /// `// FILE: name` starts each source; text before the first one is Main.kt. Sources under `lib/` form a library that
-/// Main uses. Every mix of compilers has to work then. Those under `hidden/` form one that only the library uses, and
+/// Main uses. Every mix of compilers has to work then. Those under `base/` form one that the library uses, built with
+/// the library's compiler. Those under `hidden/` form one that only the library uses, and
 /// its classes aren't there when Main compiles, only when it runs. The same goes for the library's own package `hidden`.
 /// Those under `root/` are only there for options that name $$SRC/root.
 /// The program is the `main` in Main.kt. The classes that ours writes have to have line numbers, and no loop in them may
@@ -114,7 +115,7 @@ fn Running.run(mut r: Running, mut worker: compilers.Worker, setup: compilers.Se
     let base = setup.library()
     if plugin is .Some(name) { base.push(":${setup.plugin_library(name)?}") }
     for variable in r.case.words("WITH") { base.push(":${setup.jars_of(variable)?}") }
-    for sources in [r.case.hidden.clone(), r.case.library.clone(), r.case.main.clone()] {
+    for sources in [r.case.hidden.clone(), r.case.base.clone(), r.case.library.clone(), r.case.main.clone()] {
         for s in sources {
             let path = "${r.sources()}/${s.name}"
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? r.root)?
@@ -130,47 +131,67 @@ fn Running.run(mut r: Running, mut worker: compilers.Worker, setup: compilers.Se
         base = "$out:$base"
     }
     let whos: Vec<compilers.Who> = if r.ours_only { [.Ours] } else { [.JetBrains, .Ours] }
-    if r.case.library.is_empty() {
+    if r.case.library.is_empty() && r.case.base.is_empty() {
         for who in whos { r.compile_main(mut worker, setup, .None, who, plugin, base)? }
     } else {
-        let libraries: Vec<compilers.Who> = []
-        for who in whos { if r.compile_library(mut worker, setup, who, plugin, base)? { libraries.push(who) } }
-        for library in libraries {
+        let libraries: Vec<(compilers.Who, str)> = []
+        for who in whos {
+            if r.compile_library(mut worker, setup, who, plugin, base)? is .Some(classpath) { libraries.push((who, classpath)) }
+        }
+        for (library, classpath) in libraries {
             for who in whos {
                 if library == .Ours && who == .JetBrains && r.case.value("LIBRARY") == "metro" { continue }
-                r.compile_main(mut worker, setup, .Some(library), who, plugin, "$base:${r.root}/lib-${library.name()}")?
+                r.compile_main(mut worker, setup, .Some(library), who, plugin, classpath)?
             }
         }
     }
     r.report_gone()
 }
 
-/// Compiles the library, and what it hides from the program. Returns whether that worked.
-priv fn Running.compile_library(mut r: Running, mut worker: compilers.Worker, setup: compilers.Setup, who: compilers.Who, plugin: Option<str>, base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
+/// Compiles the library, any base library under `base/`, and what it hides from the program.
+/// Returns the classpath for the program if compilation worked.
+fn Running.compile_library(mut r: Running, mut worker: compilers.Worker, setup: compilers.Setup, who: compilers.Who, plugin: Option<str>, base: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
     let (out, hidden) = ("${r.root}/lib-${who.name()}", "${r.root}/hidden-${who.name()}")
     std.sys.Fs.make_dir_all(hidden)?
     let classpath = base.clone()
+    let visible = base.clone()
     if !r.case.hidden.is_empty() {
         let m = compilers.Module { plugin: plugin.clone(), sources: r.paths(r.case.hidden), root: r.sources(), classpath: base.clone(), out: hidden.clone(), options: ["-module-name", "hidden"] }
         let its_compiler: compilers.Who = if r.case.value("HIDDEN") == "jetbrains" { .JetBrains } else { who }
         let done = r.compile(mut worker, setup, its_compiler, m)?
         if done.code != 0 {
             r.outcomes.push(Outcome { library: .Some(who), main: .None, compiled: false, text: done.text.clone() })
-            return false
+            return .None
         }
         classpath.push(":$hidden")
     }
     let options = r.flags("LIBRARY OPTIONS")
     if who == .Ours && r.case.value("LIBRARY") == "factories" { options.append_move(["-P", "plugin:dev.zacsweers.metro.compiler:generate-factories=true"]) }
     let its_plugin = if r.case.has("LIBRARY PLUGIN") { plugin_of(r.case, "LIBRARY PLUGIN") } else { plugin.clone() }
-    let m = compilers.Module { plugin: its_plugin, sources: r.paths(r.case.library), root: r.sources(), classpath, out: out.clone(), options }
-    let done = r.compile(mut worker, setup, who, m)?
-    if done.code != 0 {
-        r.outcomes.push(Outcome { library: .Some(who), main: .None, compiled: false, text: done.text.clone() })
-        return false
+    if !r.case.base.is_empty() {
+        let base_out = "${r.root}/base-${who.name()}"
+        let base_options: Vec<str> = ["-module-name", "base"]
+        base_options.append_move(options.clone())
+        let m = compilers.Module { plugin: its_plugin.clone(), sources: r.paths(r.case.base), root: r.sources(), classpath: classpath.clone(), out: base_out.clone(), options: base_options }
+        let done = r.compile(mut worker, setup, who, m)?
+        if done.code != 0 {
+            r.outcomes.push(Outcome { library: .Some(who), main: .None, compiled: false, text: done.text.clone() })
+            return .None
+        }
+        classpath.push(":$base_out")
+        visible.push(":$base_out")
     }
-    if std.sys.Fs.exists("$out/hidden")? { std.sys.Fs.rename("$out/hidden", "$hidden/hidden")? }
-    true
+    if !r.case.library.is_empty() {
+        let m = compilers.Module { plugin: its_plugin, sources: r.paths(r.case.library), root: r.sources(), classpath, out: out.clone(), options }
+        let done = r.compile(mut worker, setup, who, m)?
+        if done.code != 0 {
+            r.outcomes.push(Outcome { library: .Some(who), main: .None, compiled: false, text: done.text.clone() })
+            return .None
+        }
+        if std.sys.Fs.exists("$out/hidden")? { std.sys.Fs.rename("$out/hidden", "$hidden/hidden")? }
+        visible.push(":$out")
+    }
+    .Some(visible)
 }
 
 /// Compiles the program and runs it, unless the case is about messages or has to be refused.

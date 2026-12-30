@@ -82,7 +82,12 @@ class OfAbstractG : AbstractG() { context(t: Result<String>) override val p: Str
 interface VarOfVal : H<Result<String>> { context(t: Result<String>) override var p: String }
 class OfVarOfVal : VarOfVal { context(t: Result<String>) override var p: String get() = "v${t.getOrNull()}"; set(x) { println(x + t.getOrNull()) } }
 class ByVarOfVal(v: VarOfVal) : VarOfVal by v
-fun made() { context(Result.success("m")) { val a: AbstractP = OfAbstractP(); a.p = "1"; println(a.p); val d: DefaultP = ByP(OfDefaultP()); d.p = "2"; println(d.p); gw(d, Result.success("w"), "3")
+interface AbstractR : W<Result<String>, Result<String>> { context(t: Result<String>) override var p: Result<String> }
+class OfAbstractR : AbstractR { context(t: Result<String>) override var p: Result<String> get() = t; set(x) { println("${t.getOrNull()}${x.getOrNull()}") } }
+class ByR(r: AbstractR) : AbstractR by r
+fun made() { context(Result.success("r")) { for (r in listOf(OfAbstractR(), ByR(OfAbstractR()))) { r.p = Result.success("5"); println(r.p.getOrNull()); (r as W<Result<String>, Result<String>>).p = Result.success("6") } }
+  made2() }
+fun made2() { context(Result.success("m")) { val a: AbstractP = OfAbstractP(); a.p = "1"; println(a.p); val d: DefaultP = ByP(OfDefaultP()); d.p = "2"; println(d.p); gw(d, Result.success("w"), "3")
   val g: AbstractG = OfAbstractG(); println(g.p); println((g as G<Result<String>>).p); println((g as H<Result<String>>).p)
   for (v in listOf(OfVarOfVal(), ByVarOfVal(OfVarOfVal()))) { v.p = "4"; println(v.p); println((v as H<Result<String>>).p) } } }
 fun more() { made(); context(Result.success("l")) { val l = LR(); l.p = "1"; println(l.p); val s = SubLR(); s.p = "2"; println(s.p); println((GLR() as G<Result<String>>).p) }

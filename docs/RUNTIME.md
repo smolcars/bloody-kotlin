@@ -39,15 +39,15 @@ run `blood build --self-profile` and read the line `access`.
 
 ## Closures
 
-Blood 0.0.26 can pass a closure on but not store one. Replace a callback in a
+Blood 0.0.27 can pass a capturing closure on but not store one. Replace a callback in a
 struct by an enum with a case for each, as `Lvalue` in
 [codegen](../compiler/codegen/lvalue.blood) does. What a
 thread does is a value of [Work](../compiler/parallel/work.blood).
 
-`blood check` accepts a closure that directly calls the function it is written
-in, but `blood build` can refuse it with `bad_callback`. Put a small function in
-between, as [`approx_arguments`](../compiler/check/anon.blood) is. So build after a
-change to closures. `blood check` alone doesn't prove that they compile.
+Blood 0.0.26 refused a capturing closure that directly called the function it
+was written in (`bad_callback`) during `blood build`; Blood 0.0.27 accepts it.
+Build after a change to closures: `blood check` alone doesn't prove that they
+compile.
 
 ## Server mode
 

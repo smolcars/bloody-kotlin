@@ -27,6 +27,7 @@ public class J<T> {
     public static Object value = null;
     public static <T> T get() { return (T) value; }
     public static <T> T id(T t) { return t; }
+    public static <T> T pick(T a, T b) { return a; }
     public List<T> list() { return Collections.singletonList(null); }
     public T getInst() { return null; }
     public static <T> void callF(F<T> f) { f.run(null); }
@@ -46,7 +47,28 @@ public class J<T> {
 
 // CASE: Java null for type argument Unit
 // FILE: Main.kt
+import kotlin.coroutines.*
 fun runAny(f: () -> Any?): Any? = f()
+inline fun runIn(f: () -> Any?): Any? = f()
+fun runSuspendAny(block: suspend () -> Any?): Any? {
+    var out: Any? = null
+    block.startCoroutine(object : Continuation<Any?> {
+        override val context: CoroutineContext = EmptyCoroutineContext
+        override fun resumeWith(result: Result<Any?>) { out = result.getOrThrow() }
+    })
+    return out
+}
+fun retRunEarly(c: Boolean): Any? = run<Any?> { if (c) return@run 5; val u = listOf(Unit).first(); u }
+fun retRunJavaUnit(c: Boolean): Any? = run<Any?> { if (c) return@run "early"; val u: Unit = J.get(); u }
+fun retRunEarlyUnit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; "other" }
+fun retRunAllUnit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; u }
+fun retRunFinally(c: Boolean): Any? = run<Any?> {
+    try { if (c) return@run "fin" } finally {}
+    val u: Unit = J.get()
+    u
+}
+fun retLetSafe(s: String?, c: Boolean): Any? = s?.let<String, Any?> { if (c) return@let "empty"; val u: Unit = J.get(); u }
+fun retMapEarly(a: Any): Any? = listOf(a).map<Any, Any?> { if (it !is Unit) return@map 1; it }
 fun main() {
     J.value = null
     val j = J<Unit>()
@@ -59,7 +81,7 @@ fun main() {
     val u2: Unit = J.get()
     println("u2: $u2")
     println("direct: ${j.getInst()}")
-    // Lambdas returning Unit/Unit! produce Unit.INSTANCE (C-7)
+    // Lambdas returning Unit/Unit! produce Unit.INSTANCE (C-7, A-6, C-9, C-10)
     println("map: ${j.list().map { it }}")
     println("assoc: ${j.list().associateWith { it }}")
     println("runAny-u: ${runAny { val v: Unit = J.get(); v }}")
@@ -69,6 +91,26 @@ fun main() {
     println("runAny-list0: ${runAny { j.list()[0] }}")
     val fn = { u2 }
     println("fn: ${fn()}")
+    println("retRunEarly-t: ${retRunEarly(true)}")
+    println("retRunEarly-f: ${retRunEarly(false)}")
+    println("retRunJavaUnit-t: ${retRunJavaUnit(true)}")
+    println("retRunJavaUnit-f: ${retRunJavaUnit(false)}")
+    println("retRunEarlyUnit-t: ${retRunEarlyUnit(true)}")
+    println("retRunEarlyUnit-f: ${retRunEarlyUnit(false)}")
+    println("retRunAllUnit-t: ${retRunAllUnit(true)}")
+    println("retRunAllUnit-f: ${retRunAllUnit(false)}")
+    println("retRunFinally-t: ${retRunFinally(true)}")
+    println("retRunFinally-f: ${retRunFinally(false)}")
+    println("retLetSafe-t: ${retLetSafe("x", true)}")
+    println("retLetSafe-f: ${retLetSafe("x", false)}")
+    println("retMapEarly-u: ${retMapEarly(Unit)}")
+    println("retMapEarly-s: ${retMapEarly("x")}")
+    println("mapIdx-skip: ${j.list().mapIndexed { i, x -> if (i > 5) return@mapIndexed x; x }}")
+    println("mapIdx-hit: ${j.list().mapIndexed { i, x -> if (i == 0) return@mapIndexed x; x }}")
+    println("runIn-u: ${runIn { val v: Unit = J.get(); v }}")
+    println("runIn-early-t: ${runIn { if (true) return@runIn 5; val v: Unit = J.get(); v }}")
+    println("runIn-early-f: ${runIn { if (false) return@runIn 5; val v: Unit = J.get(); v }}")
+    println("suspAny-u: ${runSuspendAny { val v: Unit = J.get(); v }}")
 }
 
 // CASE: unused branches keep null checks and erased casts
@@ -95,6 +137,10 @@ fun fNestedNullWhen(c: Boolean, d: Boolean) { when { c -> if (d) kget() else nul
 fun fNestedNullTry(c: Boolean, d: Boolean) { if (c) { try { kget() } catch (e: IllegalStateException) { null } } else "q" }
 fun fInterBranch(c: Boolean, d: Boolean) { if (c) kget() else if (d) "s" else 5 }
 fun fLongBranch(c: Boolean) { if (c) kget() else 5L }
+fun fTryFinLong(c: Boolean) { if (c) { try { kget() } finally {} } else 5L }
+fun fTryFinInt(c: Boolean) { if (c) { try { kget() } finally {} } else 5 }
+fun fTryFinChar(c: Boolean) { if (c) { try { kget() } finally {} } else 'c' }
+fun fTryFinDouble(c: Boolean) { if (c) { try { kget() } finally {} } else 1.5 }
 fun runSafe(name: String, f: () -> Unit) {
     val r = try { f(); "ok" } catch (e: Throwable) { e.javaClass.simpleName }
     println("$name: $r")
@@ -126,6 +172,15 @@ fun main() {
     J.value = Own(); runSafe("own inter-branch") { fInterBranch(true, true) }
     J.value = 5; runSafe("int long-branch") { fLongBranch(true) }
     J.value = null; runSafe("null long-branch") { fLongBranch(true) }
+    J.value = 5; runSafe("int try-fin-long") { fTryFinLong(true) }
+    J.value = null; runSafe("null try-fin-long") { fTryFinLong(true) }
+    J.value = "s"; runSafe("str try-fin-long") { fTryFinLong(true) }
+    J.value = 5L; runSafe("long try-fin-int") { fTryFinInt(true) }
+    J.value = null; runSafe("null try-fin-int") { fTryFinInt(true) }
+    J.value = 'a'; runSafe("char try-fin-char") { fTryFinChar(true) }
+    J.value = null; runSafe("null try-fin-char") { fTryFinChar(true) }
+    J.value = 5; runSafe("int try-fin-double") { fTryFinDouble(true) }
+    J.value = null; runSafe("null try-fin-double") { fTryFinDouble(true) }
 }
 
 // CASE: Java generic call beside Unit branch
@@ -173,6 +228,7 @@ import kotlin.concurrent.withLock
 fun <T> id(x: T): T = x
 fun <T> two(a: T, b: T): T = a
 fun <T> pick(a: List<T>, b: List<T>): List<T> = a
+fun <T> mk(a: T, b: T): List<T> = listOf(a)
 fun runSafe(name: String, f: () -> Any?) {
     val r = try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }
     println("$name: $r")
@@ -258,7 +314,12 @@ fun main() {
         val v: Any? = m.getOrPut("k") { J.nn() }
         v
     }
-    // Deep diamond DAG does not blow up (A-5)
+    // Diamond memoization: preserves enhanced nullability (A-8, C-12) and stays linear (A-5, C-13, A-9)
+    runSafe("pick-same-nn") {
+        val xs = listOf(J.nn())
+        val s: String = pick(xs, xs)[0]
+        s
+    }
     val x0 = listOf("a")
     val x1 = pick(x0, x0); val x2 = pick(x1, x1); val x3 = pick(x2, x2); val x4 = pick(x3, x3); val x5 = pick(x4, x4)
     val x6 = pick(x5, x5); val x7 = pick(x6, x6); val x8 = pick(x7, x7); val x9 = pick(x8, x8); val x10 = pick(x9, x9)
@@ -266,6 +327,25 @@ fun main() {
     val x16 = pick(x15, x15); val x17 = pick(x16, x16); val x18 = pick(x17, x17); val x19 = pick(x18, x18); val x20 = pick(x19, x19)
     val dagS: String = x20[0]
     println("dag: $dagS")
+    val m0 = listOf("m")
+    val m1 = mk(m0[0], m0[0]); val m2 = mk(m1[0], m1[0]); val m3 = mk(m2[0], m2[0]); val m4 = mk(m3[0], m3[0]); val m5 = mk(m4[0], m4[0])
+    val m6 = mk(m5[0], m5[0]); val m7 = mk(m6[0], m6[0]); val m8 = mk(m7[0], m7[0]); val m9 = mk(m8[0], m8[0]); val m10 = mk(m9[0], m9[0])
+    val m11 = mk(m10[0], m10[0]); val m12 = mk(m11[0], m11[0]); val m13 = mk(m12[0], m12[0]); val m14 = mk(m13[0], m13[0]); val m15 = mk(m14[0], m14[0])
+    val m16 = mk(m15[0], m15[0]); val m17 = mk(m16[0], m16[0]); val m18 = mk(m17[0], m17[0]); val m19 = mk(m18[0], m18[0]); val m20 = mk(m19[0], m19[0])
+    val m21 = mk(m20[0], m20[0]); val m22 = mk(m21[0], m21[0]); val m23 = mk(m22[0], m22[0]); val m24 = mk(m23[0], m23[0])
+    val mkS: String = m24[0]
+    println("mk-dag: $mkS")
+    runSafe("jpick-dag") {
+        val p0 = System.getProperty("bk.absent.prop")
+        val p1 = J.pick<String>(p0, p0); val p2 = J.pick<String>(p1, p1); val p3 = J.pick<String>(p2, p2); val p4 = J.pick<String>(p3, p3)
+        val p5 = J.pick<String>(p4, p4); val p6 = J.pick<String>(p5, p5); val p7 = J.pick<String>(p6, p6); val p8 = J.pick<String>(p7, p7)
+        val p9 = J.pick<String>(p8, p8); val p10 = J.pick<String>(p9, p9); val p11 = J.pick<String>(p10, p10); val p12 = J.pick<String>(p11, p11)
+        val p13 = J.pick<String>(p12, p12); val p14 = J.pick<String>(p13, p13); val p15 = J.pick<String>(p14, p14); val p16 = J.pick<String>(p15, p15)
+        val p17 = J.pick<String>(p16, p16); val p18 = J.pick<String>(p17, p17); val p19 = J.pick<String>(p18, p18); val p20 = J.pick<String>(p19, p19)
+        val p21 = J.pick<String>(p20, p20); val p22 = J.pick<String>(p21, p21); val p23 = J.pick<String>(p22, p22); val p24 = J.pick<String>(p23, p23)
+        val s: String = p24
+        s
+    }
 }
 
 // CASE: variable of type parameter T after Java id calls
@@ -379,12 +459,17 @@ fun h(x: Any?) = "h($x)"
 private fun privRead(x: Nothing) = h(x)
 private fun privUnread(x: Nothing) = "privUnread"
 private fun privRelay(x: Nothing): String { val y: Nothing = x; return h(y) }
+private fun failBranch(x: Nothing, c: Boolean) { throw (if (c) x else throw IllegalStateException()) }
+private fun relayBranch(x: Nothing, c: Boolean): String { val y: Nothing = if (c) x else throw IllegalStateException(); return h(y) }
+private fun absurdBranch(x: Nothing, c: Boolean): Nothing = if (c) x else throw IllegalStateException()
+private fun tryBranch(x: Nothing) { throw (try { x } catch (e: IllegalStateException) { throw e }) }
 fun absurd(x: Nothing): Nothing = x
 fun throwNothing(x: Nothing): Any? { throw x }
 fun pubRead(x: Nothing) = h(x)
 fun pubUnread(x: Nothing) = "pubUnread"
 suspend fun suspRead(x: Nothing) = h(x)
 suspend fun suspUnread(x: Nothing) = "suspUnread"
+suspend fun suspAbsurd(x: Nothing): Nothing = x
 class Either<L, R>(val r: R) {
     fun <T> foldn(fl: (L) -> T, fr: (R) -> T): T = fr(r)
 }
@@ -405,12 +490,17 @@ fun main() {
     val pr = ::privRead as (Any?) -> String
     val pu = ::privUnread as (Any?) -> String
     val prelay = ::privRelay as (Any?) -> String
+    val pfailB = ::failBranch as (Any?, Boolean) -> Unit
+    val prelayB = ::relayBranch as (Any?, Boolean) -> String
+    val pabsurdB = ::absurdBranch as (Any?, Boolean) -> Any?
+    val ptryB = ::tryBranch as (Any?) -> Unit
     val pabsurd = ::absurd as (Any?) -> Any?
     val pthrow = ::throwNothing as (Any?) -> Any?
     val pubR = ::pubRead as (Any?) -> String
     val pubU = ::pubUnread as (Any?) -> String
     val sR = ::suspRead as suspend (Any?) -> String
     val sU = ::suspUnread as suspend (Any?) -> String
+    val sA = ::suspAbsurd as suspend (Any?) -> Any?
     val lamR = { x: Nothing -> h(x) } as (Any?) -> String
     val lamU = { _: Nothing -> "lamU" } as (Any?) -> String
     val sLamR = (suspend { x: Nothing -> h(x) }) as suspend (Any?) -> String
@@ -422,12 +512,18 @@ fun main() {
         runSafe("privRead($tag)") { pr(arg) }
         runSafe("privUnread($tag)") { pu(arg) }
         runSafe("privRelay($tag)") { prelay(arg) }
+        runSafe("failBranchT($tag)") { pfailB(arg, true) }
+        runSafe("failBranchF($tag)") { pfailB(arg, false) }
+        runSafe("relayBranchT($tag)") { prelayB(arg, true) }
+        runSafe("absurdBranchT($tag)") { pabsurdB(arg, true) }
+        runSafe("tryBranch($tag)") { ptryB(arg) }
         runSafe("absurd($tag)") { pabsurd(arg) }
         runSafe("throwNothing($tag)") { pthrow(arg) }
         runSafe("pubRead($tag)") { pubR(arg) }
         runSafe("pubUnread($tag)") { pubU(arg) }
         runSafe("suspRead($tag)") { runSuspend { sR(arg) } }
         runSafe("suspUnread($tag)") { runSuspend { sU(arg) } }
+        runSafe("suspAbsurd($tag)") { runSuspend { "${sA(arg)}" } }
         runSafe("lamR($tag)") { lamR(arg) }
         runSafe("lamU($tag)") { lamU(arg) }
         runSafe("sLamR($tag)") { runSuspend { sLamR(arg) } }

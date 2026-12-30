@@ -62,68 +62,114 @@ priv fn GenPtr.require_not_null(g: codegen.GenPtr, message: [u8]) needs { arena.
     g.op(jvm.POP)
 }
 
+@derive(Copy, Eq, Hash)
+priv struct NullKey {
+    node: syntax.Node,
+    extra: Option<types.VarSymPtr>,
+    tag: i64,
+}
+
+/// Memoizes recursive provenance queries (`null_branch`, `is_of_parameter`, `arg_may_be_null`, `callee_may_give_null`)
+/// so diamond graphs stay linear. Values: 1 = visiting (cycle), 2 = false, 3 = true.
+priv struct NullMemo {
+    entries: Map<NullKey, u8> = Map.new(),
+}
+
 /// Whether the value of an expression may be null although it's used as one that isn't: it has a
 /// platform type, or is what a Java method or field annotated as not null returned.
 pub fn maybe_null(x: syntax.Node) -> bool needs { arena.Memory } { null_branch(x, true) }
 
 /// The same, but unless `annotated` is set only for a platform type.
-pub fn null_branch(x: syntax.Node, annotated: bool) -> bool needs { arena.Memory } { null_branch_with(x, annotated, .None) }
+pub fn null_branch(x: syntax.Node, annotated: bool) -> bool needs { arena.Memory } {
+    let memo = NullMemo {}
+    null_branch_with(x, annotated, .None, mut memo)
+}
 
-priv fn null_branch_with(x: syntax.Node, annotated: bool, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    if converted_from(x) is .Some(value) { return null_branch_with(value, annotated, extra) }
+priv fn null_branch_with(x: syntax.Node, annotated: bool, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(value) { return null_branch_with(value, annotated, extra, mut memo) }
     let t = type_of(x)
     if t.is_platform || !checked(t) {
-        if t.is_platform { return !is_of_parameter(x) }
+        if t.is_platform { return !is_of_parameter_with(x, .None, mut memo) }
         if annotated && t.is_primitive() {
             return match syntax.node(x) {
-                .Call(x) => x.get().ctor.is_none() && call_may_give_null(x, extra)
-                .Index(x) => index_may_give_null(x)
-                .Ident(x) => extra.is_some() && x.get().member.is_none() && x.get().getter.is_none() && x.get().sym == extra
-                .This(x) => extra.is_some() && x.get().recv == extra
+                .Call(call) => {
+                    if call.get().ctor.is_some() { return false }
+                    let key = NullKey { node: x, extra, tag: 1 }
+                    if memo.entries.lookup(key) is .Some(v) { return v == 3 }
+                    memo.entries.insert(key, 1)
+                    let result = call_may_give_null(call, extra, mut memo)
+                    memo.entries.insert(key, if result { 3 } else { 2 })
+                    result
+                }
+                .Index(idx) => index_may_give_null(idx, mut memo)
+                .Ident(id) => extra.is_some() && id.get().member.is_none() && id.get().getter.is_none() && id.get().sym == extra
+                .This(th) => extra.is_some() && th.get().recv == extra
                 _ => false
             }
         }
         return false
     }
-    match syntax.node(x) {
-        .If(x) => last_may_be_null_with(.Some(x.get().then), annotated, extra) || last_may_be_null_with(x.get().otherwise, annotated, extra)
-        .When(x) => x.get().branches.view().any({ b => last_may_be_null_with(.Some(b.get().body), annotated, extra) })
-        .Try(x) => last_may_be_null_with(.Some(x.get().body), annotated, extra) || x.get().catches.view().any({ c => last_may_be_null_with(.Some(c.get().body), annotated, extra) })
-        .Binary(x) => x.get().op == syntax.ELVIS && null_branch_with(x.get().y, annotated, extra)
+    let needs_memo = match syntax.node(x) {
+        .If(_) | .When(_) | .Try(_) | .Binary(_) | .Call(_) | .Index(_) | .Ident(_) => true
+        _ => false
+    }
+    let key = NullKey { node: x, extra, tag: if annotated { 1 } else { 0 } }
+    if needs_memo {
+        if memo.entries.lookup(key) is .Some(v) { return v == 3 }
+        memo.entries.insert(key, 1)
+    }
+    let result = match syntax.node(x) {
+        .If(x) => last_may_be_null_with(.Some(x.get().then), annotated, extra, mut memo) || last_may_be_null_with(x.get().otherwise, annotated, extra, mut memo)
+        .When(x) => x.get().branches.view().any({ b => last_may_be_null_with(.Some(b.get().body), annotated, extra, mut memo) })
+        .Try(x) => last_may_be_null_with(.Some(x.get().body), annotated, extra, mut memo) || x.get().catches.view().any({ c => last_may_be_null_with(.Some(c.get().body), annotated, extra, mut memo) })
+        .Binary(x) => x.get().op == syntax.ELVIS && null_branch_with(x.get().y, annotated, extra, mut memo)
         _ if !annotated => false
-        .Call(x) => x.get().ctor.is_none() && (is_java_result(x.get().sym) || call_may_give_null(x, extra))
-        .Index(x) => x.get().call is .Some(call) && is_java_result(call.get().sym) || index_may_give_null(x)
+        .Call(x) => x.get().ctor.is_none() && (is_java_result(x.get().sym) || call_may_give_null(x, extra, mut memo))
+        .Index(x) => x.get().call is .Some(call) && is_java_result(call.get().sym) || index_may_give_null(x, mut memo)
         .Member(x) => if x.get().getter is .Some(getter) { is_java_result(.Some(getter)) } else { java_field(x.get().field) }
-        .Ident(x) => if x.get().getter is .Some(getter) { is_java_result(.Some(getter)) } else if x.get().member is .Some(member) { null_branch_with(member.as_node(), true, extra) } else { extra.is_some() && x.get().sym == extra }
+        .Ident(x) => if x.get().getter is .Some(getter) { is_java_result(.Some(getter)) } else if x.get().member is .Some(member) { null_branch_with(member.as_node(), true, extra, mut memo) } else { extra.is_some() && x.get().sym == extra }
         .This(x) => extra.is_some() && x.get().recv == extra
         _ => false
     }
+    if needs_memo { memo.entries.insert(key, if result { 3 } else { 2 }) }
+    result
 }
 
-priv fn maybe_null_or_boxed(x: syntax.Node, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    null_branch_with(x, true, extra) || is_boxed_result(x)
+priv fn maybe_null_or_boxed(x: syntax.Node, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    null_branch_with(x, true, extra, mut memo) || is_boxed_result(x)
 }
 
 /// Whether `x` is a non-platform Java `@NotNull` result (reference or boxed primitive) rather than a platform type `T!`.
-priv fn enhanced_or_boxed(x: syntax.Node, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    is_boxed_result(x) || !type_of(x).is_platform && null_branch_with(x, true, extra)
+priv fn enhanced_or_boxed(x: syntax.Node, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    is_boxed_result(x) || !type_of(x).is_platform && null_branch_with(x, true, extra, mut memo)
 }
 
 /// Whether `x` is a variable declared with a type parameter `T` that can be null, or only has such ones in its branches. What Java gave it can make it a `T!`, but for kotlinc it's a `T`,
 /// which it doesn't check.
-priv fn is_of_parameter(x: syntax.Node) -> bool needs { arena.Memory } {
-    is_of_parameter_with(x, .None)
+priv fn is_of_parameter_with(x: syntax.Node, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(value) { return is_of_parameter_with(value, extra, mut memo) }
+    let needs_memo = match syntax.node(x) {
+        .If(_) | .When(_) | .Try(_) | .Call(_) | .Ident(_) => true
+        _ => false
+    }
+    let key = NullKey { node: x, extra, tag: 2 }
+    if needs_memo {
+        if memo.entries.lookup(key) is .Some(v) { return v == 3 }
+        memo.entries.insert(key, 1)
+    }
+    let result = is_of_parameter_body(x, extra, mut memo)
+    if needs_memo { memo.entries.insert(key, if result { 3 } else { 2 }) }
+    result
 }
 
-priv fn is_of_parameter_with(x: syntax.Node, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    if converted_from(x) is .Some(value) { return is_of_parameter_with(value, extra) }
+priv fn is_of_parameter_body(x: syntax.Node, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
     let variable: Option<types.VarSymPtr> = match syntax.node(x) {
-        .If(x) => { return ends_in_parameter_with(.Some(x.get().then), extra) && ends_in_parameter_with(x.get().otherwise, extra) }
-        .When(x) => { return x.get().branches.view().all({ b => ends_in_parameter_with(.Some(b.get().body), extra) }) }
-        .Try(x) => { return ends_in_parameter_with(.Some(x.get().body), extra) && x.get().catches.view().all({ c => ends_in_parameter_with(.Some(c.get().body), extra) }) }
-        .Call(call) => { return call_is_of_parameter(call, extra) }
+        .If(x) => { return ends_in_parameter_with(.Some(x.get().then), extra, mut memo) && ends_in_parameter_with(x.get().otherwise, extra, mut memo) }
+        .When(x) => { return x.get().branches.view().all({ b => ends_in_parameter_with(.Some(b.get().body), extra, mut memo) }) }
+        .Try(x) => { return ends_in_parameter_with(.Some(x.get().body), extra, mut memo) && x.get().catches.view().all({ c => ends_in_parameter_with(.Some(c.get().body), extra, mut memo) }) }
+        .Call(call) => { return call_is_of_parameter(call, extra, mut memo) }
         .Ident(name) => {
-            if name.get().member is .Some(member) { return is_of_parameter_with(member.as_node(), extra) }
+            if name.get().member is .Some(member) { return is_of_parameter_with(member.as_node(), extra, mut memo) }
             name.get().sym
         }
         .This(this_expr) => this_expr.get().recv
@@ -140,15 +186,15 @@ priv fn is_of_parameter_with(x: syntax.Node, extra: Option<types.VarSymPtr>) -> 
     let (t, seen) = (v.get().type, type_of(x))
     if t.is_param() && !t.is_nullable && !t.is_platform { return seen.is_platform && types.may_be_null(t) && seen.is_param() && seen.param() == t.param() }
     // So is the `q` of a `val q = p` or `var q = p`.
-    v.get().kind == .Local && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && is_of_parameter_with(init, extra)
+    v.get().kind == .Local && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && is_of_parameter_with(init, extra, mut memo)
 }
 
 /// Whether a call preserves a smart-cast `T!` variable: `run { p }`, `p.let { it }`, `p.also { }`, `J.id(p)`, `id(p)`.
-priv fn call_is_of_parameter(call: syntax.CallPtr, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
+priv fn call_is_of_parameter(call: syntax.CallPtr, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
     let f = call.get().sym ?? { return false }
     let ret = f.get().ret
     if !ret.is_param() || !f.get().type_params.any_match({ tp => tp == ret.param() }) { return false }
-    let recv_ok = f.get().ext && syntax.node(call.get().fun) is .Member(m) && is_of_parameter_with(m.get().receiver(), extra)
+    let recv_ok = f.get().ext && syntax.node(call.get().fun) is .Member(m) && is_of_parameter_with(m.get().receiver(), extra, mut memo)
     if recv_ok && f.get().recv.is_param() && f.get().recv.param() == ret.param() { return true }
     let args = call.get().args.view()
     let params = f.get().params.view()
@@ -156,12 +202,12 @@ priv fn call_is_of_parameter(call: syntax.CallPtr, extra: Option<types.VarSymPtr
         let place = call.known_place(i.to_i64()) ?? i.to_i64()
         if place < 0 || place.to_u64() >= params.len() { continue }
         let pt = params[place.to_u64()].get().type
-        if pt.is_param() && pt.param() == ret.param() && is_of_parameter_with(args[i], extra) { return true }
+        if pt.is_param() && pt.param() == ret.param() && is_of_parameter_with(args[i], extra, mut memo) { return true }
         if syntax.node(args[i]) is .Lambda(l) && pt.is_func() && pt.args.len() > 0 {
             let lret = pt.args.at(pt.args.len() - 1).t
             if lret.is_param() && lret.param() == ret.param() {
                 let lparam: Option<types.VarSymPtr> = if recv_ok && l.param_syms().len() == 1 { .Some(l.param_syms().at(0)) } else { extra }
-                if block_value(l.get().body) is .Some(v) && type_of(v).kind != .Nothing && is_of_parameter_with(converted_from(v) ?? v, lparam) { return true }
+                if block_value(l.get().body) is .Some(v) && type_of(v).kind != .Nothing && is_of_parameter_with(converted_from(v) ?? v, lparam, mut memo) { return true }
             }
         }
     }
@@ -169,9 +215,9 @@ priv fn call_is_of_parameter(call: syntax.CallPtr, extra: Option<types.VarSymPtr
 }
 
 /// `is_of_parameter` for the value of a block, or whether that has none.
-priv fn ends_in_parameter_with(b: Option<syntax.BlockPtr>, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
+priv fn ends_in_parameter_with(b: Option<syntax.BlockPtr>, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
     let value = block_value(b) ?? { return true }
-    type_of(value).kind == .Nothing || is_of_parameter_with(converted_from(value) ?? value, extra)
+    type_of(value).kind == .Nothing || is_of_parameter_with(converted_from(value) ?? value, extra, mut memo)
 }
 
 /// The operand that the checker only gave another type, or None for another expression.
@@ -180,18 +226,18 @@ priv fn converted_from(x: syntax.Node) -> Option<syntax.Node> needs { arena.Memo
 }
 
 /// `null_branch_with` for the value of a block.
-priv fn last_may_be_null_with(b: Option<syntax.BlockPtr>, annotated: bool, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    block_value(b) is .Some(value) && null_branch_with(value, annotated, extra)
+priv fn last_may_be_null_with(b: Option<syntax.BlockPtr>, annotated: bool, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    block_value(b) is .Some(value) && null_branch_with(value, annotated, extra, mut memo)
 }
 
 /// Whether `l`'s body, or any `return@label` to `l`, returns a value that may be null from Java.
-priv fn lambda_body_may_give_null(l: syntax.LambdaPtr, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    if block_value(l.get().body) is .Some(value) && maybe_null_or_boxed(value, extra) { return true }
+priv fn lambda_body_may_give_null(l: syntax.LambdaPtr, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    if block_value(l.get().body) is .Some(value) && maybe_null_or_boxed(value, extra, mut memo) { return true }
     let found = false
     if l.get().body is .Some(body) {
         syntax.inspect(.Some(body.as_node()), { n =>
             if found { return false }
-            if syntax.node(n) is .Jump(j) && j.get().lambda == .Some(l) && j.get().x is .Some(v) && maybe_null_or_boxed(v, extra) {
+            if syntax.node(n) is .Jump(j) && j.get().lambda == .Some(l) && j.get().x is .Some(v) && maybe_null_or_boxed(v, extra, mut memo) {
                 found = true
                 return false
             }
@@ -202,34 +248,52 @@ priv fn lambda_body_may_give_null(l: syntax.LambdaPtr, extra: Option<types.VarSy
 }
 
 /// Whether a callee of an `invoke` call (a callable reference or inferred-return lambda, or an untyped `val` holding one) may return null from Java.
-priv fn callee_may_give_null(x: syntax.Node, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    if converted_from(x) is .Some(value) { return callee_may_give_null(value, extra) }
-    match syntax.node(x) {
-        .Lambda(l) => (l.get().inferred_ret || l.get().ref.is_some()) && lambda_body_may_give_null(l, extra)
+priv fn callee_may_give_null(x: syntax.Node, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(value) { return callee_may_give_null(value, extra, mut memo) }
+    if !(syntax.node(x) is .Lambda(_) | .Ident(_)) { return false }
+    let key = NullKey { node: x, extra, tag: -1 }
+    if memo.entries.lookup(key) is .Some(v) { return v == 3 }
+    memo.entries.insert(key, 1)
+    let result = match syntax.node(x) {
+        .Lambda(l) => (l.get().inferred_ret || l.get().ref.is_some()) && lambda_body_may_give_null(l, extra, mut memo)
         .Ident(name) => {
-            if name.get().member.is_some() || name.get().getter.is_some() { return false }
-            let v = name.get().sym ?? { return false }
-            v.get().kind == .Local && !v.get().mutable && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && callee_may_give_null(init, extra)
+            if name.get().member.is_some() || name.get().getter.is_some() {
+                false
+            } else if name.get().sym is .Some(v) {
+                v.get().kind == .Local && !v.get().mutable && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && callee_may_give_null(init, extra, mut memo)
+            } else {
+                false
+            }
         }
         _ => false
     }
+    memo.entries.insert(key, if result { 3 } else { 2 })
+    result
 }
 
 /// Whether type argument `index` of container expression `x` (such as `listOf(J.nn())` or `mutableMapOf("a" to J.nnOk())`, or an untyped `val` holding one) came from a Java `@NotNull` value.
 priv fn arg_may_be_null(x: syntax.Node, index: i64) -> bool needs { arena.Memory } {
-    let seen: Vec<syntax.Node> = []
-    arg_may_be_null_in(x, index, mut seen)
+    let memo = NullMemo {}
+    arg_may_be_null_in(x, index, mut memo)
 }
 
-priv fn arg_may_be_null_in(x: syntax.Node, index: i64, mut seen: Vec<syntax.Node>) -> bool needs { arena.Memory } {
-    if converted_from(x) is .Some(value) { return arg_may_be_null_in(value, index, mut seen) }
-    if seen.any({ n => n == x }) { return false }
-    seen.push(x)
+priv fn arg_may_be_null_in(x: syntax.Node, index: i64, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(value) { return arg_may_be_null_in(value, index, mut memo) }
+    if index < 0 || !(syntax.node(x) is .Ident(_) | .Call(_)) { return false }
+    let key = NullKey { node: x, extra: .None, tag: 3 + index }
+    if memo.entries.lookup(key) is .Some(v) { return v == 3 }
+    memo.entries.insert(key, 1)
+    let result = arg_may_be_null_body(x, index, mut memo)
+    memo.entries.insert(key, if result { 3 } else { 2 })
+    result
+}
+
+priv fn arg_may_be_null_body(x: syntax.Node, index: i64, mut memo: NullMemo) -> bool needs { arena.Memory } {
     match syntax.node(x) {
         .Ident(name) => {
             if name.get().member.is_some() || name.get().getter.is_some() { return false }
             let v = name.get().sym ?? { return false }
-            v.get().kind == .Local && !v.get().mutable && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && arg_may_be_null_in(init, index, mut seen)
+            v.get().kind == .Local && !v.get().mutable && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && arg_may_be_null_in(init, index, mut memo)
         }
         .Call(call) => {
             if call.type_arguments().len() > 0 { return false }
@@ -244,7 +308,7 @@ priv fn arg_may_be_null_in(x: syntax.Node, index: i64, mut seen: Vec<syntax.Node
             if cf.get().ext && syntax.node(call.get().fun) is .Member(m) {
                 if cf.get().recv.is_param() && cf.get().recv.param() == target {
                     found_any = true
-                    if !enhanced_or_boxed(m.get().receiver(), .None) { all_ok = false }
+                    if !enhanced_or_boxed(m.get().receiver(), .None, mut memo) { all_ok = false }
                 }
             }
             let args = call.get().args.view()
@@ -260,23 +324,23 @@ priv fn arg_may_be_null_in(x: syntax.Node, index: i64, mut seen: Vec<syntax.Node
                     if checked_vararg { continue }
                     checked_vararg = true
                     if pt.is_array() && pt.args.len() > 0 { pt = pt.args.at(0).t }
-                    if pt.is_param() && pt.param() == target { return enhanced_or_boxed(args[i], .None) }
+                    if pt.is_param() && pt.param() == target { return enhanced_or_boxed(args[i], .None, mut memo) }
                     if pt.kind == .Class {
                         for j in 0i64..pt.args.len() {
-                            if pt.args.at(j).t.is_param() && pt.args.at(j).t.param() == target { return arg_may_be_null_in(args[i], j, mut seen) }
+                            if pt.args.at(j).t.is_param() && pt.args.at(j).t.param() == target { return arg_may_be_null_in(args[i], j, mut memo) }
                         }
                     }
                     continue
                 }
                 if pt.is_param() && pt.param() == target {
                     found_any = true
-                    if !enhanced_or_boxed(args[i], .None) { all_ok = false }
+                    if !enhanced_or_boxed(args[i], .None, mut memo) { all_ok = false }
                 }
                 if pt.kind == .Class {
                     for j in 0i64..pt.args.len() {
                         if pt.args.at(j).t.is_param() && pt.args.at(j).t.param() == target {
                             found_any = true
-                            if !arg_may_be_null_in(args[i], j, mut seen) { all_ok = false }
+                            if !arg_may_be_null_in(args[i], j, mut memo) { all_ok = false }
                         }
                     }
                 }
@@ -288,7 +352,7 @@ priv fn arg_may_be_null_in(x: syntax.Node, index: i64, mut seen: Vec<syntax.Node
 }
 
 /// Whether `x[...]` returns an element whose type argument came from a Java `@NotNull` value, as in `listOf(J.nn())[0]`.
-priv fn index_may_give_null(x: syntax.IndexPtr) -> bool needs { arena.Memory } {
+priv fn index_may_give_null(x: syntax.IndexPtr, mut memo: NullMemo) -> bool needs { arena.Memory } {
     let call = x.get().call ?? { return false }
     let sym = call.get().sym ?? { return false }
     let ret = sym.get().ret
@@ -296,12 +360,12 @@ priv fn index_may_give_null(x: syntax.IndexPtr) -> bool needs { arena.Memory } {
     let tp = ret.param()
     if sym.get().ext && sym.get().recv.kind == .Class {
         for j in 0i64..sym.get().recv.args.len() {
-            if sym.get().recv.args.at(j).t.is_param() && sym.get().recv.args.at(j).t.param() == tp && arg_may_be_null(x.get().x, j) { return true }
+            if sym.get().recv.args.at(j).t.is_param() && sym.get().recv.args.at(j).t.param() == tp && arg_may_be_null_in(x.get().x, j, mut memo) { return true }
         }
     }
     if sym.get().owner is .Some(owner) {
         for j in 0i64..owner.get().type_params.len() {
-            if owner.get().type_params.at(j) == tp && arg_may_be_null(x.get().x, j) { return true }
+            if owner.get().type_params.at(j) == tp && arg_may_be_null_in(x.get().x, j, mut memo) { return true }
         }
     }
     false
@@ -309,17 +373,17 @@ priv fn index_may_give_null(x: syntax.IndexPtr) -> bool needs { arena.Memory } {
 
 /// Whether a call returns a value whose type came from a Java `@NotNull` value (through a generic argument, receiver, container element, lambda, or callable reference):
 /// kotlinc checks the call's result where used as non-null instead of inside the lambda or helper.
-priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    if x.get().invoke { return callee_may_give_null(x.get().callee(), extra) }
+priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
+    if x.get().invoke { return callee_may_give_null(x.get().callee(), extra, mut memo) }
     let sym = x.get().sym ?? { return false }
     if sym.get().name.is("invoke") && sym.get().owner is .Some(owner) && owner.get().func && syntax.node(x.get().fun) is .Member(m) {
-        if callee_may_give_null(m.get().receiver(), extra) { return true }
+        if callee_may_give_null(m.get().receiver(), extra, mut memo) { return true }
     }
     let args = x.get().args.view()
     let from = sym.get().result_of.view()
     for i in 0..args.len() {
         let parameter = x.known_place(i.to_i64()) ?? i.to_i64()
-        if from.any({ k => k == parameter }) && syntax.node(args[i]) is .Lambda(l) && l.get().inferred_ret && lambda_body_may_give_null(l, extra) { return true }
+        if from.any({ k => k == parameter }) && syntax.node(args[i]) is .Lambda(l) && l.get().inferred_ret && lambda_body_may_give_null(l, extra, mut memo) { return true }
     }
     let ret = sym.get().ret
     if !ret.is_param() { return false }
@@ -330,14 +394,14 @@ priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) ->
         let all_direct_ok = true
         if sym.get().ext && syntax.node(x.get().fun) is .Member(m) {
             let recv = m.get().receiver()
-            recv_null = enhanced_or_boxed(recv, extra)
+            recv_null = enhanced_or_boxed(recv, extra, mut memo)
             if sym.get().recv.is_param() && sym.get().recv.param() == tp {
                 found_direct = true
                 if !recv_null { all_direct_ok = false }
             }
             if sym.get().recv.kind == .Class {
                 for j in 0i64..sym.get().recv.args.len() {
-                    if sym.get().recv.args.at(j).t.is_param() && sym.get().recv.args.at(j).t.param() == tp && arg_may_be_null(recv, j) { return true }
+                    if sym.get().recv.args.at(j).t.is_param() && sym.get().recv.args.at(j).t.param() == tp && arg_may_be_null_in(recv, j, mut memo) { return true }
                 }
             }
         }
@@ -348,7 +412,7 @@ priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) ->
             let pt = params[place.to_u64()].get().type
             if pt.is_param() && pt.param() == tp {
                 found_direct = true
-                if !enhanced_or_boxed(args[i], extra) { all_direct_ok = false }
+                if !enhanced_or_boxed(args[i], extra, mut memo) { all_direct_ok = false }
             }
             if syntax.node(args[i]) is .Lambda(l) && pt.is_func() && pt.args.len() > 0 {
                 let lret = pt.args.at(pt.args.len() - 1).t
@@ -358,20 +422,20 @@ priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) ->
                         let in_tp = pt.args.at(0).t.param()
                         for k in 0..args.len() {
                             let kp = x.known_place(k.to_i64()) ?? k.to_i64()
-                            if kp >= 0 && kp.to_u64() < params.len() && params[kp.to_u64()].get().type.is_param() && params[kp.to_u64()].get().type.param() == in_tp && enhanced_or_boxed(args[k], extra) {
+                            if kp >= 0 && kp.to_u64() < params.len() && params[kp.to_u64()].get().type.is_param() && params[kp.to_u64()].get().type.param() == in_tp && enhanced_or_boxed(args[k], extra, mut memo) {
                                 lparam = .Some(l.param_syms().at(0))
                                 break
                             }
                         }
                     }
-                    if lambda_body_may_give_null(l, lparam) { return true }
+                    if lambda_body_may_give_null(l, lparam, mut memo) { return true }
                 }
             }
         }
         if found_direct { return all_direct_ok }
     } else if sym.get().owner is .Some(owner) && syntax.node(x.get().fun) is .Member(m) {
         for j in 0i64..owner.get().type_params.len() {
-            if owner.get().type_params.at(j) == tp && arg_may_be_null(m.get().receiver(), j) { return true }
+            if owner.get().type_params.at(j) == tp && arg_may_be_null_in(m.get().receiver(), j, mut memo) { return true }
         }
     }
     false
@@ -467,11 +531,35 @@ pub fn is_unit_value(t: types.Type) -> bool needs { arena.Memory } {
     t.kind == .Unit || t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && (!t.is_nullable || t.is_platform)
 }
 
-/// Whether a lambda `l` returns `Unit.INSTANCE` in kotlinc: either its return type is `Unit`/`Unit!`,
-/// or it returns `Any?` and its body ends with a non-platform `Unit` value (such as `val u: Unit = J.get(); u`).
+/// Whether `x` has non-platform non-nullable `kotlin/Unit` type (such as `val u: Unit = J.get(); u`).
+priv fn is_unit_expr(x: syntax.Node) -> bool needs { arena.Memory } {
+    let t = type_of(x)
+    t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && !t.is_nullable && !t.is_platform
+}
+
+/// Whether a lambda `l` returns `Unit.INSTANCE` in kotlinc on every exit: either its return type is `Unit`/`Unit!`,
+/// or its return type is `Any?` and its body and every `return@label` to `l` return a non-platform non-nullable `Unit`.
 pub fn returns_unit_instance(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
     if is_unit_value(l.get().ret) { return true }
-    l.get().ret.kind == .Any && block_value(l.get().body) is .Some(v) && type_of(v).kind == .Class && type_of(v).class == .Some(types.UNIT_OBJECT) && !type_of(v).is_nullable && !type_of(v).is_platform
+    if l.get().ret.kind != .Any { return false }
+    let has_tail = block_value(l.get().body) is .Some(v) && type_of(v).kind != .Nothing
+    if has_tail {
+        let .Some(v) = block_value(l.get().body) else { return false }
+        if !is_unit_expr(v) { return false }
+    }
+    let found_any = has_tail
+    let all_unit = true
+    if l.get().body is .Some(body) {
+        syntax.inspect(.Some(body.as_node()), { n =>
+            if !all_unit { return false }
+            if syntax.node(n) is .Jump(j) && j.get().lambda == .Some(l) {
+                found_any = true
+                if j.get().x is .Some(v) && !is_unit_expr(v) { all_unit = false }
+            }
+            true
+        })
+    }
+    found_any && all_unit
 }
 
 /// Whether `l` returns a boxed Java `@NotNull` primitive parameter or result directly and its return type is inferred or enhanced,

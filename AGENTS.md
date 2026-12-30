@@ -42,12 +42,16 @@ when the user approves each one.
 
 ## Prove it
 
-- Reproduce a bug with a failing test first. Run that test again after the
-  fix and run the suites the change can affect. Never alter expectations,
-  skip a test or loosen a comparison to get a passing result.
+- Reproduce a bug with a failing test first. After each fix, and between
+  review rounds, run only that test and the tests for the code you changed.
+- Run the full suites the change can affect once, on the final rebased code
+  right before the merge. For Blood changes that run includes `blood test`,
+  `blood check`, `blood lint` and a build of affected binaries. Repeat it only
+  if it fails or the code changes afterwards.
+- Never alter expectations, skip a test or loosen a comparison to get a
+  passing result.
 - Verify tools are present and inspect skips. Compare individual test
-  outcomes, including subtests. For Blood changes run `blood test`, then
-  `blood check`, `blood lint` and a build of affected binaries.
+  outcomes, including subtests.
 - Use `proof build`, `proof compare-cases`, `proof compare-kotlin`,
   `proof record-outputs`, `proof compare-records` and `proof check-server`
   directly instead of raw `blood build` or ad-hoc
@@ -79,10 +83,11 @@ when the user approves each one.
 ## Publish
 
 Work in small pull requests and merge them with the full-send skill. Its
-review loop, with Astra and Gemini, reviews each one. Never commit to `main`
-directly. Do not push during a round. Rebase onto the latest `main`, recheck
-what that could affect and merge only when CI is green. Force-push only your
-own branch, with `--force-with-lease`. Fix a red `main` first.
+review loop has each one reviewed by two models that didn't write it. Never
+commit to `main` directly. Do not push during a round. Rebase onto the latest
+`main`, recheck what that could affect and merge only when CI is green.
+Force-push only your own branch, with `--force-with-lease`. Fix a red `main`
+first.
 
 CI time and cost matter. Test locally first. Use GitHub's standard runners
 and ask the user before moving to paid ones. Only the last test of many pull

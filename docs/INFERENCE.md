@@ -129,10 +129,13 @@ finish the call and report the error. They solve each branch of a tree alone, as
 `open_join` puts off what the branches have in common until each has its type. These calls
 are left to them:
 
-- calls with a collection literal or a name that only its type explains in an argument
+- comparisons such as `x == RED` with a generic call around them, where only the type of `x` explains the name
+- calls in a builder's lambda with an `if` or `when` whose branches end in generic calls or collection literals, as in
+  `buildList { add(if (c) [1] else setOf(2)) }`. The older rules make a list of that literal and kotlinc a set
 - calls in a builder's lambda whose function a lambda or a reference decides, and all others in that
   lambda then, see "Builder inference"
-- calls with a lambda that gives a collection literal or, with `return@label`, a lambda, is for a
+- calls with a lambda that gives a collection literal with `return@label` or in a branch, or a lambda with
+  `return@label`, is for a
   `@NoInfer` type or a functional interface with a composable method, and calls with an
   anonymous function that has a name or is a `suspend fun`
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
@@ -161,7 +164,7 @@ a lambda takes from the receiver of its call, the `it` of `box.map { it }` for a
 reads of one value share theirs ([inferred_captures.blood](../compiler/check/inferred_captures.blood)).
 
 A tree stays with the old checker when a leaf isn't finished: a generic call that is left to
-the old rules, a call with a lambda, a callable reference or a collection literal. It also does if a class in it has
+the old rules, a call with a lambda or a callable reference. It also does if a class in it has
 a supertype that the inference has no word for, such as a raw one, and if `s` is a value to
 the right of `s ?:`, where K2 knows that it is `null`. So does an argument that
 a call still infers its type variables from or chooses an overload by, the
@@ -174,6 +177,23 @@ copied in and the solutions copied back.
 These trees keep the old rules alive, such as `own_lits` and `unhint_lits` in
 `literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
+
+## Collection literals and expected names
+
+What `[1]` calls and what `RED` means depends on the class that is expected there. Only the checker can
+look that up, so such an argument is a *question* to it (`Solver.question`,
+[questions.blood](../compiler/infer/questions.blood)). As in K2, a question for a known type is asked right
+after the lambdas whose parameters are known. For a variable it waits until nothing else can go on, builders'
+lambdas included, and neither its variable nor one that is related to it is fixed before.
+`Solver.next_questions` lists what waits then and `Solver.bounds_of` what is known of the type. The checker
+([inferred_questions.blood](../compiler/check/inferred_questions.blood)) answers first the question whose bounds
+name one class, then one with no such class, which makes a literal a `List`, and only then one with several.
+The answer is an open call or a value, and `Solver.answer_question` passes it as the argument. A call that has an
+unanswered question and a result with variables is solved with the call around it, so that
+`either(id([1]), setOf(2))` makes a set.
+
+A literal in a builder's lambda takes the class from what the lambda said before: `add(setOf(1)); add([2])`
+makes two sets.
 
 ## Builder inference
 

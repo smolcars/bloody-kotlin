@@ -79,6 +79,11 @@ class DelegSubType(
     fun check() = "${f()}:${`$$delegate_0`}:${`$$delegate_0$1`.f()}"
 }
 
+class DelegNothing(
+    @JvmField val `$$delegate_0`: String,
+    val `$$delegate_0$1`: I,
+) : I by TODO()
+
 class DelegCompPrivate(i: I) : I by i {
     fun check() = "${f()}:${`$$delegate_0`.f()}"
     companion object { val `$$delegate_0`: I = object : I { override fun f() = 21 } }
@@ -199,6 +204,7 @@ fun main() {
     println(DelegByDollarProp(object : I { override fun f() = 13 }).check())
     println(DelegByPrefixProp(object : I { override fun f() = 14 }).check())
     println(DelegSubType(ImplI("sub"), "hi", ImplI("other")).check())
+    println(try { DelegNothing("x", ImplI("a")).f().toString() } catch (e: NotImplementedError) { "todo" })
     println(DelegCompPrivate(object : I { override fun f() = 20 }).check())
     println(DelegThreeWay(object : I { override fun f() = 30 }).check())
     println(DelegProp().check())
@@ -341,11 +347,30 @@ class R {
         fun check() = "ok"
     }
 }
+class `A$B` {
+    class C { fun hi() = "abc" }
+    fun tag() = "ab"
+}
+fun makeOuter(): `A$B` = `A$B`()
+fun makeInner(): `A$B`.C = `A$B`.C()
 // FILE: Main.kt
 import l.R
+import l.`A$B`
+import l.makeOuter
+import l.makeInner
+fun useOuter(x: `A$B`) = x.tag()
+fun useInner(x: `A$B`.C) = x.hi()
 fun main() {
-    println("${R.B == null}:${R.check()}:${R.`A$B`.check()}")
+    println("${R.B == null}:${R.check()}:${R.`A$B`.check()}:${useOuter(makeOuter())}:${useInner(makeInner())}")
 }
+
+// CASE: clash_delegate_suffix_nothing
+// REJECT: platform declaration clash
+interface I { fun f(): String }
+class ClashDelegateSuffixNothing(
+    @JvmField val `$$delegate_0`: String,
+    val `$$delegate_0$1`: Void?,
+) : I by TODO()
 
 // CASE: clash_delegate_suffix_subtype
 // REJECT: platform declaration clash

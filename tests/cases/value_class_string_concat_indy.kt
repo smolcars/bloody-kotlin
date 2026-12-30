@@ -101,6 +101,32 @@ inline fun sInlineRefNested(s: Size): String {
     }
     return f(s)
 }
+inline fun sInlineDefault(s: Size, p: String = "x"): String {
+    val f: (Size) -> String = { "val=${it as Any}" }
+    return p + f(s)
+}
+inline fun sInlineNoinlineDefault(s: Size, noinline g: (Size) -> String = { "def=${it as Any}" }): String = g(s)
+inline fun sInlineObj(s: Size): String {
+    val o = object {
+        fun go(x: Size): String {
+            val f: (Size) -> String = { "obj=${it as Any}" }
+            return f(x)
+        }
+    }
+    return o.go(s)
+}
+inline fun sInlineSusp(s: Size): suspend () -> String = {
+    val f: (Size) -> String = { "susp=${it as Any}" }
+    f(s)
+}
+fun sCompareBy(s: Size): String {
+    val out = mutableListOf<String>()
+    val c1 = compareBy<Size> { out.add("c1=${it as Any}"); it.value }
+    c1.compare(s, Size(2.0))
+    val c2 = compareBy<Size> { x -> val f: (Size) -> String = { out.add("c2=${it as Any}"); "" }; f(x); x.value }
+    c2.compare(s, Size(2.0))
+    return out.joinToString(",")
+}
 fun sArity23(s: Size): String {
     val f: (Size, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) -> String =
         { a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> "a23=${a as Any}" }
@@ -241,6 +267,20 @@ fun main() {
     println("sInlineGen: ${sInlineGen(size)}")
     println("sMyRun: ${sMyRun { val f: (Size) -> String = { "mr=${it as Any}" }; f(size) }}")
     println("sInlineRefNested: ${refNested(size)}")
+    val refDefault: (Size, String) -> String = ::sInlineDefault
+    println("sInlineDefaultExp: ${sInlineDefault(size, "y")}")
+    println("sInlineDefaultDef: ${sInlineDefault(size)}")
+    println("sInlineDefaultRef: ${refDefault(size, "z")}")
+    println("sInlineNoinlineDefault: ${sInlineNoinlineDefault(size)}")
+    println("sInlineObj: ${sInlineObj(size)}")
+    val suspBlock = sInlineSusp(size)
+    @Suppress("UNCHECKED_CAST")
+    val suspRes = (suspBlock as (kotlin.coroutines.Continuation<String>) -> Any?).invoke(object : kotlin.coroutines.Continuation<String> {
+        override val context = kotlin.coroutines.EmptyCoroutineContext
+        override fun resumeWith(result: Result<String>) {}
+    })
+    println("sInlineSusp: $suspRes")
+    println("sCompareBy: ${sCompareBy(size)}")
     println("sArity23: ${sArity23(size)}")
     println("Bs: ${Bs(size).g()}")
     println("notNull as Any?: x=${(name as Any?)!!}")

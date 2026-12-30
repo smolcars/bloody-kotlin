@@ -19,7 +19,12 @@ pub enum Place {
 }
 
 @derive(Copy)
-pub struct ClassFile { hash: u64, name: Span, place: Place, package: u32 }
+pub struct ClassFile {
+    /// Simple class name (without its package prefix, which `packages[package].name` holds).
+    name: Span
+    place: Place
+    package: u32
+}
 
 /// A package that has classes, or that only has other packages.
 @derive(Copy)
@@ -50,7 +55,7 @@ pub struct Index {
     classes: [ClassFile]
     packages: [Package]
     resources: [Resource]
-    archived: [archive.Header]
+    archived: [archive.Entry]
     /// The module-info.class of a JAR or a directory.
     module: Option<Place>
     /// Those of a JDK.
@@ -58,6 +63,51 @@ pub struct Index {
 }
 
 pub fn Index.str(x: Index, s: Span) -> [u8] from { x } { x.text[s.start.to_u64()..s.start.to_u64() + s.len.to_u64()] }
+
+/// Hash of a class's full internal name, computed from its package's hash and its simple name.
+pub fn Index.class_hash(x: Index, item: u64) -> u64 {
+    let c = x.classes[item]
+    let pkg = x.packages[c.package.to_u64()]
+    if pkg.name.len == 0 { hash_of(x.str(c.name)) } else { hash_after(pkg.hash, '/', x.str(c.name)) }
+}
+
+/// Whether `item` has the full internal class name `full`, without allocating.
+@inline(always)
+pub fn Index.is_class_name(x: Index, item: u64, full: [u8]) -> bool {
+    let c = x.classes[item]
+    let simple = x.str(c.name)
+    let pkg = x.str(x.packages[c.package.to_u64()].name)
+    if pkg.is_empty() { return full == simple }
+    full.len() == pkg.len() + 1 + simple.len() && full[pkg.len()] == '/' && full[pkg.len() + 1..] == simple && full[0..pkg.len()] == pkg
+}
+
+/// Whether two indexed classes have the same full internal name, without allocating.
+pub fn Index.same_class(x: Index, item: u64, y: Index, other: u64) -> bool {
+    let (cx, cy) = (x.classes[item], y.classes[other])
+    x.str(cx.name) == y.str(cy.name) && x.str(x.packages[cx.package.to_u64()].name) == y.str(y.packages[cy.package.to_u64()].name)
+}
+
+/// The full internal name of a class, reconstructed from its package and simple name.
+pub fn Index.full_class_name(x: Index, item: u64) -> Vec<u8> {
+    let c = x.classes[item]
+    let simple = x.str(c.name)
+    let pkg = x.str(x.packages[c.package.to_u64()].name)
+    if pkg.is_empty() { return simple.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(pkg.len() + 1 + simple.len())
+    out.push_bytes(pkg)
+    out.push('/')
+    out.push_bytes(simple)
+    out
+}
+
+/// The full internal name of a class in the arena.
+pub fn Index.class_arena_name(x: Index, item: u64) -> arena.Bytes needs { arena.Memory } {
+    let c = x.classes[item]
+    let simple = x.str(c.name)
+    let pkg = x.str(x.packages[c.package.to_u64()].name)
+    if pkg.is_empty() { return arena.Bytes.of(simple) }
+    arena.Bytes.of(pkg).concat3(arena.text("/"), arena.Bytes.of(simple))
+}
 
 /// The names of a class path entry's files that the compiler reads.
 priv fn is_resource(name: [u8]) -> bool {
@@ -78,7 +128,7 @@ pub struct Collector {
     /// The package of the last class. Most follow others of the same one.
     current: u32 = 0
     resources: Vec<Resource> = []
-    archived: Vec<archive.Header> = []
+    archived: Vec<archive.Entry> = []
     module: Option<Place> = .None
     modules: Vec<ModuleInfo> = []
 }
@@ -86,40 +136,42 @@ pub struct Collector {
 pub fn Collector.new() -> Collector {
     let c = Collector {}
     // The root package, which every other one is in.
-    let _ = c.add_package(Span { start: 0, len: 0 }, EMPTY_HASH)
+    c.packages.push(Package { hash: EMPTY_HASH, name: Span { start: 0, len: 0 } })
+    put(mut c.slots, EMPTY_HASH, 0)
     c
-}
-
-/// Adds a part of a name. The next part follows it.
-pub fn Collector.push(mut c: Collector, part: [u8]) fails { Error } {
-    if part.len() > MAX_TEXT - c.text.len() { fail .TooManyFiles }
-    c.text.push_bytes(part)
 }
 
 pub fn Collector.name(mut c: Collector, name: [u8]) -> Span fails { Error } {
     let start = c.text.len()
-    c.push(name)?
-    c.since(start)
+    if name.len() > MAX_TEXT - start { fail .TooManyFiles }
+    c.text.push_bytes(name)
+    Span { start: start.to_u32(), len: name.len().to_u32() }
 }
-
-/// The name whose parts were added since the text had this length.
-pub fn Collector.since(c: Collector, start: u64) -> Span { Span { start: start.to_u32(), len: (c.text.len() - start).to_u32() } }
 
 pub fn Collector.str(c: Collector, s: Span) -> [u8] from { c } { c.text[s.start.to_u64()..s.start.to_u64() + s.len.to_u64()] }
 
 pub fn Collector.pack(mut c: Collector, entry: archive.Header) -> Place {
-    c.archived.push(entry)
+    c.archived.push(entry.entry())
     .Packed { entry: c.archived.len().to_u32() - 1 }
 }
 
-/// Adds a class and returns its package.
-pub fn Collector.class(mut c: Collector, name: Span, place: Place) -> u32 {
-    let package = c.package(Span { len: package_of(c.str(name)).len().to_u32(), ..name })
-    let found = c.packages[package.to_u64()]
-    let hash = hash_from(found.hash, c.str(name)[found.name.len.to_u64()..])
+/// Adds a class given its package and simple name, storing only the simple name per class.
+pub fn Collector.class_in(mut c: Collector, pkg: [u8], simple: [u8], place: Place) -> u32 fails { Error } {
+    if c.classes.len() >= MAX_FILES { fail .TooManyFiles }
+    let package = c.package_bytes(pkg)?
+    let name = c.name(simple)?
     c.packages[package.to_u64()].count += 1
-    c.classes.push(ClassFile { hash: hash, name: name, place: place, package: package })
+    c.classes.push(ClassFile { name: name, place: place, package: package })
     package
+}
+
+/// Adds a class given its full internal name (`java/util/List`), splitting off its package.
+/// A leading slash (`at == 0`) stays on the simple name under the root package so `/C` stays distinct from `C`.
+pub fn Collector.class_full(mut c: Collector, full: [u8], place: Place) -> u32 fails { Error } {
+    match last_slash(full) {
+        .Some(at) if at > 0 => c.class_in(full[0..at], full[at + 1..], place)?
+        _ => c.class_in(b"", full, place)?
+    }
 }
 
 pub fn Collector.resource(mut c: Collector, name: Span, place: Place) {
@@ -134,27 +186,33 @@ pub fn Collector.module_info(mut c: Collector, module: Span, place: Place) {
     }
 }
 
-/// The number of a package, which is added with those that it is in.
-priv fn Collector.package(mut c: Collector, name: Span) -> u32 {
-    if c.str(c.packages[c.current.to_u64()].name) == c.str(name) { return c.current }
-    let next = name
-    while true {
-        let hash = hash_of(c.str(next))
-        let known = Table { slots: c.slots }.find(hash, { p => c.str(c.packages[p.to_u64()].name) == c.str(next) })
-        if known is .Some(p) {
-            if next == name { c.current = p }
-            break
-        }
-        let added = c.add_package(next, hash)
-        if next == name { c.current = added }
+/// The number of a package, storing its text once when first seen along with any ancestor packages.
+priv fn Collector.package_bytes(mut c: Collector, name: [u8]) -> u32 fails { Error } {
+    if c.str(c.packages[c.current.to_u64()].name) == name { return c.current }
+    let hash = hash_of(name)
+    let known = Table { slots: c.slots }.find(hash, { p => c.str(c.packages[p.to_u64()].name) == name })
+    if known is .Some(p) {
+        c.current = p
+        return p
+    }
+    let span = c.name(name)?
+    let added = c.add_package(span, hash)?
+    c.current = added
+    let next = Span { len: package_of(c.str(span)).len().to_u32(), ..span }
+    while next.len > 0 {
+        let parent_hash = hash_of(c.str(next))
+        let parent = Table { slots: c.slots }.find(parent_hash, { p => c.str(c.packages[p.to_u64()].name) == c.str(next) })
+        if parent is .Some(_) { break }
+        let _ = c.add_package(next, parent_hash)?
         next = Span { len: package_of(c.str(next)).len().to_u32(), ..next }
     }
-    c.current
+    added
 }
 
-priv fn Collector.add_package(mut c: Collector, name: Span, hash: u64) -> u32 {
+priv fn Collector.add_package(mut c: Collector, name: Span, hash: u64) -> u32 fails { Error } {
+    if c.packages.len() >= MAX_FILES { fail .TooManyFiles }
     c.packages.push(Package { hash: hash, name: name })
-    if c.packages.len() * 2 > c.slots.len() {
+    if c.packages.len() * 3 > c.slots.len() * 2 {
         c.slots = new_slots(c.packages.len() * 2)
         for p in 0..c.packages.len() { put(mut c.slots, c.packages[p].hash, p.to_u32()) }
     } else {

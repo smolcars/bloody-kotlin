@@ -20,6 +20,10 @@ priv struct Parts {
     base: Option<arena.Ref<Parts>> = .None
     /// It comes after the entries.
     jdk: Option<arena.Ref<OpenEntry>> = .None
+    /// Cached `jdk.get().jdk` so `locate` avoids chasing through `OpenEntry`.
+    jdk_entries: Option<arena.Ref<Entries>> = .None
+    /// Unified blocked Bloom filter of all classes in `sources`, `base`, `entries` and `jdk`.
+    bloom: arena.Row<u64> = arena.Row {}
     /// What was read through this class path: classes, Kotlin declarations and bodies of inline functions.
     loaded: Tally = Tally {}
     kotlin: Tally = Tally {}
@@ -54,8 +58,31 @@ pub fn Path.parts(p: Path) -> Parts needs { arena.Memory } { if p.at is .Some(th
 
 fn Path.base(p: Path) -> Path needs { arena.Memory } { Path { at: p.parts().base } }
 
-priv fn new_path(parts: Parts) -> Path needs { arena.Memory } {
-    Path { at: .Some(arena.Ref.new(Parts { loaded: Tally.new(), kotlin: Tally.new(), inline_bodies: Tally.new(), ..parts })) }
+priv fn build_bloom(parts: Parts) -> arena.Row<u64> needs { arena.Memory } {
+    let base_bloom: arena.Row<u64> = if parts.base is .Some(base) { base.get().bloom } else { arena.Row {} }
+    let jdk_bloom: arena.Row<u64> = if parts.jdk is .Some(jdk) { jdk.get().jdk_bloom } else { arena.Row {} }
+    let has_own = parts.entries is .Some(own) && own.get().has_classes()
+    let has_sources = parts.source_index is .Some(sources) && sources.get().has_classes()
+    if !has_own && !has_sources {
+        if base_bloom.len() == 0 { return jdk_bloom }
+        if jdk_bloom.len() == 0 { return base_bloom }
+    }
+    let words: Vec<u64> = Vec.filled(BLOOM_WORDS, 0u64)
+    if base_bloom.len() > 0 { bloom_or(mut words, base_bloom.view()) }
+    if jdk_bloom.len() > 0 { bloom_or(mut words, jdk_bloom.view()) }
+    if parts.entries is .Some(own) { own.get().add_to_bloom(mut words) }
+    if parts.source_index is .Some(sources) { sources.get().add_to_bloom(mut words) }
+    arena.Row.of(words)
+}
+
+priv fn new_path(parts: Parts, started: Option<i64> = .None) -> Path needs { arena.Memory } {
+    let jdk_entries: Option<arena.Ref<Entries>> = if parts.jdk is .Some(jdk) { jdk.get().jdk } else { .None }
+    let bloom = build_bloom(parts)
+    let index_time = if started is .Some(start) { rt.monotonic() - start } else { parts.index_time }
+    Path { at: .Some(arena.Ref.new(Parts {
+        jdk_entries: jdk_entries, bloom: bloom, loaded: Tally.new(), kotlin: Tally.new(), inline_bodies: Tally.new(),
+        index_time: index_time, ..parts
+    })) }
 }
 
 /// Opens a class path of JARs and directories, then the JDK in `home`, if any. Earlier
@@ -85,7 +112,7 @@ pub fn open(home: arena.Bytes, release: i64, entries: arena.Row<arena.Bytes>, fr
     errdefer opened.release()
     problem?
     let merged = opened.merge()?
-    new_path(Parts { files: opened.files, list: opened.list, entries: .Some(merged), jdk: image, index_time: rt.monotonic() - start })
+    new_path(Parts { files: opened.files, list: opened.list, entries: .Some(merged), jdk: image }, .Some(start))
 }
 
 @derive(Copy)
@@ -115,9 +142,9 @@ priv fn release_all(files: arena.Row<arena.Ref<StoredFile>>) needs { arena.Memor
 }
 
 /// The most classes, packages or resources of a class path, however many entries have
-/// each: their table must fit in a block of the heap.
-priv const MAX_NAMES: u64 = 0x200_0000
-/// The most entries, for the same reason.
+/// each: their numbers fit in 24 bits of a packed slot.
+priv const MAX_NAMES: u64 = 0x00ff_fffe
+/// The most entries of a class path.
 priv const MAX_ENTRIES: i64 = 0x10_0000
 
 priv fn too_many() -> failures.Failure needs { arena.Memory } { message_of(.TooManyFiles).within(["class path"]) }
@@ -183,16 +210,17 @@ pub fn Path.layer(p: Path, entries: arena.Row<arena.Bytes>, friends: arena.Row<a
     let merged = opened.merge()?
     let own = merged.get()
     let hides_base = false
-    for found in own.classes.all {
-        let class = own.class(found)
-        let hiding = p.locate(class.hash, own.index(found).str(class.name)) ?? { continue }
+    for i in 0..own.count(.Class) {
+        let found = own.at(.Class, i)
+        let index = own.index(found)
+        let item = found.item.to_u64()
+        let hiding = p.locate(index.class_hash(item), index.full_class_name(item)) ?? { continue }
         if hiding.in_jdk { fail not_layered() }
         hides_base = true
     }
     new_path(Parts {
         files: opened.files, list: opened.list, entries: .Some(merged), base: p.at, adds_entries: true, hides_base: hides_base,
-        index_time: rt.monotonic() - start,
-    })
+    }, .Some(start))
 }
 
 pub fn not_layered() -> failures.Failure needs { arena.Memory } {
@@ -203,18 +231,26 @@ pub fn not_layered() -> failures.Failure needs { arena.Memory } {
 /// several with a name counts. Call it before others use the class path.
 pub fn Path.add_sources(p: Path, added: arena.Row<Source>) needs { arena.Memory } {
     let .Some(at) = p.at else { return }
-    let sources = at.get().sources.clipped().with_all(added)
+    let parts = at.get()
+    let sources = parts.sources.clipped().with_all(added)
     let c = Collector.new()
     for i in 0i64..sources.len() {
         // The names of a module's sources are never that long.
-        let .Ok(name) = try c.name(sources.at(i).name.view()) else {
+        let .Ok(_) = try c.class_full(sources.at(i).name.view(), .Source { number: i.to_u32() }) else {
             rt.panic(arena.text("too many sources"))
             return
         }
-        let _ = c.class(name, .Source { number: i.to_u32() })
     }
     let index = keep_entries([Entry { index: c.index().keep(), last_counts: true }])
-    at.set(Parts { sources: sources, source_index: .Some(index), ..at.get() })
+    let bloom = if added.len() == 0 {
+        parts.bloom
+    } else {
+        let words: Vec<u64> = Vec.filled(BLOOM_WORDS, 0u64)
+        if parts.bloom.len() > 0 { bloom_or(mut words, parts.bloom.view()) }
+        for i in 0i64..added.len() { bloom_add(mut words, hash_of(added.at(i).name.view())) }
+        arena.Row.of(words)
+    }
+    at.set(Parts { sources: sources, source_index: .Some(index), bloom: bloom, ..parts })
 }
 
 /// Gives the files of this class path's own entries back, not its base's. The store

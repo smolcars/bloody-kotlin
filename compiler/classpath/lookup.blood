@@ -20,25 +20,40 @@ pub fn Path.source_entries(p: Path) -> Option<Entries> from {} needs { arena.Mem
 }
 
 pub fn Path.jdk(p: Path) -> Option<Entries> from {} needs { arena.Memory } {
-    .Some(p.parts().jdk?.get().jdk?.get())
+    .Some(p.parts().jdk_entries?.get())
 }
 
 /// The sources come first, then the class path that this one adds to, and the JDK last.
 pub fn Path.locate(p: Path, hash: u64, name: [u8]) -> Option<Located> needs { arena.Memory } {
-    if p.source(hash, name) is .Some(found) { return .Some(found) }
-    let base = p.base()
-    if !base.is_none() && base.locate(hash, name) is .Some(found) { return .Some(found) }
-    if p.entries() is .Some(own) && own.find(.Class, hash, name) is .Some(found) { return .Some(Located { path: p, found: found }) }
-    let found = p.jdk()?.find(.Class, hash, name)?
+    let .Some(at) = p.at else { return .None }
+    let parts = at.get()
+    if !bloom_has(parts.bloom, hash) { return .None }
+    if parts.source_index is .Some(sources_ref) {
+        let sources = sources_ref.get()
+        if sources.find_class(hash, name) is .Some(found) {
+            if sources.class(found).place is .Source(number) {
+                return .Some(Located { path: p, source: .Some(parts.sources.at(number.to_i64())), found: found })
+            }
+        }
+    }
+    if parts.base is .Some(base) {
+        if (Path { at: .Some(base) }).locate(hash, name) is .Some(found) { return .Some(found) }
+    }
+    if parts.entries is .Some(own) && own.get().find_class(hash, name) is .Some(found) {
+        return .Some(Located { path: p, found: found })
+    }
+    let found = parts.jdk_entries?.get().find_class(hash, name)?
     .Some(Located { path: p, in_jdk: true, found: found })
 }
 
 /// A class of this class path's own sources.
 pub fn Path.source(p: Path, hash: u64, name: [u8]) -> Option<Located> needs { arena.Memory } {
-    let sources = p.source_entries()?
-    let found = sources.find(.Class, hash, name)?
+    let .Some(at) = p.at else { return .None }
+    let parts = at.get()
+    let sources = parts.source_index?.get()
+    let found = sources.find_class(hash, name)?
     match sources.class(found).place {
-        .Source(number) => .Some(Located { path: p, source: .Some(p.parts().sources.at(number.to_i64())), found: found })
+        .Source(number) => .Some(Located { path: p, source: .Some(parts.sources.at(number.to_i64())), found: found })
         _ => .None
     }
 }
@@ -57,11 +72,8 @@ pub fn Path.has(p: Path, name: arena.Bytes) -> bool needs { arena.Memory } { p.f
 /// Whether it may have a class whose name has this hash (see `hash_of`). It rules most
 /// others out without their names.
 pub fn Path.may_have(p: Path, hash: u64) -> bool needs { arena.Memory } {
-    if p.source_entries() is .Some(sources) && sources.may_have(hash) { return true }
-    if p.entries() is .Some(own) && own.may_have(hash) { return true }
-    if p.jdk() is .Some(jdk) && jdk.may_have(hash) { return true }
-    let base = p.base()
-    !base.is_none() && base.may_have(hash)
+    let .Some(at) = p.at else { return false }
+    bloom_has(at.get().bloom, hash)
 }
 
 priv fn missing(name: arena.Bytes) -> failures.Failure needs { arena.Memory } { failures.Failure.joined(["class ", name.view(), " not found"]) }
@@ -77,7 +89,7 @@ priv fn Path.compiled(p: Path, name: arena.Bytes) -> Located needs { arena.Memor
 pub fn Path.class(p: Path, name: [u8]) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
     let found = p.locate(hash_of(name), name)?
     if found.source is .Some(source) { return source.class.get({ => source.set.class(name) }) }
-    found.entry().class(found.found.item, name, found.path.loaded())
+    found.entry().class(found.found.item, found.path.loaded())
 }
 
 /// The same for the module-info of the named module that a class is in, unless that's one of the JDK.
@@ -145,20 +157,25 @@ pub fn Path.class_count(p: Path) -> i64 needs { arena.Memory } {
     let count: i64 = if base.is_none() { 0 } else { base.class_count() }
     let own = p.entries()
     if own is .Some(entries) {
-        for found in entries.classes.all {
+        for i in 0..entries.count(.Class) {
+            let found = entries.at(.Class, i)
             if entries.is_first(.Class, found) && !p.base_has(entries, found) { count += 1 }
         }
     }
     if p.jdk() is .Some(jdk) {
-        for found in jdk.classes.all {
-            let class = jdk.class(found)
-            let hidden = own is .Some(entries) && entries.find(.Class, class.hash, jdk.index(found).str(class.name)) is .Some(_)
+        for i in 0..jdk.count(.Class) {
+            let found = jdk.at(.Class, i)
+            if !jdk.is_first(.Class, found) { continue }
+            let index = jdk.index(found)
+            let item = found.item.to_u64()
+            let hidden = own is .Some(entries) && entries.find_class(index.class_hash(item), index.full_class_name(item)) is .Some(_)
             if !hidden { count += 1 }
         }
     }
     if p.source_entries() is .Some(sources) {
-        for found in sources.classes.all {
-            if !p.adds(sources, found) { count += 1 }
+        for i in 0..sources.count(.Class) {
+            let found = sources.at(.Class, i)
+            if sources.is_first(.Class, found) && !p.adds(sources, found) { count += 1 }
         }
     }
     count
@@ -167,15 +184,19 @@ pub fn Path.class_count(p: Path) -> i64 needs { arena.Memory } {
 /// Whether the class path that this one adds to has a class.
 priv fn Path.base_has(p: Path, entries: Entries, found: Found) -> bool needs { arena.Memory } {
     let base = p.base()
-    let class = entries.class(found)
-    !base.is_none() && base.locate(class.hash, entries.index(found).str(class.name)) is .Some(_)
+    if base.is_none() { return false }
+    let index = entries.index(found)
+    let item = found.item.to_u64()
+    base.locate(index.class_hash(item), index.full_class_name(item)) is .Some(_)
 }
 
 /// Whether the entries or the JDK have a class that the base doesn't.
 priv fn Path.adds(p: Path, entries: Entries, found: Found) -> bool needs { arena.Memory } {
-    let class = entries.class(found)
-    let name = entries.index(found).str(class.name)
-    let there = p.entries() is .Some(own) && own.find(.Class, class.hash, name) is .Some(_) || p.jdk() is .Some(jdk) && jdk.find(.Class, class.hash, name) is .Some(_)
+    let index = entries.index(found)
+    let item = found.item.to_u64()
+    let hash = index.class_hash(item)
+    let name = index.full_class_name(item)
+    let there = p.entries() is .Some(own) && own.find_class(hash, name) is .Some(_) || p.jdk() is .Some(jdk) && jdk.find_class(hash, name) is .Some(_)
     there && !p.base_has(entries, found)
 }
 
@@ -204,7 +225,7 @@ pub fn Path.package_classes(p: Path, package: arena.Bytes) -> arena.Row<arena.By
     while !from.is_none() {
         for own in [from.source_entries(), from.entries(), from.jdk()] {
             let entries = own ?? { continue }
-            for name in entries.classes_in(package.view()) { names.push(arena.Bytes.of(name)) }
+            for name in entries.classes_in(package.view()) { names.push(name) }
         }
         from = from.base()
     }
@@ -218,7 +239,8 @@ pub fn Path.own_packages(p: Path) -> arena.Row<arena.Bytes> needs { arena.Memory
     let found = arena.Table.new<arena.Bytes, bool>()
     for own in [p.source_entries(), p.entries()] {
         let entries = own ?? { continue }
-        for f in entries.classes.all {
+        for i in 0..entries.count(.Class) {
+            let f = entries.at(.Class, i)
             let index = entries.index(f)
             let class = entries.class(f)
             let source = class.place is .Source(_)
@@ -251,7 +273,8 @@ pub fn Path.resource_names(p: Path, suffix: arena.Bytes) -> arena.Row<arena.Byte
 priv fn Path.own_resources(p: Path, suffix: [u8]) -> arena.Row<arena.Bytes> needs { arena.Memory } {
     let names = arena.Row<arena.Bytes> {}
     let own = p.entries() ?? { return names }
-    for found in own.resources.all {
+    for i in 0..own.count(.Resource) {
+        let found = own.at(.Resource, i)
         let name = own.index(found).name(.Resource, found.item.to_u64())
         if std.bytes.ends_with(name, suffix) && own.is_first(.Resource, found) { names.push(arena.Bytes.of(name)) }
     }

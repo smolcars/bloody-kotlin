@@ -33,9 +33,23 @@ pub fn Index.name(x: Index, kind: Kind, item: u64) -> [u8] from { x } {
 
 priv fn Index.hash(x: Index, kind: Kind, item: u64) -> u64 {
     match kind {
-        .Class => x.classes[item].hash
+        .Class => x.class_hash(item)
         .Package => x.packages[item].hash
         .Resource => x.resources[item].hash
+    }
+}
+
+priv fn Index.same(x: Index, kind: Kind, item: u64, y: Index, other: u64) -> bool {
+    match kind {
+        .Class => x.same_class(item, y, other)
+        _ => x.name(kind, item) == y.name(kind, other)
+    }
+}
+
+priv fn Index.matches(x: Index, kind: Kind, item: u64, name: [u8]) -> bool {
+    match kind {
+        .Class => x.is_class_name(item, name)
+        _ => x.name(kind, item) == name
     }
 }
 
@@ -49,6 +63,7 @@ pub struct Found {
 }
 
 /// Everything of a kind in some entries, in their order.
+/// When `all` is empty and there is one entry, slots store `item` directly (`entry = 0`, `next = None`).
 @derive(Copy)
 pub struct Names {
     all: [Found]
@@ -68,7 +83,27 @@ priv fn count_all(entries: [Entry], kind: Kind) -> u64 {
     total
 }
 
+priv fn merge_single(entry: Entry, kind: Kind) -> Option<OwnedNames> {
+    let index = entry.index
+    let items = index.count(kind)
+    let slots = new_slots(items)
+    for i in 0..items {
+        let item = if entry.last_counts { items - 1 - i } else { i }
+        let hash = index.hash(kind, item)
+        let known = Table { slots: slots }.find(hash, { n => index.same(kind, n.to_u64(), index, item) })
+        if known is .Some(_) {
+            if entry.last_counts { continue }
+            return .None
+        }
+        put(mut slots, hash, item.to_u32())
+    }
+    .Some(OwnedNames { all: [], slots: slots })
+}
+
 priv fn merge(entries: [Entry], kind: Kind) -> OwnedNames {
+    if entries.len() == 1 {
+        if merge_single(entries[0], kind) is .Some(direct) { return direct }
+    }
     let total = count_all(entries, kind)
     let all: Vec<Found> = Vec.with_capacity(total)
     let slots = new_slots(total)
@@ -79,10 +114,12 @@ priv fn merge(entries: [Entry], kind: Kind) -> OwnedNames {
         let items = index.count(kind)
         for i in 0..items {
             let item = if entries[e].last_counts { items - 1 - i } else { i }
-            let name = index.name(kind, item)
             let hash = index.hash(kind, item)
             let number = all.len().to_u32()
-            let known = Table { slots: slots }.find(hash, { n => name_of(entries, kind, all[n.to_u64()]) == name })
+            let known = Table { slots: slots }.find(hash, { n =>
+                let f = all[n.to_u64()]
+                entries[f.entry.to_u64()].index.same(kind, f.item.to_u64(), index, item)
+            })
             match known {
                 .Some(first) => {
                     if entries[e].last_counts && all[first.to_u64()].entry == e.to_u32() { continue }
@@ -98,10 +135,6 @@ priv fn merge(entries: [Entry], kind: Kind) -> OwnedNames {
     OwnedNames { all: all, slots: slots }
 }
 
-priv fn name_of(entries: [Entry], kind: Kind, found: Found) -> [u8] from { entries } {
-    entries[found.entry.to_u64()].index.name(kind, found.item.to_u64())
-}
-
 priv fn Entries.names(x: Entries, kind: Kind) -> Names from { x } {
     match kind {
         .Class => x.classes
@@ -110,10 +143,64 @@ priv fn Entries.names(x: Entries, kind: Kind) -> Names from { x } {
     }
 }
 
+/// How many items to iterate over in `x` for `kind`.
+pub fn Entries.count(x: Entries, kind: Kind) -> u64 {
+    let names = x.names(kind)
+    if !names.all.is_empty() { names.all.len() } else if x.list.len() == 1 { x.list[0].index.count(kind) } else { 0 }
+}
+
+/// The `i`-th item in `x` for `kind`.
+pub fn Entries.at(x: Entries, kind: Kind, i: u64) -> Found {
+    let names = x.names(kind)
+    if !names.all.is_empty() { names.all[i] } else { Found { entry: 0, item: i.to_u32() } }
+}
+
+/// Fast class lookup without closure indirection.
+pub fn Entries.find_class(x: Entries, hash: u64, name: [u8]) -> Option<Found> {
+    let slots = x.classes.table.slots
+    if slots.is_empty() { return .None }
+    let mask = slots.len() - 1
+    let (at, tag) = place_of(hash, slots.len())
+    if x.classes.all.is_empty() {
+        let index = x.list[0].index
+        loop {
+            let bits = slots[at].bits
+            if bits == 0 { return .None }
+            if (bits & SLOT_TAG_MASK) == tag {
+                let item = (bits & SLOT_NUM_MASK) - 1
+                if index.is_class_name(item.to_u64(), name) { return .Some(Found { entry: 0, item: item }) }
+            }
+            at = (at + 1) & mask
+        }
+    }
+    let all = x.classes.all
+    loop {
+        let bits = slots[at].bits
+        if bits == 0 { return .None }
+        if (bits & SLOT_TAG_MASK) == tag {
+            let found = all[((bits & SLOT_NUM_MASK) - 1).to_u64()]
+            if x.list[found.entry.to_u64()].index.is_class_name(found.item.to_u64(), name) { return .Some(found) }
+        }
+        at = (at + 1) & mask
+    }
+}
+
 /// The first one of a name with this hash.
 pub fn Entries.find(x: Entries, kind: Kind, hash: u64, name: [u8]) -> Option<Found> {
+    if kind == .Class { return x.find_class(hash, name) }
     let names = x.names(kind)
-    match names.table.find(hash, { n => name_of(x.list, kind, names.all[n.to_u64()]) == name }) {
+    if names.all.is_empty() {
+        if x.list.is_empty() { return .None }
+        let index = x.list[0].index
+        return match names.table.find(hash, { item => index.matches(kind, item.to_u64(), name) }) {
+            .Some(item) => .Some(Found { entry: 0, item: item })
+            .None => .None
+        }
+    }
+    match names.table.find(hash, { n =>
+        let f = names.all[n.to_u64()]
+        x.list[f.entry.to_u64()].index.matches(kind, f.item.to_u64(), name)
+    }) {
         .Some(n) => .Some(names.all[n.to_u64()])
         .None => .None
     }
@@ -121,8 +208,15 @@ pub fn Entries.find(x: Entries, kind: Kind, hash: u64, name: [u8]) -> Option<Fou
 
 /// Whether it is the first one of its name.
 pub fn Entries.is_first(x: Entries, kind: Kind, found: Found) -> bool {
+    let names = x.names(kind)
+    if names.all.is_empty() && !x.list[0].last_counts { return true }
     let index = x.index(found)
-    let first = x.find(kind, index.hash(kind, found.item.to_u64()), index.name(kind, found.item.to_u64()))
+    let item = found.item.to_u64()
+    let hash = index.hash(kind, item)
+    let first = match kind {
+        .Class => x.find_class(hash, index.full_class_name(item))
+        _ => x.find(kind, hash, index.name(kind, item))
+    }
     first is .Some(f) && f.entry == found.entry && f.item == found.item
 }
 
@@ -138,8 +232,19 @@ pub fn Entries.index(x: Entries, found: Found) -> Index from { x } { x.list[foun
 
 pub fn Entries.class(x: Entries, found: Found) -> ClassFile { x.index(found).classes[found.item.to_u64()] }
 
-/// Whether a class with this hash may be there. It rules most others out.
-pub fn Entries.may_have(x: Entries, hash: u64) -> bool { x.classes.table.find(hash, { _ => true }) is .Some(_) }
+pub fn Entries.has_classes(x: Entries) -> bool { !x.classes.table.slots.is_empty() }
+
+/// Inserts every class hash in `x` into a Bloom filter word buffer.
+fn Entries.add_to_bloom(x: Entries, mut words: Vec<u64>) {
+    if x.classes.all.is_empty() {
+        if x.list.len() == 1 {
+            let index = x.list[0].index
+            for i in 0..index.classes.len() { bloom_add(mut words, index.class_hash(i)) }
+        }
+        return
+    }
+    for f in x.classes.all { bloom_add(mut words, x.list[f.entry.to_u64()].index.class_hash(f.item.to_u64())) }
+}
 
 /// Whether a class is directly in the package.
 pub fn Entries.has_package(x: Entries, name: [u8]) -> bool {
@@ -154,17 +259,18 @@ pub fn Entries.has_package(x: Entries, name: [u8]) -> bool {
 /// Whether a class is in the package or one inside it. An index only has such ones, and
 /// the root package.
 pub fn Entries.has_package_tree(x: Entries, name: [u8]) -> bool {
-    if name.is_empty() { return !x.classes.all.is_empty() }
+    if name.is_empty() { return x.has_classes() }
     x.find(.Package, hash_of(name), name) is .Some(_)
 }
 
 /// The names of the classes directly in a package, of all entries in turn.
-pub fn Entries.classes_in(x: Entries, package: [u8]) -> Vec<[u8]> from { x } {
-    let names: Vec<[u8]> = []
+pub fn Entries.classes_in(x: Entries, package: [u8]) -> Vec<arena.Bytes> needs { arena.Memory } {
+    let names: Vec<arena.Bytes> = []
     let found = x.find(.Package, hash_of(package), package)
     while found is .Some(f) {
-        let p = x.index(f).packages[f.item.to_u64()]
-        for i in p.first..p.first + p.count { names.push(name_of(x.list, .Class, Found { entry: f.entry, item: i })) }
+        let index = x.index(f)
+        let p = index.packages[f.item.to_u64()]
+        for i in p.first..p.first + p.count { names.push(index.class_arena_name(i.to_u64())) }
         found = x.after(.Package, f)
     }
     names

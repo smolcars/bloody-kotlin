@@ -13,8 +13,10 @@ pub struct OpenEntry {
     index: arena.Ref<Index>
     /// Finds a JDK's classes, so that no class path has to index them again. None for others.
     jdk: Option<arena.Ref<Entries>> = .None
-    /// For each class its bytes, its methods and what it says about itself, once they are read.
-    read: arena.Row<u32> = arena.Row<u32> {}
+    /// Precomputed Bloom filter for a JDK's classes, shared by every class path that uses it.
+    jdk_bloom: arena.Row<u64> = arena.Row {}
+    /// Sparse 2-level roots (one per `READ_KINDS`) for per-class lazy bytes, methods and descriptions.
+    slots: arena.Row<u32> = arena.Row<u32> {}
     module_class: parallel.Lazy<Option<arena.Ref<library.JavaClass>>>
 }
 
@@ -22,19 +24,28 @@ priv const BYTES: i64 = 0
 priv const METHODS: i64 = 1
 priv const DESCRIPTION: i64 = 2
 priv const READ_KINDS: i64 = 3
+priv const SLOT_PAGE: u64 = 256
 
 /// The most classes, packages or files of an entry.
-priv const MAX_FILES: u64 = 0x80_0000
+const MAX_FILES: u64 = 0x80_0000
 
 /// An entry with an index of its files.
 priv fn new_entry(mut found: Collector, file: Option<disk.File> = .None, layout: Layout = Layout {}, is_jdk: bool = false) -> arena.Ref<OpenEntry> needs { arena.Memory } fails { Error } {
     if std.num.max(std.num.max(found.classes.len(), found.packages.len()), found.archived.len()) > MAX_FILES { fail .TooManyFiles }
     let index = found.index().keep()
+    let jdk: Option<arena.Ref<Entries>> = if is_jdk { .Some(keep_entries([Entry { index: index, last_counts: true }])) } else { .None }
+    let jdk_bloom: arena.Row<u64> = if jdk is .Some(entries) && entries.get().has_classes() {
+        let words: Vec<u64> = Vec.filled(BLOOM_WORDS, 0u64)
+        entries.get().add_to_bloom(mut words)
+        arena.Row.of(words)
+    } else {
+        arena.Row {}
+    }
     arena.Ref.new(OpenEntry {
-        file: file, layout: layout, index: arena.Ref.new(index), read: arena.Row.zeros<u32>(index.classes.len().to_i64() * READ_KINDS),
+        file: file, layout: layout, index: arena.Ref.new(index), slots: arena.Row.zeros<u32>(READ_KINDS),
         module_class: parallel.Lazy.new<Option<arena.Ref<library.JavaClass>>>(),
         hidden: if is_jdk { .Some(parallel.Lazy.new<arena.Row<bool>>()) } else { .None },
-        jdk: if is_jdk { .Some(keep_entries([Entry { index: index, last_counts: true }])) } else { .None },
+        jdk: jdk, jdk_bloom: jdk_bloom,
     })
 }
 
@@ -58,7 +69,7 @@ priv fn open_directory(root: arena.Bytes) -> arena.Ref<OpenEntry> needs { arena.
 priv fn open_image(f: disk.File) -> arena.Ref<OpenEntry> needs { arena.Memory } fails { Error } {
     let layout = read_layout(f)?
     let found = Collector.new()
-    found.image(f, layout)?
+    found.image(f, mut layout)?
     new_entry(mut found, .Some(f), layout, true)?
 }
 
@@ -77,15 +88,20 @@ priv fn open_release(path: arena.Bytes, release: i64) -> Option<arena.Ref<OpenEn
     .Some(new_entry(mut found, .Some(file.file), Layout {}, true)?)
 }
 
-/// The data of one of the entry's files.
-priv fn OpenEntry.data(e: OpenEntry, place: Place) -> arena.Row<u8> needs { arena.Memory } fails { Error } {
-    archive.heap_bytes(match (place, e.file) {
+/// The transient bytes of one of the entry's files, without copying into the arena.
+priv fn OpenEntry.raw_data(e: OpenEntry, place: Place) -> Vec<u8> needs { arena.Memory } fails { Error } {
+    match (place, e.file) {
         (.Packed(entry), .Some(file)) => archive.read_from(file, e.files().archived[entry.to_u64()], false) catch { cause => fail .File { cause: cause } }
         (.Image { offset, size }, .Some(file)) => read_resource(file, e.layout, offset, size)?
         (.File(path), _) => disk.read(e.files().str(path)) catch { cause => fail .File { cause: .Unreadable { cause: cause } } }
         // The class path has the sources.
         _ => Vec.new<u8>()
-    })
+    }
+}
+
+/// The data of one of the entry's files, kept in the arena.
+priv fn OpenEntry.data(e: OpenEntry, place: Place) -> arena.Row<u8> needs { arena.Memory } fails { Error } {
+    archive.heap_bytes(e.raw_data(place)?)
 }
 
 /// The data of a file, or an error with its name.
@@ -95,9 +111,29 @@ pub fn OpenEntry.data_of(e: OpenEntry, place: Place, name: arena.Bytes) -> arena
 
 priv fn unread(name: arena.Bytes, cause: failures.Failure) -> failures.Failure needs { arena.Memory } { cause.within(["reading ", name.view()]) }
 
+/// Allocates a zeroed array of `count` `u32` handles once at `address`.
+priv fn ensure_slot_table(address: u64, count: u64) -> u32 needs { arena.Memory } {
+    let known = rt.atomic_load_u32(address)
+    if known != 0 { return known }
+    let made = rt.alloc(count * 4)
+    if rt.atomic_cas_u32(address, 0, made) { made } else { rt.atomic_load_u32(address) }
+}
+
 /// What is read once of a class, for all who ask.
 pub fn OpenEntry.once<T: std.Copy>(e: OpenEntry, class: u32, kind: i64) -> parallel.Lazy<T> needs { arena.Memory } {
-    parallel.Lazy.at<T>(e.read.addr(class.to_i64() * READ_KINDS + kind))
+    let total = e.files().classes.len()
+    let index = class.to_u64()
+    let root_addr = e.slots.addr(kind)
+    if total <= SLOT_PAGE {
+        let page = ensure_slot_table(root_addr, total)
+        return parallel.Lazy.at<T>(rt.addr(page) + index * 4)
+    }
+    let pages = (total + SLOT_PAGE - 1) / SLOT_PAGE
+    let root = ensure_slot_table(root_addr, pages)
+    let page_index = index / SLOT_PAGE
+    let page_len = std.num.min(SLOT_PAGE, total - page_index * SLOT_PAGE)
+    let page = ensure_slot_table(rt.addr(root) + page_index * 4, page_len)
+    parallel.Lazy.at<T>(rt.addr(page) + (index % SLOT_PAGE) * 4)
 }
 
 pub fn OpenEntry.bytes(e: OpenEntry, class: u32, name: arena.Bytes) -> arena.Row<u8> needs { arena.Memory } fails { failures.Failure } {
@@ -105,19 +141,20 @@ pub fn OpenEntry.bytes(e: OpenEntry, class: u32, name: arena.Bytes) -> arena.Row
     known?
 }
 
-/// What a class says about itself, or nothing if it can't be read.
-pub fn OpenEntry.class(e: OpenEntry, class: u32, name: [u8], loaded: Tally) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
+/// What a class says about itself, or nothing if it can't be read. Raw class bytes stay transient
+/// and are dropped as soon as the description is built.
+pub fn OpenEntry.class(e: OpenEntry, class: u32, loaded: Tally) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
     e.once<Option<arena.Ref<library.JavaClass>>>(class, DESCRIPTION).get({ =>
         let start = rt.monotonic()
-        let .Ok(data) = try e.bytes(class, arena.Bytes.of(name)) else { return .None }
+        let .Ok(data) = try e.raw_data(e.files().classes[class.to_u64()].place) else { return .None }
         let made = read_class(data)
         if made is .Some(_) { loaded.add(1, rt.monotonic() - start) }
         made
     })
 }
 
-priv fn read_class(data: arena.Row<u8>) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
-    let .Ok(class) = try library.JavaClass.read(data.view()) else { return .None }
+priv fn read_class(data: [u8]) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
+    let .Ok(class) = try library.JavaClass.read_library(data) else { return .None }
     .Some(arena.Ref.new(class))
 }
 
@@ -130,7 +167,7 @@ pub fn OpenEntry.methods(e: OpenEntry, class: u32, name: arena.Bytes) -> arena.R
 pub fn OpenEntry.module_described(e: OpenEntry) -> Option<arena.Ref<library.JavaClass>> needs { arena.Memory } {
     let place = e.files().module?
     e.module_class.get({ =>
-        let .Ok(data) = try e.data(place) else { return .None }
+        let .Ok(data) = try e.raw_data(place) else { return .None }
         read_class(data)
     })
 }

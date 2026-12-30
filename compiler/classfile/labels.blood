@@ -11,7 +11,7 @@ struct Place {
     /// Its offset, once it's known.
     offset: Option<u64> = .None
     /// The jumps that wait for it.
-    waiting: arena.Row<Distance> = arena.Row {}
+    waiting: arena.Buf<Distance> = arena.Buf {}
     /// The state of its code, once a path leads there.
     frame: Option<State> = .None
     /// For a join, the type of the value on top of the stack.
@@ -29,7 +29,38 @@ struct Place {
 
 /// What the code knows at a place.
 @derive(Copy)
-struct State { stack: arena.Row<Type>, assigned: Slots, checked: Slots = Slots {}, uninitialized: bool }
+struct State { stack: arena.Buf<Type>, assigned: Slots, checked: Slots = Slots {}, uninitialized: bool }
+
+/// The frame behind a conditional jump, used only if jump widening inserts a synthetic label.
+/// Leaves out `checked`, which widening and `StackMapTable` never read.
+@derive(Copy)
+struct BranchState { stack: arena.Buf<Type>, assigned: Slots, uninitialized: bool }
+
+fn State.dispose(mut s: State) needs { arena.Memory } {
+    s.stack.free()
+    s.assigned.dispose()
+    s.checked.dispose()
+}
+
+fn BranchState.dispose(mut s: BranchState) needs { arena.Memory } {
+    s.stack.free()
+    s.assigned.dispose()
+}
+
+fn Place.dispose(mut p: Place) needs { arena.Memory } {
+    p.waiting.free()
+    if p.frame is .Some(st) {
+        let dead = st
+        dead.dispose()
+        p.frame = .None
+    }
+    p.required.dispose()
+    if p.more is .Some(m) {
+        let dead = m
+        dead.dispose()
+        p.more = .None
+    }
+}
 
 /// Where the distance to a label is: `at` is the offset that it's counted from.
 @derive(Copy)
@@ -37,7 +68,7 @@ struct Distance { at: u64, place: u64, wide: bool }
 
 /// A jump, and if it's for a condition, the state behind it.
 @derive(Copy)
-struct Branch { at: u64, place: u64, wide: bool, target: Label, next: Option<State> }
+struct Branch { at: u64, place: u64, wide: bool, target: Label, next: Option<BranchState> }
 
 /// Which exceptions in the code between two offsets lead to a label: those of the constant's class, or all for 0.
 @derive(Copy)
@@ -61,7 +92,7 @@ pub fn Label.join(t: Type) -> Label needs { arena.Memory } { Label { at: arena.R
 pub fn Code.label_with_frame(c: Code, stack: [Type], assigned: [u64]) -> Label needs { arena.Memory } {
     let slots = Slots {}
     for slot in assigned { slots.add(slot) }
-    let frame = State { stack: arena.Row.of(stack), assigned: slots, uninitialized: c.uninitialized }
+    let frame = State { stack: arena.Buf.of(stack), assigned: slots, uninitialized: c.uninitialized }
     Label { at: arena.Ref.new(Place { frame: .Some(frame), fixed: true, required: slots.copy_of() }) }
 }
 
@@ -80,7 +111,20 @@ pub fn Code.snapshot(c: Code) -> Snapshot needs { arena.Memory } {
 }
 
 priv fn Code.state(c: Code) -> State needs { arena.Memory } {
-    State { stack: arena.Row.of(c.stack.view()), assigned: c.assigned.copy_of(), checked: c.checked.copy_of(), uninitialized: c.uninitialized }
+    State {
+        stack: if c.stack.count == 0 { arena.Buf {} } else { arena.Buf.of(c.stack.view()) },
+        assigned: c.assigned.copy_of(),
+        checked: c.checked.copy_of(),
+        uninitialized: c.uninitialized,
+    }
+}
+
+priv fn Code.branch_state(c: Code) -> BranchState needs { arena.Memory } {
+    BranchState {
+        stack: if c.stack.count == 0 { arena.Buf {} } else { arena.Buf.of(c.stack.view()) },
+        assigned: c.assigned.copy_of(),
+        uninitialized: c.uninitialized,
+    }
 }
 
 /// Jumps to a label, with goto or if a condition is true.
@@ -166,8 +210,10 @@ pub fn Code.handle(mut c: Code, start: Snapshot, ranges: [(u64, u64)], l: Label,
             if p.frame is .Some(state) {
                 assigned.keep_only(state.assigned)
                 checked.keep_only(state.checked)
+                let dead = state
+                dead.dispose()
             }
-            p.frame = .Some(State { stack: arena.Row.of([exception]), assigned, checked, uninitialized: start.uninitialized })
+            p.frame = .Some(State { stack: arena.Buf.of([exception]), assigned, checked, uninitialized: start.uninitialized })
         }
     }
 }
@@ -178,23 +224,24 @@ pub fn Code.place(mut c: Code, l: Label) needs { arena.Memory } {
     for d in l.at.get().waiting.view() { c.patch(d, here) }
     l.at.update { p =>
         p.offset = .Some(here)
-        p.waiting = arena.Row {}
+        p.waiting.free()
     }
     // Code behind a goto needs a frame.
     if c.reachable { c.merge(l) } else if l.at.get().fixed { l.at.update { p => p.jumped = true } }
     let state = l.at.get().frame ?? { return }
     // A jump out of an inlined call or a handler, whose locals have ended.
-    state.assigned.leave_out(c.released)
+    if c.released.low != 0 || c.released.extra.count > 0 {
+        state.assigned.leave_out(c.released)
+        l.at.update { p => p.frame = .Some(state) }
+    }
     c.reachable = true
     c.stack.truncate(0)
     c.stack.append(state.stack.view())
     let depth = 0u64
     for t in c.stack.view() { depth += t.size() }
     c.deepen(depth)
-    c.assigned.words.truncate(0)
-    c.assigned.words.append(state.assigned.words.view())
-    c.checked.words.truncate(0)
-    c.checked.words.append(state.checked.words.view())
+    c.assigned.assign(state.assigned)
+    c.checked.assign(state.checked)
     c.loaded = .None
     c.uninitialized = state.uninitialized
     c.placed.push(l)
@@ -220,7 +267,7 @@ priv fn Code.patch(mut c: Code, d: Distance, target: u64) needs { arena.Memory }
 /// it needs the state for the code behind it.
 priv fn Code.branch(mut c: Code, l: Label, d: Distance) needs { arena.Memory } {
     let conditional = !d.wide && c.bytes.view()[d.at] != GOTO
-    c.jumps.push(Branch { at: d.at, place: d.place, wide: d.wide, target: l, next: if conditional { .Some(c.state()) } else { .None } })
+    c.jumps.push(Branch { at: d.at, place: d.place, wide: d.wide, target: l, next: if conditional { .Some(c.branch_state()) } else { .None } })
     l.at.update { p => p.jumped = true }
     let .Some(offset) = l.offset() else {
         c.merge(l)
@@ -255,8 +302,13 @@ priv fn Code.merge(mut c: Code, l: Label) needs { arena.Memory } {
             c.report(["stack value $i at label has types ", there.shown().view(), b" and ", here.shown().view()])
         }
     }
+    let assigned_before = state.assigned.low
+    let checked_before = state.checked.low
     state.assigned.keep_only(c.assigned)
     state.checked.keep_only(c.checked)
+    if state.assigned.low != assigned_before || state.checked.low != checked_before {
+        l.at.update { p => p.frame = .Some(state) }
+    }
 }
 
 /// See `add_below`.
@@ -264,12 +316,19 @@ priv fn Code.merge_below(c: Code, l: Label) needs { arena.Memory } {
     let place = l.at.get()
     let more = c.assigned.below(place.below)
     if place.more is .Some(before) {
-        before.keep_only(more)
-        more = before
+        let kept = before
+        kept.keep_only(more)
+        more.dispose()
+        more = kept
     }
     l.at.update { p =>
         p.more = .Some(more)
-        if p.frame is .Some(state) { p.frame = .Some(State { assigned: p.required.or(more), ..state }) }
+        if p.frame is .Some(state) {
+            let next = p.required.or(more)
+            let old = state.assigned
+            old.dispose()
+            p.frame = .Some(State { assigned: next, ..state })
+        }
     }
 }
 

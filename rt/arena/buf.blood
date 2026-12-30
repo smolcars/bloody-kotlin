@@ -1,0 +1,160 @@
+/// A growable list in the arena whose backing buffer is owned by one caller and recycled on growth or `free`.
+namespace arena
+
+/// Elements in a recyclable buffer. `at` is the address of the first element, and 0 for no buffer.
+/// Unlike `Row`, growing or calling `free` returns the backing block to the calling thread's free lists,
+/// so copies must not outlive growth or `free`.
+@derive(Copy)
+pub struct Buf<T> { pub at: u64 = 0, pub count: u32 = 0, pub room: u32 = 0 }
+
+@inline(always)
+pub fn Buf.len<T>(b: Buf<T>) -> i64 { b.count.to_i64() }
+
+@inline(always)
+pub fn Buf.start<T>(b: Buf<T>) -> u64 { b.at & 0xf_ffff_ffff }
+
+@inline(always)
+@overflow(wrap)
+pub fn Buf.addr<T>(b: Buf<T>, i: i64) -> u64 needs { Memory } {
+    if !rt.CHECK { return b.start() + i.to_u32().to_u64() * std.mem.size_of<T>() }
+    if i.to_u64() >= b.count.to_u64() { rt.panic_index(i, b.count.to_i64()) }
+    b.start() + i.to_u64() * std.mem.size_of<T>()
+}
+
+@inline(always)
+pub fn Buf.at<T: std.Copy>(b: Buf<T>, i: i64) -> T needs { Memory } { rt.load<T>(b.addr(i)) }
+
+@inline(always)
+pub fn Buf.set<T: std.Copy>(b: Buf<T>, i: i64, move value: T) needs { Memory } { rt.store<T>(b.addr(i), move value) }
+
+@inline(always)
+pub fn Buf.view<T: std.Copy>(b: Buf<T>) -> [T] needs { Memory } { rt.view_at<T>(b.start(), b.count.to_u64()) }
+
+@inline(always)
+pub fn Buf.truncate<T>(mut b: Buf<T>, count: i64) { if count >= 0 && count < b.len() { b.count = count.to_u32() } }
+
+/// Allocates a power-of-two block holding at least `need` elements of `size` bytes.
+/// `room` is capped at `0xffff_ffff` (matching `Row`), and still falls in the exact same `size_class` as `bytes`
+/// because `need * size > 2^(k-1)` whenever `room` is capped.
+@inline(never)
+@overflow(wrap)
+priv fn alloc_buf(need: u64, size: u64) -> (u64, u32) needs { Memory } {
+    if need == 0 || size == 0 { return (0, 0) }
+    if need > 0xffff_ffff || need > rt.HEAP_BYTES / size { rt.panic_too_long() }
+    let bytes = 1u64 << rt.size_class(need * size)
+    let at = rt.alloc_dirty(bytes).to_u64() * 8
+    (at, std.num.min(bytes / size, 0xffff_ffff).to_u32())
+}
+
+/// An empty buffer with room for at least `room` elements.
+@inline(always)
+pub fn Buf.with_room<T>(room: i64) -> Buf<T> needs { Memory } {
+    if room <= 0 { return Buf<T> {} }
+    if room.to_u64() > 0xffff_ffff { rt.panic_too_long() }
+    let (at, cap) = alloc_buf(room.to_u64(), std.mem.size_of<T>())
+    Buf<T> { at: at, count: 0, room: cap }
+}
+
+/// A buffer of `count` zeroed `u32` elements.
+pub fn Buf.zero_u32(count: i64) -> Buf<u32> needs { Memory } {
+    if count <= 0 { return Buf<u32> {} }
+    let b = Buf.with_room<u32>(count)
+    rt.zero_mem(b.start(), count.to_u64() * 4)
+    b.count = count.to_u32()
+    b
+}
+
+/// A buffer holding a copy of `values`.
+@overflow(wrap)
+pub fn Buf.of<T: std.Copy>(values: [T]) -> Buf<T> needs { Memory } {
+    if values.is_empty() { return Buf<T> {} }
+    let b = Buf.with_room<T>(values.len().to_i64())
+    let size = std.mem.size_of<T>()
+    if size > 0 { rt.copy_mem(b.start(), rt.address_of<T>(values) - rt.base(), values.len() * size) }
+    b.count = values.len().to_u32()
+    b
+}
+
+/// Adds one element, recycling the old backing block on growth.
+@inline(always)
+@overflow(wrap)
+pub fn Buf.push<T: std.Copy>(mut b: Buf<T>, move value: T) needs { Memory } {
+    let size = std.mem.size_of<T>()
+    if size == 0 {
+        if b.count == 0xffff_ffff { rt.panic_too_long() }
+        b.count += 1
+        return
+    }
+    if b.count == b.room { b = b.grow(1) }
+    rt.store<T>(b.start() + b.count.to_u64() * size, move value)
+    b.count += 1
+}
+
+/// Adds elements. Safe even when `values` aliases `b.view()`.
+@inline(always)
+@overflow(wrap)
+pub fn Buf.append<T: std.Copy>(mut b: Buf<T>, values: [T]) needs { Memory } {
+    if values.is_empty() { return }
+    if values.len() > 0xffff_ffff - b.count.to_u64() { rt.panic_too_long() }
+    let size = std.mem.size_of<T>()
+    if size == 0 {
+        b.count += values.len().to_u32()
+        return
+    }
+    let src = rt.address_of<T>(values) - rt.base()
+    if values.len() > (b.room - b.count).to_u64() {
+        let grown = append_grown_bytes(Buf<u8> { at: b.at, count: b.count, room: b.room }, src, values.len(), size)
+        b = Buf<T> { at: grown.at, count: grown.count, room: grown.room }
+        return
+    }
+    rt.copy_mem(b.start() + b.count.to_u64() * size, src, values.len() * size)
+    b.count += values.len().to_u32()
+}
+
+/// Returns the backing block to the calling thread's free lists and clears `b`. Idempotent.
+@inline(always)
+@overflow(wrap)
+pub fn Buf.free<T>(mut b: Buf<T>) needs { Memory } {
+    if b.at != 0 {
+        let size = std.mem.size_of<T>()
+        if size > 0 { rt.recycle((b.at >> 3).to_u32(), b.room.to_u64() * size) }
+    }
+    b.at = 0
+    b.count = 0
+    b.room = 0
+}
+
+@inline(always)
+priv fn Buf.grow<T: std.Copy>(b: Buf<T>, more: u32) -> Buf<T> needs { Memory } {
+    let grown = grow_bytes(Buf<u8> { at: b.at, count: b.count, room: b.room }, more, std.mem.size_of<T>())
+    Buf<T> { at: grown.at, count: grown.count, room: grown.room }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn grow_bytes(b: Buf<u8>, more: u32, size: u64) -> Buf<u8> needs { Memory } {
+    let need = b.count.to_u64() + more.to_u64()
+    let max_elems = std.num.min(0xffff_ffff, rt.HEAP_BYTES / size)
+    if need > max_elems { rt.panic_too_long() }
+    let old = b.room.to_u64()
+    let target = if old == 0 { need } else { std.num.min(max_elems, std.num.max(need, old * 2)) }
+    let (new_at, new_room) = alloc_buf(target, size)
+    if b.count > 0 { rt.copy_mem(new_at, b.start(), b.count.to_u64() * size) }
+    if b.at != 0 { rt.recycle((b.at >> 3).to_u32(), old * size) }
+    Buf<u8> { at: new_at, count: b.count, room: new_room }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn append_grown_bytes(b: Buf<u8>, src: u64, more: u64, size: u64) -> Buf<u8> needs { Memory } {
+    let need = b.count.to_u64() + more
+    let max_elems = std.num.min(0xffff_ffff, rt.HEAP_BYTES / size)
+    if need > max_elems { rt.panic_too_long() }
+    let old = b.room.to_u64()
+    let target = if old == 0 { need } else { std.num.min(max_elems, std.num.max(need, old * 2)) }
+    let (new_at, new_room) = alloc_buf(target, size)
+    if b.count > 0 { rt.copy_mem(new_at, b.start(), b.count.to_u64() * size) }
+    rt.copy_mem(new_at + b.count.to_u64() * size, src, more * size)
+    if b.at != 0 { rt.recycle((b.at >> 3).to_u32(), old * size) }
+    Buf<u8> { at: new_at, count: (b.count.to_u64() + more).to_u32(), room: new_room }
+}

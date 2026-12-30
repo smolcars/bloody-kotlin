@@ -168,6 +168,117 @@ priv fn check_marked_locals() needs { arena.Memory } {
     assert c.finish() is .None
 }
 
+/// Disposing finished class drafts recycles constant pool, method code, and label buffers cleanly.
+/// Also exercises spilled slots (>= 64) across merge/leave_out/merge_below, jump widening, and take_back.
+priv fn check_dispose_and_high_slots() needs { arena.Memory } {
+    let warmup = arena.Ref.new(ClassDraft.new(1, text(b"p/Warm"), text(b"java/lang/Object")))
+    let code = warmup.update { c => c.begin_method(9, text(b"f"), text(b"()V")) }
+    code.update { c =>
+        for _ in 0..80 { let _ = c.add_local(text(b"I"), .Int) }
+        let join = Label.new()
+        let skip = Label.new()
+        c.int(1)
+        c.local(54, 70)
+        c.int(0)
+        c.jump(153, skip)
+        c.int(2)
+        c.local(54, 72)
+        c.int(9)
+        c.local(54, 74)
+        c.jump(167, join)
+        c.place(skip)
+        c.int(3)
+        c.local(54, 72)
+        c.place(join)
+        // Verify merged frame keeps slots assigned on both paths (70, 72) and drops one-path slot 74.
+        let frames = c.frames()
+        let merged = frames[frames.len() - 1].state.assigned
+        assert merged.has(70) && merged.has(72) && !merged.has(74)
+        // Exercise merge_below and leave_out on slots >= 64.
+        let fixed = c.label_with_frame([], [])
+        fixed.add_below(73)
+        c.jump(167, fixed)
+        c.release(72)
+        c.place(fixed)
+        let after_fixed = c.frames()
+        let fixed_assigned = after_fixed[after_fixed.len() - 1].state.assigned
+        assert fixed_assigned.has(70) && !fixed_assigned.has(72)
+        c.op(177)
+    }
+    let _ = warmup.get().finish({ _ => .None })
+    warmup.update { c => c.dispose() }
+    // Double dispose is idempotent.
+    warmup.update { c => c.dispose() }
+
+    // Exercise jump widening (`place_skipped` moving BranchState into placed) followed by dispose.
+    let wide = arena.Ref.new(ClassDraft.new(1, text(b"p/Wide"), text(b"java/lang/Object")))
+    let wm = wide.update { c => c.begin_method(9, text(b"big"), text(b"(I)V")) }
+    wm.update { c =>
+        for _ in 0..70 { let _ = c.add_local(text(b"I"), .Int) }
+        c.int(1)
+        c.local(54, 68)
+        let far = Label.new()
+        let near = Label.new()
+        c.local(21, 0)
+        c.jump(153, far)
+        c.local(21, 0)
+        c.jump(153, near)
+        c.place(near)
+        for _ in 0..33000 { c.op(0) }
+        c.place(far)
+        c.op(177)
+    }
+    let wide_bytes = wide.get().finish({ _ => .None })
+    assert wide_bytes.len() > 33000
+    wide.update { c => c.dispose() }
+
+    // Exercise `take_back` rolling back a conditional jump (disposing its BranchState) followed by dispose.
+    let rolled = arena.Ref.new(ClassDraft.new(1, text(b"p/Roll"), text(b"java/lang/Object")))
+    let rm = rolled.update { c => c.begin_method(9, text(b"roll"), text(b"(I)I")) }
+    rm.update { c =>
+        for _ in 0..70 { let _ = c.add_local(text(b"I"), .Int) }
+        c.int(1)
+        c.local(54, 66)
+        c.local(21, 0)
+        let at = c.position()
+        let target = Label.new()
+        c.op(89)
+        c.jump(153, target)
+        c.place(target)
+        let end = c.position()
+        assert c.take_back(at, end, .Int, c.placed.count.to_u64())
+        c.op(172)
+    }
+    let rolled_bytes = rolled.get().finish({ _ => .None })
+    assert rolled_bytes.len() > 0
+    rolled.update { c => c.dispose() }
+
+    // Repeated class build/finish/dispose recycles Buf buffers instead of growing unboundedly.
+    let before = rt.heap_used()
+    for i in 0..60 {
+        let cls = arena.Ref.new(ClassDraft.new(1, text(b"p/Loop"), text(b"java/lang/Object")))
+        let m = cls.update { c => c.begin_method(9, text(b"run"), text(b"(I)I")) }
+        m.update { c =>
+            let arg = c.add_local(text(b"I"), .Int)
+            let done = Label.new()
+            c.local(21, arg)
+            c.jump(153, done)
+            for k in 0..100 {
+                c.string("constant_${i}_${k}")
+                c.op(87)
+            }
+            c.place(done)
+            c.local(21, arg)
+            c.op(172)
+        }
+        let bytes = cls.get().finish({ _ => .None })
+        assert bytes.len() > 100
+        cls.update { c => c.dispose() }
+    }
+    // 60 classes x >25 KiB of pool/code/label buffers would exceed 1.5 MiB without recycling.
+    assert rt.heap_used() - before < 512 * 1024
+}
+
 test "code with a loop and with objects, and what can be wrong with it" {
     provide { std.Unsafe, rt.System } {
         let t = rt.boot(0)
@@ -178,6 +289,7 @@ test "code with a loop and with objects, and what can be wrong with it" {
             check_problems()
             check_constants()
             check_marked_locals()
+            check_dispose_and_high_slots()
         }
     }
 }

@@ -35,7 +35,7 @@ fun main() { go(CS(), S("a"), S("b")); go(LV(), V("a"), V("b")); go(Sub(), V("a"
   val j: P = Joined(); context(V("j")) { println(j.p); j.p = "x"; println(j.p) }
   go(CR(), Result.success("a"), Result.success("b")); go(CV(), V("a"), V("b"))
   ga(AV(), V("k")); ga(AR(), Result.success("r")); ga(M1(), V("1")); ga(M2(), V("2")); ga(object : A<V>() {}, V("o"))
-  val c = CR(); context(Result.success("z")) { c.p = "1"; println(c.p) }; val d = CV(); context(V("z")) { d.p = "1"; println(d.p) }
+  val c = CR(); context(Result.success("z")) { c.p = "1"; println(c.p) }; val d = CV(); context(V("z")) { d.p = "1"; println(d.p) }; more()
 }
 class CS : B<S> { var s = ""
   context(t: S) override var p: String get() = "g${t.v}$s"; set(x) { s = x + t.v }
@@ -48,3 +48,16 @@ class By(b: B<V>) : B<V> by b
 interface P { context(t: V) var p: String }
 open class Has { var s = ""; context(t: V) open var p: String get() = "has${t.v}$s"; set(x) { s = x + t.v } }
 class Joined : Has(), P
+interface G<T> { context(t: T) val p: Any }
+interface H<T> { context(t: T) val p: String }
+class GH : G<Result<String>>, H<Result<String>> { context(t: Result<String>) override val p: String get() = t.getOrThrow() }
+open class HasG : G<Result<String>> { context(t: Result<String>) override val p: String get() = t.getOrThrow() }
+interface W<T, U> { context(t: T) var p: U }
+class BoxedValue : W<Int, V> { context(t: Int) override var p: V get() = V("g$t"); set(x) { println("$t${x.v}") } }
+class BoxedContext : W<V, String> { context(t: V) override var p: String get() = "g${t.v}"; set(x) { println("${t.v}$x") } }
+interface X<T> { var p: T }
+interface Y<T> { var p: T }
+class XY : X<Result<String>>, Y<Result<String>> { override var p: Result<String> = Result.success("a"); set(x) { println(x.getOrNull()); field = x } }
+fun <T, U> gw(w: W<T, U>, t: T, u: U) { context(t) { w.p = u; println(w.p) } }
+fun more() { val c = GH(); context(Result.success("hi")) { println((c as G<Result<String>>).p); println((c as H<Result<String>>).p); println(c.p); println((HasG() as G<Result<String>>).p) }
+  gw(BoxedValue(), 1, V("v")); gw(BoxedContext(), V("a"), "b"); val x = XY(); (x as X<Result<String>>).p = Result.success("x"); (x as Y<Result<String>>).p = Result.success("y"); println(x.p) }

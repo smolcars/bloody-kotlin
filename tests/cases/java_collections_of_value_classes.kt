@@ -42,6 +42,10 @@ open class BI : Hashtable<Int, Int>()
 open class BU : Hashtable<UInt, UInt>()
 open class BN : Hashtable<N, N>()
 open class TX : TreeMap<Int, UInt>()
+// FILE: lib/J.java
+package l;
+import java.util.*;
+public class J<K, V> extends HashMap<K, V> { @Override public final HashSet<K> keySet() { return new HashSet<>(super.keySet()); } }
 // FILE: Main.kt
 import java.util.*
 import java.util.concurrent.*
@@ -131,7 +135,7 @@ class OCN : ConcurrentHashMap<N, N>() {
   override fun remove(key: N, value: N): Boolean { log += "R"; return super.remove(key, value) }
   override fun getOrDefault(key: N, defaultValue: N): N { log += "d"; return super.getOrDefault(key, defaultValue) }
 }
-class OBN : WeakHashMap<N, UInt>() {
+class OBN : Hashtable<N, UInt>() {
   override fun containsKey(key: N): Boolean { log += "k"; return super.containsKey(key) }
   override fun containsValue(value: UInt): Boolean { log += "v"; return super.containsValue(value) }
   override fun get(key: N): UInt? { log += "g"; return super.get(key) }
@@ -143,6 +147,8 @@ open class Tree : TreeMap<Int, Int>()
 class SubTree : Tree() {
   override fun getOrDefault(key: Int, defaultValue: Int): Int { log += "d"; return super.getOrDefault(key, defaultValue) }
 }
+class SubTX : TX() { override fun getOrDefault(key: Int, defaultValue: UInt): UInt { log += "d"; return super.getOrDefault(key, defaultValue) } }
+class FinalKeys : J<UInt, UInt>()
 open class Backed : AbstractMutableList<UInt>() { val l = mutableListOf(1u); override val size get() = l.size; override fun get(index: Int) = l[index]; override fun set(index: Int, element: UInt) = l.set(index, element)
   override fun add(index: Int, element: UInt) = l.add(index, element); override fun removeAt(index: Int) = l.removeAt(index) }
 class SubBacked : Backed() { override val size: Int get() { log += "s"; return super.size } }
@@ -205,7 +211,9 @@ fun run4() {
   run { val x = OBU(); val y: MutableMap<UInt, UInt> = x; y[1u] = 1u; t("OBU") { "${x[1u]} ${y[1u]} ${y.containsKey(1u)} ${y.containsValue(1u)} ${y.getOrDefault(1u, 1u)} ${y.remove(1u, 1u)} ${y.remove(1u)} ${y.size}" } }
   run { val x = OCN(); val y: MutableMap<N, N> = x; y[N("a")] = N("a"); t("OCN") { "${x[N("a")]} ${y[N("a")]} ${y.containsKey(N("a"))} ${y.containsValue(N("a"))} ${y.getOrDefault(N("a"), N("a"))} ${y.remove(N("a"), N("a"))} ${y.remove(N("a"))} ${y.size}" } }
   run { val x = OBN(); val y: MutableMap<N, UInt> = x; y[N("a")] = 1u; t("OBN") { "${x[N("a")]} ${y[N("a")]} ${y.containsKey(N("a"))} ${y.containsValue(1u)} ${y.getOrDefault(N("a"), 1u)} ${y.remove(N("a"), 1u)} ${y.remove(N("a"))} ${y.size}" } }
-  t("SubTree") { val y: MutableMap<Int, Int> = SubTree(); y[1] = 2; "${y.getOrDefault(1, 3)} ${y.getOrDefault(2, 3)}" }; t("SubBacked") { SubBacked().size }
+  t("SubTree") { val y: MutableMap<Int, Int> = SubTree(); y[1] = 2; "${y.getOrDefault(1, 3)} ${y.getOrDefault(2, 3)}" }
+  t("SubTX") { val y: MutableMap<Int, UInt> = SubTX(); y[1] = 2u; "${y.getOrDefault(1, 3u)} ${y.getOrDefault(2, 3u)}" }; t("FinalKeys") { val x = FinalKeys(); x[1u] = 2u; "${x.keys} ${(x as Map<UInt, UInt>).keys}" }
+  t("SubBacked") { SubBacked().size }
   for (c in listOf(VI::class.java, VU::class.java, LI::class.java, LU::class.java, HI::class.java, HU::class.java, TI::class.java, TU::class.java, CI::class.java, CU::class.java, JI::class.java, JU::class.java, BI::class.java, BU::class.java)) lists(c)
 }
 fun main() { run0(); run1(); run2(); run3(); run4() }

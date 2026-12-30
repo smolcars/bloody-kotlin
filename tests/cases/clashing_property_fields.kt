@@ -529,3 +529,51 @@ fun main() {
     println(Json.decodeFromString<A>("{\"a\": 1}").sum())
     println(A(2).sum())
 }
+
+// CASE: delegate_beside_a_variable
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = v }
+val x by D("a")
+var `x$delegate` = "b"
+    set(v) { field = "set:$v" }
+fun main() {
+    `x$delegate` = "c"
+    println(x + ":" + `x$delegate`)
+}
+
+// CASE: delegate_beside_a_variable_of_another_file
+// FILE: A.kt
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = v }
+val x by D("a")
+var `x$delegate` = "b"
+// FILE: Main.kt
+fun main() {
+    `x$delegate` = "c"
+    println(x + ":" + `x$delegate`)
+}
+
+// CASE: delegate_beside_a_captured_variable
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = v }
+fun test(): String {
+    val `x$delegate` = D("cap")
+    val o = object {
+        val `$x` by D("in")
+        fun run() = `x$delegate`.v + ":" + `$x`
+    }
+    return o.run()
+}
+fun main() { println(test()) }
+
+// CASE: property_named_like_the_references
+import kotlin.reflect.KProperty
+@JvmField val `$$delegatedProperties`: Array<KProperty<*>> = emptyArray()
+class D { operator fun getValue(t: Any?, k: KProperty<*>) = k.name }
+val x by D()
+fun main() { println(x); println(`$$delegatedProperties`.size) }
+
+// CASE: property_named_like_the_references_of_none
+private val `$$delegatedProperties` = 1
+val x by lazy { "x" }
+fun main() { println(Class.forName("MainKt").getDeclaredField("\$\$delegatedProperties").name) }

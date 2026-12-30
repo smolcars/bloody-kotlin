@@ -285,3 +285,35 @@ abstract class B1 : HashMap<String, Int>() { fun keySet(): MutableSet<String> = 
 abstract class B2 : HashMap<String, Int>() { fun values(): Int = TODO() }
 abstract class B3 : HashMap<String, Int>() { override val keys: MutableSet<String> get() = TODO(); fun keySet(): MutableSet<String> = TODO() }
 fun main() {}
+
+// CASE: bodies_that_another_interface_overrides
+interface B<T> { fun p(x: T): Any = "B"; val q: Any get() = 1; val Int.e: Any get() = 1; fun T.x(): Any = "Bx" }
+interface D : B<String?> {
+    override fun p(x: String?): String = "D"
+    fun p(x: String): Any = "D2"
+    override fun String?.x() = "Dx"
+    fun String.x(): Any = "D2x"
+}
+interface D3 : B<String?> { abstract override fun p(x: String?): String; fun p(x: String): Any = "D3" }
+class C : D
+class C3 : D3 { override fun p(x: String?): String = "C3" }
+fun main() {
+    println(C().p("x"))
+    println((C() as B<String?>).p(null)); with(C()) { println(null.x()) }
+    println(C3().p("x")); println((C3() as B<String?>).p(null))
+}
+
+// CASE: hash_of_two_value_classes
+// REJECT: the same JVM signature
+@JvmInline value class V(val s: String)
+@JvmInline value class W(val i: Int)
+interface Base<T> { fun p(x: T, v: V): String = "B:$x:$v" }
+class K : Base<W> { fun `p-Qru-V_Q`(x: Int, v: String): String = "K" }
+fun main() { println(K().`p-Qru-V_Q`(1, "a")) }
+
+// CASE: jvm_name_of_invoke
+// REJECT: the same JVM signature
+abstract class A : (Int) -> Int {
+    @JvmName("invoke") fun foo(x: Any?): Any = 1
+}
+fun main() { println(A::class) }

@@ -132,5 +132,138 @@ class A : JG<Int?>, K { fun p(x: Int) = "A" }
 class C3 : K { fun p(x: Int) = "C" }
 interface B<T> { fun p(x: T): Any = "B" }
 class D : B<String?> { override fun p(x: String?): String = "D"; fun p(x: String): Any = "D2" }
-fun main() { val x: JG<Int?> = A(); println(x.p(1)); println((C3() as JG<Int?>).p(1)) 
+fun main() { val x: JG<Int?> = A(); println(x.p(1)); println((C3() as JG<Int?>).p(1))
  for (c in listOf(A::class.java, C3::class.java, D::class.java)) c.declaredMethods.map { "$it" }.sorted().forEach(::println) }
+
+// CASE: classes_without_copies
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+fun show(vararg cs: Class<*>) { for (c in cs) { println(c); c.declaredMethods.map { " $it" }.sorted().forEach(::println) } }
+interface B<T> { fun p(x: T): String = "B" }
+@JvmDefaultWithoutCompatibility interface BN<T> { fun p(x: T): String = "B" }
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+@JvmDefaultWithoutCompatibility class A : B<String?> { fun p(x: String) = "A" }
+@JvmDefaultWithoutCompatibility class A2 : JG<Int?>, K { fun p(x: Int) = "A" }
+@JvmDefaultWithoutCompatibility open class A4 : B<Int?>
+class A5 : A4() { fun p(x: Int) = "A" }
+class A6 : B<Int?>
+@JvmDefaultWithoutCompatibility interface I2 : B<List<String>> { fun p(x: List<Int>) = "I2" }
+interface L : K { abstract override fun p(x: Int?): String }
+abstract class A7 : JG<Int?>, L { fun p(x: Int) = "A" }
+class A8 : A7() { override fun p(x: Int?) = "B" }
+fun main() {
+    println(A().p("x")); println((A() as B<String?>).p("x")); println(A2().p(1)); println((A2() as JG<Int?>).p(1)); println((A5() as B<Int?>).p(1))
+    println(A8().p(1)); println((A8() as JG<Int?>).p(1))
+    show(A::class.java, A2::class.java, A4::class.java, A5::class.java, A6::class.java, A7::class.java, A8::class.java)
+}
+
+// CASE: copies_from_interfaces_without_compatibility
+// REJECT: the same JVM signature
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+@JvmDefaultWithoutCompatibility interface BN<T> { fun p(x: T): String = "B" }
+@JvmDefaultWithoutCompatibility interface KN : JG<Int?> { override fun p(x: Int?) = "K" }
+class A3 : BN<String?> { fun p(x: String) = "A" }
+class A4 : JG<Int?>, KN { fun p(x: Int) = "A" }
+fun main() { }
+
+// CASE: classes_with_copies
+// REJECT: the same JVM signature
+// OPTIONS: -jvm-default=no-compatibility
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+interface B<T> { fun p(x: T): String = "B" }
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+@JvmDefaultWithCompatibility interface BC<T> { fun p(x: T): String = "B" }
+@JvmDefaultWithCompatibility class A1 : B<String?> { fun p(x: String) = "A" }
+@JvmDefaultWithCompatibility class A2 : JG<Int?>, K { fun p(x: Int) = "A" }
+fun main() { }
+
+// CASE: interfaces_with_compatibility
+// OPTIONS: -jvm-default=no-compatibility
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+fun show(vararg cs: Class<*>) { for (c in cs) { println(c); c.declaredMethods.map { " $it" }.sorted().forEach(::println) } }
+@JvmDefaultWithCompatibility interface BC<T> { fun p(x: T): String = "B" }
+@JvmDefaultWithCompatibility interface KC : JG<Int?> { override fun p(x: Int?) = "K" }
+class A3 : BC<String?> { fun p(x: String) = "A" }
+class A4 : JG<Int?>, KC { fun p(x: Int) = "A" }
+fun main() { println(A3().p("x")); println((A3() as BC<String?>).p("x")); println((A4() as JG<Int?>).p(1)); show(A3::class.java, A4::class.java) }
+
+// CASE: one_beside_a_kotlin_override
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+fun show(vararg cs: Class<*>) { for (c in cs) { println(c); c.declaredMethods.map { " $it" }.sorted().forEach(::println) } }
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+interface K2 : K { fun p(x: Int) = "K2" }
+class A : JG<Int?>, K2
+interface K3 : K, JG<Int?>
+open class A2 : K3 { open fun p(x: Int) = "A2" }
+class A3 : A2() { override fun p(x: Int) = "A3" }
+fun main() {
+    for (x in listOf<JG<Int?>>(A(), A2(), A3())) { println(x.p(1)); println(x.p(null)) }
+    println(A().p(1) + A2().p(1) + A3().p(1))
+    show(K2::class.java, A::class.java, A2::class.java, A3::class.java)
+}
+
+// CASE: copy_beside_the_java_method_without_defaults
+// OPTIONS: -jvm-default=disable
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+interface N { fun p(x: Int) = "N" }
+interface N2 : N, JG<Int?>
+class A : N2 { override fun p(x: Int?) = "A" }
+class A2 : N, JG<Int?> { override fun p(x: Int?) = "A2" }
+class A3(n: N) : N by n, JG<Int?> { override fun p(x: Int?) = "A3" }
+fun main() { for (x in listOf<JG<Int?>>(A(), A2(), A3(A()))) { println(x.p(1)); println(x.p(null)); println((x as N).p(1)) } }
+
+// CASE: both_beside_the_java_method
+// REJECT: the same JVM signature
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+class A : JG<Int?> {
+  override fun p(x: Int?) = "A"
+  fun p(x: Int) = "A2"
+}
+interface I : JG<String?> { override fun p(x: String?): String
+  fun p(x: String): Any }
+interface N : JG<Int?> { fun p(x: Int) = "N" }
+interface N2 : N
+class A2 : N2, JG<Int?> { override fun p(x: Int?) = "A" }
+class A3 : N { override fun p(x: Int?) = "A" }
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+class A4 : N, K
+abstract class A5 : N, JG<Int?>
+interface JK<T> : JG<T>
+class A6 : JK<Int?>, N { override fun p(x: Int?) = "A" }
+fun main() { }
+
+// CASE: both_beside_the_java_method_without_defaults
+// REJECT: the same JVM signature
+// OPTIONS: -jvm-default=disable
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+class A : JG<Int?> {
+  override fun p(x: Int?) = "A"
+  fun p(x: Int) = "A2"
+}
+interface I : JG<String?> { override fun p(x: String?): String
+  fun p(x: String): Any }
+interface N : JG<Int?> { fun p(x: Int) = "N" }
+interface N2 : N
+class A2 : N2, JG<Int?> { override fun p(x: Int?) = "A" }
+class A3 : N { override fun p(x: Int?) = "A" }
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+class A4 : N, K
+abstract class A5 : N, JG<Int?>
+interface JK<T> : JG<T>
+class A6 : JK<Int?>, N { override fun p(x: Int?) = "A" }
+fun main() { }

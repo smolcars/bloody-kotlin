@@ -408,15 +408,15 @@ class B2 { companion object {
    }
    private val x = 1
    private val `x$1` = 2 }
-class B3 { 
-   private val `x$1` = 2 
+class B3 {
+   private val `x$1` = 2
    companion object {
    @JvmField val x = 1
    }
    @Suppress("a")
    private val x = 1
  }
-enum class E { P; 
+enum class E { P;
   private val `$VALUES$1` = arrayOf<E>()
   private val `$VALUES` = arrayOf<E>() }
 class F(private val `$$delegate_0`: I) : I by ii {
@@ -431,7 +431,7 @@ class G { val p by D("a")
 class H {
 
 }
-class K { 
+class K {
   private val x = 1
   private val `x$1` = ""
   companion object { const val x = 1 } }
@@ -456,7 +456,7 @@ class X { val x by D("a")
 val y by D("a")
 
 fun f() { val l by D("a")
-  
+
 }
 class S { val x by D("a"); fun `x$delegate`() = 1 }
 val `x$delegate` = "outer"

@@ -106,7 +106,7 @@ interface I { val a: Unit; val b: Unit? }
   override val b: Unit get() = Unit }
 abstract class AA { abstract val a: Unit }
 interface J : I { override val a: Unit }
-@JvmInline value class V2(val i: Int) : J { 
+@JvmInline value class V2(val i: Int) : J {
   override val a: Unit
     get() = Unit
   override val b: Unit? get() = Unit }
@@ -134,7 +134,7 @@ class C : P() { companion object { @JvmStatic private fun f() = 2
  fun k() = 1 }
 class D { companion object { @JvmStatic private val x get() = 1
   @JvmStatic val y get() = 1
-  @JvmStatic val z = 1 
+  @JvmStatic val z = 1
   @JvmStatic private val w = 1 }
   fun getX() = 2
   fun getY() = 3
@@ -178,7 +178,7 @@ interface S { fun getSize(): Int }
 abstract class B6 : B3(), S
 abstract class B7 : Collection<Int>, S
 interface S2 { val size: Int }
-abstract class B8 : Collection<Int>, S2 
+abstract class B8 : Collection<Int>, S2
 abstract class B9 : Collection<Int> { @JvmName("getSize") fun x() = 1 }
 abstract class C1 : ArrayList<Int>() { fun getSize() = 1; fun size() = 1 }
 abstract class C2 : java.util.AbstractList<Int>() { fun getSize() = 1; fun length() = 1 }
@@ -211,7 +211,7 @@ class E { @JvmExposeBoxed("getX") fun g(a: V): V = a
   @JvmExposeBoxed("getX") fun h(a: V): Int = 1 }
 @JvmExposeBoxed class F { @JvmName("a") fun x(v: V) = 1
  @JvmName("a") fun y(v: W) = 1 }
-@JvmExposeBoxed class G(val i: V) { constructor(s: String): this(V(s)) 
+@JvmExposeBoxed class G(val i: V) { constructor(s: String): this(V(s))
   @JvmExposeBoxed("getI") fun k() = V("") }
 fun main() {}
 
@@ -221,7 +221,7 @@ fun main() {}
 @JvmInline value class V(val s: String)
 @JvmInline value class W(val s: Int)
 @JvmExposeBoxed class G(val i: W) {
-  constructor(a: Int, w: W?) : this(W(a)) 
+  constructor(a: Int, w: W?) : this(W(a))
   constructor(a: Int, w: W) : this(W(a)) }
 class H { companion object { @JvmStatic @JvmExposeBoxed("q") fun a(v: V) = 1
    }
@@ -257,7 +257,7 @@ abstract class A4 : JL() { fun getKeys(): Set<String> = setOf() }
 abstract class A5 : JL() { fun keySet(): Set<String> = setOf() }
 class A6 : Exception() { private fun getMessage(): String? = "" }
 abstract class A7 : A() { fun getLength2() = 1 }
-abstract class A8 : JC() 
+abstract class A8 : JC()
 abstract class A9 : A8() { companion object { @JvmStatic fun getLength() = 1 } }
 @JvmInline value class V(val l: List<Int>) : List<Int> by l { fun getSize() = 1 }
 @JvmInline value class V2(val l: List<Int>) : List<Int> by l { fun size() = 1 }

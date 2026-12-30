@@ -18,6 +18,12 @@ pub fn CheckerPtr.overridden(c: check.CheckerPtr, class: types.ClassSymPtr, f: t
 /// `overridden` are those that it overrides in Kotlin. None that a Kotlin class between them overrides. A final method can't have a bridge: kotlinc's class with one doesn't load.
 fn CheckerPtr.overridden_on_jvm(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, overridden: arena.Row<types.FunSymPtr>) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
     let found = arena.Row<types.FunSymPtr> {}
+    // The copy of an inherited function, or one for a delegate, only takes the place of the methods that this does.
+    if syntax.node(f.get().decl) is .Delegated(added) {
+        let copied = added.get().target
+        let owner = copied.get().owner ?? { return found }
+        return if check.is_java_class(owner) { found } else { c.overridden_on_jvm(owner, copied, c.overridden(owner, copied)) }
+    }
     if f.get().private || f.get().suspend || f.get().ext || f.get().static || f.get().contexts.len() > 0 || f.get().params.len() == 0 { return found }
     for s in proper_supertypes_of(class) {
         if s.get().type_params.len() == 0 || !check.is_java_class(s) { continue }
@@ -31,15 +37,53 @@ fn CheckerPtr.overridden_on_jvm(c: check.CheckerPtr, class: types.ClassSymPtr, f
     found
 }
 
-/// Whether `class` gets a copy of an interface's method with a body that overrides `of_java`: that has a bridge to `of_java` already.
-fn CheckerPtr.has_copy_for(c: check.CheckerPtr, class: types.ClassSymPtr, of_java: types.FunSymPtr) -> bool needs { arena.Memory } {
+/// Whether `class` has a method for each member with a body that it inherits from an interface.
+fn CheckerPtr.copies_bodies(c: check.CheckerPtr, class: types.ClassSymPtr) -> bool needs { arena.Memory } {
     let settings = c.get().u.get().library
-    if !settings.has_no_jvm_default && !settings.is_jvm_default_compatible { return false }
-    proper_supertypes_of(class).any({ s => s.get().interface && !(class.get().super is .Some(super) && super.is_subclass_of(s)) && c.overriding_in_kotlin(s, of_java).any_match({ f => !f.get().abstract }) })
+    !class.get().interface && (settings.has_no_jvm_default || settings.is_jvm_default_compatible != class.get().differs_in_copies)
+}
+
+/// Whether `class` gets a copy of an interface's method that overrides `of_java`: that has a bridge to `of_java` already.
+fn CheckerPtr.has_copy_for(c: check.CheckerPtr, class: types.ClassSymPtr, of_java: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if !c.copies_bodies(class) { return false }
+    let overriding: Vec<types.FunSymPtr> = []
+    for s in proper_supertypes_of(class) {
+        if !s.get().interface || class.get().super is .Some(super) && super.is_subclass_of(s) { continue }
+        for f in c.overriding_in_kotlin(s, of_java).view() { overriding.push(f) }
+    }
+    // Not of one that another interface overrides, maybe without a body.
+    for f in overriding { if !f.get().abstract && !overriding.any({ other => is_below(other.get().owner_class(), f.get().owner) }) { return true } }
+    false
+}
+
+/// Whether functions of Kotlin classes above `class` take the place of `of_java` whatever way it inherits this: see `overridden_on_jvm`. Then an override of it in Kotlin gets no bridge to it, as with kotlinc.
+fn CheckerPtr.is_taken_above(c: check.CheckerPtr, class: types.ClassSymPtr, of_java: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let of = of_java.get().owner_class()
+    of.get().type_params.len() > 0 && check.is_java_class(of) && class != of && !c.direct_subclasses_of(class, of).any_match({ s => c.leads_to_java(s, of_java) })
+}
+
+/// Whether the member of `class` that overrides `of_java` in Kotlin, or is it, does so on the JVM too. A function that takes its place leaves only the overrides that `class` inherits beside it.
+priv fn CheckerPtr.leads_to_java(c: check.CheckerPtr, class: types.ClassSymPtr, of_java: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let of = of_java.get().owner_class()
+    if class == of || class.get().external { return true }
+    let is_taken = c.overriding_in_kotlin(class, of_java).len() == 0 && class.get().methods.get(of_java.get().name).any_match({ f => c.overridden_on_jvm(class, f, c.overridden(class, f)).any_match({ o => o == of_java }) })
+    c.direct_subclasses_of(class, of).any_match({ s => (!is_taken || c.has_override_in_kotlin(s, of_java)) && c.leads_to_java(s, of_java) })
+}
+
+/// Whether `class` or a class above it overrides `of_java` in Kotlin.
+priv fn CheckerPtr.has_override_in_kotlin(c: check.CheckerPtr, class: types.ClassSymPtr, of_java: types.FunSymPtr) -> bool needs { arena.Memory } {
+    c.overriding_in_kotlin(class, of_java).len() > 0 || proper_supertypes_of(class).any({ s => c.overriding_in_kotlin(s, of_java).len() > 0 })
+}
+
+/// The direct supertypes of `class` that are `of` or have it above them.
+priv fn CheckerPtr.direct_subclasses_of(c: check.CheckerPtr, class: types.ClassSymPtr, of: types.ClassSymPtr) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
+    let direct = class.get().interfaces.duplicate()
+    if class.get().super is .Some(super) { direct.push(super) }
+    direct.remove_matching({ s => !s.is_subclass_of(of) })
 }
 
 /// The methods that the Kotlin class `s` declares as overrides of `of_java`.
-priv fn CheckerPtr.overriding_in_kotlin(c: check.CheckerPtr, s: types.ClassSymPtr, of_java: types.FunSymPtr) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
+fn CheckerPtr.overriding_in_kotlin(c: check.CheckerPtr, s: types.ClassSymPtr, of_java: types.FunSymPtr) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {
     if check.is_java_class(s) || !s.is_subclass_of(of_java.get().owner_class()) { return arena.Row<types.FunSymPtr> {} }
     s.get().methods.get(of_java.get().name).duplicate().remove_matching({ f => f.get().owner != .Some(s) || !c.overridden(s, f).any_match({ o => o == of_java }) })
 }
@@ -53,9 +97,7 @@ fn CheckerPtr.stays_javas(c: check.CheckerPtr, class: types.ClassSymPtr, g: type
         let there = types.subst_apply(c.member_subst(class.this(), .Some(of)), p)
         return there.is_param() && (there.is_platform || !there.is_nullable)
     }
-    let direct = class.get().interfaces.duplicate()
-    if class.get().super is .Some(super) { direct.push(super) }
-    direct.any_match({ s => s.is_subclass_of(of) && c.overriding_in_kotlin(s, g).len() == 0 && c.stays_javas(s, g, p) })
+    c.direct_subclasses_of(class, of).any_match({ s => !c.has_override_in_kotlin(s, g) && c.stays_javas(s, g, p) })
 }
 
 priv fn CheckerPtr.find_overridden(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> arena.Row<types.FunSymPtr> needs { arena.Memory } {

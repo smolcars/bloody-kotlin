@@ -17,7 +17,7 @@ pub fn JavaClass.read_library(file: [u8]) -> JavaClass needs { arena.Memory } fa
 priv const MARK_TEXT: u8 = 1
 priv const MARK_RAW: u8 = 2
 
-priv fn read_class_file(file: [u8], slim: bool) -> JavaClass needs { arena.Memory } fails { jvm.ReadError } {
+priv fn read_class_file(file: [u8], slim: bool, slab_limit: u64 = arena.MAX_BYTES) -> JavaClass needs { arena.Memory } fails { jvm.ReadError } {
     let constants = jvm.Constants.of(file)?
     let reader = jvm.Reader.open(file, constants)
     let class = reader.class()?
@@ -25,16 +25,37 @@ priv fn read_class_file(file: [u8], slim: bool) -> JavaClass needs { arena.Memor
     let keep_throws = !skip_java_private
     let spans: Vec<u64> = Vec.filled(reader.pool.len(), 0u64)
     mark_class(class, reader.pool, reader.values, skip_java_private, keep_throws, mut spans)
-    let (slab, text_spans, raw_entries) = pack_texts(reader.pool, move spans)
+    let (slabs, text_spans, raw_entries) = pack_texts(reader.pool, move spans, slab_limit)
     let texts = Texts {
-        pool: reader.pool, values: reader.values, slab: slab, text_spans: text_spans, raw_entries: raw_entries,
+        pool: reader.pool, values: reader.values, slabs: slabs, text_spans: text_spans, raw_entries: raw_entries,
     }
     texts.class(class, skip_java_private, keep_throws)
 }
 
-/// Packs all marked constant pool texts for one class into a single contiguous `arena.Bytes` slab,
-/// overwriting `spans` in place with `(start << 32) | len` entries.
-priv fn pack_texts(pool: jvm.Pool, move spans: Vec<u64>) -> (arena.Bytes, Vec<u64>, Vec<(u16, u32, u32)>) needs { arena.Memory } {
+priv const SPAN_LEN_MASK: u64 = 0xf_ffff
+priv const SPAN_START_MASK: u64 = 0xfff_ffff
+
+/// Packs `(slab, start, len)` into one `u64`: 16-bit slab index, 28-bit start (< `arena.MAX_BYTES`),
+/// and 20-bit length (JVM constant-pool UTF-8 lengths are `u16` and `decode_modified` never expands).
+priv fn pack_span(slab: u16, start: u32, len: u64) -> u64 {
+    (slab.to_u64() << 48) | (start.to_u64() << 20) | len
+}
+
+priv fn append_slab(mut slabs: Vec<arena.Bytes>, mut buf: Vec<u8>, data: [u8], slab_limit: u64) -> (u16, u32) needs { arena.Memory } {
+    if !buf.is_empty() && buf.len() + data.len() > slab_limit {
+        slabs.push(arena.Bytes.of(buf))
+        buf.clear()
+    }
+    let slab = slabs.len().to_u16()
+    let start = buf.len().to_u32()
+    buf.push_bytes(data)
+    (slab, start)
+}
+
+/// Packs all marked constant pool texts for one class into contiguous `arena.Bytes` slabs
+/// (one for ordinary classes; more if referenced texts exceed `slab_limit`), overwriting `spans`
+/// in place with packed `(slab, start, len)` entries so repeated pool references stay deduplicated.
+priv fn pack_texts(pool: jvm.Pool, move spans: Vec<u64>, slab_limit: u64) -> (Vec<arena.Bytes>, Vec<u64>, Vec<(u16, u16, u32, u32)>) needs { arena.Memory } {
     let est: u64 = 0
     for i in 1..spans.len() {
         let m = spans[i]
@@ -42,8 +63,9 @@ priv fn pack_texts(pool: jvm.Pool, move spans: Vec<u64>) -> (arena.Bytes, Vec<u6
         let n = pool.raw(jvm.Text { number: i.to_u16() }).len()
         est += if m == (MARK_TEXT | MARK_RAW).to_u64() { n * 2 } else { n }
     }
-    let buf: Vec<u8> = Vec.with_capacity(est)
-    let raw_entries: Vec<(u16, u32, u32)> = []
+    let slabs: Vec<arena.Bytes> = []
+    let buf: Vec<u8> = Vec.with_capacity(std.num.min(est, slab_limit))
+    let raw_entries: Vec<(u16, u16, u32, u32)> = []
     for i in 1..spans.len() {
         let m = spans[i].to_u8()
         if m == 0 { continue }
@@ -52,33 +74,28 @@ priv fn pack_texts(pool: jvm.Pool, move spans: Vec<u64>) -> (arena.Bytes, Vec<u6
         if raw.is_empty() { continue }
         if m & MARK_TEXT != 0 {
             if std.bytes.is_ascii(raw) {
-                let start = buf.len()
-                if start + raw.len() > arena.MAX_BYTES { return (arena.Bytes {}, [], []) }
-                buf.push_bytes(raw)
-                spans[i] = (start << 32) | raw.len()
-                if m & MARK_RAW != 0 { raw_entries.push((i.to_u16(), start.to_u32(), raw.len().to_u32())) }
+                let (slab, start) = append_slab(mut slabs, mut buf, raw, slab_limit)
+                spans[i] = pack_span(slab, start, raw.len())
+                if m & MARK_RAW != 0 { raw_entries.push((i.to_u16(), slab, start, raw.len().to_u32())) }
             } else {
                 let decoded = jvmstring.decode_modified(raw)
                 let bytes = std.bytes.of_str(decoded)
-                let start = buf.len()
-                if start + bytes.len() > arena.MAX_BYTES { return (arena.Bytes {}, [], []) }
-                buf.push_bytes(bytes)
-                spans[i] = (start << 32) | bytes.len()
+                if !bytes.is_empty() {
+                    let (slab, start) = append_slab(mut slabs, mut buf, bytes, slab_limit)
+                    spans[i] = pack_span(slab, start, bytes.len())
+                }
                 if m & MARK_RAW != 0 {
-                    let rstart = buf.len()
-                    if rstart + raw.len() > arena.MAX_BYTES { return (arena.Bytes {}, [], []) }
-                    buf.push_bytes(raw)
-                    raw_entries.push((i.to_u16(), rstart.to_u32(), raw.len().to_u32()))
+                    let (rslab, rstart) = append_slab(mut slabs, mut buf, raw, slab_limit)
+                    raw_entries.push((i.to_u16(), rslab, rstart, raw.len().to_u32()))
                 }
             }
         } else {
-            let rstart = buf.len()
-            if rstart + raw.len() > arena.MAX_BYTES { return (arena.Bytes {}, [], []) }
-            buf.push_bytes(raw)
-            raw_entries.push((i.to_u16(), rstart.to_u32(), raw.len().to_u32()))
+            let (rslab, rstart) = append_slab(mut slabs, mut buf, raw, slab_limit)
+            raw_entries.push((i.to_u16(), rslab, rstart, raw.len().to_u32()))
         }
     }
-    (arena.Bytes.of(buf), move spans, move raw_entries)
+    if !buf.is_empty() { slabs.push(arena.Bytes.of(buf)) }
+    (move slabs, move spans, move raw_entries)
 }
 
 priv fn is_private_java_field(m: jvm.Member, skip_java_private: bool) -> bool {
@@ -206,9 +223,9 @@ priv fn mark_class(c: jvm.Class, pool: jvm.Pool, values: view jvm.Values, skip_j
 struct Texts {
     pool: jvm.Pool
     values: view jvm.Values
-    slab: arena.Bytes = arena.Bytes {}
+    slabs: [arena.Bytes] = []
     text_spans: [u64] = []
-    raw_entries: [(u16, u32, u32)] = []
+    raw_entries: [(u16, u16, u32, u32)] = []
 }
 
 fn Texts.text(t: Texts, text: jvm.Text) -> arena.Bytes needs { arena.Memory } {
@@ -216,10 +233,11 @@ fn Texts.text(t: Texts, text: jvm.Text) -> arena.Bytes needs { arena.Memory } {
     let i = text.number.to_u64()
     if i < t.text_spans.len() {
         let packed = t.text_spans[i]
-        let len = packed & 0xffff_ffff
+        let len = packed & SPAN_LEN_MASK
         if len == 0 { return arena.Bytes {} }
-        let start = packed >> 32
-        return t.slab.sub(start.to_i64(), (start + len).to_i64())
+        let slab = packed >> 48
+        let start = (packed >> 20) & SPAN_START_MASK
+        return t.slabs[slab].sub(start.to_i64(), (start + len).to_i64())
     }
     let raw = t.pool.raw(text)
     if std.bytes.is_ascii(raw) { arena.Bytes.lasting(raw) } else { arena.Bytes.of(jvmstring.decode_modified(raw)) }
@@ -230,9 +248,9 @@ priv fn Texts.raw_text(t: Texts, text: jvm.Text) -> arena.Bytes needs { arena.Me
     let (lo, hi): (u64, u64) = (0, t.raw_entries.len())
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        let (number, start, len) = t.raw_entries[mid]
+        let (number, slab, start, len) = t.raw_entries[mid]
         if number == text.number {
-            return if len == 0 { arena.Bytes {} } else { t.slab.sub(start.to_i64(), (start + len).to_i64()) }
+            return if len == 0 { arena.Bytes {} } else { t.slabs[slab.to_u64()].sub(start.to_i64(), (start + len).to_i64()) }
         }
         if number < text.number { lo = mid + 1 } else { hi = mid }
     }

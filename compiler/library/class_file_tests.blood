@@ -1,0 +1,89 @@
+namespace library
+
+priv fn check_multi_slab_packing() needs { arena.Memory } {
+    let draft = arena.Ref.new(classfile.ClassDraft.new(jvm.ACC_PUBLIC | jvm.ACC_SUPER, arena.text("demo/MultiSlab"), arena.text("java/lang/Object")))
+    let constants = draft.get().constants
+    let shared = constants.update { pool => pool.string(b"shared-constant-text-across-slabs") }
+    let non_ascii = constants.update { pool => pool.string(std.bytes.of_str("café-non-ascii-text")) }
+    let metadata = classfile.WrittenAnnotation {
+        type: arena.text("Lkotlin/Metadata;"),
+        elements: arena.Row.of([
+            classfile.WrittenElement { name: arena.text("k"), value: .Int { tag: 'I', value: 1 } },
+            classfile.WrittenElement {
+                name: arena.text("d1"),
+                value: .Array(arena.Row.of([
+                    classfile.WrittenValue.Text(arena.text("first-raw-metadata-entry")),
+                    classfile.WrittenValue.Text(arena.text("second-raw-metadata-entry")),
+                ])),
+            },
+            classfile.WrittenElement {
+                name: arena.text("d2"),
+                value: .Array(arena.Row.of([
+                    classfile.WrittenValue.Text(arena.text("shared-constant-text-across-slabs")),
+                    classfile.WrittenValue.Text(arena.text("extra-d2-string")),
+                ])),
+            },
+        ]),
+    }
+    draft.update { it =>
+        let _ = it.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_FINAL, arena.text("A"), arena.text("Ljava/lang/String;"), shared)
+        let _ = it.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_FINAL, arena.text("B"), arena.text("Ljava/lang/String;"), shared)
+        let _ = it.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC | jvm.ACC_FINAL, arena.text("NON_ASCII"), arena.text("Ljava/lang/String;"), non_ascii)
+        it.annotations.add(metadata, true)
+    }
+    let raw = draft.get().bytes({ _ => .None }).view().to_vec()
+
+    // Force packing across many small slabs and verify both multi-slab splitting and per-entry deduplication.
+    let .Ok(cp) = try jvm.Constants.of(raw) else {
+        assert false
+        return
+    }
+    let reader = jvm.Reader.open(raw, cp)
+    let .Ok(parsed) = try reader.class() else {
+        assert false
+        return
+    }
+    let spans: Vec<u64> = Vec.filled(reader.pool.len(), 0u64)
+    mark_class(parsed, reader.pool, reader.values, false, true, mut spans)
+    let (slabs, _, raw_entries) = pack_texts(reader.pool, move spans, 40)
+    assert slabs.len() > 2 && raw_entries.len() == 2
+
+    let transient = raw.clone()
+    let .Ok(loaded) = try read_class_file(transient, false, 40) else {
+        assert false
+        return
+    }
+    for i in 0..transient.len() { transient[i] = 0 }
+
+    assert loaded.name.is("demo/MultiSlab") && loaded.fields.len() == 3
+    let .Some(.String(sa)) = loaded.fields.at(0).details().constant else {
+        assert false
+        return
+    }
+    let .Some(.String(sb)) = loaded.fields.at(1).details().constant else {
+        assert false
+        return
+    }
+    let .Some(.String(sc)) = loaded.fields.at(2).details().constant else {
+        assert false
+        return
+    }
+    assert sa.is("shared-constant-text-across-slabs") && sb.is("shared-constant-text-across-slabs")
+    // Repeated references to the same constant-pool entry stay deduplicated across slabs.
+    assert sa.addr() == sb.addr()
+    assert sc.view() == std.bytes.of_str("café-non-ascii-text")
+    let .Some(kref) = loaded.kotlin else {
+        assert false
+        return
+    }
+    let k = kref.get()
+    assert k.data.len() == 2 && k.data.at(0).is("first-raw-metadata-entry") && k.data.at(1).is("second-raw-metadata-entry")
+    assert k.strings.len() == 2 && k.strings.view()[0].addr() == sa.addr() && k.strings.view()[1].is("extra-d2-string")
+}
+
+test "packing class texts across multiple slabs keeps entries deduplicated and independent of raw bytes" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(0)
+        provide { rt.Thread.Live(t) } { check_multi_slab_packing() }
+    }
+}

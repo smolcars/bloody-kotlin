@@ -169,13 +169,15 @@ test "an archive with ZIP64 records, and what is wrong with a header" {
     assert read_archive(changed) == .Err(.Checksum)
 }
 
-layer Source.Counting(bytes: Vec<u8>, calls: arena.Ref<u64>, first_len: arena.Ref<u64>): Source needs { arena.Memory } {
+layer Source.Counting(bytes: Vec<u8>, calls: arena.Ref<u64>, first_len: arena.Ref<u64>, total_read: arena.Ref<u64>): Source needs { arena.Memory } {
     fn read(offset: i64, length: u64) -> Vec<u8> {
         if calls.get() == 0 { first_len.set(length) }
         calls.set(calls.get() + 1)
         if offset < 0 || offset.to_u64() >= bytes.len() { return [] }
         let start = offset.to_u64()
-        bytes[start..start + std.num.min(length, bytes.len() - start)].to_vec()
+        let count = std.num.min(length, bytes.len() - start)
+        total_read.set(total_read.get() + count)
+        bytes[start..start + count].to_vec()
     }
 }
 
@@ -195,29 +197,43 @@ priv fn local_entry_bytes(name: [u8], extra_len: u16, payload: [u8]) -> (Vec<u8>
     (file, header.entry())
 }
 
-test "reading an archive entry coalesces small local headers into one read and falls back for large extra fields" {
+priv fn check_header_first(file: Vec<u8>, packed: u64) needs { arena.Memory } {
+    let large = (Header {
+        name_start: 0, name_end: 13, method: STORED, described: false, checksum: 0,
+        packed_size: packed, size: packed, offset: 0,
+    }).entry()
+    let (calls, first, total) = (arena.Ref.new(0u64), arena.Ref.new(0u64), arena.Ref.new(0u64))
+    let got = provide { Source.Counting(file, calls, first, total) } { try read_entry(large, false) }
+    assert got == .Err(.Truncated) && calls.get() == 2 && first.get() == LOCAL_SIZE
+}
+
+test "reading an archive entry coalesces small local headers into one read and avoids rereading payloads" {
     provide { std.Unsafe, rt.System } {
         let t = rt.boot(0)
         provide { rt.Thread.Live(t) } {
             let payload: [u8] = b"hello coalesced archive read"
             let (small_file, small_entry) = local_entry_bytes(b"p/Small.class", 16, payload)
-            let (small_calls, small_first) = (arena.Ref.new(0u64), arena.Ref.new(0u64))
-            let small_got = provide { Source.Counting(small_file.clone(), small_calls, small_first) } { try read_entry(small_entry, false) }
+            let (small_calls, small_first, small_total) = (arena.Ref.new(0u64), arena.Ref.new(0u64), arena.Ref.new(0u64))
+            let small_got = provide { Source.Counting(small_file.clone(), small_calls, small_first, small_total) } { try read_entry(small_entry, false) }
             assert small_got == .Ok(payload.to_vec()) && small_calls.get() == 1
 
+            // When extra bytes push the payload past the first read, the second read fetches only the payload.
             let (big_file, big_entry) = local_entry_bytes(b"p/Big.class", 100, payload)
-            let (big_calls, big_first) = (arena.Ref.new(0u64), arena.Ref.new(0u64))
-            let big_got = provide { Source.Counting(big_file, big_calls, big_first) } { try read_entry(big_entry, false) }
+            let (big_calls, big_first, big_total) = (arena.Ref.new(0u64), arena.Ref.new(0u64), arena.Ref.new(0u64))
+            let big_got = provide { Source.Counting(big_file, big_calls, big_first, big_total) } { try read_entry(big_entry, false) }
             assert big_got == .Ok(payload.to_vec()) && big_calls.get() == 2
 
-            // An entry whose speculative read would exceed MAX_PACKED reads only the 30-byte local header first.
-            let huge = (Header {
-                name_start: 0, name_end: 13, method: STORED, described: false, checksum: 0,
-                packed_size: MAX_PACKED, size: MAX_PACKED, offset: 0,
-            }).entry()
-            let (huge_calls, huge_first) = (arena.Ref.new(0u64), arena.Ref.new(0u64))
-            let huge_got = provide { Source.Counting(small_file, huge_calls, huge_first) } { try read_entry(huge, false) }
-            assert huge_got == .Err(.Truncated) && huge_calls.get() == 2 && huge_first.get() == LOCAL_SIZE
+            // When part of the payload was already read, the second read fetches only the missing tail.
+            let tail_payload: Vec<u8> = Vec.filled(200, 'x')
+            let (tail_file, tail_entry) = local_entry_bytes(b"p/Tail.class", 100, tail_payload)
+            let tail_file_len = tail_file.len()
+            let (tail_calls, tail_first, tail_total) = (arena.Ref.new(0u64), arena.Ref.new(0u64), arena.Ref.new(0u64))
+            let tail_got = provide { Source.Counting(tail_file, tail_calls, tail_first, tail_total) } { try read_entry(tail_entry, false) }
+            assert tail_got == .Ok(tail_payload) && tail_calls.get() == 2 && tail_total.get() == tail_file_len
+
+            // Entries above MAX_SINGLE_READ (including oversized ZIP64 entries) read only the 30-byte local header first.
+            check_header_first(small_file.clone(), MAX_SINGLE_READ)
+            check_header_first(small_file, MAX_PACKED)
         }
     }
 }

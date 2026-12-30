@@ -2,6 +2,9 @@ namespace check
 
 // Whether a lambda or a reference can be passed for a parameter, which chooses among overloads before it is checked.
 
+/// How many context parameters, receivers and parameters the anonymous function `l` declares.
+fn declared_count(l: syntax.LambdaPtr) -> i64 needs { arena.Memory } { l.get().anon_ctx.len() + l.get().params.len() + if l.get().anon_recv.is_some() { 1 } else { 0 } }
+
 /// Whether `l` can be passed for a `p`, going by the number of its parameters and by what a reference may name.
 pub fn CheckerPtr.lambda_fits(c: check.CheckerPtr, l: syntax.LambdaPtr, p: types.Type) -> bool needs { arena.Memory } {
     let t = check.raw_func(p.non_null())
@@ -29,9 +32,8 @@ pub fn CheckerPtr.lambda_fits(c: check.CheckerPtr, l: syntax.LambdaPtr, p: types
         if l.get().suspend_mod && !t.is_suspend_func() { return false }
         count = t.args.len() - 1 - t.contexts()
         if l.get().anon {
-            // Its receiver isn't implicit: `run(fun() = 1)` in a class doesn't call the `run` with a receiver, but `run(fun(x) = 1)` does.
-            let own = l.get().anon_ctx.len() + l.get().params.len() + if l.get().anon_recv.is_some() { 1 } else { 0 }
-            return own == count || own == t.args.len() - 1
+            // Its receiver and context parameters aren't implicit: `run(fun() = 1)` in a class doesn't call the `run` with a receiver, but `run(fun(x) = 1)` does.
+            return declared_count(l) == t.args.len() - 1
         }
         if t.has_receiver { count -= 1 }
     } else {
@@ -41,6 +43,12 @@ pub fn CheckerPtr.lambda_fits(c: check.CheckerPtr, l: syntax.LambdaPtr, p: types
         count = method.get().params.len()
     }
     if is_reference { return true }
+    if l.get().anon {
+        // It declares the receiver and the contexts that the method has, and isn't suspend.
+        // shortcut: one that declares them as parameters, or the other way around, gives way to other functions, until each member is asked for the types that a lambda declares (#646).
+        let (method, _) = c.sam_target(t)
+        return method is .Some(method) && !method.get().suspend && declared_count(l) == taken_count(method) && l.get().params.len() == count
+    }
     if l.get().arrow { l.get().params.len() == count } else { count <= 1 }
 }
 
@@ -99,22 +107,16 @@ priv fn CheckerPtr.takes_function(c: check.CheckerPtr, t: types.Type, count: i64
 /// that a lambda converts to, its method's count: of foo(OneParamLambda<*, *>) and foo(TwoParamLambda<*, *, *>), foo { i: Int -> i } calls neither (samConversions/starProjectedTypesAndExplicitLambdaParameters.kt).
 pub fn CheckerPtr.declared_params_fit(c: check.CheckerPtr, s: check.SystemPtr, l: syntax.LambdaPtr, p: types.Type) -> bool needs { arena.Memory } {
     if l.get().ref.is_some() || !l.get().arrow && !l.get().anon { return true }
-    // The receiver of `fun String.() {}` is the first parameter of a function type without one.
-    let count = if l.get().anon_recv.is_some() { l.get().params.len() + 1 } else { l.get().params.len() }
     let t = p.flex().non_null()
     if !t.is_func() {
         if t.kind != .Class { return true }
         let (method, converted) = c.sam_target(t)
         let method = method ?? { return true }
-        if method.get().params.len() != count || method.get().ext || method.get().contexts.len() > 0 { return true }
+        if if l.get().anon { declared_count(l) != taken_count(method) } else { method.get().params.len() != l.get().params.len() } { return true }
         t = converted.flex().non_null()
     }
     let trial: Option<check.SystemPtr> = .None
-    let declared = c.declared_params(l, t, t.args.len() - 1)
-    if l.get().anon_recv.is_some() && !t.has_receiver && t.contexts() == 0 && t.args.len() - 1 == count {
-        declared = arena.Row.of<types.Type>([c.type_without_errors(l.get().anon_recv)])
-        for p in l.get().params.view() { declared.push(c.type_without_errors(p.get().type)) }
-    }
+    let declared = c.declared_inputs(l, t)
     for i in 0..declared.len() {
         let written = declared.at(i)
         let expected = t.args.at(i)
@@ -131,6 +133,15 @@ pub fn CheckerPtr.declared_params_fit(c: check.CheckerPtr, s: check.SystemPtr, l
     true
 }
 
+/// The types that `l` declares for the inputs of the function type `t`. The receiver of `fun String.() {}` is the first parameter of a function type without one, and the other way around.
+priv fn CheckerPtr.declared_inputs(c: check.CheckerPtr, l: syntax.LambdaPtr, t: types.Type) -> arena.Row<types.Type> needs { arena.Memory } {
+    if !l.get().anon || declared_count(l) != t.args.len() - 1 { return c.declared_params(l, t, t.args.len() - 1) }
+    let declared = arena.Row.of<types.Type>([c.type_without_errors(p.get().type) for p in l.get().anon_ctx.view()])
+    if l.get().anon_recv.is_some() { declared.push(c.type_without_errors(l.get().anon_recv)) }
+    for p in l.get().params.view() { declared.push(c.type_without_errors(p.get().type)) }
+    declared
+}
+
 /// Whether the result that the anonymous function `l` declares, or the `Unit` of one with a block body, is one of the function type `p` or of the method of that interface: `submit(fun(): Int = 7)` calls `submit(Callable<T>)`, not `submit(Runnable)`. Only the value of a lambda becomes a `Unit`.
 fn CheckerPtr.declared_result_fits(c: check.CheckerPtr, s: check.SystemPtr, l: syntax.LambdaPtr, p: types.Type) -> bool needs { arena.Memory } {
     if !l.get().anon || l.get().anon_ret.is_none() && !l.get().anon_unit { return true }
@@ -145,7 +156,7 @@ fn CheckerPtr.declared_result_fits(c: check.CheckerPtr, s: check.SystemPtr, l: s
     if !wanted.has_vars() { return c.subtype(declared, wanted) }
     // The parameters that it declares limit the variables too: `fun(x: Int): String` is no `(T) -> T`.
     let trial = s.clone_()
-    let parameters = c.declared_params(l, t, t.args.len() - 1)
+    let parameters = c.declared_inputs(l, t)
     for i in 0..parameters.len() {
         let expected = t.args.at(i)
         if parameters.at(i).kind != .Invalid && expected.variance == .Invariant && expected.t.has_vars() { trial.sub(expected.t, parameters.at(i)) }

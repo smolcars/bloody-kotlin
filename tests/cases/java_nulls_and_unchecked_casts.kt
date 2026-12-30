@@ -443,6 +443,22 @@ fun absurd(x: Nothing): Nothing = x
 fun throwNothing(x: Nothing): Any? { throw x }
 fun pubRead(x: Nothing) = h(x)
 fun pubUnread(x: Nothing) = "pubUnread"
+fun loadNothingIf(ok: Boolean): String {
+    val x = if (ok) J.get() else throw IllegalStateException("not ok")
+    return "went on with $x"
+}
+fun loadNothingWhen(ok: Boolean): String {
+    val x = when { ok -> J.get(); else -> return "early" }
+    return "went on with $x"
+}
+fun loadNothingTry(ok: Boolean): String {
+    val x = try { if (ok) J.get() else throw IllegalStateException("not ok") } catch (e: IllegalArgumentException) { throw e }
+    return "went on with $x"
+}
+fun loadNothingElvis(ok: Boolean): Int {
+    null ?: (if (!ok) throw IllegalStateException("not ok") else J.get())
+    return 7
+}
 suspend fun suspRead(x: Nothing) = h(x)
 suspend fun suspUnread(x: Nothing) = "suspUnread"
 suspend fun suspAbsurd(x: Nothing): Nothing = x
@@ -509,4 +525,12 @@ fun main() {
     val right = Either<Nothing, Int>(5)
     println("foldn-throw: ${right.foldn({ e -> throw e }, { it })}")
     println("foldn-val: ${right.foldn({ e -> val q = e; q }, { it })}")
+    for (v in listOf<Any?>(null, "s")) {
+        J.value = v
+        val tag = if (v == null) "null" else "str"
+        runSafe("loadNothingIf($tag)") { loadNothingIf(true) }
+        runSafe("loadNothingWhen($tag)") { loadNothingWhen(true) }
+        runSafe("loadNothingTry($tag)") { loadNothingTry(true) }
+        runSafe("loadNothingElvis($tag)") { loadNothingElvis(true) }
+    }
 }

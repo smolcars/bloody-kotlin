@@ -46,6 +46,14 @@ class OpHost(val tag: String) {
     @Composable fun showOp(v: V) { println("host ${v + v}") }
 }
 
+class LabelHost(val tag: String) {
+    context(c: String)
+    fun String.label() = "$tag:$this:$c"
+}
+
+context(c: String)
+@Composable fun LabelHost.showLabel() { println("label ${"x".label()}") }
+
 @Composable fun Screen() {
     val s = shown.value
     println("screen")
@@ -64,6 +72,7 @@ class OpHost(val tag: String) {
     context(s) {
         show(1)
         forward(3)
+        println("directprop $propLen")
         readPropOnly()
         readMemPropOnly(holder)
         readLocalHolder(localHolder)
@@ -83,10 +92,12 @@ class OpHost(val tag: String) {
     }
     OpHost(s).showOp(v)
     context("same") {
+        LabelHost(s).showLabel()
         show(2)
         with(M(7)) { "x".f(1, 2, 3, 4, 5, 6, 7) }
         with(openM) { "x".f11(1, 2, 3, 4, 5, 6, 7) }
         println("xy".bigProp)
+        println("bigtop $bigTopProp")
         println("gbp ${gbp.p}")
     }
     context("same", 9) {
@@ -282,3 +293,6 @@ open class OpenVal {
 
 context(c1: String, c2: String, c3: String, c4: String, c5: String, c6: String, c7: String, c8: String, c9: String, c10: String)
 @get:Composable val String.bigProp: Int get() = c1.length + this.length
+
+context(c1: String, c2: String, c3: String, c4: String, c5: String, c6: String, c7: String, c8: String, c9: String, c10: String, c11: String)
+@get:Composable val bigTopProp: Int get() = c1.length + c11.length

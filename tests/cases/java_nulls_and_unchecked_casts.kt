@@ -459,6 +459,8 @@ fun loadNothingElvis(ok: Boolean): Int {
     null ?: (if (!ok) throw IllegalStateException("not ok") else J.get())
     return 7
 }
+fun anyFromNothing(): Any = J.get<Nothing>()
+fun strFromNothing(): String = J.get<Nothing>()
 suspend fun suspRead(x: Nothing) = h(x)
 suspend fun suspUnread(x: Nothing) = "suspUnread"
 suspend fun suspAbsurd(x: Nothing): Nothing = x
@@ -532,5 +534,7 @@ fun main() {
         runSafe("loadNothingWhen($tag)") { loadNothingWhen(true) }
         runSafe("loadNothingTry($tag)") { loadNothingTry(true) }
         runSafe("loadNothingElvis($tag)") { loadNothingElvis(true) }
+        runSafe("anyFromNothing($tag)") { anyFromNothing() }
+        runSafe("strFromNothing($tag)") { strFromNothing() }
     }
 }

@@ -129,10 +129,11 @@ finish the call and report the error. They solve each branch of a tree alone, as
 `open_join` puts off what the branches have in common until each has its type. These calls
 are left to them:
 
-- calls with a collection literal or a name that only its type explains in an argument, and calls
-  inside a builder's lambda
+- calls with a collection literal or a name that only its type explains in an argument
+- calls in a builder's lambda whose function a lambda or a reference decides, and all others in that
+  lambda then, see "Builder inference"
 - calls with a lambda that gives a collection literal or, with `return@label`, a lambda, is for a
-  `@NoInfer` type, a builder or a functional interface with a composable method, and calls with an
+  `@NoInfer` type or a functional interface with a composable method, and calls with an
   anonymous function that has a name or is a `suspend fun`
 - calls whose lambda ends in branches and chooses an overload for a `Long`, as in
   `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
@@ -174,61 +175,38 @@ These trees keep the old rules alive, such as `own_lits` and `unhint_lits` in
 `literal_retyping.blood`. `tests/cases/literals_beside_a_generic_call.kt` fails without
 them. They can go when calls and lambdas move over.
 
-## Plan for builder inference
+## Builder inference
 
 A lambda such as the one of `buildList { add(1) }` is checked while a type variable in its
-parameters or receiver isn't solved yet. K2 calls this PCLA. It is not in the engine yet.
-This is how it should fit in. The K2 names are in `ConstraintSystemCompleter.kt` and
-`FirPCLAInferenceSession.kt`.
+parameters or receiver isn't solved yet. K2 calls this PCLA (`ConstraintSystemCompleter.kt`,
+`FirPCLAInferenceSession.kt`).
 
-**In `completion.blood`**
+**In `compiler/infer`:** `System.complete` hands out such a lambda when nothing else can go on, and
+`Solver.in_builder` says that its types are open. The call waits then. The calls in the body are
+opened in the same solver. One that mentions an outer variable stays unsolved and is finished with
+the waiting call, and any other is solved on its own. A member of a value whose type is a variable
+needs a type at once: `Solver.receiver_type` ([early.blood](../compiler/infer/early.blood)) takes what
+is known so far and makes the variable equal to it.
 
-- `Step` gets a case for it, say `Builder { i }`. `System.complete` returns it where its loop
-  now breaks because no variable is ready (K2's stage 7, `tryToCompleteWithPCLA`): for the
-  first waiting lambda, not a reference, whose `inputs` still mention an unsolved variable.
-  That is after `next_known`, `revise`, `next_input`, `next_open` and `next_ready` and before
-  `fail_unknown`. A partial completion never returns it.
-- `Extent` gets a third case for a call in such a body that uses a variable from outside
-  (`PCLA_POSTPONED_CALL`). Like `Full` it asks for the body of every lambda. Unlike `Full` it
-  settles no fork and reports no variable as unknown. `extent == .Full` is compared in several
-  places, so each needs a decision. A `match` finds them.
+**In `compiler/check`:** [shared_solver.blood](../compiler/check/shared_solver.blood) keeps the solver
+while the body is checked, in a `StubRun`. The checker sees the variables as type parameters,
+*stubs*. What it says of a stub (`T <: String` for an argument) goes to the solver as a constraint. An integer
+literal goes there with its open type, so that the 2 of `buildList { add(3L); add(2) }` is a Long.
+Branches with a stub are joined by a variable of their own. At the end the stubs in the tree are
+replaced by their types.
 
-**In `lambdas.blood`**
+If the solver has no answer or finds something wrong, the run is *lost*: all of the builder's
+call is undone, and the older rules check it from the start and report the errors. They are
+`pcla*.blood` and the other `builder_*.blood`. They miss some errors with captured types, so those that
+the inference found for sure are kept and reported if the older rules find nothing. `KC_PCLA_DEBUG=1` prints why. Of JetBrains' 620 files with
+builders 70 lose the run. The valid ones do in these places:
 
-- `Solver.next_stop` in `calls.blood` hands the lambda to `Solver.pause`, as it does for a
-  `Body`. `settle_inputs` must then leave the unsolved variables in place, and
-  `check_unwritten` must not refuse them. The comment of `Solver.inputs` promises final types,
-  which no longer holds.
-- `Solver.next_body` stays the only way to ask for a body. The caller has to know that the
-  types are open, so it needs a question such as `Solver.is_builder(lambda)`.
-- A call in the body that uses an outer variable stays unsolved. The paused call keeps a list
-  of them, and `Solver.add_unsolved` has to visit it, so that their variables and lambdas take
-  part when `Solver.answer` goes on. `Solver.finish_lambda` finishes them.
-- A call that uses no outer variable is solved on its own as today
-  (`mightBeAnalyzedAndCompletedIndependently`).
-- `System.set_aside` hides the faults and forks of the outer call from the body. Check whether
-  that is still right for forks when the body adds to the outer variables.
-- Member access on a value whose type is a variable needs a type at once. K2 solves the
-  variable then with what it knows and adds that as an equality
-  (`getAndSemiFixCurrentResultIfTypeVariable`). This needs a function of its own that can also
-  answer that nothing is known.
-
-**What doesn't change**
-
-- A body is checked once. Its types may mention variables until the outer call is done, and
-  are then replaced, not inferred again.
-- A trial undoes everything, also what a body added to the outer variables.
-- Until the checker asks for it, the engine alone uses this. The checker keeps its own builder
-  inference (`stub_inference` in `compiler/check`) and never sees an open type. The step that
-  connects it converts such types in `infertypes.blood`.
-
-The tests belong in `lambdas_tests.blood`, in the notation used there. kotlinc 2.5.0 decides
-what is right, not its source, which can be of another version.
+- a call in the body whose function a lambda or a reference decides, `flatMap { x }` or `implement(Name, ::name)`
+- a lambda in a builder's body whose value is an intersection, or that a smart cast gives several types
 
 ## Left out for now
 
-Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
-They are refused. Also raw and dynamic types,
+Raw and dynamic types,
 solving a variable by a bound that names it (`T : Comparable<T>`) and warnings
 about empty intersections. Comments marked `shortcut:` name the places in the
 code.
@@ -325,7 +303,6 @@ program shows the cause.
 | 2 | `if (this is String) run(n) as V` with extensions `run` of `String`, `List` and `Map` |
 | 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
 | 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
-| 6 | `buildList { add(2L); val y = if (size == 1) put(1) else 3L }` for a `put(E): E` of a `MutableList<E>`: the `1` is a `Long` in kotlinc |
 
 ## Has to work before calls are connected
 
@@ -338,7 +315,6 @@ These valid programs are refused. The old checker accepts those marked "main".
       kotlinc takes depends on the order in which it solves the variables.
 - [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
       doesn't compile either.
-- [ ] Lambdas whose parameters only the body determines, as in `buildList { add(1) }`.
 - [ ] Raw and dynamic types, see "Left out for now".
 - [ ] A call with two lambdas, of which one is passed for a type variable and the other
       decides between the overloads.
@@ -380,11 +356,12 @@ written against the rules.
 | `fun f(): Nothing = error(null)` | refuses it | accepted | The step for overloads: `null` for an `Any`, in a call that isn't generic |
 | `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
 | `same({ x: String -> println(x) }, { s })` for a `same(f: (T) -> Unit, g: () -> T)`, where `s` is a `String?` and the call also has a type from Java | refuses it | accepted, fails when it runs | The step that reports the inference's errors. Until then only types that never fit are reported, as for `{ "a" }`, not a function, another number or a null beside a type from Java |
-| `over(1, { x: Int -> println(x) }, { "a" })` with a second `over` for a String, or `same({ x: Int -> println(x) }, { "a" })` in the lambda of a `buildList` without type arguments | refuses them | accepted, fails when it runs | The steps for overloads and builders: the older rules finish these calls alone |
+| `over(1, { x: Int -> println(x) }, { "a" })` with a second `over` for a String, or `same({ x: Int -> println(x) }, { "a" })` in the lambda of a `buildList` without type arguments | refuses them | accepted, fails when it runs | The step that reports the inference's errors: the older rules finish these calls alone |
 | `same({ x: MutableList<Any> -> x.add("") }, { mutableListOf<Int>(1) })`, also with an `in` instead of an invariant type argument | refuses it | accepted | The step that reports the inference's errors. Some calls are typed before the type that is expected of them is known: those in `return@label f()`, `run { return@run f() }` and `f()!!` and those with a lambda without types. So the type arguments of a call aren't certain |
 | `same({ x: Byte? -> println(x) }, { 1 + 2 })`, also for a `Long`, a `Long?` or an unsigned number | refuses it | accepted, fails when it runs | The same step and for the same reason: an `Int` can still be a literal of another type |
 | `same({ x: U -> println(x) }, { 1 })` for a `<U : A>` | refuses it | accepted | The step that reports the inference's errors: the older rules give the literal the type `U` |
 | `id(name ?: same({ x: Int -> println(x) }, { "a" }))` for a `String?` | refuses it | accepted, fails when it runs | The step that reports the inference's errors: the call around the `?:` is finished by the older rules |
+| `buildList { add(1); addAll(list + first()) }` for a `list: List<Int>` | accepts it | refused | The step for overloads: which `plus` takes a builder's variable is chosen by the older rules |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
 | `id(En::compareTo)` for an enum `En` | accepts it | refused, ambiguous | Nothing here: the checker has no type for what these name |
 | `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |
@@ -399,7 +376,6 @@ written against the rules.
 | `feed(box) { x: Any -> … }` for a `Box<in Number>`, and `show(b.f, b.v)` for a `b: S<out Box<out Number>>` | refuses them | accepted, and they're safe | The step that reports the inference's errors |
 | `pipe({ s.v }, s::take)` for an `s: S<*>` with a `val v: T` and a `fun take(x: T)` | accepts it | refused | The step for the errors: the reference is checked with the checker's own types |
 | `f.convert(f.value)` for an `f: Field<*>` with a `val convert: (T) -> T` | accepts it | refused | The step that removes the older rules: calls without type parameters of their own don't go through the inference |
-| `give(s.box, s.other::get)` for an `s: S<*>` with a `val other: Box<T>` | accepts it | refused, `{ s.other.get() }` works | The step for the errors: a reference is only read from a variable |
 | `give(s.box, run { s::v })` for an `s: S<*>` | accepts it | refused, `run { s.v }` and `give(s.box, s::v)` work | The step in which the inference chooses overloads: the reference is checked before the call around it is read |
 | `show(n.s.f, n.s.v)` for an `n: N<*>` with a `val s: S<T>` | accepts it | refused | The step that removes the older rules |
 | `s.ml.addAll(s.l)` for an `s: S<*>` with a `val ml: MutableList<T>` and a `val l: List<T>`, outside a lambda that takes `s.ml` | accepts it | refused | Nothing here: both are read from one value, and a member that isn't generic is checked against the declared type |
@@ -421,8 +397,17 @@ written against the rules.
 | `ArrayList(listOf(l, 1))` for a `Long?` where a `List<Long>` is expected, and for a `List<String>` `if (c) ArrayList(listOf("a")) else ArrayList(nn)`, `ArrayList(listOf("a".takeIf { c }))` and `id(Vector(Vector(nn)))` | refuses them | accepted | The type of such a call is lost where Java's type arguments can be null or not |
 | `ArrayList(listOf(1, null))` where a `List<Any>` is expected, and `ArrayList(if (c) ArrayList(nn) else nn)` for a `List<String>` | accepts them, but not `ArrayList(listOf(1.0, null))` or `ArrayList(if (c) nn else nn)` | refused | The same |
 | `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
-| `takes(run { buildList { add(System.getProperty(k)) } })` for a `takes(l: List<String>)`, and where a `List<String>` is expected `xs.flatMap { buildList { add(System.getProperty(k)) } }`, `n ?: run { buildList { … } }`, `map.getOrElse("a") { buildList { … } }` and `two({ list }, { buildList { … } })` | throws for a null | adds the null | The step for builders: the lambda is checked before the function is chosen that takes its result |
-| `val r = n ?: run { buildList { add(1) } }` for an `n: List<String>?`, and `run { last { add("a"); println(last().length) }!! }` for a `fun <E> last(f: MutableList<E>.() -> Unit): E` where a `String` is expected | refuses them | accepted | The same step: `add` and `last` know the type that is expected of the call |
+| `val r: List<String> = xs.flatMap { buildList { add(System.getProperty(k)) } }` | throws for a null | adds the null | The step for overloads: the lambda is checked before `flatMap` is chosen |
+| `val r = n ?: run { buildList { add(1) } }` for an `n: List<String>?`, and `run { last { add("a"); println(last().length) }!! }` for a `fun <E> last(f: MutableList<E>.() -> Unit): E` where a `String` is expected | refuses them | accepted | The step that reports the inference's errors: it finds them, and the older rules, which check the call again, don't |
+| `mk { give(b) { mat() }; yield(1) }` for a `b: Box<out Number>`, a `give(b: Box<T>, f: () -> T)` and a builder with `yield(x: T)` and `mat(): T`, and `m.replaceAll { mk { yield(it) } }` for an `m: MutableList<*>` | refuses them | accepted, the first one is unsafe | The step that reports the inference's errors: the variable is solved after the lambda is checked |
+| `buildList { add("a"); give(b, this::first) }` for a `b: Box<*>` and a `give(b: Box<T>, f: () -> T)` | refuses it, also with `it::first` or `first()::length` | accepted, fails when the value is read | The step that reports the inference's errors: the older rules take the reference |
+| `b.op { 3 }` for a `b: Box<in Int>` and an `op(o: Op<T>)` with a functional interface `Op<T>` that takes and gives a `T`, and `m.replaceAll { 3 }` for an `m: MutableList<in Int>` | accepts them | refused | The step that removes the older rules: the lambda has to have the types of the inference |
+| `buildList { add("a"); println(listOf("b") + first()) }`, and `buildList { add(listOf("a")); println(asSequence().flatten()) }` | accepts them | refused: code generation failed, and an ambiguous call | The step for overloads: which `plus` or `flatten` takes a builder's variable is chosen by the older rules |
+| `buildList { add("a"); forEach { println(it) }; add(1) }` | accepts it | refused, the lambda makes the elements Strings | The step for overloads: only a lambda whose result chooses the function, as that of `flatMap`, fixes the variable for its parameter in K2. The older rules do it for each |
+| `buildList { add("n"); b.lists { l -> buildList { addAll(l) } } }` for a `b: Box<out Number>` and a `lists(f: (List<T>) -> List<T>)` of `Box`, and `with(anys) { with(strings) { addAll(listOf(3)) } }` | adds to the outer list, as the inner one takes `Nothing` or Strings | refused. The first one was accepted before and added to the inner list | The step for overloads: a receiver none of whose overloads fits has to give way to the next one |
+| `buildList { addAll(listOf(2)); add(3L) }` | the 2 is a `Long` | the 2 is an `Int` | The step for overloads: `addAll` is chosen first |
+| `buildList { add(some(false) ?: run { "a" }) }` for a `fun <T> some(b: Boolean): T?` | accepts it | refused, no type for `T` | The same step |
+| `buildMap { put("a", 1); entries.map { (k, v) -> k } }` | refuses it, as the type of the pair isn't known yet | accepted, with the right types | Nothing here |
 
 ## Tests
 

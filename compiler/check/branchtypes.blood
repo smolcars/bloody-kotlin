@@ -54,6 +54,8 @@ struct BranchReading {
     values: Vec<ReadValue> = []
     /// The lambdas whose results were found wrong, each with the first of these faults and the one after the last
     results: Vec<(u64, u64, syntax.LambdaPtr)> = []
+    /// Whether the bodies of builders' lambdas can be checked for the inference.
+    can_build: bool = false
     /// Whether something is wrong before the body of a lambda is due, so that it isn't checked.
     is_faulty: bool = false
     /// What is expected of calls that are still open
@@ -391,9 +393,9 @@ pub fn ends_in_long(x: syntax.Node) -> bool needs { arena.Memory } {
 /// `note_argument` was called for it.
 pub fn CheckerPtr.branch_type(c: CheckerPtr, x: syntax.Node, want: types.Type, t: types.Type, errors: i64, given: bool) -> types.Type needs { arena.Memory } {
     let argument = c.get().checking.ela_arg == .Some(x)
-    if c.get().diagnostics.errs.len() != errors || t.kind == .Invalid || !c.is_closed(x) {
-        return t
-    }
+    if c.get().diagnostics.errs.len() != errors || t.kind == .Invalid { return t }
+    if c.shared_run() is .Some(run) && run.get().has_joined { return c.shared_branches(run, x, if argument { check.NO_WANT } else { want }, t) }
+    if !c.is_closed(x) { return t }
     // What a call infers its type variables from is typed with the call.
     if argument && (want.kind == .Invalid || c.get().checking.open_arg) || want.has_vars() {
         return c.passed_number_type(x, t, errors)
@@ -562,7 +564,7 @@ fn CheckerPtr.branch_operand(c: CheckerPtr, mut v: infer.Solver, value: BranchVa
     let x = check.uncheck(written_x)
     if read.root.is_none() { read.root = .Some(x) }
     let .Some(found) = c.branching(x) else {
-        if call_behind(x) is .Some(call) && syntax.node(x).type().has_vars() {
+        if call_behind(x) is .Some(call) && c.has_open_variable(syntax.node(x).type()) {
             if c.call_notes().get().functions.find(call) is .Some(cd) {
                 // The receiver of `a?.first()` decides whether that can be null.
                 let t = syntax.node(x).type()
@@ -681,7 +683,7 @@ priv fn is_unsigned(x: syntax.Node) -> bool needs { arena.Memory } {
 }
 
 /// The type of a leaf. A literal's is still open.
-priv fn branch_leaf(mut arena: infer.Types, x: syntax.Node, mut odd: bool) -> infer.TypeId needs { arena.Memory } {
+fn branch_leaf(mut arena: infer.Types, x: syntax.Node, mut odd: bool) -> infer.TypeId needs { arena.Memory } {
     if unsigned_operator(x) { return arena.integer_operator(true) }
     let .Some(literal) = branch_literal(x) else { return to_infer(mut arena, syntax.node(x).type(), mut odd) }
     if literal.get().arith {
@@ -697,10 +699,26 @@ priv fn branch_leaf(mut arena: infer.Types, x: syntax.Node, mut odd: bool) -> in
 /// type for one.
 fn CheckerPtr.take_types(c: CheckerPtr, mut v: infer.Solver, parts: [BranchPart]) -> bool needs { arena.Memory } {
     let found: Vec<types.Type> = []
+    let open: Vec<(syntax.Node, types.Type)> = []
     for part in parts {
+        if part.result is .Literal { call, i } && v.system.types.is_shared {
+            let wanted = v.wanted_type(call, i)
+            if v.system.types.has_var(wanted) {
+                // Its type is known once the builder around it is solved.
+                if unsigned_operator(part.tree()) { return false }
+                open.push((rt.known(part.value.x, "literal"), from_infer(c, mut v.system.types, wanted) ?? { return false }))
+                found.push(syntax.node(part.tree()).type())
+                continue
+            }
+        }
         let ty = match part.result {
             .Whole { call } => v.known_type_of(.Call { call })
-            .Literal { call, i } => v.type_of(v.operands(call)[i])
+            .Literal { call, i } => {
+                // It stays open while the call around it does.
+                let own = v.type_of(v.operands(call)[i])
+                let wanted: Option<infer.TypeId> = if v.system.types.is_shared { .Some(v.wanted_type(call, i)) } else { .None }
+                v.system.types.settle_literal(own, wanted)
+            }
         }
         // shortcut: kotlinc's program throws where an operator of unsigned literals is a ULong.
         // The older rules decide then, until an operator can be typed again.
@@ -720,7 +738,22 @@ fn CheckerPtr.take_types(c: CheckerPtr, mut v: infer.Solver, parts: [BranchPart]
     for i in 0..parts.len() {
         c.take_type(parts[i].value, found[i], parts[i].result is .Literal { .. })
     }
+    if c.shared_run() is .Some(run) { for literal in open { run.update { it => it.literals = run.get().literals.with(literal) } } }
     true
+}
+
+/// Drops the older rules' types of the branches among `parts`, which would be written again once the builder around the call of the system is solved.
+fn SystemPtr.keep_types_of(s: check.SystemPtr, parts: [BranchPart]) needs { arena.Memory } {
+    if parts.is_empty() || !s.get().fixups.any_match({ fixup => types_one_of(fixup, parts) }) { return }
+    s.update { it => it.fixups = s.get().fixups.duplicate().remove_matching({ fixup => types_one_of(fixup, parts) }) }
+}
+
+priv fn types_one_of(fixup: check.Fixup, parts: [BranchPart]) -> bool needs { arena.Memory } {
+    match fixup {
+        .TypeOf(x, _) => parts.any({ part => part.tree() == check.uncheck(x) })
+        .UnlessStale(_, _, _, other) => types_one_of(other.get(), parts)
+        _ => false
+    }
 }
 
 /// Whether every way through `x` jumps, once the parts of `x` have their types. It stays

@@ -1,0 +1,455 @@
+/// Lets the inference in infer/ solve the calls of builders, such as `buildList { add(1) }`, with those in their lambdas: K2's PCLA. While the body of such a lambda is
+/// checked, the solver of the builder's call waits in a `StubRun`. The checker sees its variables as type parameters, stubs, and what the body does with values of such a
+/// type goes to the solver. Once the call is solved, their types are written into what the check left.
+///
+/// If the inference has no counterpart for something, or finds something wrong, the run is lost. The older rules then check the lambdas again, see `builder_lambdas.blood`.
+namespace check
+
+/// Whether the inference in infer/ solves the run.
+fn StubRunPtr.is_shared(r: check.StubRunPtr) -> bool needs { arena.Memory } { r.get().solver.exists() }
+
+/// The run that the inference solves around the code, if it hasn't given up.
+fn CheckerPtr.shared_run(c: check.CheckerPtr) -> Option<check.StubRunPtr> needs { arena.Memory } {
+    let .Some(run) = c.get().builders.shared else { return .None }
+    if run.get().is_lost { .None } else { .Some(run) }
+}
+
+/// Whether the older rules check the body of a builder's lambda.
+fn CheckerPtr.in_older_builder(c: check.CheckerPtr) -> bool needs { arena.Memory } { c.in_builder() && c.shared_run().is_none() }
+
+/// Leaves the builder's call to the older rules, because of what `why` names for `$KC_PCLA_DEBUG`.
+fn StubRunPtr.lose(r: check.StubRunPtr, why: str) needs { arena.Memory } {
+    check.pcla_log("PCLA lost: $why\n")
+    if !r.get().is_lost && r.get().knows_captured { r.keep_faults(r.get().errors) }
+    r.update { it => it.is_lost = true }
+}
+
+/// Keeps what was reported since there were `errors` as the run's `faults`, if it's wrong whatever the variables become.
+fn StubRunPtr.keep_faults(r: check.StubRunPtr, errors: i64) needs { arena.Memory } {
+    let faults = r.get().faults
+    let c = r.get().s.get().c
+    let found = c.get().diagnostics.errs.from(errors).duplicate().remove_matching({ e => faults.contains(e) || c.is_about_variable(e) })
+    if found.len() > 0 { r.update { it => it.faults = faults.with_all(found) } }
+}
+
+/// A stub for a variable that a type of the inference mentions, or None if no builder's lambda is checked for it.
+fn CheckerPtr.new_shared_variable(c: check.CheckerPtr) -> Option<types.TypeParamSymPtr> needs { arena.Memory } {
+    let run = c.shared_run() ?? { return .None }
+    let stub = types.TypeParamSymPtr.new_(types.TypeParamSym { name: arena.text("T") })
+    c.get().builders.stubs.set(stub, run)
+    run.update { it => it.extra = run.get().extra.with(stub) }
+    .Some(stub)
+}
+
+/// Starts the run for the builder's call with the system `sys`, unless there's one around it. None if the older rules check a builder around it.
+fn CheckerPtr.start_shared(c: check.CheckerPtr, sys: check.SystemPtr) -> Option<check.StubRunPtr> needs { arena.Memory } {
+    if c.get().builders.shared is .Some(_) { return c.shared_run() }
+    if c.in_builder() { return .None }
+    c.update { it => it.builders.stubs.make() }
+    let run = check.StubRunPtr.new_(check.StubRun { s: sys, depth: c.get().builders.depth, errors: c.get().diagnostics.errs.len(), solver: rt.Held.new<infer.Solver>() })
+    c.update { it => it.builders.shared = .Some(run) }
+    .Some(run)
+}
+
+/// Ends the run: its stubs mean nothing anymore.
+fn CheckerPtr.end_shared(c: check.CheckerPtr) needs { arena.Memory } {
+    let run = c.get().builders.shared ?? { return }
+    let _ = run.get().solver.take()
+    if run.get().is_lost {
+        for l in run.get().checked.view() {
+            c.call_notes().get().bodies.remove(l)
+            c.get().checked_lambdas.remove(l)
+            c.call_notes().get().inferred.remove(l)
+        }
+    }
+    for stub in run.get().extra.view() { c.get().builders.stubs.remove(stub) }
+    c.update { it => it.builders.shared = .None }
+}
+
+/// Those of the `faults` of the run, if there is one, that nothing has taken back.
+fn CheckerPtr.faults_of_run(c: check.CheckerPtr) -> arena.Row<syntax.ErrorPtr> needs { arena.Memory } {
+    let run = c.get().builders.shared ?? { return arena.Row<syntax.ErrorPtr> {} }
+    let faults = run.get().faults
+    if faults.len() == 0 { faults } else { faults.duplicate().remove_matching({ e => !c.get().diagnostics.errs.any_match({ reported => reported == e }) }) }
+}
+
+/// Ends the run, if there still is one: its builder's call isn't solved.
+fn CheckerPtr.close_shared(c: check.CheckerPtr) needs { arena.Memory } {
+    if c.get().builders.shared is .Some(run) { run.lose("the builder's call isn't solved") }
+    c.end_shared()
+}
+
+/// What `work` finds with the run's solver, which gets what the body said before and what has to do with `sys`, the system of the calls that `what` names. None loses the run.
+fn StubRunPtr.solve_with_it(r: check.StubRunPtr, sys: check.SystemPtr, what: str, work: (mut infer.Solver) -> Option<types.Type>) -> Option<types.Type> needs { arena.Memory } {
+    let v = r.get().solver.take() ?? {
+        r.lose("$what while another call is solved")
+        return .None
+    }
+    r.give_constraints(mut v)
+    let found = work(mut v)
+    v.system.types.is_shared = false
+    r.update { it => it.has_joined = false }
+    if found.is_none() { r.lose("$what that the inference can't solve") }
+    r.give_constraints(mut v)
+    if found.is_some() { r.settle_waiting(mut v, sys) }
+    r.get().solver.put(move v)
+    found
+}
+
+/// Has `work` run while the checker can use `v`, the run's solver.
+fn StubRunPtr.lend<T>(r: check.StubRunPtr, mut v: infer.Solver, work: () -> T) -> T needs { arena.Memory } {
+    r.get().solver.put(std.mem.replace(mut v, infer.Solver.new()))
+    let made = work()
+    if r.get().solver.take() is .Some(own) { v = move own } else { r.lose("no solver") }
+    made
+}
+
+/// Notes that the body of `l`, which takes `inputs`, is checked for the run. The variables of a builder's lambda are its own.
+fn StubRunPtr.note_lambda(r: check.StubRunPtr, l: syntax.LambdaPtr, inputs: arena.Row<types.Type>, is_builder: bool) needs { arena.Memory } {
+    if r.get().checking.len() == 0 { r.update { it => it.outer_lambdas = r.get().outer_lambdas.with(l) } }
+    r.update { it => it.checked = r.get().checked.with(l) }
+    if !is_builder { return }
+    for input in inputs.view() {
+        let _ = input.has({ part =>
+            if part.kind == .TypeVar && !r.is_own(part.param()) { r.update { it => it.vars = r.get().vars.with(part.param()) } }
+            false
+        })
+    }
+}
+
+/// Has `work` check the body of `l` for the run.
+fn CheckerPtr.check_in_run(c: check.CheckerPtr, run: check.StubRunPtr, l: syntax.LambdaPtr, work: () -> types.Type) -> types.Type needs { arena.Memory } {
+    let (runs, checking) = (c.get().builders.runs, run.get().checking)
+    c.update { it => it.builders.runs = runs.with(run) }
+    run.update { it => it.checking = checking.with(l) }
+    let value = work()
+    c.update { it => it.builders.runs = runs }
+    run.update { it => it.checking = checking }
+    value
+}
+
+/// Logs why the inference can't solve the call `x`, if it's one of a builder.
+fn CheckerPtr.log_unsolved(c: check.CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, why: str) needs { arena.Memory } {
+    if c.get().builders.shared.is_none() || !check.PCLA_DEBUG.get() { return }
+    check.pcla_log("PCLA unsolved at ${syntax.node(x.as_node()).pos().line}: $why\n")
+    for fault in v.system.faults().to_vec() {
+        let said = match fault {
+            .Mismatch { lower, upper, .. } => "${c.shown_or_unknown(mut v, lower)} <: ${c.shown_or_unknown(mut v, upper)}"
+            .OutOfBound { ty, .. } => "${c.shown_or_unknown(mut v, ty)} is out of a bound"
+            .Unknown { .. } => "an unknown variable"
+            .LambdaShape { expected } => "a lambda for ${c.shown_or_unknown(mut v, expected)}"
+            .Reference { expected } => "a reference for ${c.shown_or_unknown(mut v, expected)}"
+            .NoInput { .. } => "no input"
+            .BrokenType { .. } | .EscapingCapture { .. } => "a broken type"
+        }
+        check.pcla_log("  $said\n")
+    }
+}
+
+priv fn CheckerPtr.shown_or_unknown(c: check.CheckerPtr, mut v: infer.Solver, ty: infer.TypeId) -> str needs { arena.Memory } {
+    if from_infer(c, mut v.system.types, ty) is .Some(t) { t.string().to_str() } else { "?" }
+}
+
+// What the body says of the variables
+
+/// Requires `t <: u`, and returns whether that can be. In a trial, which can take it back, the solver gets it later.
+fn StubRunPtr.add_shared(r: check.StubRunPtr, t: types.Type, u: types.Type) -> bool needs { arena.Memory } {
+    if r.get().is_lost { return true }
+    let .Some(v) = r.get().solver.take() else {
+        // It is solving a call.
+        r.update { it => it.cons = r.get().cons.with([t, u]) }
+        return true
+    }
+    let fits = r.admit(mut v, t, u)
+    r.get().solver.put(move v)
+    if !fits { check.pcla_log("PCLA ${t.string().to_str()} <: ${u.string().to_str()} rejected\n") }
+    fits
+}
+
+priv fn StubRunPtr.admit(r: check.StubRunPtr, mut v: infer.Solver, t: types.Type, u: types.Type) -> bool needs { arena.Memory } {
+    let c = r.get().s.get().c
+    if r.get().trials == 0 {
+        r.give_constraints(mut v)
+        if r.get().is_lost { return true }
+        if r.waits_for_call(t, u) { return true }
+        let (lower, upper) = r.read_constraint(mut v, t, u) ?? { return true }
+        return v.system.allow(lower, upper, .Argument)
+    }
+    if c.has_open_variable(t) || c.has_open_variable(u) {
+        r.update { it => it.cons = r.get().cons.with([t, u]) }
+        return true
+    }
+    let claims: Vec<(infer.TypeId, infer.TypeId)> = []
+    for k in r.get().cons.from(r.get().given).view() { if !c.has_open_variable(k[0]) && !c.has_open_variable(k[1]) { claims.push(r.read_constraint(mut v, k[0], k[1]) ?? { return true }) } }
+    claims.push(r.read_constraint(mut v, t, u) ?? { return true })
+    let trial = v.system.begin()
+    for (lower, upper) in claims { v.system.require(lower, upper, .Argument) }
+    let fits = !v.system.contradicts()
+    v.system.roll_back(move trial)
+    if fits { r.update { it => it.cons = r.get().cons.with([t, u]) } }
+    fits
+}
+
+/// Whether `t` has a variable of a call that isn't solved yet.
+fn CheckerPtr.has_open_variable(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    t.has({ part => part.kind == .TypeVar && !c.is_stub(part) })
+}
+
+/// Whether `t <: u` has to do with a call that isn't solved yet, as the `to` of `add(1 to "a")`. Then `settle_waiting` gives it to the solver.
+priv fn StubRunPtr.waits_for_call(r: check.StubRunPtr, t: types.Type, u: types.Type) -> bool needs { arena.Memory } {
+    let c = r.get().s.get().c
+    if !c.has_open_variable(t) && !c.has_open_variable(u) { return false }
+    r.update { it => it.waiting = r.get().waiting.with([t, u]) }
+    true
+}
+
+/// Gives `v`, the run's solver, the constraints that waited for the call with the system `sys`, which is solved.
+fn StubRunPtr.settle_waiting(r: check.StubRunPtr, mut v: infer.Solver, sys: check.SystemPtr) needs { arena.Memory } {
+    let waiting = r.get().waiting
+    r.update { it => it.waiting = arena.Row {} }
+    for k in waiting.view() {
+        let (t, u) = (sys.apply(k[0]), sys.apply(k[1]))
+        if r.waits_for_call(t, u) { continue }
+        let (lower, upper) = r.read_constraint(mut v, t, u) ?? { return }
+        if !v.system.allow(lower, upper, .Argument) { r.lose("${t.string().to_str()} <: ${u.string().to_str()} once its call is solved") }
+    }
+}
+
+/// Whether `x` is one of integer literals only and is passed for a `want`, a stub of a run that the inference solves. They are of any type then that it finds, as the 2 of `buildList { add(1L); add(2) }`.
+fn CheckerPtr.passes_literals(c: check.CheckerPtr, x: syntax.Node, want: types.Type) -> bool needs { arena.Memory } {
+    let run = c.stub(want.flex()) ?? { return false }
+    let value = check.uncheck(x)
+    if !run.is_shared() || run.get().is_lost || !check.lit_value(.Some(value)) { return false }
+    let literals = lit_leaves(.Some(value))
+    if literals.len() == 0 || literals.any_match({ literal => literal.long() || literal.get().unsigned }) { return false }
+    for literal in literals.view() { if !run.add(types.var_type(run.literal_stub(literal)), want) { return false } }
+    if check.lit_null(.Some(value)) && !run.add(types.NULL_TYPE, want) { return false }
+    run.update { it => it.literals = run.get().literals.with((x, want)) }
+    true
+}
+
+priv fn StubRunPtr.literal_stub(r: check.StubRunPtr, literal: syntax.IntLitPtr) -> types.TypeParamSymPtr needs { arena.Memory } {
+    for (known, stub) in r.get().literal_stubs.view() { if known == literal { return stub } }
+    let stub = types.TypeParamSymPtr.new_(types.TypeParamSym { name: arena.text("integer literal") })
+    r.get().s.get().c.get().builders.stubs.set(stub, r)
+    r.update { it =>
+        it.extra = it.extra.with(stub)
+        it.literal_stubs = it.literal_stubs.with((literal, stub))
+    }
+    stub
+}
+
+/// The two types for the solver. None if it has none for one, which loses the run.
+priv fn StubRunPtr.read_constraint(r: check.StubRunPtr, mut v: infer.Solver, t: types.Type, u: types.Type) -> Option<(infer.TypeId, infer.TypeId)> needs { arena.Memory } {
+    let odd = false
+    for (literal, stub) in r.get().literal_stubs.from(v.system.types.literals_of_host.len().to_i64()).view() {
+        let ty = branch_leaf(mut v.system.types, literal.as_node(), mut odd)
+        v.system.types.literals_of_host.push((infer.ParamId { raw: stub.h }, ty))
+    }
+    let lower = to_infer(mut v.system.types, t, mut odd)
+    let upper = to_infer(mut v.system.types, u, mut odd)
+    r.get().s.get().c.declare_missing(mut v.system.types, mut odd)
+    if odd {
+        r.lose("a type of a constraint")
+        return .None
+    }
+    .Some((lower, upper))
+}
+
+/// Gives `v`, the run's solver, the constraints that it doesn't have yet. If they contradict the others, the run is lost.
+fn StubRunPtr.give_constraints(r: check.StubRunPtr, mut v: infer.Solver) needs { arena.Memory } {
+    let i = r.get().given
+    while i < r.get().cons.len() && !r.get().is_lost {
+        let k = r.get().cons.at(i)
+        i += 1
+        r.update { it => it.given = i }
+        if r.waits_for_call(k[0], k[1]) { continue }
+        let (lower, upper) = r.read_constraint(mut v, k[0], k[1]) ?? { return }
+        if !v.system.allow(lower, upper, .Argument) { r.lose("${k[0].string().to_str()} <: ${k[1].string().to_str()}") }
+    }
+}
+
+/// Whether the constraints so far give the stub a type from below.
+fn StubRunPtr.has_shared_lower(r: check.StubRunPtr, stub: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let .Some(v) = r.get().solver.take() else { return false }
+    r.give_constraints(mut v)
+    let found = variable_of(v, stub) is .Some(var) && v.system.has_lower(var)
+    r.get().solver.put(move v)
+    found
+}
+
+/// Whether the constraints so far would give the stub a type.
+fn StubRunPtr.has_shared_type(r: check.StubRunPtr, stub: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let .Some(v) = r.get().solver.take() else { return false }
+    r.give_constraints(mut v)
+    let found = variable_of(v, stub) is .Some(var) && v.system.can_settle(var)
+    r.get().solver.put(move v)
+    found
+}
+
+priv fn variable_of(v: infer.Solver, stub: types.TypeParamSymPtr) -> Option<infer.VarId> {
+    if v.system.types.vars_of_host.find({ known => known.1.raw == stub.h }) is .Some((var, _)) { .Some(var) } else { .None }
+}
+
+/// The type whose members a value of the stub's type has: what the solver knows of it so far, which it is from now on. None if that's nothing.
+fn StubRunPtr.shared_type(r: check.StubRunPtr, stub: types.TypeParamSymPtr) -> Option<types.Type> needs { arena.Memory } {
+    if r.get().is_lost { return .None }
+    let .Some(v) = r.get().solver.take() else {
+        r.lose("a member while a call is solved")
+        return .None
+    }
+    r.give_constraints(mut v)
+    let found = Option<types.Type>.None
+    if variable_of(v, stub) is .Some(var) {
+        let own = v.system.types.var(var)
+        let known = v.receiver_type(own)
+        if known != own {
+            found = r.shown_type(mut v, known)
+            if found.is_none() { r.lose("the type of a receiver") }
+        }
+    }
+    r.get().solver.put(move v)
+    found
+}
+
+/// The checker's type for one of `v`, the run's solver, with stubs for its variables.
+fn StubRunPtr.shown_type(r: check.StubRunPtr, mut v: infer.Solver, ty: infer.TypeId) -> Option<types.Type> needs { arena.Memory } {
+    v.system.types.is_shared = true
+    let made = from_infer(r.get().s.get().c, mut v.system.types, ty)
+    v.system.types.is_shared = false
+    made
+}
+
+/// Whether an open variable of `s`, or a bound of one, has to do with a stub.
+fn SystemPtr.depends_on_stub(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    let c = s.get().c
+    s.get().vars.any_match({ v => !v.get().fixed && (v.get().lower.any_match({ bound => c.has_stub(s.apply(bound)) }) || v.get().upper.any_match({ bound => c.has_stub(s.apply(bound)) })) })
+}
+
+/// Whether the system has to do with a stub, and not only because each of its open variables is equal to a type that is known, as the T of `val <T> Box<T>.first: T` read from a `Box<E>`.
+fn SystemPtr.is_open_beside_stubs(s: check.SystemPtr) -> bool needs { arena.Memory } {
+    s.depends_on_stub() && s.get().vars.any_match({ v => !v.get().fixed && !v.get().lower.any_match({ below => v.get().upper.any_match({ above => types.Type.same(below, above) }) }) })
+}
+
+/// Makes the type parameters of a property, for which `inferred` has variables, equal to the stub that is their only bound, as the T of `val <T> List<T>.lastIndex: Int` for a `List<E>`. Only those that its type `result`
+/// doesn't mention: nothing else can bound them, so that nobody sees the difference.
+fn SystemPtr.take_stubs_beside(s: check.SystemPtr, inferred: arena.Table<types.TypeParamSymPtr, types.Arg>, result: types.Type) needs { arena.Memory } {
+    let c = s.get().c
+    let walk = inferred.walk()
+    while walk.next() is .Some((param, argument)) {
+        if check.mentions_param(result, param) || argument.t.kind != .TypeVar { continue }
+        let variable = s.get().by_var.find(argument.t.param()) ?? { continue }
+        let v = variable.get()
+        if v.fixed || v.lower.len() != 1 || v.upper.len() > 0 || !c.is_stub(v.lower.at(0)) { continue }
+        s.sub(argument.t, v.lower.at(0))
+    }
+}
+
+/// Whether the run's solver has to solve the call `x` of the function of `cd` in the system `sys` where a `want` is expected: something in it mentions a stub, or a lambda could.
+fn CheckerPtr.is_shared_call(c: check.CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> bool needs { arena.Memory } {
+    sys.get().lambdas.len() > 0 || c.has_stub(want) || c.has_stub(cd.get().callee.ext) || c.has_stub(open_result(cd)) || sys.depends_on_stub()
+        || cd.get().params.any_match({ p => c.has_stub(p) }) || x.get().args.any_match({ argument => c.has_stub(sys.apply(syntax.node(argument).type())) })
+}
+
+/// Types the tree of `x`, which was checked as `t` where a `want` is expected, with the run's solver: one of its leaves mentions a stub. Returns the type of a variable that `x` is assigned to.
+fn CheckerPtr.shared_branches(c: check.CheckerPtr, run: check.StubRunPtr, x: syntax.Node, want: types.Type, t: types.Type) -> types.Type needs { arena.Memory } {
+    run.solve_with_it(run.get().s, "branches", { mut v => c.solve_branches(mut v, x, want) }) ?? t
+}
+
+priv fn CheckerPtr.solve_branches(c: check.CheckerPtr, mut v: infer.Solver, x: syntax.Node, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+    let read = BranchReading {}
+    let mode: infer.Mode = if want.kind == .Invalid { .Independent } else { .Expected { ty: to_infer(mut v.system.types, want, mut read.odd) } }
+    c.declare_missing(mut v.system.types, mut read.odd)
+    let made = c.branch_operand(mut v, BranchValue { x: .Some(x) }, mode, mut read)
+    if read.odd || !read.references.is_empty() || !v.system.faults().is_empty() { return .None }
+    if mode is .Expected { ty: wanted, .. } {
+        let ty = v.known_type_of(made)
+        if !v.system.allow(ty, wanted, .ExpectedType) { return .None }
+    }
+    v.system.types.is_shared = true
+    if !c.take_types(mut v, read.parts) { return .None }
+    .Some(c.tree_type(mut v, x, made))
+}
+
+// The end of the run
+
+/// Writes the types that `v` found for the stubs into what the checks of the run's lambdas left, and finishes what waited for them. `sys` is the system of the builder's call. Returns false if that
+/// can't be. The run is over then too.
+fn CheckerPtr.finish_shared(c: check.CheckerPtr, mut v: infer.Solver, sys: check.SystemPtr) -> bool needs { arena.Memory } {
+    let run = c.get().builders.shared ?? { return true }
+    let is_finished = !run.get().is_lost && c.write_shared(mut v, run, sys)
+    if !is_finished { run.lose("at the end") }
+    c.end_shared()
+    is_finished
+}
+
+priv fn CheckerPtr.write_shared(c: check.CheckerPtr, mut v: infer.Solver, run: check.StubRunPtr, sys: check.SystemPtr) -> bool needs { arena.Memory } {
+    run.give_constraints(mut v)
+    if run.get().waiting.len() > 0 { run.lose("a constraint of an open call") }
+    if run.get().is_lost || !v.system.faults().is_empty() { return false }
+    let sub = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for (var, param) in v.system.types.vars_of_host.clone() {
+        let ty = v.system.final_solution(var) ?? {
+            check.pcla_log("PCLA a variable isn't solved\n")
+            return false
+        }
+        let t = from_infer(c, mut v.system.types, ty) ?? { return false }
+        sub.set(types.TypeParamSymPtr.of_id(param.raw), types.Arg { t })
+    }
+    let errors = c.get().diagnostics.errs.len()
+    let records = arena.Table.new<u32, syntax.RecordKind>()
+    for l in run.get().outer_lambdas.view() {
+        let why = undecided_node(l)
+        if !why.is_empty() {
+            check.pcla_log("PCLA undecided: ${why.to_str()}\n")
+            return false
+        }
+        // The types first: a fixup reads those of the nodes it checks.
+        let walk = check.pcla_write(l.as_node(), sub).walk()
+        while walk.next() is .Some((h, kind)) { records.set(h, kind) }
+    }
+    for (literal, wanted) in run.get().literals.view() { c.retype_lit_value(literal, types.subst_apply(sub, wanted)) }
+    c.complete_calls(run.get().postponed, sub, records)
+    for l in run.get().outer_lambdas.view() { let _ = check.pcla_write(l.as_node(), sub) }
+    for what in run.get().defers.view() { c.check_again(what, sub) }
+    c.write_facts(records, sub)
+    if c.get().diagnostics.errs.len() > errors { return false }
+    for l in run.get().outer_lambdas.view() {
+        for t in check.pcla_left(l.as_node()).view() { if t.has({ part => part.kind == .TypeVar && c.is_stub(part) && !sub.has(part.param()) }) { return false } }
+    }
+    for l in run.get().outer_lambdas.view() { c.update { it => it.builders.inferred_lambdas.put(l, true) } }
+    c.write_solutions(run, sub)
+    sys.know_stubs(sub)
+    true
+}
+
+/// Writes the types into what the inference noted of the calls and lambdas in the run.
+priv fn CheckerPtr.write_solutions(c: check.CheckerPtr, run: check.StubRunPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    let solved = c.call_notes().get().solved
+    let changed: Vec<(types.TypeParamSymPtr, types.Arg)> = []
+    let walk = solved.walk()
+    while walk.next() is .Some((v, a)) { if a.t.has_vars() { changed.push((v, types.Arg { t: types.subst_apply(sub, a.t), ..a })) } }
+    for (v, a) in changed { solved.set(v, a) }
+    for l in run.get().checked.view() {
+        if c.get().checked_lambdas.find(l) is .Some(value) { c.get().checked_lambdas.set(l, types.subst_apply(sub, value)) }
+        let body = c.call_notes().get().bodies.find(l) ?? { continue }
+        let params = arena.Row<types.Type> {}
+        for p in body.want.params.view() { params.push(types.subst_apply(sub, p)) }
+        body.want.params = params
+        body.want.ret = types.subst_apply(sub, body.want.ret)
+        body.value = types.subst_apply(sub, body.value)
+        body.tail.know_stubs(sub)
+        c.call_notes().get().bodies.set(l, body)
+    }
+}
+
+/// Has `apply` replace the stubs in the types of the system.
+priv fn SystemPtr.know_stubs(s: check.SystemPtr, sub: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    let known: Vec<(types.TypeParamSymPtr, types.Arg)> = []
+    let own = s.get().vals.walk()
+    while own.next() is .Some((v, a)) { if a.t.has_vars() { known.push((v, types.Arg { t: types.subst_apply(sub, a.t), ..a })) } }
+    let walk = sub.walk()
+    while walk.next() is .Some((v, a)) { if s.get().by_var.find(v).is_none() { known.push((v, a)) } }
+    s.update { it => it.vals.make() }
+    for (v, a) in known { s.get().vals.set(v, a) }
+}

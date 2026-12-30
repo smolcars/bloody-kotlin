@@ -353,3 +353,28 @@ fun d(l: List<F<*>>) { var c = l[0]; println(l.map { c = it; id(encode(c.ser, c.
 fun f(l: List<F<*>>) { var c = l[0]; println(l.map { c = it; give(c.box, c::v).v }) }
 fun g(l: List<F<*>>) { var c = l[0]; println(id(run { c = l[1]; encode(c.ser, c.v) })) }
 fun main() { val l = listOf(F(Ser<Int>(), 1, Box(2)), F(Ser<String>(), "a", Box("b"))); a(l); c(l); d(l); f(l); g(l) }
+// CASE: calls that wait for the captured type around them
+class Box<T>(var v: T)
+class S<T>(val v: T, val box: Box<T>) {
+    fun <R> run2(g: (T) -> R) = g(v)
+    fun <R> run5(g: (T) -> R): R = g(v)
+}
+fun <U> give(b: Box<U>, f: () -> U) { b.v = f() }
+fun <U> read(b: Box<U>, f: () -> U): U = b.v
+fun <U> pick(a: U, f: () -> U): List<U> = listOf(a, f())
+fun a(s: Box<String>, p: S<*>) = give(s) { p.run2 { "a" + it } }
+fun b(s: Box<Any?>, p: S<*>) = give(s) { p.run2 { it } }
+fun c(s: Box<in String>, p: S<*>) = give(s) { p.run5 { "c" + it } }
+fun d(p: S<out CharSequence>) = pick(1) { p.run2 { it.length } }
+fun e(p: S<*>) = pick("e") { p.run5 { x -> pick(x) { p.run2 { 2 } } } }
+fun f(p: S<out Number>) = buildList { add(p.run2 { it.toInt() }); addAll(pick(7) { p.run5 { it.toInt() } }) }
+fun g(p: S<*>) = p.run2 { x -> p.run2 { y -> x == y } }
+fun main() {
+    val s = S("text", Box("text"))
+    val strings = Box("")
+    a(strings, s); println(strings.v)
+    val any = Box<Any?>(1)
+    b(any, s); println(any.v)
+    c(any, s); println(any.v)
+    println(d(s)); println(e(s)); println(f(S(2.5, Box(2.5)))); println(g(s))
+}

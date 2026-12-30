@@ -86,6 +86,17 @@ struct Pause {
     extent: Extent
     lambda: LambdaId
     aside: Aside
+    builder: Option<Builder> = Option.None
+}
+
+/// Of a call whose lambda is checked with variables in its parameters that aren't solved. K2 calls
+/// this PCLA, see `docs/fir/pcla.md` in its sources.
+struct Builder {
+    /// How many variables there were when the body began. A call in it doesn't solve those that
+    /// depend on them.
+    outer: u64
+    /// The call's other lambdas that waited then.
+    rest: Vec<LambdaId>
 }
 
 /// A lambda to be passed to a function as an operand.
@@ -196,8 +207,40 @@ pub fn Solver.next_body(v: Solver, call: CallId) -> Option<LambdaId> {
     if count > 0 && v.pauses[count - 1].call == call { .Some(v.pauses[count - 1].lambda) } else { .None }
 }
 
-/// The types of the lambda's parameters, receivers first. They are final from the
-/// time that its body is asked for.
+/// Whether the body of a lambda is checked that has to say what variables in the lambda's
+/// parameters are, also around the current one.
+pub fn Solver.in_builder(v: Solver) -> bool {
+    v.pauses.any({ pause => pause.builder.is_some() })
+}
+
+/// How many variables there were when the body of the innermost such lambda began.
+fn Solver.outer_variables(v: Solver) -> Option<u64> {
+    let found: Option<u64> = .None
+    for pause in v.pauses {
+        if pause.builder is .Some(builder) { found = .Some(builder.outer) }
+    }
+    found
+}
+
+/// The call of the innermost such lambda.
+fn Solver.main_call(v: Solver) -> Option<CallId> {
+    let found: Option<CallId> = .None
+    for pause in v.pauses {
+        if pause.builder.is_some() { found = .Some(pause.call) }
+    }
+    found
+}
+
+/// The type whose members a value of the type `ty` has. In a builder's body it can be a variable,
+/// which is then taken for what is known of it so far. It stays one if nothing is.
+pub fn Solver.receiver_type(mut v: Solver, ty: TypeId) -> TypeId {
+    let known = v.system.resolve(ty)
+    if v.system.types.as_var(known) is .Some(var) { v.system.settle_early(var) }
+    v.system.seen(known)
+}
+
+/// The types of the lambda's parameters, receivers first. From the time that its body is asked
+/// for they are final, except in a builder's body, see `in_builder`.
 pub fn Solver.inputs(v: Solver, lambda: LambdaId) -> [TypeId] {
     v.lambdas[lambda.index()].inputs.view_of()
 }
@@ -211,12 +254,16 @@ pub fn Solver.output(v: Solver, lambda: LambdaId) -> TypeId {
 /// `return@call`.
 pub fn Solver.result_mode(mut v: Solver, lambda: LambdaId, last: bool) -> Mode {
     let output = v.system.resolve(v.output(lambda))
+    let is_builder = v.pauses.any({ pause => pause.lambda == lambda && pause.builder.is_some() })
     if v.lambdas[lambda.index()].contested is .Some(contested) {
         if contested.gives_unit { .Expected { ty: v.system.types.plain(ClassId.UNIT), last } } else { .Dependent }
     } else if !v.system.types.has_var(output) {
         .Expected { ty: output, last }
     } else if v.system.becomes_unit(output) {
         .Expected { ty: v.system.types.plain(ClassId.UNIT), last }
+    } else if is_builder {
+        // The lambdas in the value have to say something of the variables too.
+        .Expected { ty: output, last }
     } else {
         .Dependent
     }
@@ -230,10 +277,19 @@ pub fn Solver.answer(mut v: Solver, call: CallId, move body: Body) {
     } catch {
         std.NotFound { .. } => return
     }
-    let Pause { extent, lambda, aside, .. } = move pause
+    let Pause { extent, lambda, aside, builder, .. } = move pause
     v.system.bring_back(move aside)
     v.system.resume(v.order_of(call))
     v.take_body(call, lambda, move body)
+    if move builder is .Some(Builder { rest, .. }) {
+        // K2 has the bodies of all builders checked before it looks at what they said.
+        for i in 0..rest.len() {
+            if v.lambdas[rest[i].index()].results.is_none() && v.system.needs_body(v.lambdas[rest[i].index()].to_waiting()) {
+                v.stop_for_builder(call, extent, rest[i], rest[i + 1..].to_vec())
+                return
+            }
+        }
+    }
     v.advance(call, extent)
 }
 
@@ -550,7 +606,7 @@ priv fn Types.own_type(mut t: Types, lambda: Lambda) -> TypeId {
 fn Solver.settle_inputs(mut v: Solver, lambda: LambdaId) {
     let l = lambda.index()
     for i in 0..v.lambdas[l].inputs.len() {
-        let found = v.system.resolve(v.lambdas[l].inputs[i])
+        let found = v.system.seen(v.lambdas[l].inputs[i])
         v.lambdas[l].inputs[i] = v.system.final_type(found)
     }
 }
@@ -572,8 +628,31 @@ priv fn Solver.check_unwritten(mut v: Solver, lambda: LambdaId) {
 /// Stops the completion of `call` until the body of `lambda` is checked. If it repeats a
 /// lambda, the completion goes on with what the body of that one gave, and if its body
 /// decided which function is called, with what that gave.
-fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId) {
+fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, stop: Stop) {
+    if !stop.is_builder {
+        v.stop_for(call, extent, stop.lambda, .None)
+        return
+    }
+    let rest: Vec<LambdaId> = []
+    for one in v.unsolved(call).late {
+        if one is .Lambda { lambda } && lambda != stop.lambda { rest.push(lambda) }
+    }
+    v.stop_for_builder(call, extent, stop.lambda, rest)
+}
+
+/// Stops for the body of a builder's `lambda`, after which those of the builders among `rest` follow.
+priv fn Solver.stop_for_builder(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId, move rest: Vec<LambdaId>) {
+    v.stop_for(call, extent, lambda, .Some(Builder { outer: v.system.count(), rest: move rest }))
+}
+
+priv fn Solver.stop_for(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId, move builder: Option<Builder>) {
     let l = lambda.index()
+    if v.lambdas[l].receivers.extension {
+        // A receiver without members would be of no use. K2 refuses one that is a variable of which nothing is known, also of the builder's lambda itself.
+        let input = v.lambdas[l].inputs[v.lambdas[l].receivers.contexts.to_u64()]
+        let known = if v.in_builder() { v.receiver_type(input) } else { v.system.resolve(input) }
+        if v.system.types.as_var(known) is .Some(var) { v.system.faults.push(.Unknown(var)) }
+    }
     v.settle_inputs(lambda)
     v.check_unwritten(lambda)
     let known = v.lambdas[l].repeats
@@ -581,7 +660,7 @@ fn Solver.pause(mut v: Solver, call: CallId, extent: Extent, lambda: LambdaId) {
         v.system.fail_shape(v.lambdas[l].ty)
     }
     let aside = v.system.set_aside()
-    v.pauses.push(Pause { call, extent, lambda, aside })
+    v.pauses.push(Pause { call, extent, lambda, aside, builder: move builder })
     if known is .Some(checked) {
         v.answer(call, v.known_body(checked))
     } else if v.lambdas[l].body.clone() is .Some(body) {

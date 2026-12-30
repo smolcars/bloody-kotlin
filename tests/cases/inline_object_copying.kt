@@ -63,23 +63,52 @@ fun main() {
     println("${runObj(7) { "OK" }}:${Host("H").runHost(8) { "GO" }}")
 }
 // CASE: inline member of inline function object called on object of another call
-// PRINTS: 1:2:2:2:2:10
-// PRINTS: 1:2:4:2:4:10
+// PRINTS: 1:2:2:2:2:2:2:2:2:10
+// PRINTS: 1:2:4:2:4:2:4:4:2:10
+// PRINTS: 1:10:10:10:10:10:10:10:10:10
+// PRINTS: 1:10:20:10:20:10:20:20:10:10
+// PRINTS: 1a1a:1a1a
+// PRINTS: 2b1a:2b1a
+// FILE: lib/Lib.kt
+package lib
+inline fun both(a: () -> Int, c: () -> Int) = "${a()}:${c()}"
 // FILE: Main.kt
+import lib.both
 val saved = mutableListOf<Any>()
+val savedVia = mutableListOf<Any>()
+val savedCross = mutableListOf<Any>()
 @Suppress("UNCHECKED_CAST")
 fun <T> cast(a: Any): T = a as T
 inline fun helper(g: () -> Int) = g()
+inline fun defer(crossinline c: () -> String): String {
+    val r = object { fun go() = c() }
+    return r.go()
+}
 class Box(val id: Int) {
-    inline fun runCall(x: Int, crossinline b: () -> Int): String {
+    inline fun runCall(x: Int, store: MutableList<Any>, crossinline b: () -> Int): String {
         val o = object {
             val v = x
-            inline fun m(f: () -> Int) = "$v:${b()}:${f()}:${helper(b)}:${helper(f)}:${id}"
+            inline fun m(f: () -> Int) = "$v:${b()}:${f()}:${helper(b)}:${helper(f)}:${both(b, f)}:${both(f, b)}:${id}"
         }
-        saved.add(o)
-        val target = if (saved.size > 1) cast(saved[0]) else o
+        store.add(o)
+        val target = if (store.size > 1) cast(store[0]) else o
         return target.m(b)
     }
+    inline fun via(i: Int) = runCall(i, savedVia) { id }
+}
+class Host(val n: String) {
+    inline fun r(crossinline b: () -> String): String {
+        val o = object {
+            inline fun k(crossinline f: () -> String): String {
+                val l = { f() + b() }
+                return "${defer { f() + b() }}:${l()}"
+            }
+        }
+        savedCross.add(o)
+        val t = if (savedCross.size > 1) cast(savedCross[0]) else o
+        return t.k(b)
+    }
+    fun a(z: String) = r { n + z }
 }
 fun main() {
     val b1 = Box(10)
@@ -87,6 +116,12 @@ fun main() {
     for (i in 1..2) {
         val y = i * 2
         val box = if (i == 1) b1 else b2
-        println(box.runCall(i) { y })
+        println(box.runCall(i, saved) { y })
     }
+    for (i in 1..2) {
+        val box = if (i == 1) b1 else b2
+        println(box.via(i))
+    }
+    println(Host("1").a("a"))
+    println(Host("2").a("b"))
 }

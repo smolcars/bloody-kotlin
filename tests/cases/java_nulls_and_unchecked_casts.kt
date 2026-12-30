@@ -130,8 +130,12 @@ fun main() {
     println("runIn-early-t: ${runIn { if (true) return@runIn 5; val v: Unit = J.get(); v }}")
     println("runIn-early-f: ${runIn { if (false) return@runIn 5; val v: Unit = J.get(); v }}")
     println("suspAny-u: ${runSuspendAny { val v: Unit = J.get(); v }}")
-    // Unit local initialized from branches mixing J.get() and non-platform Unit (A-10)
+    // Unit local initialized from or assigned branches mixing J.get() and non-platform Unit (A-10, C-19)
     fun uBranch(c: Boolean): Any? { val v: Unit = Unit; val u: Unit = if (c) J.get() else v; return u }
+    fun uAssignVar(c: Boolean): Any? { val v: Unit = Unit; var u: Unit = Unit; u = if (c) J.get() else v; return u }
+    fun uAssignVal(c: Boolean): Any? { val v: Unit = Unit; val u: Unit; u = if (c) J.get() else v; return u }
+    class UnitProp { var w: Unit = Unit }
+    fun uAssignProp(c: Boolean): Any? { val v: Unit = Unit; val p = UnitProp(); p.w = if (c) J.get() else v; return p.w }
     fun uWhen(c: Boolean): Any? { val u: Unit = when { c -> J.get(); else -> Unit }; return u }
     fun uTryUnit(): Any? { val v: Unit = J.get(); val u: Unit = try { v } finally {}; return u }
     fun uTryJava(): Any? { val u: Unit = try { J.get() } finally {}; return u }
@@ -142,7 +146,10 @@ fun main() {
         val r2 = try { "${uWhen(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
         val r3 = try { "${uTryJava()}" } catch (e: Throwable) { e.javaClass.simpleName }
         val r4 = try { "${uBothJava(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        println("uBranch($k)=$r1 uWhen($k)=$r2 uTryJava($k)=$r3 uBothJava($k)=$r4")
+        val r5 = try { "${uAssignVar(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
+        val r6 = try { "${uAssignVal(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
+        val r7 = try { "${uAssignProp(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
+        println("uBranch($k)=$r1 uWhen($k)=$r2 uTryJava($k)=$r3 uBothJava($k)=$r4 uVar=$r5 uVal=$r6 uProp=$r7")
     }
     J.value = null
     println("uTryUnit=${uTryUnit()}")
@@ -189,6 +196,9 @@ fun fTryFinULong(c: Boolean) { if (c) { try { kget() } finally {} } else 5uL }
 fun fTryFinWI(c: Boolean) { if (c) { try { kget() } finally {} } else WI(1) }
 fun fWhenTryFinUnit(c: Boolean) { when { c -> { try { J.get() } finally {} } else -> Unit } }
 fun fDirectIfLog(c: Boolean) { if (c) J.get() else print("") }
+fun fDirectElseIfLog(c: Boolean) { if (c) J.get() else if (c) J.get() else print("") }
+fun fDirectWhenElseIf(c: Boolean) { when { c -> J.get(); else -> if (c) J.get() else print("") } }
+fun fDirectIfWhen(c: Boolean) { if (c) J.get() else when (1) { 1 -> J.get(); else -> print("") } }
 fun fDirectWhenEmpty(c: Boolean) { when { c -> J.get(); else -> {} } }
 fun fDirectTryCatchLog() { try { J.get() } catch (e: IllegalStateException) { print("") } }
 fun runSafe(name: String, f: () -> Unit) {
@@ -242,6 +252,9 @@ fun main() {
     J.value = 5; runSafe("int when-try-fin-unit") { fWhenTryFinUnit(true) }
     J.value = "s"; runSafe("str when-try-fin-unit") { fWhenTryFinUnit(true) }
     J.value = "s"; runSafe("str direct-if-log") { fDirectIfLog(true) }
+    J.value = "s"; runSafe("str direct-elseif-log") { fDirectElseIfLog(true) }
+    J.value = "s"; runSafe("str direct-when-elseif") { fDirectWhenElseIf(true) }
+    J.value = "s"; runSafe("str direct-if-when") { fDirectIfWhen(true) }
     J.value = "s"; runSafe("str direct-when-empty") { fDirectWhenEmpty(true) }
     J.value = "s"; runSafe("str direct-try-catch-log") { fDirectTryCatchLog() }
 }
@@ -321,7 +334,8 @@ fun main() {
     runSafe("let-and-test") { val c = System.nanoTime() > 0; val s: String = J.nn().let { if (c && it == null) it else "z" }; s }
     runSafe("with-eq-null-branch") { val s: String = with(J.nn()) { if (this == null) this else trim() }; s }
     runSafe("let-when-eq-null") { val s: String = J.nn().let { when { it == null -> it; else -> it.trim() } }; s }
-    runSafe("let-is-str-branch") { val s: String = J.nn().let { x -> if (x is String) x else x }; s }
+    runSafe("let-is-any-branch") { val s: String = J.nn().let { if (it is Any) "d" else it }; s }
+    runSafe("let-not-is-any") { val s: String = J.nn().let { if (it !is Any) it else "d" }; s }
     runSafe("elvis-null") { J.nnInt() ?: 3 }
     runSafe("elvis-ok") { J.nnIntOk() ?: 3 }
     runSafe("eq-null-1") { J.nnInt() == 1 }

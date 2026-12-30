@@ -155,7 +155,7 @@ class A8 : A7() { override fun p(x: Int?) = "B" }
 fun main() {
     println(A().p("x")); println((A() as B<String?>).p("x")); println(A2().p(1)); println((A2() as JG<Int?>).p(1)); println((A5() as B<Int?>).p(1))
     println(A8().p(1)); println((A8() as JG<Int?>).p(1))
-    show(A::class.java, A2::class.java, A4::class.java, A5::class.java, A7::class.java, A8::class.java)
+    show(A::class.java, A2::class.java, A4::class.java, A5::class.java, A6::class.java, A7::class.java, A8::class.java)
 }
 
 // CASE: copies_from_interfaces_without_compatibility
@@ -240,12 +240,13 @@ interface J : I<String> { override fun p(x: String) = "J" }
 open class A : I<String>
 @JvmDefaultWithoutCompatibility class B : A(), J
 @JvmDefaultWithoutCompatibility interface K : I<String> { fun q() = "K" }
+@JvmDefaultWithoutCompatibility @kotlin.jvm.JvmDefaultWithoutCompatibility class D : I<String?> { fun p(x: String) = "D" }
 fun main() {
     val b: I<String> = B()
     println(b.p("s"))
     @JvmDefaultWithoutCompatibility class C : A(), J
     val c: I<String> = C()
-    println(c.p("s"))
+    println(c.p("s") + D().p("s") + (D() as I<String?>).p("s"))
     println(Class.forName("K").declaredMethods.map { it.name }.sorted())
 }
 
@@ -258,8 +259,10 @@ interface B<T> { fun p(x: T) = "B" }
 interface K : JG<Int?> { override fun p(x: Int?) = "K" }
 @NoCopies class A : B<String?> { fun p(x: String) = "A" }
 class O { @NoCopies interface I { fun q() = "q" } }
+object Mode { typealias NoCopies = kotlin.jvm.JvmDefaultWithoutCompatibility }
+@Mode.NoCopies class A2 : B<String?> { fun p(x: String) = "A" }
 fun main() {
-    println(A().p("x") + (A() as B<String?>).p("x"))
+    println(A().p("x") + (A() as B<String?>).p("x") + (A2() as B<String?>).p("x"))
     @JvmDefaultWithoutCompatibility class L : B<String?> {
         fun p(x: String) = "L"
         @JvmDefaultWithoutCompatibility inner class M : B<String?> { fun p(x: String) = "M" }

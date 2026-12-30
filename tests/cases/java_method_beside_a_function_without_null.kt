@@ -264,6 +264,30 @@ fun main() {
     println(Class.forName("K").declaredMethods.map { it.name }.sorted())
 }
 
+// CASE: modes_in_static_places
+// FILE: Main.kt
+interface I<T> { fun p(x: T) = "I" }
+interface J : I<String> { override fun p(x: String) = "J" }
+open class A : I<String>
+open class P(val v: I<String>)
+class ByDefault(val v: I<String> = run { @JvmDefaultWithoutCompatibility class C : A(), J; C() }) { annotation class JvmDefaultWithoutCompatibility }
+class ByDefault2(val v: I<String> = run { @NoCopies class C : A(), J; C() }) { typealias NoCopies = kotlin.jvm.JvmDefaultWithoutCompatibility }
+class InnerByDefault(val v: I<String> = run { class L { @NoCopies inner class C : A(), J }; L().C() }) { typealias NoCopies = kotlin.jvm.JvmDefaultWithoutCompatibility }
+class ToSuper : P(run { @JvmDefaultWithoutCompatibility class C : A(), J; C() }) { annotation class JvmDefaultWithoutCompatibility }
+enum class InEntry(val v: I<String>) {
+    X(run { @JvmDefaultWithoutCompatibility class C : A(), J; C() });
+    annotation class JvmDefaultWithoutCompatibility
+}
+open class Base { typealias NoCopies = kotlin.jvm.JvmDefaultWithoutCompatibility; annotation class JvmDefaultWithoutCompatibility }
+fun main() {
+    class L : Base() {
+        @NoCopies inner class M : A(), J
+        @JvmDefaultWithoutCompatibility inner class N : A(), J
+    }
+    val o: I<String> = @JvmDefaultWithoutCompatibility object : A(), J {}
+    for (x in listOf(ByDefault().v, ByDefault2().v, InnerByDefault().v, ToSuper().v, InEntry.X.v, L().M(), L().N(), o)) println(x.p("") + x.javaClass.declaredMethods.size)
+}
+
 // CASE: annotation_in_a_cycle
 // REJECT: cycle in the inheritance hierarchy
 // FILE: Main.kt

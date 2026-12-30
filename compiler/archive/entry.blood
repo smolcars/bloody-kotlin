@@ -5,37 +5,59 @@ priv const STORED: u16 = 0
 priv const DEFLATED: u16 = 8
 priv const LOCAL_SIZE: u64 = 30
 priv const DESCRIPTOR_SIZE: u64 = 16
+/// Room in the speculative single read for a local extra field before falling back to a second read.
+priv const LOCAL_EXTRA_SLACK: u64 = 64
 
-priv fn read_entry(h: Header, directory: bool) -> Vec<u8> needs { Source } fails { Error } {
-    let local = read_all(h.offset, LOCAL_SIZE)?
-    if std.bytes.load_u32_le(local, 0) != 0x0403_4b50 { fail .Format }
-    // Other tools give directories compressed data, but it has to be empty.
-    if directory { return if h.size == 0 { [] } else { fail .Format } }
-    if h.method != STORED && h.method != DEFLATED { fail .Algorithm }
-    let variable = std.bytes.load_u16_le(local, 26).to_i64() + std.bytes.load_u16_le(local, 28).to_i64()
-    let start = h.offset + LOCAL_SIZE.to_i64() + variable
-    let bytes = Source.read(start, h.packed_size.saturating_add(DESCRIPTOR_SIZE))?
-    let present = std.num.min(h.packed_size, bytes.len())
-    let data = unpack(h, bytes[0..present])?
+priv fn read_entry(e: Entry, directory: bool) -> Vec<u8> needs { Source } fails { Error } {
+    if directory || (!e.is_stored() && !e.is_deflated()) {
+        let local = read_all(e.offset, LOCAL_SIZE)?
+        if std.bytes.load_u32_le(local, 0) != 0x0403_4b50 { fail .Format }
+        // Other tools give directories compressed data, but it has to be empty.
+        if directory { return if e.size == 0 { [] } else { fail .Format } }
+        fail .Algorithm
+    }
+    let tail: u64 = if e.is_described() { DESCRIPTOR_SIZE } else { 0 }
+    let want = (LOCAL_SIZE + e.name_len.to_u64() + LOCAL_EXTRA_SLACK).saturating_add(e.packed_size).saturating_add(tail)
+    let buf = Source.read(e.offset, want)?
+    if buf.len() < LOCAL_SIZE { fail .Truncated }
+    if std.bytes.load_u32_le(buf, 0) != 0x0403_4b50 { fail .Format }
+    let variable = std.bytes.load_u16_le(buf, 26).to_u64() + std.bytes.load_u16_le(buf, 28).to_u64()
+    let data_off = LOCAL_SIZE + variable
+    let start = add_offset(e.offset, data_off.to_i64())
+    let need = data_off.saturating_add(e.packed_size).saturating_add(tail)
+    if need <= want && want <= MAX_PACKED {
+        finish_entry(e, start, if data_off <= buf.len() { buf[data_off..] } else { buf[buf.len()..] })?
+    } else {
+        let bytes = Source.read(start, e.packed_size.saturating_add(DESCRIPTOR_SIZE))?
+        finish_entry(e, start, bytes)?
+    }
+}
+
+@overflow(wrap)
+priv fn add_offset(offset: i64, delta: i64) -> i64 { offset + delta }
+
+priv fn finish_entry(e: Entry, start: i64, bytes: [u8]) -> Vec<u8> needs { Source } fails { Error } {
+    let present = std.num.min(e.packed_size, bytes.len())
+    let data = unpack(e, bytes[0..present])?
     let checksum = std.hash.crc32(data)
-    if h.described {
-        let after = if present == h.packed_size { bytes[present..].to_vec() } else { read_after(h, start)? }
-        if described_checksum(after)? != h.checksum || checksum != h.checksum { fail .Checksum }
-    } else if h.checksum != 0 && checksum != h.checksum {
+    if e.is_described() {
+        let after = if present == e.packed_size { bytes[present..].to_vec() } else { read_after(e, start)? }
+        if described_checksum(after)? != e.checksum || checksum != e.checksum { fail .Checksum }
+    } else if e.checksum != 0 && checksum != e.checksum {
         fail .Checksum
     }
     data
 }
 
-priv fn unpack(h: Header, packed: [u8]) -> Vec<u8> fails { Error } {
-    if h.method == STORED {
-        if packed.len() > std.num.min(h.size, MAX_DATA) { fail .Format }
-        if packed.len() < h.size { fail .Truncated }
+priv fn unpack(e: Entry, packed: [u8]) -> Vec<u8> fails { Error } {
+    if e.is_stored() {
+        if packed.len() > std.num.min(e.size, MAX_DATA) { fail .Format }
+        if packed.len() < e.size { fail .Truncated }
         return packed.to_vec()
     }
     let out: Vec<u8> = []
-    let size = std.compress.deflate.inflate_into(packed, limits(h.size, packed.len()), mut out) catch { e => fail problem_of(e) }
-    if size < h.size { fail .Damaged }
+    let size = std.compress.deflate.inflate_into(packed, limits(e.size, packed.len()), mut out) catch { err => fail problem_of(err) }
+    if size < e.size { fail .Damaged }
     out
 }
 
@@ -68,8 +90,8 @@ pub fn zlib_data(stream: [u8], size: u64) -> Vec<u8> fails { Error } {
 
 /// The bytes after data whose size goes past the file's end. A damaged file can have a size of any number, so the sum can wrap around.
 @overflow(wrap)
-priv fn read_after(h: Header, start: i64) -> Vec<u8> needs { Source } fails { Error } {
-    Source.read(start + h.packed_size.to_i64(), DESCRIPTOR_SIZE)?
+priv fn read_after(e: Entry, start: i64) -> Vec<u8> needs { Source } fails { Error } {
+    Source.read(start + e.packed_size.to_i64(), DESCRIPTOR_SIZE)?
 }
 
 /// The checksum in the descriptor that follows an entry's data, which can start

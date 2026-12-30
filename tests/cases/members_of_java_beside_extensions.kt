@@ -245,3 +245,57 @@ fun main() { val m = mapOf("a" to 1); m.forEach(A()::g) }
 suspend fun s(e: Any) { }
 fun s(k: String, v: Int) { println("skv") }
 fun main() { val m = mapOf("a" to 1); m.forEach(::s) }
+// CASE: extensions of the program that take what neither the standard library's nor the member takes
+fun List<Int>.forEach(x: Int) { println("int $x") }
+fun List<Int>.forEach(s: String) { println("str $s") }
+fun List<Int>.forEach(f: (String) -> Unit) { f("fn") }
+fun MutableList<Int>.removeIf(f: (String) -> Boolean): Boolean { println("ext"); return f("") }
+fun show(s: String) { println("show $s") }
+fun main() {
+    val xs = listOf(1, 2)
+    val f: (String) -> Unit = { println(it) }
+    val g: (String) -> Boolean = { true }
+    xs.forEach(42); xs.forEach("hi"); xs.forEach(f); xs.forEach { s: String -> println(s) }; xs.forEach(::show); xs.forEach { n: Int -> println(n) }
+    val ys = mutableListOf(1, 2)
+    ys.removeIf { s: String -> s.isEmpty() }; ys.removeIf(g); ys.removeIf(String::isEmpty); ys.removeIf { n: Int -> n == 1 }
+    println(ys)
+}
+// CASE: members of another type of a smart cast receiver
+interface Other { fun forEach(f: (String) -> Unit) }
+class Impl : HashMap<String, Int>(), Other { override fun forEach(f: (String) -> Unit) { f("other") } }
+fun go(x: Other) { if (x is Map<*, *>) { x.forEach { s: String -> println(s) }; val f: (String) -> Unit = { println(it) }; x.forEach(f) } }
+interface InfixForEach { infix fun forEach(f: (Int) -> Unit) }
+class Impl2 : ArrayList<Int>(), InfixForEach { override fun forEach(f: (Int) -> Unit) { f(1) } }
+fun go2(x: InfixForEach) { if (x is List<*>) { x forEach { println(it) } } }
+fun main() { go(Impl()); go2(Impl2()) }
+// CASE: type arguments
+class MyMap : HashMap<String, Int>() { fun <A, B> forEach(f: (A, B) -> Unit) { println("own") } }
+class Node : Iterable<Node> { override fun iterator() = listOf<Node>().iterator(); fun <R> forEach(f: (Int) -> R) { println(f(1)) } }
+fun main() {
+    val f: (String, Int) -> Unit = { k, v -> println("$k$v") }
+    MyMap().forEach<String, Int>(f); MyMap().forEach<String, Int> { k: String, v: Int -> println("$k$v") }
+    Node().forEach<String> { "a" }
+    listOf(1).forEach<Int> { println(it) }; listOf(1).forEach<Any>(::println); mapOf(1 to 2).forEach<Int, Int> { println(it) }; mapOf(1 to 2).forEach<Int, Int> { (k, v) -> println(k + v) }
+}
+// CASE: a reference to a property, which the member takes
+class C : Iterable<C> { val prop: Int = 1; override fun iterator() = listOf(this).iterator(); fun forEach(f: (C) -> Int) { println("member " + f(this)) } }
+fun main() { C().forEach(C::prop) }
+// CASE: a reference to a member that an extension hides from calls
+class Bag(val n: Int) : Iterable<Int> { override fun iterator() = listOf(n).iterator(); fun forEach(f: (Int) -> Unit) { println("own"); f(n) } }
+fun main() {
+    val t = RuntimeException("x")
+    val f: (Throwable) -> Unit = t::addSuppressed
+    try { f(t); println("extension") } catch (e: IllegalArgumentException) { println("member") }
+    val g: ((Int) -> Unit) -> Unit = Bag(1)::forEach
+    g { println(it) }
+}
+// CASE: calls on this without its name
+class MyMap : HashMap<String, Int>() {
+    fun show(e: Map.Entry<String, Int>) { println("entry $e") }
+    fun both(k: String, v: Int) { println("$k$v") }
+    fun go() { forEach(::show); forEach { println(it) }; forEach { k, v -> println(k + v) }; forEach(::both) }
+    inner class In { fun go() { forEach(::show); forEach { println(it) } } }
+}
+class E(m: String) : Exception(m) { init { addSuppressed(this); println("fine") }; fun add(o: Throwable) { addSuppressed(o) } }
+class L : ArrayList<Int>() { fun forEach(f: (Int) -> Unit) { println("own") }; fun go() { forEach { println(it) }; this.forEach { println(it) } } }
+fun main() { val m = MyMap(); m["a"] = 1; m.go(); m.In().go(); val e = E("x"); e.add(e); e.add(Exception("y")); println(e.suppressed.size); val l = L(); l.add(4); l.go() }

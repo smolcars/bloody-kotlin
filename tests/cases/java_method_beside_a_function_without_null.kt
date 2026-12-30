@@ -241,12 +241,26 @@ open class A : I<String>
 @JvmDefaultWithoutCompatibility class B : A(), J
 @JvmDefaultWithoutCompatibility interface K : I<String> { fun q() = "K" }
 @JvmDefaultWithoutCompatibility @kotlin.jvm.JvmDefaultWithoutCompatibility class D : I<String?> { fun p(x: String) = "D" }
+open class Base { annotation class JvmDefaultWithoutCompatibility }
+class E : Base() {
+    fun f(): I<String> {
+        @JvmDefaultWithoutCompatibility class C : A(), J
+        return C()
+    }
+}
 fun main() {
     val b: I<String> = B()
     println(b.p("s"))
     @JvmDefaultWithoutCompatibility class C : A(), J
     val c: I<String> = C()
     println(c.p("s") + D().p("s") + (D() as I<String?>).p("s"))
+    class L : Base() { @JvmDefaultWithoutCompatibility inner class M : A(), J }
+    println((L().M() as I<String>).p("s") + E().f().p("s"))
+    val o = object : Base() {
+        @JvmDefaultWithoutCompatibility inner class M : A(), J
+        fun f(): I<String> = M()
+    }
+    println(o.f().p("s"))
     println(Class.forName("K").declaredMethods.map { it.name }.sorted())
 }
 

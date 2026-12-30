@@ -126,6 +126,7 @@ priv fn is_of_parameter_with(x: syntax.Node, extra: Option<types.VarSymPtr>) -> 
             if name.get().member is .Some(member) { return is_of_parameter_with(member.as_node(), extra) }
             name.get().sym
         }
+        .This(this_expr) => this_expr.get().recv
         .Member(member) => {
             // The `v` of a `Node<T!>` is a `T!` for kotlinc.
             let receiver = type_of(member.get().receiver())
@@ -216,12 +217,19 @@ priv fn callee_may_give_null(x: syntax.Node, extra: Option<types.VarSymPtr>) -> 
 
 /// Whether type argument `index` of container expression `x` (such as `listOf(J.nn())` or `mutableMapOf("a" to J.nnOk())`, or an untyped `val` holding one) came from a Java `@NotNull` value.
 priv fn arg_may_be_null(x: syntax.Node, index: i64) -> bool needs { arena.Memory } {
-    if converted_from(x) is .Some(value) { return arg_may_be_null(value, index) }
+    let seen: Vec<syntax.Node> = []
+    arg_may_be_null_in(x, index, mut seen)
+}
+
+priv fn arg_may_be_null_in(x: syntax.Node, index: i64, mut seen: Vec<syntax.Node>) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(value) { return arg_may_be_null_in(value, index, mut seen) }
+    if seen.any({ n => n == x }) { return false }
+    seen.push(x)
     match syntax.node(x) {
         .Ident(name) => {
             if name.get().member.is_some() || name.get().getter.is_some() { return false }
             let v = name.get().sym ?? { return false }
-            v.get().kind == .Local && !v.get().mutable && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && arg_may_be_null(init, index)
+            v.get().kind == .Local && !v.get().mutable && syntax.node(v.get().decl) is .VarStmt(s) && s.get().type.is_none() && s.get().init is .Some(init) && arg_may_be_null_in(init, index, mut seen)
         }
         .Call(call) => {
             if call.type_arguments().len() > 0 { return false }
@@ -231,25 +239,49 @@ priv fn arg_may_be_null(x: syntax.Node, index: i64) -> bool needs { arena.Memory
             let arg_t = ret.args.at(index).t
             if !arg_t.is_param() { return false }
             let target = arg_t.param()
+            let found_any = false
+            let all_ok = true
             if cf.get().ext && syntax.node(call.get().fun) is .Member(m) {
-                if cf.get().recv.is_param() && cf.get().recv.param() == target && enhanced_or_boxed(m.get().receiver(), .None) { return true }
+                if cf.get().recv.is_param() && cf.get().recv.param() == target {
+                    found_any = true
+                    if !enhanced_or_boxed(m.get().receiver(), .None) { all_ok = false }
+                }
             }
             let args = call.get().args.view()
             let params = cf.get().params.view()
+            let checked_vararg = false
             for i in 0..args.len() {
                 let place = call.known_place(i.to_i64()) ?? i.to_i64()
                 if place < 0 || place.to_u64() >= params.len() { continue }
                 let param = params[place.to_u64()]
                 let pt = param.get().type
-                if param.get().vararg && pt.is_array() && pt.args.len() > 0 { pt = pt.args.at(0).t }
-                if pt.is_param() && pt.param() == target && enhanced_or_boxed(args[i], .None) { return true }
+                if param.get().vararg {
+                    // For varargs (such as `listOf(...)` and `mutableMapOf(...)`), kotlinc keeps enhanced nullability only when the first element carries it.
+                    if checked_vararg { continue }
+                    checked_vararg = true
+                    if pt.is_array() && pt.args.len() > 0 { pt = pt.args.at(0).t }
+                    if pt.is_param() && pt.param() == target { return enhanced_or_boxed(args[i], .None) }
+                    if pt.kind == .Class {
+                        for j in 0i64..pt.args.len() {
+                            if pt.args.at(j).t.is_param() && pt.args.at(j).t.param() == target { return arg_may_be_null_in(args[i], j, mut seen) }
+                        }
+                    }
+                    continue
+                }
+                if pt.is_param() && pt.param() == target {
+                    found_any = true
+                    if !enhanced_or_boxed(args[i], .None) { all_ok = false }
+                }
                 if pt.kind == .Class {
                     for j in 0i64..pt.args.len() {
-                        if pt.args.at(j).t.is_param() && pt.args.at(j).t.param() == target && arg_may_be_null(args[i], j) { return true }
+                        if pt.args.at(j).t.is_param() && pt.args.at(j).t.param() == target {
+                            found_any = true
+                            if !arg_may_be_null_in(args[i], j, mut seen) { all_ok = false }
+                        }
                     }
                 }
             }
-            false
+            found_any && all_ok
         }
         _ => false
     }
@@ -294,10 +326,15 @@ priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) ->
     let tp = ret.param()
     if sym.get().type_params.any_match({ p => p == tp }) {
         let recv_null = false
+        let found_direct = false
+        let all_direct_ok = true
         if sym.get().ext && syntax.node(x.get().fun) is .Member(m) {
             let recv = m.get().receiver()
             recv_null = enhanced_or_boxed(recv, extra)
-            if sym.get().recv.is_param() && sym.get().recv.param() == tp && recv_null { return true }
+            if sym.get().recv.is_param() && sym.get().recv.param() == tp {
+                found_direct = true
+                if !recv_null { all_direct_ok = false }
+            }
             if sym.get().recv.kind == .Class {
                 for j in 0i64..sym.get().recv.args.len() {
                     if sym.get().recv.args.at(j).t.is_param() && sym.get().recv.args.at(j).t.param() == tp && arg_may_be_null(recv, j) { return true }
@@ -309,7 +346,10 @@ priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) ->
             let place = x.known_place(i.to_i64()) ?? i.to_i64()
             if place < 0 || place.to_u64() >= params.len() { continue }
             let pt = params[place.to_u64()].get().type
-            if pt.is_param() && pt.param() == tp && enhanced_or_boxed(args[i], extra) { return true }
+            if pt.is_param() && pt.param() == tp {
+                found_direct = true
+                if !enhanced_or_boxed(args[i], extra) { all_direct_ok = false }
+            }
             if syntax.node(args[i]) is .Lambda(l) && pt.is_func() && pt.args.len() > 0 {
                 let lret = pt.args.at(pt.args.len() - 1).t
                 if lret.is_param() && lret.param() == tp && l.get().inferred_ret {
@@ -328,6 +368,7 @@ priv fn call_may_give_null(x: syntax.CallPtr, extra: Option<types.VarSymPtr>) ->
                 }
             }
         }
+        if found_direct { return all_direct_ok }
     } else if sym.get().owner is .Some(owner) && syntax.node(x.get().fun) is .Member(m) {
         for j in 0i64..owner.get().type_params.len() {
             if owner.get().type_params.at(j) == tp && arg_may_be_null(m.get().receiver(), j) { return true }
@@ -353,8 +394,8 @@ pub fn GenPtr.note_enhanced_call(g: codegen.GenPtr, x: syntax.CallPtr, f: types.
                 let lret = pt.args.at(pt.args.len() - 1).t
                 if !lret.is_param() { continue }
                 for j in 0i64..f.get().recv.args.len() {
-                    if f.get().recv.args.at(j).t.is_param() && f.get().recv.args.at(j).t.param() == lret.param() && arg_may_be_null(recv, j) {
-                        g.mark_enhanced_lambda(l)
+                    if f.get().recv.args.at(j).t.is_param() && f.get().recv.args.at(j).t.param() == lret.param() {
+                        g.mark_enhanced_lambda(l, if arg_may_be_null(recv, j) { 1u8 } else { 2u8 })
                         break
                     }
                 }
@@ -364,7 +405,7 @@ pub fn GenPtr.note_enhanced_call(g: codegen.GenPtr, x: syntax.CallPtr, f: types.
             let rtp = f.get().recv.param()
             for i in 0..args.len() {
                 let .Lambda(l) = syntax.node(args[i]) else { continue }
-                if l.param_syms().len() != 1 { continue }
+                if !g.inlines(l) || l.get().template && !g.copies_templates() || l.param_syms().len() != 1 { continue }
                 let place = x.known_place(i.to_i64()) ?? i.to_i64()
                 if place < 0 || place.to_u64() >= params.len() { continue }
                 let pt = params[place.to_u64()].get().type
@@ -379,7 +420,7 @@ pub fn GenPtr.note_enhanced_call(g: codegen.GenPtr, x: syntax.CallPtr, f: types.
     if f.get().inline.is_none() { return }
     for i in 0..args.len() {
         let .Lambda(l) = syntax.node(args[i]) else { continue }
-        if l.param_syms().len() != 1 { continue }
+        if !g.inlines(l) || l.get().template && !g.copies_templates() || l.param_syms().len() != 1 { continue }
         let place = x.known_place(i.to_i64()) ?? i.to_i64()
         if place < 0 || place.to_u64() >= params.len() { continue }
         let pt = params[place.to_u64()].get().type
@@ -396,10 +437,10 @@ pub fn GenPtr.note_enhanced_call(g: codegen.GenPtr, x: syntax.CallPtr, f: types.
     }
 }
 
-priv fn GenPtr.mark_enhanced_lambda(g: codegen.GenPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
+priv fn GenPtr.mark_enhanced_lambda(g: codegen.GenPtr, l: syntax.LambdaPtr, kind: u8) needs { arena.Memory } {
     let shared = g.get().shared
-    if shared.get().enhanced_lambdas.is_none() { shared.update { it => it.enhanced_lambdas = .Some(arena.Table.new<syntax.LambdaPtr, bool>()) } }
-    if shared.get().enhanced_lambdas is .Some(t) { t.set(l, true) }
+    if shared.get().enhanced_lambdas.is_none() { shared.update { it => it.enhanced_lambdas = .Some(arena.Table.new<syntax.LambdaPtr, u8>()) } }
+    if shared.get().enhanced_lambdas is .Some(t) { t.set(l, kind) }
 }
 
 priv fn GenPtr.mark_boxed_prim_param(g: codegen.GenPtr, p: types.VarSymPtr) needs { arena.Memory } {
@@ -421,9 +462,24 @@ pub fn GenPtr.is_boxed_prim_expr(g: codegen.GenPtr, x: syntax.Node) -> bool need
     }
 }
 
-/// Whether `l` returns a boxed Java `@NotNull` primitive parameter or result directly, so `push_lambda_result` keeps the box instead of unboxing and reboxing.
+/// Whether `t` is `Unit` or a non-nullable / platform `kotlin/Unit` object (not explicit `Unit?`).
+pub fn is_unit_value(t: types.Type) -> bool needs { arena.Memory } {
+    t.kind == .Unit || t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && (!t.is_nullable || t.is_platform)
+}
+
+/// Whether a lambda `l` returns `Unit.INSTANCE` in kotlinc: either its return type is `Unit`/`Unit!`,
+/// or it returns `Any?` and its body ends with a non-platform `Unit` value (such as `val u: Unit = J.get(); u`).
+pub fn returns_unit_instance(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if is_unit_value(l.get().ret) { return true }
+    l.get().ret.kind == .Any && block_value(l.get().body) is .Some(v) && type_of(v).kind == .Class && type_of(v).class == .Some(types.UNIT_OBJECT) && !type_of(v).is_nullable && !type_of(v).is_platform
+}
+
+/// Whether `l` returns a boxed Java `@NotNull` primitive parameter or result directly and its return type is inferred or enhanced,
+/// so `push_lambda_result` keeps the box instead of unboxing and reboxing.
 pub fn GenPtr.returns_boxed_prim(g: codegen.GenPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
     if !l.get().ret.is_primitive() { return false }
+    let mark = if g.get().shared.get().enhanced_lambdas is .Some(t) { t.get(l) } else { 0u8 }
+    if mark == 2 || mark != 1 && !l.get().inferred_ret { return false }
     if block_value(l.get().body) is .Some(v) && (g.is_boxed_prim_expr(v) || is_boxed_result(v)) { return true }
     let found = false
     if l.get().body is .Some(body) {
@@ -492,7 +548,7 @@ pub fn unchecked(t: types.Type) -> types.Type needs { arena.Memory } {
 /// The type that the body of a lambda returns: as with kotlinc, unchecked if it was inferred from
 /// the body, comes from an enhanced Java type argument, or is that of a Java interface's method or of the function that the lambda refers to.
 pub fn lambda_ret(g: codegen.GenPtr, l: syntax.LambdaPtr) -> types.Type needs { arena.Memory } {
-    let enhanced = g.get().shared.get().enhanced_lambdas is .Some(t) && t.get(l)
+    let enhanced = g.get().shared.get().enhanced_lambdas is .Some(t) && t.get(l) == 1
     if enhanced || l.get().inferred_ret || l.get().ref.is_some() || l.get().sam is .Some(sam) && java_member(sam) { unchecked(l.get().ret) } else { l.get().ret }
 }
 

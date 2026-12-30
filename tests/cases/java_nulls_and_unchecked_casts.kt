@@ -46,6 +46,7 @@ public class J<T> {
 
 // CASE: Java null for type argument Unit
 // FILE: Main.kt
+fun runAny(f: () -> Any?): Any? = f()
 fun main() {
     J.value = null
     val j = J<Unit>()
@@ -58,6 +59,16 @@ fun main() {
     val u2: Unit = J.get()
     println("u2: $u2")
     println("direct: ${j.getInst()}")
+    // Lambdas returning Unit/Unit! produce Unit.INSTANCE (C-7)
+    println("map: ${j.list().map { it }}")
+    println("assoc: ${j.list().associateWith { it }}")
+    println("runAny-u: ${runAny { val v: Unit = J.get(); v }}")
+    println("runAny-lam: ${runAny { val v: Unit = J.get(); { v }() }}")
+    println("runAny-obj: ${runAny { val v: Unit = J.get(); object { val q = v }.q }}")
+    println("runAny-also: ${runAny { val v: Unit = J.get<Unit>().also { }; v }}")
+    println("runAny-list0: ${runAny { j.list()[0] }}")
+    val fn = { u2 }
+    println("fn: ${fn()}")
 }
 
 // CASE: unused branches keep null checks and erased casts
@@ -78,6 +89,12 @@ fun fJgetNull(c: Boolean) { if (c) J.get() else null }
 fun fKgetNull(c: Boolean) { if (c) kget() else null }
 fun fWhenJgetNullable(n: Int) { when (n) { 1 -> J.get(); else -> null as String? } }
 fun fTryJgetNullable() { try { J.get() } catch (e: IllegalStateException) { null as String? } }
+class Own
+fun fNestedNullIf(c: Boolean, d: Boolean) { if (c) { if (d) kget() else null } else "q" }
+fun fNestedNullWhen(c: Boolean, d: Boolean) { when { c -> if (d) kget() else null; else -> Own() } }
+fun fNestedNullTry(c: Boolean, d: Boolean) { if (c) { try { kget() } catch (e: IllegalStateException) { null } } else "q" }
+fun fInterBranch(c: Boolean, d: Boolean) { if (c) kget() else if (d) "s" else 5 }
+fun fLongBranch(c: Boolean) { if (c) kget() else 5L }
 fun runSafe(name: String, f: () -> Unit) {
     val r = try { f(); "ok" } catch (e: Throwable) { e.javaClass.simpleName }
     println("$name: $r")
@@ -102,6 +119,13 @@ fun main() {
         runSafe("$tag when-jget-nullable") { fWhenJgetNullable(1) }
         runSafe("$tag try-jget-nullable") { fTryJgetNullable() }
     }
+    J.value = "s"; runSafe("str nested-null-if") { fNestedNullIf(true, true) }
+    J.value = 123; runSafe("int nested-null-if") { fNestedNullIf(true, true) }
+    J.value = Own(); runSafe("own nested-null-when") { fNestedNullWhen(true, true) }
+    J.value = "s"; runSafe("str nested-null-try") { fNestedNullTry(true, true) }
+    J.value = Own(); runSafe("own inter-branch") { fInterBranch(true, true) }
+    J.value = 5; runSafe("int long-branch") { fLongBranch(true) }
+    J.value = null; runSafe("null long-branch") { fLongBranch(true) }
 }
 
 // CASE: Java generic call beside Unit branch
@@ -147,6 +171,8 @@ fun main() {
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 fun <T> id(x: T): T = x
+fun <T> two(a: T, b: T): T = a
+fun <T> pick(a: List<T>, b: List<T>): List<T> = a
 fun runSafe(name: String, f: () -> Any?) {
     val r = try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }
     println("$name: $r")
@@ -154,8 +180,11 @@ fun runSafe(name: String, f: () -> Any?) {
 fun main() {
     runSafe("id-str") { val s: String = id(J.nn()); s }
     runSafe("id-any") { val a: Any? = id(J.nn()); a }
+    runSafe("two-nn-b") { val s: String = two(J.nn(), "b"); s }
     runSafe("list0-str") { val s: String = listOf(J.nn())[0]; s }
     runSafe("list0-any") { val a: Any? = listOf(J.nn())[0]; a }
+    runSafe("list-b-nn-1") { val s: String = listOf("b", J.nn())[1]; s }
+    runSafe("list-nn-b-0") { val s: String = listOf(J.nn(), "b")[0]; s }
     runSafe("also-str") { val s: String = J.nn().also { }; s }
     runSafe("also-any") { val a: Any? = J.nn().also { }; a }
     val lock = ReentrantLock()
@@ -174,12 +203,36 @@ fun main() {
     runSafe("eq-bool-null") { J.nnBool() == true }
     runSafe("eq-char-null") { J.nnChar() == 'a' }
     runSafe("eq-double-null") { J.nnDouble() == 1.0 }
+    // Generic null on other side of == must still unbox and throw NPE (C-6)
+    val nullInts: List<Int> = J<Int>().list()
+    runSafe("eq-nn-genericNull") { J.nnInt() == nullInts[0] }
+    runSafe("eq-genericNull-nn") { nullInts[0] == J.nnInt() }
     runSafe("let-any") { val a: Any? = J.nnInt().let { it }; a }
     runSafe("let-int") { val n: Int = J.nnInt().let { it }; n }
     runSafe("let-plus") { J.nnInt().let { it + 1 } }
     runSafe("let-elvis") { J.nnInt().let { it ?: 3 } }
+    // Boxed lambda param used as counted loop bound (C-1)
+    runSafe("let-loop-until") { J.nnIntOk().let { n -> var t = 0; for (i in 0 until n) t += i; t } }
+    runSafe("let-loop-range") { J.nnIntOk().let { var t = 0; for (i in 1..it) t += i; t } }
+    runSafe("also-loop") { var s = ""; J.nnIntOk().also { for (i in 0 until it) s += i }; s }
     runSafe("with-any") { val a: Any? = with(J.nnInt()) { this }; a }
     runSafe("with-int") { val n: Int = with(J.nnInt()) { this }; n }
+    // Explicit primitive lambda return types must still check (C-4)
+    runSafe("getOrPut-int-explicit") { val m = mutableMapOf<String, Int>(); m.getOrPut("k") { J.nnInt() } }
+    runSafe("map-int-explicit") { listOf(1).map<Int, Int> { J.nnInt() } }
+    runSafe("getOrElse-int") { listOf<Int>().getOrElse(1) { J.nnInt() } }
+    runSafe("fold-int") { listOf(1).fold(0) { _, _ -> J.nnInt() } }
+    // Multi-entry map inference order (C-5)
+    runSafe("getOrPut-b-then-nn") {
+        val m = mutableMapOf("a" to "b", "c" to J.nnOk())
+        m.getOrPut("k") { J.nn() }
+        "done"
+    }
+    runSafe("getOrPut-nn-then-b") {
+        val m = mutableMapOf("a" to J.nnOk(), "c" to "b")
+        m.getOrPut("k") { J.nn() }
+        "done"
+    }
     runSafe("getOrPut-inferred-unused") {
         val m = mutableMapOf("a" to J.nnOk())
         m.getOrPut("k") { J.nn() }
@@ -205,6 +258,14 @@ fun main() {
         val v: Any? = m.getOrPut("k") { J.nn() }
         v
     }
+    // Deep diamond DAG does not blow up (A-5)
+    val x0 = listOf("a")
+    val x1 = pick(x0, x0); val x2 = pick(x1, x1); val x3 = pick(x2, x2); val x4 = pick(x3, x3); val x5 = pick(x4, x4)
+    val x6 = pick(x5, x5); val x7 = pick(x6, x6); val x8 = pick(x7, x7); val x9 = pick(x8, x8); val x10 = pick(x9, x9)
+    val x11 = pick(x10, x10); val x12 = pick(x11, x11); val x13 = pick(x12, x12); val x14 = pick(x13, x13); val x15 = pick(x14, x14)
+    val x16 = pick(x15, x15); val x17 = pick(x16, x16); val x18 = pick(x17, x17); val x19 = pick(x18, x18); val x20 = pick(x19, x19)
+    val dagS: String = x20[0]
+    println("dag: $dagS")
 }
 
 // CASE: variable of type parameter T after Java id calls
@@ -212,6 +273,7 @@ fun main() {
 fun <T> fDirect(t: T): Any { var p: T = t; p = J.id(J.id(t)); return p }
 fun <T> fTry(t: T): Any { var p: T = t; p = J.id(J.id(t)); return try { p } finally { } }
 fun <T> fRun(t: T): Any { var p: T = t; p = J.id(J.id(t)); return run { p } }
+fun <T> fRunThis(t: T): Any { var p: T = t; p = J.id(J.id(t)); return p.run { this } }
 fun <T> fLet(t: T): Any { var p: T = t; p = J.id(J.id(t)); return p.let { it } }
 fun <T> fJid(t: T): Any { var p: T = t; p = J.id(J.id(t)); return J.id(p) }
 fun <T> fJid2(t: T): Any { var p: T = t; p = J.id(J.id(t)); return J.id(J.id(p)) }
@@ -227,6 +289,7 @@ fun main() {
     runSafe("direct") { fDirect<String?>(null) }
     runSafe("try") { fTry<String?>(null) }
     runSafe("run") { fRun<String?>(null) }
+    runSafe("runThis") { fRunThis<String?>(null) }
     runSafe("let") { fLet<String?>(null) }
     runSafe("jid") { fJid<String?>(null) }
     runSafe("jid2") { fJid2<String?>(null) }
@@ -315,10 +378,16 @@ import kotlin.coroutines.*
 fun h(x: Any?) = "h($x)"
 private fun privRead(x: Nothing) = h(x)
 private fun privUnread(x: Nothing) = "privUnread"
+private fun privRelay(x: Nothing): String { val y: Nothing = x; return h(y) }
+fun absurd(x: Nothing): Nothing = x
+fun throwNothing(x: Nothing): Any? { throw x }
 fun pubRead(x: Nothing) = h(x)
 fun pubUnread(x: Nothing) = "pubUnread"
 suspend fun suspRead(x: Nothing) = h(x)
 suspend fun suspUnread(x: Nothing) = "suspUnread"
+class Either<L, R>(val r: R) {
+    fun <T> foldn(fl: (L) -> T, fr: (R) -> T): T = fr(r)
+}
 fun runSuspend(block: suspend () -> String): String {
     var out: Any? = null
     block.startCoroutine(object : Continuation<String> {
@@ -335,6 +404,9 @@ fun runSafe(name: String, f: () -> Any?) {
 fun main() {
     val pr = ::privRead as (Any?) -> String
     val pu = ::privUnread as (Any?) -> String
+    val prelay = ::privRelay as (Any?) -> String
+    val pabsurd = ::absurd as (Any?) -> Any?
+    val pthrow = ::throwNothing as (Any?) -> Any?
     val pubR = ::pubRead as (Any?) -> String
     val pubU = ::pubUnread as (Any?) -> String
     val sR = ::suspRead as suspend (Any?) -> String
@@ -343,10 +415,15 @@ fun main() {
     val lamU = { _: Nothing -> "lamU" } as (Any?) -> String
     val sLamR = (suspend { x: Nothing -> h(x) }) as suspend (Any?) -> String
     val sLamU = (suspend { _: Nothing -> "sLamU" }) as suspend (Any?) -> String
+    val sExtR: suspend Nothing.() -> String = { h(this) }
+    val sExtCall = sExtR as suspend (Any?) -> String
     for (arg in listOf<Any?>(null, "v")) {
         val tag = if (arg == null) "null" else "str"
         runSafe("privRead($tag)") { pr(arg) }
         runSafe("privUnread($tag)") { pu(arg) }
+        runSafe("privRelay($tag)") { prelay(arg) }
+        runSafe("absurd($tag)") { pabsurd(arg) }
+        runSafe("throwNothing($tag)") { pthrow(arg) }
         runSafe("pubRead($tag)") { pubR(arg) }
         runSafe("pubUnread($tag)") { pubU(arg) }
         runSafe("suspRead($tag)") { runSuspend { sR(arg) } }
@@ -355,5 +432,9 @@ fun main() {
         runSafe("lamU($tag)") { lamU(arg) }
         runSafe("sLamR($tag)") { runSuspend { sLamR(arg) } }
         runSafe("sLamU($tag)") { runSuspend { sLamU(arg) } }
+        runSafe("sExtR($tag)") { runSuspend { sExtCall(arg) } }
     }
+    val right = Either<Nothing, Int>(5)
+    println("foldn-throw: ${right.foldn({ e -> throw e }, { it })}")
+    println("foldn-val: ${right.foldn({ e -> val q = e; q }, { it })}")
 }

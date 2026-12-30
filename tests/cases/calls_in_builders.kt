@@ -177,3 +177,30 @@ fun main() {
     println(build { put(if (fs.size > 3) listOf(1).first() else 2) })
     println(build { put(3L); put(if (fs.size > 3) 4 else 2) })
 }
+// CASE: calls at the end of a builder's lambda
+// The call at the end of a builder's lambda waits for the builder, also as the receiver of an extension.
+class Values<T> { val all = ArrayList<T>(); fun put(x: T) { all.add(x) } }
+fun <T> Values<T>.newest(): T = all.last()
+fun <T, R> T.use(f: (T) -> R): R = f(this)
+fun <T, R> fill(f: (Values<T>) -> R): R = f(Values())
+fun <T, R> fillHere(f: Values<T>.() -> R): R = Values<T>().f()
+fun main() {
+    println(fill { it.put("a"); it.newest() }.length)
+    println(fillHere { put("ab"); newest() }.length)
+    println(fill { v -> v.put("abc"); v.use { v.newest() } }.length)
+    println(fill { v -> v.put(4); v.use { it.newest() } } + 1)
+    val x: String = fill { v -> v.put("abcd"); v.use { it.put("abcde"); v.newest() } }
+    println(x.length)
+}
+// CASE: branches of a lambda in a builder that takes no type of it
+// The branches of a lambda in a builder that takes no variable of its own.
+class Later<T> { val all = ArrayList<() -> T>(); fun add(f: () -> T) { all.add(f) }; fun put(x: T) { all.add { x } } }
+fun <T> later(f: Later<T>.() -> Unit): List<T> = Later<T>().also(f).all.map { it() }
+fun main() {
+    println(later { add { if (all.size > 3) listOf("q").first() else 2 } })
+    println(later { add { if (all.size > 0) listOf("q").first() else 2 }; add { when (all.size) { 9 -> 1.5; else -> listOf('c').last() } } })
+    println(later { add { if (all.size > 3) "q" else 2 } })
+    println(later { put(if (all.size > 3) listOf("q").first() else 2) })
+    println(later { add { listOf<String>().firstOrNull() ?: 3 } })
+    println(later { add { try { listOf("q").first() } catch (e: Exception) { 4 } } })
+}

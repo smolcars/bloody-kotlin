@@ -197,7 +197,8 @@ replaced by their types.
 
 If the solver has no answer or finds something wrong, the run is *lost*: all of the builder's
 call is undone, and the older rules check it from the start and report the errors. They are
-`pcla*.blood` and the other `builder_*.blood`. `KC_PCLA_DEBUG=1` prints why. Of JetBrains' 620 files with
+`pcla*.blood` and the other `builder_*.blood`. They miss some errors with captured types, so those that
+the inference found for sure are kept and reported if the older rules find nothing. `KC_PCLA_DEBUG=1` prints why. Of JetBrains' 620 files with
 builders 70 lose the run. The valid ones do in these places:
 
 - a call in the body whose function a lambda or a reference decides, `flatMap { x }` or `implement(Name, ::name)`
@@ -398,6 +399,7 @@ written against the rules.
 | `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
 | `val r: List<String> = xs.flatMap { buildList { add(System.getProperty(k)) } }` | throws for a null | adds the null | The step for overloads: the lambda is checked before `flatMap` is chosen |
 | `val r = n ?: run { buildList { add(1) } }` for an `n: List<String>?`, and `run { last { add("a"); println(last().length) }!! }` for a `fun <E> last(f: MutableList<E>.() -> Unit): E` where a `String` is expected | refuses them | accepted | The step that reports the inference's errors: it finds them, and the older rules, which check the call again, don't |
+| `mk { give(b) { mat() }; yield(1) }` for a `b: Box<out Number>`, a `give(b: Box<T>, f: () -> T)` and a builder with `yield(x: T)` and `mat(): T`, and `m.replaceAll { mk { yield(it) } }` for an `m: MutableList<*>` | refuses them | accepted, the first one is unsafe | The step that reports the inference's errors: the variable is solved after the lambda is checked |
 | `buildList { addAll(listOf(2)); add(3L) }` | the 2 is a `Long` | the 2 is an `Int` | The step for overloads: `addAll` is chosen first |
 | `buildList { add(some(false) ?: run { "a" }) }` for a `fun <T> some(b: Boolean): T?` | accepts it | refused, no type for `T` | The same step |
 | `buildMap { put("a", 1); entries.map { (k, v) -> k } }` | refuses it, as the type of the pair isn't known yet | accepted, with the right types | Nothing here |

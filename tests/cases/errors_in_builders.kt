@@ -1,5 +1,8 @@
 // CASE: wrong calls in builders
 // NAMES:
+// ONLY JETBRAINS: Main.kt:18:35: warning: RETURN_VALUE_NOT_USED
+// ONLY JETBRAINS: Main.kt:7:32: warning: RETURN_VALUE_NOT_USED_COERCION
+// ONLY OURS: Main.kt:11:5: warning: RETURN_VALUE_NOT_USED
 class Box<T> { val list = mutableListOf<T>(); fun put(x: T) { list.add(x) }; fun get(): T = list[0] }
 fun <T> box(f: Box<T>.() -> Unit): Box<T> = Box<T>().apply(f)
 fun a(s: String?, n: Int?) {
@@ -48,6 +51,7 @@ fun s() { val s: String = run { last { add("a"); println(last().length) } } }
 fun main() {}
 // CASE: sequences
 // NAMES:
+// OTHER ORDER: ours reports errors in the order in which it finds them, and kotlinc sorts them by place
 fun some(b: Boolean): String? = if (b) "s" else null
 fun main() {
     println(sequence { val s = some(false) ?: run { yield("in"); "out" }; yield(s) }.toList())
@@ -57,4 +61,17 @@ fun main() {
     println(sequence<String> { val s = some(false) ?: run { yield("in"); "out" }; yield(s) }.toList())
     println(sequence { for (i in 0..2) { some(false) ?: run { yield("i$i") } } }.toList())
     println(sequence { listOf(1, 2).forEach { yield(it); listOf("x").map { x -> yield(x.length) } } }.toList())
+}
+// CASE: errors in what a builder's lambda uses first
+// NAMES:
+// The type of a property or function is found while a builder's lambda is checked, and what is wrong there is reported.
+fun lists() = buildList { add(Holder<Int>().missing); add(1) }
+fun more() = buildList { println(Holder<Int>().wrong()); add(1) }
+fun same() = buildList { add(Holder<Int>().fine); add("a") }
+fun local() = buildList { add(object { val x = nothing1 }.x); add(1) }
+class Holder<T> {
+    val missing = nothing2<T>()
+    fun wrong() = nothing3()
+    val fine = 1
+    val again = missing
 }

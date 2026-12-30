@@ -11,6 +11,12 @@ open class LV : B<V> { var s = ""
   context(t: V, u: V) override val q: String get() = "${t.v}${u.v}"
   context(t: V) override fun f() = "f${t.v}"
   var h = V("h"); context(n: Int, t: V) override var r: V get() = if (n == 1) t else h; set(x) { h = if (n == 1) t else x } }
+open class LR : B<Result<String>> { var s = ""
+  context(t: Result<String>) override var p: String get() = "g${t.getOrNull()}$s"; set(x) { s = x + t.getOrNull() }
+  context(t: Result<String>) override val Result<String>.x: Result<String> get() = this
+  context(t: Result<String>, u: Result<String>) override val q: String get() = "${t.getOrNull()}"
+  context(t: Result<String>) override fun f() = "f"
+  context(n: Int, t: Result<String>) override var r: Result<String> get() = t; set(x) {} }
 // FILE: Main.kt
 import l.*
 class CR : B<Result<String>> { var s = ""
@@ -59,5 +65,8 @@ interface X<T> { var p: T }
 interface Y<T> { var p: T }
 class XY : X<Result<String>>, Y<Result<String>> { override var p: Result<String> = Result.success("a"); set(x) { println(x.getOrNull()); field = x } }
 fun <T, U> gw(w: W<T, U>, t: T, u: U) { context(t) { w.p = u; println(w.p) } }
-fun more() { val c = GH(); context(Result.success("hi")) { println((c as G<Result<String>>).p); println((c as H<Result<String>>).p); println(c.p); println((HasG() as G<Result<String>>).p) }
+class SubLR : LR(), H<Result<String>> { context(t: Result<String>) override var p: String get() = "sub" + super.p; set(x) { super.p = "sub$x" } }
+class GLR : LR(), G<Result<String>>
+fun more() { context(Result.success("l")) { val l = LR(); l.p = "1"; println(l.p); val s = SubLR(); s.p = "2"; println(s.p); println((GLR() as G<Result<String>>).p) }
+  val c = GH(); context(Result.success("hi")) { println((c as G<Result<String>>).p); println((c as H<Result<String>>).p); println(c.p); println((HasG() as G<Result<String>>).p) }
   gw(BoxedValue(), 1, V("v")); gw(BoxedContext(), V("a"), "b"); val x = XY(); (x as X<Result<String>>).p = Result.success("x"); (x as Y<Result<String>>).p = Result.success("y"); println(x.p) }

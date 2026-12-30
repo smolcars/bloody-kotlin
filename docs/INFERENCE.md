@@ -268,165 +268,24 @@ code.
   `Y`, kotlinc forgets the check. The engine keeps it, so it also refuses the lambda if
   the body doesn't use `x` and could run.
 - `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
-  a `() -> Unit?`. The engine refuses it, see the list below.
+  a `() -> Unit?`. The engine refuses it, and the old rules then accept it. Similar calls
+  to check are in [issue 657](https://github.com/smolcars/bloody-kotlin/issues/657).
 
-## Known bugs by step
+## Known bugs
 
-Calls move to the new inference in this order: 1 generic calls without lambdas or
-references, with operators on literals, 2 overloads, 3 callable references, 4 lambdas,
-5 overloads that a lambda decides, 6 builder inference, 7 the rest of the old inference goes.
-Each bug belongs to the last step it needs. A step's pull request says what became of its bugs.
+[Issue 675](https://github.com/smolcars/bloody-kotlin/issues/675) has the steps that are left, what was tried for them and their traps.
+The known bugs are in its sub-lists: [errors that aren't reported](https://github.com/smolcars/bloody-kotlin/issues/652),
+[overloads](https://github.com/smolcars/bloody-kotlin/issues/653), [the older rules](https://github.com/smolcars/bloody-kotlin/issues/654), [lambdas](https://github.com/smolcars/bloody-kotlin/issues/655),
+[those without a step](https://github.com/smolcars/bloody-kotlin/issues/656) and [an older list](https://github.com/smolcars/bloody-kotlin/issues/657).
 
-**`tests/generated/known.tsv`**, 50 programs. They were 69 when the engine was first compared
-with them. Of the 68 that could be, 41 stayed wrong until calls are solved in the same
-system. The switch for branches changed the list a little since. The table counts them as they
-were then.
-
-| Step | Programs | Which |
-| --- | --- | --- |
-| 1 | 5 | Only calls of functions with one candidate: `listOf`, `log`, `id`, `larger`. Two are fixed with this step |
-| 2 | 15 | An overload, `in`, an index or `+=` takes the call, as in `a(id(idn(-3) ?: 0))` or `it += id(-3)`. Also the slow one, "extension with a branch" |
-| 4 | 46 | A lambda is in the argument: `run`, `both`, `keyed`, `either`, `getOrElse` and the like |
-| 6 | 3 | `buildList` |
-
-In a few of them kotlinc's program throws a `ClassCastException`, as in
-`val x = larger(1, 1u)`. The new inference gives it the same types, so that ours throws it too.
+The programs of `tests/generated/known.tsv` that still differ are in [issue 658](https://github.com/smolcars/bloody-kotlin/issues/658).
+Where kotlinc's types make a program throw a `ClassCastException`, as in
+`val x = larger(1, 1u)`, the new inference gives the same types, so that ours throws it too.
 
 kotlinc keeps a smart cast that it shouldn't: after `val z = if (c) run { x = null; 1 } else 2`
 for a `var x: String?` that was compared with `null` before, `val y: String = x` compiles and `y`
-is null. The new inference checks such a lambda where the branch is and does the same
-(`null_assigned_in_a_branch_lambda`). The checker refused it before.
-
-**"Still wrong with the old checker's part"** below has 9 causes from the random trees and
-what was found since. Its last column names the step.
-
-**From programs written without knowing the compiler.** Both this compiler and the one before
-the new inference refuse them, and kotlinc accepts them. The steps are guesses until a small
-program shows the cause.
-
-| Step | Program |
-| --- | --- |
-| 1 or 4 | `with(o) { c.with(other) }` for an `o: Over<*>` |
-| 2 | `return (when (d) { true -> 1u!!; false -> null.orSo(ub) })!!` for an `Any?`, and `typed(same(1u, -(-(127))))` in such a tree: a branch ends in a generic call where a type is expected |
-| 2 | `l == (maybe(1) ?: 2)` for a `Long` and a `fun <T> maybe(x: T): T?`: refused here, as the right side is an `Int` |
-| 2 | `on(id(p), "s")` for a function `p`, a `fun <T> on(p: Predicate<T>, x: T)` and one of an `Any?`: the `Any?` one is called here, and the other in kotlinc |
-| 2 | `on(f, maybe(3) ?: 0)` for a function `f` with an `on(Any, Long?)`, an `on(Any, Any?)` and an `on(Handler, String)`: the `Any?` one is called here. kotlinc calls the `Long?` one |
-| 2 | `on(p?.v("a"))` and `on(p?.v<Any>("a"))` for a value `v` with a `fun <T> invoke(x: T): Cell<T>`, an `on(Cell<Any>?)` and an `on(Any?)`: the `Any?` one is called here, and the other in kotlinc |
-| 2 | `s < id(3)` for a `String`, a `Char` or a `Boolean` with extensions `compareTo` of a `Long` and an `Any`: the `Any` one is called here. kotlinc calls the `Long` one, as both do for `s < 3` |
-| 2 | `append(null)` on a `StringBuilder`, and `m.xy(3)` for a `Base.xy(Long)` and a `Derived.xy(Any)`: accepted here, ambiguous in kotlinc |
-| 2 | `pick(mapOf(1L to "s"), if (c) listOf(1) else emptyList())` with a `pick(Map<K, String>, K)` and one of a `List<K>`: ambiguous in kotlinc. The code generation refuses it here, without that error |
-| 2 | `two(1u + 1u, 3)` for a `two(a: T, b: T)`: accepted here |
-| 7 | A warning about `val m: Map<Int, Any> = WeakHashMap()` calls the key an `Int`, and kotlinc an `Int?` |
-| 7 | `fun f() = anyOf(firstOf(One, Two))` for a `<T : Near> firstOf(vararg all: T): T` and objects that are a `Near` and a `Far`: the method returns an `Object` here and a `Near` in kotlinc. It is a `Near` here too if a variable holds the inner result |
-| 2 | `langID ?: deviceLanguageCode` with a right side from Java: right, but checked for null in the branch, as kotlinc does, and again after both |
-| 2 | `row[column] = 5` with a `set(Column<S>, S)` and a `set(Column<T>, E)` for an `E : Expression<S>`: ambiguous here |
-| 2 | `tag(type.kotlin)` for a `type: Class<out T>` and a `tag(KClass<T>)` |
-| 2 | `compare(a, b)` with a `compare(String, String)` in the companion and a member that takes a `T` |
-| 2 | `if (this is String) run(n) as V` with extensions `run` of `String`, `List` and `Map` |
-| 3 | `listOf(Color::red, Color::green)` where Java overloads `red` |
-| 5 | `debounce { if (it.isEmpty()) 0 else 300 }`, which has `@OverloadResolutionByLambdaReturnType` |
-
-## Has to work before calls are connected
-
-These valid programs are refused. The old checker accepts those marked "main".
-
-- [ ] main: `return@f first(empty())`, `return@f id(first(empty()))` and
-      `return@f (u ?: first(empty()))` for a `Unit?`, beside a `return@f` without a value
-      in a lambda that decides between a `() -> Int` and a `() -> Unit?`. kotlinc refuses
-      `return@f (null ?: first(empty()))`, which the old checker accepts. Which of them
-      kotlinc takes depends on the order in which it solves the variables.
-- [ ] The same with `if (c) first(empty()) else first(empty())`, which the old checker
-      doesn't compile either.
-- [ ] Raw and dynamic types, see "Left out for now".
-- [ ] A call with two lambdas, of which one is passed for a type variable and the other
-      decides between the overloads.
-- [ ] A lambda without a written type for a `F<*>` with a
-      `fun interface F<E : Comparable<E>>`, and one for a functional interface that was
-      read out of an `in` projection.
-- [ ] main: a function value for a suspend function type, `f(g)` for an
-      `f: suspend () -> Int` and a `g: () -> Int`, or `f(if (c) ::g else ::h)`.
-
-The old checker refuses these as well, so they don't stop working:
-
-- The lambdas above whose listed parameter becomes the receiver. Of the 2,581 calls in
-  the comparison that kotlinc accepts and that don't use an input, the engine refuses 4
-  for that reason.
-- The 141 calls in it that read an `Int` where a `Long` arrives.
-
-## Still wrong with the old checker's part
-
-Programs where kotlinc disagrees with this compiler, with and without the new
-inference for branches. They come from random trees and from small programs
-written against the rules.
-
-| Program | kotlinc | Here | What it needs |
-| --- | --- | --- | --- |
-| `run { try { when { d -> 1 } } finally { } }` | accepts it | refused, the `when` isn't exhaustive | The step for lambdas: a lambda whose last statement has no value returns `Unit` |
-| `box.change { box.value }` and `box.change { id(it) }` for a `Box<*>` or a `Box<in String>` and a `change(f: (T) -> T)`, and `out.map { out.put(it) }` for a `val out: Box<out Number>` | accepts them | refused | The step for the errors: these places are checked with the checker's own types, in which only a `Nothing` or a `String` fits |
-| `run { if (c) 1u else 300 }` | refuses it | accepted | The step for lambdas: the last expression of a lambda is joined with the call |
-| `if (c) 1u * 2u else l` for a `ULong`, also `l ?: (1u + 2u)` | throws a `ClassCastException` | gives a number | The same. Decide then whether to follow kotlinc |
-| `g(if (c) 1u + 2u else 3u)` for a `g(ULong)` | throws a `ClassCastException` | refused | The same |
-| `if (c) l else (if (d) s else (if (e) 1u else 300))` for a `Long` and a `String` | refuses it | accepted | K2's rule for an intersection that isn't below the upper bound, `specialResultForIntersectionType`. Not certain yet |
-| `{ if (c) { (if (d) { f() }) } }` as a `() -> Unit` | wants an `else` | accepted | The step for lambdas: a branch in parentheses is used as a value |
-| `{ (if (c) 1u else 1) ?: s }` as a `() -> Unit`, for a `String` | refuses it | accepted | The step for lambdas: the left side of a last `?:` is joined with the right one |
-| `() -> Any` as `{ if (c) { if (d) 1 else 2u } else { if (d) 3 } }`, also `{ if (c) 1u else if (d) 300 }` | gives a value or a `Unit` | refused, some while the code is generated | The step for lambdas: a branch without a value gives a `Unit` |
-| `Callable<Any> { if (c) { if (d) 1u else 300 } }` | refuses it | accepted | The step for lambdas: the type argument that is written doesn't reach the lambda as an expected type |
-| `listOf(h["a"], text())` for that `get`, also with `-h` or `h..1` as the argument | accepts it | refused, no type for `T` | Nothing here: an index or a prefix operator that is itself an argument is typed before the call. In a branch of the argument it isn't |
-| `if (c) h[0] else listOf(1)` or `if (c) !h else listOf(1)` for an `Any?`, with a `get` and a `not` that give a `List<T>` | accepts it | refused, `h.get(0)` isn't | The step for lambdas: branches for an `Any` are typed by the older rules |
-| `lab { if (c) return@lab id(1); 2L }` for a `lab(f: () -> T)` | gives a `Long` | an `Int` in an `Any` | The step for lambdas: a call given to a `return@label` before the end is typed alone |
-| `same({ x: String -> println(x) }, { s })` for a `same(f: (T) -> Unit, g: () -> T)`, where `s` is a `String?` and the call also has a type from Java | refuses it | accepted, fails when it runs | The step that reports the inference's errors. Until then only types that never fit are reported, as for `{ "a" }`, not a function, another number or a null beside a type from Java |
-| `same({ x: Int -> println(x) }, { "a" })` in the lambda of a `buildList` without type arguments | refuses it | accepted, fails when it runs | The step that reports the inference's errors: the older rules finish such a call alone |
-| `same({ x: MutableList<Any> -> x.add("") }, { mutableListOf<Int>(1) })`, also with an `in` instead of an invariant type argument | refuses it | accepted | The step that reports the inference's errors. Some calls are typed before the type that is expected of them is known: those in `return@label f()`, `run { return@run f() }` and `f()!!` and those with a lambda without types. So the type arguments of a call aren't certain |
-| `same({ x: Byte? -> println(x) }, { 1 + 2 })`, also for a `Short?` | refuses it, but not a `Long` or a `Long?` | accepted, fails when it runs | The same step and for the same reason: an `Int` can still be a literal of another type |
-| `same({ x: U -> println(x) }, { 1 })` for a `<U : A>` | refuses it | accepted | The step that reports the inference's errors: the older rules give the literal the type `U` |
-| `buildList { add(1); addAll(list + first()) }` for a `list: List<Int>` | accepts it | refused | The step for overloads: which `plus` takes a builder's variable is chosen by the older rules |
-| `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
-| `id(En::compareTo)` for an enum `En` | accepts it | refused, ambiguous | Nothing here: the checker has no type for what these name |
-| `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |
-| `val t: (Int) -> String = conv(1) { _ -> ::text }` for a function `text(x: Int, p: String = "a")` | refuses it, as only an argument is adapted | accepted | The step that reports the inference's errors |
-| `val y: Unit = make(x::ext)` for a `make(f: () -> R): R` and a generic extension `ext` | refuses it | accepted | The step that reports the inference's errors |
-| `Comparator.comparing(P::n, Comparator.naturalOrder())` for an `n: String?`, `stream().sorted(Comparator.naturalOrder())` for a `List<Int?>`, and `stream().map(P::n).collect(Collectors.toList())` for a `List<String>` | refuses them | accepted, the first two fail when they run | The step that reports the inference's errors: a null in a call with types from Java isn't certain to be wrong before |
-| `id<(Int) -> Int>(::withDefault)`, and `val f: (Int) -> List<Int> = id(::generic)` for a generic function with a default value | refuses them, as only a function type of the parameter itself adapts | accepted | The same step |
-| `two(3, 4, ::v)` for a `two(a: A, b: B, f: (A, B) -> D)` and a `v(vararg x: Int, k: Int = 7)` | passes the 4 to `k` | passes both to `x` | The same step: the inference knows it, but the older rules make the call |
-| `rr("a") { if (c) 1 else 2 }` for overloads with an `Int` and a `Long` result and `@OverloadResolutionByLambdaReturnType`, also with `{ id(1) }` or `{ 1 + 1 }` | refuses it, ambiguous | takes the first | The step in which the inference chooses overloads |
-| `ov(text::length)` for an `ov(() -> Int)` and an `ov(() -> String)`, `oa(::withDefault)`, and a property whose setter is private in another file | chooses by the type | refused, ambiguous | The same step |
-| `show(b.f, b.v)` for a `b: S<out Box<out Number>>` | refuses it | accepted, and it's safe | The step that reports the inference's errors |
-| `pipe({ s.v }, s::take)` for an `s: S<*>` with a `val v: T` and a `fun take(x: T)` | accepts it | refused | The step for the errors: the reference is checked with the checker's own types |
-| `f.convert(f.value)` for an `f: Field<*>` with a `val convert: (T) -> T` | accepts it | refused | The step that removes the older rules: calls without type parameters of their own don't go through the inference |
-| `give(s.box, run { s::v })` for an `s: S<*>` | accepts it | refused, `run { s.v }` and `give(s.box, s::v)` work | The step in which the inference chooses overloads: the reference is checked before the call around it is read |
-| `show(n.s.f, n.s.v)` for an `n: N<*>` with a `val s: S<T>` | accepts it | refused | The step that removes the older rules |
-| `s.ml.addAll(s.l)` for an `s: S<*>` with a `val ml: MutableList<T>` and a `val l: List<T>`, outside a lambda that takes `s.ml` | accepts it | refused | Nothing here: both are read from one value, and a member that isn't generic is checked against the declared type |
-| `Outer(1).Alias(3)` for a `typealias Alias = Outer<Int>.Inner<String>` of an `inner class Inner<S>(val s: S)` | refuses it | accepted, and gives an `Inner<Int>` | Nothing here: the type arguments of an alias aren't used for an inner class |
-| `run { s = b }; put(s.box, s.v)` in one call or lambda with other reads of the `var s` | refuses it, as a lambda assigns `s` | accepted, and it's safe | Nothing here: the assignment is outside the call that reads both |
-| `for (i in 0..1) { later(s.box) { x -> give(x) { s.v } }; s = b }` for a `later` that keeps the lambda | accepts it, though it can fail when it runs | refused | Nothing here: the lambda can run after the assignment |
-| `twice { s = next(); pair(s.box, s.v) }` for a `var s: S<*>`, a `twice(f: () -> Box<U>)` and a `pair` that gives the `Box<U>` | accepts it | refused | Nothing here: a call that assigns the variable anywhere shares nothing that is read from it |
-| `give(s.box, s::v)` for an `s: S<*>` with a `var v: T` | refuses it, a `val v` works | accepted, and it's safe | Nothing here: the reference is only used to read |
-| `with(s) { give(box, this::v) }` for an `s: S<*>` with a `val v: T` and a `val box: Box<T>` | refuses it | accepted, and it's safe | Nothing here: both are read from one value |
-| `feed(null as AtomicReference<out String?>) { it }` for a lambda that gives a `String` | throws for the null | gives it | The step that removes the older rules: a value of Java's `T` isn't checked at the end of a lambda |
-| `with("s") { with(file) { ::length } }` | names the method of `File` | names the property of the String | Nothing here: a property of an outer receiver comes before a method of an inner one |
-| `StringBuilder::length` | a `KProperty1` | a `KMutableProperty1` | Nothing here, code generation: `setLength` counts as its setter |
-| `p?.first?.javaClass` for a `Pair<Long, Byte>?` | gives `long` | gives `java.lang.Long` | Nothing here, code generation: the value of the inner `?.` stays a primitive in a chain |
-| `id(Vector(Vector(nn)))` for an `nn: List<String?>` where a `List<String>` is expected | refuses it | accepted | The type of such a call is lost where Java's type arguments can be null or not |
-| `interface A : List<@Composable () -> String>` | refuses the annotation | accepted | Nothing here, a check of annotation targets |
-| `val r: List<String> = xs.flatMap { buildList { add(System.getProperty(k)) } }` | throws for a null | adds the null | The step for overloads: the lambda is checked before `flatMap` is chosen |
-| `val r = n ?: run { buildList { add(1) } }` for an `n: List<String>?`, and `run { last { add("a"); println(last().length) }!! }` for a `fun <E> last(f: MutableList<E>.() -> Unit): E` where a `String` is expected | refuses them | accepted | The step that reports the inference's errors: it finds them, and the older rules, which check the call again, don't |
-| `m.replaceAll { mk { yield(it) } }` for an `m: MutableList<*>` and a builder with `yield(x: T)` | refuses it | accepted, and it's safe | The step that reports the inference's errors: the variable is solved after the lambda is checked |
-| `buildList { add("a"); give(b, this::first) }` for a `b: Box<*>` and a `give(b: Box<T>, f: () -> T)` | refuses it, also with `it::first` or `first()::length` | accepted, fails when the value is read | The step that reports the inference's errors: the older rules take the reference |
-| `b.op { 3 }` for a `b: Box<in Int>` and an `op(o: Op<T>)` with a functional interface `Op<T>` that takes and gives a `T`, and `m.replaceAll { 3 }` for an `m: MutableList<in Int>` | accepts them | refused | The step that removes the older rules: the lambda has to have the types of the inference |
-| `buildList { add("a"); println(listOf("b") + first()) }`, and `buildList { add(listOf("a")); println(asSequence().flatten()) }` | accepts them | refused: code generation failed, and an ambiguous call | The step for overloads: which `plus` or `flatten` takes a builder's variable is chosen by the older rules |
-| `buildList { add("a"); forEach { println(it) }; add(1) }` | accepts it | refused, the lambda makes the elements Strings | The step for overloads: only a lambda whose result chooses the function, as that of `flatMap`, fixes the variable for its parameter in K2. The older rules do it for each |
-| `buildList { add("n"); b.lists { l -> buildList { addAll(l) } } }` for a `b: Box<out Number>` and a `lists(f: (List<T>) -> List<T>)` of `Box`, and `with(anys) { with(strings) { addAll(listOf(3)) } }` | adds to the outer list, as the inner one takes `Nothing` or Strings | refused. The first one was accepted before and added to the inner list | The step for overloads: a receiver none of whose overloads fits has to give way to the next one |
-| `buildList { addAll(listOf(2)); add(3L) }` | the 2 is a `Long` | the 2 is an `Int` | The step for overloads: `addAll` is chosen first |
-| `buildList { add(some(false) ?: run { "a" }) }` for a `fun <T> some(b: Boolean): T?` | accepts it | refused, no type for `T` | The same step |
-| For a `Set<Int>` in the list already: `buildList { add(setOf(1)); addAll([[1], [2]]) }`, `buildMap { put(1, setOf(1)); putAll(mapOf(1 to [1])) }` and `add(if (c) id(setOf(1)) else [1])`. Also `s ?: same([1]) { it }` for an `s: Set<Int>?` and `try { [1] } catch (e: Exception) { setOf(1) }` | makes sets of the literals | makes lists | The step that removes the older rules: they check these literals before the calls beside them are known |
-| `println(last(setOf(1), same([1]) { it }))`, `println(if (c) setOf(1) else same([1]) { it })` and `last(setOf(1), if (c) same([1]) { it } else [2])` for a `same(a: T, f: (T) -> T): T`. Also `buildList { add(setOf(1)); add(same([1]) { x -> same([2]) { x } }) }` and `build { put(setOf(1)); map { same([1]) { it } } }` for a builder with a `map(f: (T) -> T)` | makes sets of the literals | makes lists | The step for overloads for the first ones, the step that removes the older rules for the others |
-| `if (c) last(setOf(1), [1]) else listOf(1)`, and `buildList { add(setOf(1)); add(last(conv(listOf(1)) { it }, [1])) }` for a `conv(a: T, f: (T) -> R): R`. Also `buildList { add(setOf(1)); add(listOf(1)); add(if (c) [1] else id(2)); add([2]) }` | refuses them, the literal is ambiguous | accepted, with a list | The same step |
-| `println(listOf(if (c) with([1, 2]) { size } else null))` | accepts it | refused, no `println` takes the list. With `listOf(1, 2)` it's accepted | The step for overloads |
-| `buildList { add(1); println(map(::id)) }` for an `id(t: T): T` | accepts it | refused: code generation failed | The step for overloads |
-| `buildList { add(Num(listOf(1))); add(["a"]) }` for a `Num<T : Number>` whose companion has an `of(vararg t: T)` for a `T : Number` | refuses it | accepted, and makes a `Num<String>` | The step that reports the inference's errors |
-| `buildList { add(E.X); println(first() == Y) }` for an enum `E` | refuses it, `Y` is unresolved | accepted, and it's safe | The step that removes the older rules |
-| `build { put(listOf(1)); map { listOf(it) } }` for a builder with a `put(t: T)` and a `map(f: (T) -> T)`, also with `[it]` | refuses it | accepted, and it's safe | The step that reports the inference's errors |
-| `buildMap { put("a", 1); entries.map { (k, v) -> k } }` | refuses it, as the type of the pair isn't known yet | accepted, with the right types | Nothing here |
+is null. The inference checks such a lambda where the branch is and does the same
+(`null_assigned_in_a_branch_lambda`).
 
 ## Tests
 

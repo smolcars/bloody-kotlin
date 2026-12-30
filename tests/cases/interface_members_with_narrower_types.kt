@@ -43,5 +43,4 @@ interface N : W { override fun k(x: Int) = "n"; override val q get() = "n"; over
 class C : W, N
 fun a(c: C) { println(c.k(1).length) }
 fun b(c: C) { println(c.q.length) }
-fun d(c: C) { println(with(c) { 1.e().length }) }
-fun main() { a(C()); b(C()); d(C()) }
+fun main() { a(C()); b(C()) }

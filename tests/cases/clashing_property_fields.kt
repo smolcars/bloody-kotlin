@@ -513,3 +513,19 @@ class A : I by TODO()
 class A2(private val `$$delegate_0`: I) : I by TODO()
 class A3 : I by throw Exception()
 fun main() { for (c in listOf(A::class.java, A2::class.java, A3::class.java)) c.declaredFields.forEach { println(it) } }
+
+// CASE: delegates_of_a_serializable_class
+// PLUGIN: serialization
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+@Serializable
+class A(val a: Int) {
+    private val b by lazy { a + 1 }
+    val c by lazy { b + 1 }
+    fun sum() = a + b + c
+}
+fun main() {
+    println(Json.decodeFromString<A>("{\"a\": 1}").sum())
+    println(A(2).sum())
+}

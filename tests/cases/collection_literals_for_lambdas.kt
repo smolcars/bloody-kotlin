@@ -5,8 +5,8 @@ fun <T> same(a: T, f: (T) -> T): T = f(a)
 inline fun <T, R> on(a: T, f: (T) -> R): R = f(a)
 fun leaves(): Int { println(last(setOf(1), on([1, 1]) { return 3 })); return 4 }
 fun branches(c: Boolean) {
-    println(if (c) setOf(1) else same([1, 1]) { it })
-    println(last(if (c) setOf(1) else setOf(2), same([1, 1]) { it }))
+    val r = last(if (c) setOf(1) else setOf(2), same([1, 1]) { it })
+    println(r)
 }
 fun main() {
     run { val r = last(setOf(1), same([1, 1]) { it }); println(r) }
@@ -21,7 +21,7 @@ fun main() {
     run { val r = last(1, on([1, 1]) { it.size }); println(r) }
     run { val r = on([1, 1]) { it.map { x -> x + 1 } }; println(r) }
     run { val r = listOf(on([1, 1]) { it.size }, 2); println(r) }
-    run { val s: Set<Int>? = null; println(last(s, same([1, 1]) { it })) }
+    run { val s: Set<Int>? = null; val r = last(s, same([1, 1]) { it }); println(r) }
     println(leaves())
     branches(true)
     branches(false)

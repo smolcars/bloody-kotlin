@@ -194,7 +194,8 @@ unanswered question and a result with variables is solved with the call around i
 
 A literal in a builder's lambda takes the class from what the lambda said before: `add(setOf(1)); add([2])`
 makes two sets. One that a lambda of the same call takes waits for the calls around it too:
-`last(setOf(1), same([1]) { it })` makes a set of it.
+`last(setOf(1), same([1]) { it })` makes a set of it. It doesn't where the older rules need the type of
+the call at once: in a branch that isn't solved with the others, and in an argument whose type chooses an overload.
 
 ## Builder inference
 
@@ -418,7 +419,10 @@ written against the rules.
 | `buildList { addAll(listOf(2)); add(3L) }` | the 2 is a `Long` | the 2 is an `Int` | The step for overloads: `addAll` is chosen first |
 | `buildList { add(some(false) ?: run { "a" }) }` for a `fun <T> some(b: Boolean): T?` | accepts it | refused, no type for `T` | The same step |
 | For a `Set<Int>` in the list already: `buildList { add(setOf(1)); addAll([[1], [2]]) }`, `buildMap { put(1, setOf(1)); putAll(mapOf(1 to [1])) }` and `add(if (c) id(setOf(1)) else [1])`. Also `s ?: same([1]) { it }` for an `s: Set<Int>?` and `try { [1] } catch (e: Exception) { setOf(1) }` | makes sets of the literals | makes lists | The step that removes the older rules: they check these literals before the calls beside them are known |
-| `if (c) last(setOf(1), [1]) else listOf(1)`, and `buildList { add(setOf(1)); add(last(conv(listOf(1)) { it }, [1])) }` for a `conv(a: T, f: (T) -> R): R` | refuses them, the literal is ambiguous | accepted, with a list | The same step |
+| `println(last(setOf(1), same([1]) { it }))`, `println(if (c) setOf(1) else same([1]) { it })` and `last(setOf(1), if (c) same([1]) { it } else [2])` for a `same(a: T, f: (T) -> T): T`. Also `buildList { add(setOf(1)); add(same([1]) { x -> same([2]) { x } }) }` and `build { put(setOf(1)); map { same([1]) { it } } }` for a builder with a `map(f: (T) -> T)` | makes sets of the literals | makes lists | The step for overloads for the first ones, the step that removes the older rules for the others |
+| `if (c) last(setOf(1), [1]) else listOf(1)`, and `buildList { add(setOf(1)); add(last(conv(listOf(1)) { it }, [1])) }` for a `conv(a: T, f: (T) -> R): R`. Also `buildList { add(setOf(1)); add(listOf(1)); add(if (c) [1] else id(2)); add([2]) }` | refuses them, the literal is ambiguous | accepted, with a list | The same step |
+| `println(listOf(if (c) with([1, 2]) { size } else null))` | accepts it | refused, no `println` takes the list. With `listOf(1, 2)` it's accepted | The step for overloads |
+| `buildList { add(1); println(map(::id)) }` for an `id(t: T): T` | accepts it | refused: code generation failed | The step for overloads |
 | `buildList { add(Num(listOf(1))); add(["a"]) }` for a `Num<T : Number>` whose companion has an `of(vararg t: T)` for a `T : Number` | refuses it | accepted, and makes a `Num<String>` | The step that reports the inference's errors |
 | `buildList { add(E.X); println(first() == Y) }` for an enum `E` | refuses it, `Y` is unresolved | accepted, and it's safe | The step that removes the older rules |
 | `build { put(listOf(1)); map { listOf(it) } }` for a builder with a `put(t: T)` and a `map(f: (T) -> T)`, also with `[it]` | refuses it | accepted, and it's safe | The step that reports the inference's errors |

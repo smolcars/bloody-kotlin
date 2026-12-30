@@ -1,5 +1,8 @@
 // CASE: literals beside other calls
 // NAMES: -XXLanguage:+CollectionLiterals -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
+// ONLY JETBRAINS: Main.kt:21:32: UNRESOLVED_REFERENCE
+// ONLY JETBRAINS: Main.kt:24:86: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:24:45: CANNOT_INFER_PARAMETER_TYPE
 fun cond(s: String) = s.length > 1
 fun <T> id(t: T): T = t
 fun <T> last(a: T, b: T): T = b
@@ -18,3 +21,10 @@ fun b6() { val r = last(setOf(1), same([1, 1]) { it.get(0); it }); println(r) }
 fun b7() { val r = last(setOf(1), last(listOf(1), same([1, 1]) { it })); println(r) }
 fun b8(b: Box<out Number>) { val r = mk { yield(1); give(b) { mat() } }; println(r) }
 fun b9() { val r: List<Set<Int>> = buildList { add(if (cond("a")) [1] else with([1, 2]) { size }) }; println(r) }
+fun two(x: Int) {}
+fun two(x: String) {}
+fun b10() { two(with([1, 2]) { nope(); 1.5 }) }
+fun b11() { two(last(setOf(1), last(listOf(1), same([1, 1]) { it })).let { 1.5 }) }
+fun <A, B> chain(a: A, f: (A) -> B, g: (B) -> A): B = f(g(f(a)))
+fun b12(c: Boolean) { val r: List<String> = listOf(id(if (c) "s" else with([1, 2]) { size })); println(r) }
+fun b13() { println(last("a", chain([1, 1], { it.toString() }) { 3 })) }

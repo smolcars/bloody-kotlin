@@ -518,6 +518,12 @@ that returns one. None has a fix planned yet.
   In other functions and lambdas JetBrains' refuses a `null` with a `NullPointerException`, also
   if nothing reads `x`, and ours doesn't then. A lambda given another object throws a
   `ClassCastException` with JetBrains' and runs with ours if nothing reads `x`.
+- `list.forEach(g)` for a `g` whose class is both an `(Int) -> Unit` and a `Consumer<Int>` calls its
+  `accept`, and JetBrains' its `invoke`.
+- `list.removeFirst()` and `removeLast()` on a `MutableList` call the standard library's functions.
+  With Java 21 or later JetBrains' calls the list's own, which a class can override, and throws a
+  `NullPointerException` for a null that Java put into a `MutableList<String>`. See the `shortcut` in
+  `compiler/check/member_calls.blood`.
 
 **Accepted, but refused by JetBrains'**
 
@@ -947,6 +953,13 @@ that returns one. None has a fix planned yet.
 - `x += run { x = null; 1 }` for a `var x: List<Int>?` that isn't null before.
 - `x += 1L` in a loop, for a `var x: Any` that is known to be an Int.
 - `while (x != E.X) { x++ }` and then a `when (x)` with only `E.X`.
+- `reg(::zero)` in a class with a `reg(f: (String, String) -> String)`, where only a top-level or extension
+  function `reg` takes a `() -> String`: the class's `reg` is called, and `zero` doesn't fit it.
+- `text(::name)` for a `text(f: () -> String)` in a class with a `val name = 1`, where a property `name` of
+  the file or of a class around is a `String`. The nearer property hides it. A function `name` is found.
+- `map.forEach(if (c) ::f else ::g)` and `map.forEach(object : BiConsumer<String, Int> { … })` in the lambda
+  of a builder such as `buildList`, for an `f` and a `g` with a key and a value. See the `shortcut` in
+  `compiler/check/member_calls.blood`.
 
 **Different class files, seen by reflection or from Java**
 
@@ -998,6 +1011,8 @@ that returns one. None has a fix planned yet.
   argument, as for `l.forEach { }` on a list of that type.
 - A redundant `else` after `K.Companion ->` for a `K.Companion`. After the name of a typealias of
   an object ours reports one, and JetBrains' doesn't.
+- An own extension with the name and parameters of a Java member of a collection, such as
+  `fun MutableList<Int>.stream()`: JetBrains' warns that the member shadows it.
 
 **Other order of messages**
 

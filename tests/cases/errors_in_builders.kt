@@ -112,6 +112,7 @@ fun m16() = buildList { val s: String = 5; add(s) }.first()
 // CASE: lambdas that members take in a builder
 // NAMES:
 // ONLY OURS: Main.kt:22:62: RETURN_TYPE_MISMATCH
+// OTHER ORDER: ours reports errors in the order in which it finds them, and kotlinc sorts them by place
 // The lambda of a member without type parameters of its own gives what the builder has.
 import java.util.concurrent.Callable
 class Box<T>(var v: T) { fun upd(f: (T) -> T) { v = f(v) }; fun each(f: (T) -> Unit) = f(v); fun rec(f: T.() -> T) { v = v.f() } ; fun sup(f: Callable<T>) { v = f.call() }; fun lst(f: (List<T>) -> List<T>) { v = f(listOf(v)).last() } }

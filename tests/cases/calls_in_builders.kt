@@ -281,3 +281,44 @@ class A { val a = buildList { add(b); add(c()) }
  val d by lazy { buildList { add(e.first) ; add(c()) } }
  val e by lazy { buildList { add(b to 1) }.first() } }
 fun main() { println(k1(true)); println(k2()); println(k5()); println(k6()); println(k7()); println(A().a); println(A().d) }
+// CASE: what a builder's variable is stays open
+class Controller<T> { val all = mutableListOf<T>(); fun yield(t: T) { all.add(t) } }
+fun <S> generate(g: Controller<S>.() -> Unit): List<S> { val c = Controller<S>(); c.g(); return c.all }
+interface Base { val name: String }
+class A<F>(override val name: String) : Base
+class C(override val name: String) : Base
+fun <X> predicate(x: X, c: Controller<X>, p: (X) -> Unit) { c.yield(x); p(x) }
+val <E> Controller<E>.newest: E get() = all.last()
+fun main() {
+    val a = A<Int>("a"); val c = C("c")
+    println(generate { predicate(a, this) { x -> }; yield(c) }.map { it.name })
+    println(generate { predicate(a as A<*>, this) { }; yield(c); yield(newest) }.map { it.name })
+    println(generate { predicate("a", this) { x -> println(x) }; yield(1) })
+    println(generate { predicate("a", this) { x -> println(x) }; predicate(2, this) { println(it) }; yield(null) })
+    println(generate { yield("q"); val l = if (all.size > 1) { yield(7); newest } else run { yield("m"); "k" }; yield(l) })
+    println(generate { yield("q"); yield(7); val l = if (all.size > 1) newest else run { "k" }; yield(l); yield('c') })
+    println(generate { yield(1); val l = when (all.size) { 1 -> newest; else -> run { 2 } }; yield(l); yield("s") })
+    println(generate { yield(1); val l = all.firstOrNull() ?: run { 2 }; yield(l); yield("s") })
+}
+// CASE: builders beside reads of captured types
+class Box<T>(var value: T) { fun change(f: (T) -> T) { value = f(value) }; fun lists(f: (List<T>) -> List<T>) { value = f(listOf(value)).first() } }
+class Entry<T>(val value: T)
+inline fun <reified R> kind(x: R): String = "$x ${R::class.simpleName}"
+fun main() {
+    val any: List<*> = listOf(1, "b")
+    println(buildList { any.forEach { println(it) }; add("a"); println(toTypedArray().size) })
+    println(buildList { any.forEach { println(it) }; add("a"); println(kind(first())); println(arrayOf(first()).size) })
+    println(buildList { any.forEach { println(it) }; add("a"); val s = firstOrNull() ?: run { println(3); "z" }; println(s) })
+    println(buildSet { for (x in any) println(x); add("a"); println(lastOrNull() ?: let { "none" }); println(map { it }.toTypedArray().size) })
+    println(buildMap { any.forEach { println(it) }; put("a", 1); println(keys.toTypedArray().size) })
+    val entries: List<Entry<*>> = listOf(Entry(1), Entry(null))
+    println(buildList { for (e in entries) add(e.value.toString()); println(toTypedArray().joinToString()) })
+    val b: Box<out Number> = Box(3)
+    println(buildList { add("a"); b.change { x -> x.also { add("n") } } })
+    println(buildList { add("a"); b.change { x -> x.apply { add("n") } } })
+    println(buildList { add("a"); b.change { x -> x.takeIf { size > 0 } ?: x }; b.change { x -> x.also { println(it.toInt()) } } })
+    println(buildList { add("a"); b.lists { it.filter { n -> n.toInt() > size } }; b.lists { l -> l.sortedBy { it.toInt() } } })
+    val numbers: MutableList<out Number> = mutableListOf(1, 2)
+    println(buildList { add("a"); numbers.replaceAll { x -> x.also { add("n$x") } } })
+    println(b.value)
+}

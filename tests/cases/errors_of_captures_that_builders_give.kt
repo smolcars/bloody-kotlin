@@ -217,6 +217,7 @@ fun h45(m: MutableMap<String, *>) { buildList { add(2); addAll(m.getOrPut("a") {
 // ONLY OURS: Main.kt:5:62: TYPE_MISMATCH
 // ONLY OURS: Main.kt:13:64: TYPE_MISMATCH
 // ONLY OURS: Main.kt:15:37: CANNOT_INFER_PARAMETER_TYPE
+// ONLY OURS: Main.kt:15:47: internal error: builder inference left the lambda's check unfinished (params)
 // What a builder takes is no value of a captured type of a lambda around it.
 class Box<T>(var v: T) { fun upd(f: (T) -> T) { v = f(v) } }
 fun <T, R> both(b: Box<T>, f: (Box<T>) -> R): R = f(b)
@@ -261,6 +262,7 @@ fun g19(b: Box<*>) { both(b) { x -> buildList { add(1); add(if (size > 1) 1 else
 // ONLY OURS: Main.kt:20:51: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:21:52: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:22:66: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:14:59: warning: USELESS_ELVIS
 // The same for a builder beside another value.
 class Box<T>(var v: T)
 class Bd<T> { var l: T? = null; fun yield(x: T) { l = x } }

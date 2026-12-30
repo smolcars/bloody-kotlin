@@ -644,6 +644,7 @@ fun n(s: S<*>) { two(s.box, s.v.let { 1 }) }
 fun o(s: S<Int>, p: S<*>) { val x: String = p.run2 { 1 } }
 // CASE: references to parts of one value
 // NAMES:
+// OTHER ORDER: ours reports errors in the order in which it finds them, and kotlinc sorts them by place
 // A reference reads the captured type of the value that it is a part of.
 class S<T>(val box: MutableList<T>, val other: G<T>, var vo: G<T>)
 fun <T> give(b: MutableList<T>, f: () -> T) { b.add(f()) }

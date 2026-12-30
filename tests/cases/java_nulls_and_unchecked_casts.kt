@@ -130,10 +130,14 @@ fun main() {
     println("runIn-early-t: ${runIn { if (true) return@runIn 5; val v: Unit = J.get(); v }}")
     println("runIn-early-f: ${runIn { if (false) return@runIn 5; val v: Unit = J.get(); v }}")
     println("suspAny-u: ${runSuspendAny { val v: Unit = J.get(); v }}")
-    // Unit local initialized from or assigned branches mixing J.get() and non-platform Unit (A-10, C-19)
+    // Unit local initialized from or assigned branches mixing J.get() and non-platform Unit (A-10, C-19, C-20, C-21)
     fun uBranch(c: Boolean): Any? { val v: Unit = Unit; val u: Unit = if (c) J.get() else v; return u }
     fun uAssignVar(c: Boolean): Any? { val v: Unit = Unit; var u: Unit = Unit; u = if (c) J.get() else v; return u }
     fun uAssignVal(c: Boolean): Any? { val v: Unit = Unit; val u: Unit; u = if (c) J.get() else v; return u }
+    fun uAssignObjVar(): Any? { val v: Unit = java.util.concurrent.CompletableFuture.completedFuture(Unit).get(); var u: Unit = Unit; u = v; return u }
+    fun uAssignObjVal(): Any? { val v: Unit = J.id(Unit); val u: Unit; u = v; return u }
+    fun uAssignBreak(): Any? { var u: Unit = Unit; for (i in 0..1) { u = if (i == 0) J.get() else break }; return u }
+    fun uAssignContinue(): Any? { var u: Unit = Unit; for (i in 0..1) { u = if (i == 0) J.get() else continue }; return u }
     class UnitProp { var w: Unit = Unit }
     fun uAssignProp(c: Boolean): Any? { val v: Unit = Unit; val p = UnitProp(); p.w = if (c) J.get() else v; return p.w }
     fun uWhen(c: Boolean): Any? { val u: Unit = when { c -> J.get(); else -> Unit }; return u }
@@ -150,6 +154,13 @@ fun main() {
         val r6 = try { "${uAssignVal(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
         val r7 = try { "${uAssignProp(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
         println("uBranch($k)=$r1 uWhen($k)=$r2 uTryJava($k)=$r3 uBothJava($k)=$r4 uVar=$r5 uVal=$r6 uProp=$r7")
+    }
+    println("uObjVar=${uAssignObjVar()} uObjVal=${uAssignObjVal()}")
+    for ((k, v) in listOf("str" to "s", "unit" to Unit)) {
+        J.value = v
+        val rb = try { "${uAssignBreak()}" } catch (e: Throwable) { e.javaClass.simpleName }
+        val rc = try { "${uAssignContinue()}" } catch (e: Throwable) { e.javaClass.simpleName }
+        println("uBrk($k)=$rb uCont($k)=$rc")
     }
     J.value = null
     println("uTryUnit=${uTryUnit()}")
@@ -336,6 +347,7 @@ fun main() {
     runSafe("let-when-eq-null") { val s: String = J.nn().let { when { it == null -> it; else -> it.trim() } }; s }
     runSafe("let-is-any-branch") { val s: String = J.nn().let { if (it is Any) "d" else it }; s }
     runSafe("let-not-is-any") { val s: String = J.nn().let { if (it !is Any) it else "d" }; s }
+    runSafe("let-is-str-branch") { val s: String = J.nn().let { x -> if (x is String) x else x }; s }
     runSafe("elvis-null") { J.nnInt() ?: 3 }
     runSafe("elvis-ok") { J.nnIntOk() ?: 3 }
     runSafe("eq-null-1") { J.nnInt() == 1 }

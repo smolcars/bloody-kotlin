@@ -130,6 +130,29 @@ fun main() {
     println("runIn-early-t: ${runIn { if (true) return@runIn 5; val v: Unit = J.get(); v }}")
     println("runIn-early-f: ${runIn { if (false) return@runIn 5; val v: Unit = J.get(); v }}")
     println("suspAny-u: ${runSuspendAny { val v: Unit = J.get(); v }}")
+    // Unit local initialized from branches mixing J.get() and non-platform Unit (A-10)
+    fun uBranch(c: Boolean): Any? { val v: Unit = Unit; val u: Unit = if (c) J.get() else v; return u }
+    fun uWhen(c: Boolean): Any? { val u: Unit = when { c -> J.get(); else -> Unit }; return u }
+    fun uTryUnit(): Any? { val v: Unit = J.get(); val u: Unit = try { v } finally {}; return u }
+    fun uTryJava(): Any? { val u: Unit = try { J.get() } finally {}; return u }
+    fun uBothJava(c: Boolean): Any? { val u: Unit = if (c) J.get<Unit>() else J.get<Unit>(); return u }
+    for ((k, v) in listOf("null" to null, "str" to "s")) {
+        J.value = v
+        val r1 = try { "${uBranch(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
+        val r2 = try { "${uWhen(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
+        val r3 = try { "${uTryJava()}" } catch (e: Throwable) { e.javaClass.simpleName }
+        val r4 = try { "${uBothJava(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
+        println("uBranch($k)=$r1 uWhen($k)=$r2 uTryJava($k)=$r3 uBothJava($k)=$r4")
+    }
+    J.value = null
+    println("uTryUnit=${uTryUnit()}")
+    val vj: Unit = J.get()
+    J.value = "s"
+    val uFromVj: Unit = if (true) J.get() else vj
+    println("uFromVj=$uFromVj")
+    val anyFromVj: Any? = if (true) J.get() else vj
+    println("anyFromVj=$anyFromVj")
+    J.value = null
 }
 
 // CASE: unused branches keep null checks and erased casts
@@ -165,6 +188,9 @@ fun fTryFinUInt(c: Boolean) { if (c) { try { kget() } finally {} } else 5u }
 fun fTryFinULong(c: Boolean) { if (c) { try { kget() } finally {} } else 5uL }
 fun fTryFinWI(c: Boolean) { if (c) { try { kget() } finally {} } else WI(1) }
 fun fWhenTryFinUnit(c: Boolean) { when { c -> { try { J.get() } finally {} } else -> Unit } }
+fun fDirectIfLog(c: Boolean) { if (c) J.get() else print("") }
+fun fDirectWhenEmpty(c: Boolean) { when { c -> J.get(); else -> {} } }
+fun fDirectTryCatchLog() { try { J.get() } catch (e: IllegalStateException) { print("") } }
 fun runSafe(name: String, f: () -> Unit) {
     val r = try { f(); "ok" } catch (e: Throwable) { e.javaClass.simpleName }
     println("$name: $r")
@@ -215,6 +241,9 @@ fun main() {
     J.value = Unit; runSafe("unit when-try-fin-unit") { fWhenTryFinUnit(true) }
     J.value = 5; runSafe("int when-try-fin-unit") { fWhenTryFinUnit(true) }
     J.value = "s"; runSafe("str when-try-fin-unit") { fWhenTryFinUnit(true) }
+    J.value = "s"; runSafe("str direct-if-log") { fDirectIfLog(true) }
+    J.value = "s"; runSafe("str direct-when-empty") { fDirectWhenEmpty(true) }
+    J.value = "s"; runSafe("str direct-try-catch-log") { fDirectTryCatchLog() }
 }
 
 // CASE: Java generic call beside Unit branch
@@ -286,7 +315,10 @@ fun main() {
     runSafe("let-eq-null-ret") { val s: String = J.nn().let l0@{ if (it == null) return@l0 it; it.trim() }; s }
     runSafe("let-eq-null-branch") { val s: String = J.nn().let { if (it == null) it else it.trim() }; s }
     runSafe("let-ne-null-ret") { val s: String = J.nn().let l0@{ if (it != null) return@l0 it; it }; s }
-    runSafe("let-eq-null-log-only") { val s: String = J.nn().let { if (it == null) print(""); it }; s }
+    runSafe("let-eq-null-else") { val s: String = J.nn().let l0@{ if (it == null) { print(""); return@l0 it } else print(""); it }; s }
+    runSafe("let-when-guard") { val s: String = J.nn().let l0@{ when { it == null -> return@l0 it }; it }; s }
+    runSafe("let-elvis-guard") { val s: String = J.nn().let l0@{ it ?: return@l0 it; it }; s }
+    runSafe("let-and-test") { val c = System.nanoTime() > 0; val s: String = J.nn().let { if (c && it == null) it else "z" }; s }
     runSafe("with-eq-null-branch") { val s: String = with(J.nn()) { if (this == null) this else trim() }; s }
     runSafe("let-when-eq-null") { val s: String = J.nn().let { when { it == null -> it; else -> it.trim() } }; s }
     runSafe("let-is-str-branch") { val s: String = J.nn().let { x -> if (x is String) x else x }; s }

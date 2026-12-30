@@ -257,7 +257,8 @@ interface B<T> { fun p(x: T) = "B" }
 @[JvmInline] class A : B<String?> { fun p(x: String) = "A" }
 interface U { val a: Unit get() = Unit }
 @kotlin.jvm.JvmInline @JvmInline value class V(val i: Int) : U
-fun main() { println(A().p("s") + (A() as B<String?>).p("s")); println((V(1) as U).a) }
+@JvmInline inline value class V2(val i: Int) : U
+fun main() { println(A().p("s") + (A() as B<String?>).p("s")); println((V(1) as U).a); println((V2(1) as U).a) }
 
 // CASE: annotation_in_a_cycle
 // REJECT: cycle in the inheritance hierarchy

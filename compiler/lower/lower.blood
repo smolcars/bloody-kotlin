@@ -3,39 +3,40 @@ namespace lower
 /// The tree of a source, and the first syntax error of each declaration that has one.
 pub fn parse(path: arena.Bytes, source: arena.Bytes) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
     let tree = psi.parse_file(path, source)
-    defer tree.release()
-    file_of(tree)
+    file_of(mut tree)
 }
 
 /// Makes the tree of a file for the compiler. After an error in a declaration it goes on with the next one, and returns
 /// the first error of each.
-pub fn file_of(s: psi.SnapshotPtr) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
-    lower_file(s, false)
+pub fn file_of(mut s: psi.Snapshot) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    lower_file(mut s, false)
 }
 
 /// As `file_of`, but leaves out only a statement, or a part of one, that it can't lower. A local variable is then kept with
 /// an invalid type, so that its uses have no errors. The tree is for checks only, never for code.
-pub fn recovered_file(s: psi.SnapshotPtr) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
-    lower_file(s, true)
+pub fn recovered_file(mut s: psi.Snapshot) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    lower_file(mut s, true)
 }
 
-priv fn lower_file(s: psi.SnapshotPtr, recovering: bool) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+priv fn lower_file(mut s: psi.Snapshot, recovering: bool) -> (syntax.FilePtr, arena.Row<syntax.ErrorPtr>) needs { arena.Memory } {
+    let path = s.path
+    let source_len = s.source().len()
+    let root = s.root()
+    let errors_list = s.error_elements()
     let l = Lowerer {
-        tree: s, file: syntax.FilePtr.new_(syntax.File { no_introduced_at: true, no_locals: true }), recovering: recovering,
-        error_elements: s.error_elements(),
-        reports: Reports { path: s.get().path, errors: arena.Ref.new(arena.Row<syntax.ErrorPtr> {}) },
-        lost_tops: arena.Table.new<u32, bool>(), hoisted: arena.Table.new<u32, bool>(), import_aliases: arena.Table.new<arena.Bytes, arena.Bytes>(),
-        dead_labels: arena.Table.new<syntax.Node, arena.Row<arena.Bytes>>(), function_labels: arena.Table.new<u32, arena.Bytes>(),
+        tree: std.mem.replace(mut s, psi.Snapshot {}), file: syntax.FilePtr.new_(syntax.File { no_introduced_at: true, no_locals: true }), recovering: recovering,
+        error_elements: move errors_list,
+        reports: Reports { path: path, errors: arena.Ref.new(arena.Row<syntax.ErrorPtr> {}) },
     }
-    l.declarations(s.root())
+    l.declarations(root)
     let f = l.file
-    f.update { it => it.lines = l.position_at(s.source().len()).line }
+    f.update { it => it.lines = l.position_at(source_len).line }
     if l.errors.len() == 0 {
         // Every error element is under a declaration that reports it;
         // this keeps a file with one from ever lowering cleanly.
-        for index in 0i64..l.error_elements.len() {
-            let e = s.node(l.error_elements.at(index))
-            if !is_reported_later(e, recovering) && !(recovering && is_left_in_file(e)) {
+        for index in 0..l.error_elements.len() {
+            let e = l.tree.node(l.error_elements[index])
+            if !is_reported_later(l.tree, e, recovering) && !(recovering && is_left_in_file(l.tree, e)) {
                 l.drop(e, l.syntax_refused(e))
                 break
             }
@@ -43,18 +44,20 @@ priv fn lower_file(s: psi.SnapshotPtr, recovering: bool) -> (syntax.FilePtr, are
     }
     f.update { it => it.errors = l.reports.errors.get() }
     if recovering {
-        f.update { it => it.redundant_prefixes = redundant_prefixes(s) }
+        f.update { it => it.redundant_prefixes = redundant_prefixes(l.tree) }
         if l.lost.decls || l.lost.dropped.len() > 0 {
             f.update { it => it.lost = .Some(syntax.LostPtr.new_(l.lost)) }
         }
     }
     syntax.resolve_return_labels(f, l.dead_labels)
-    syntax.finish_file(f, s.get().path)
+    syntax.finish_file(f, path)
+    s = std.mem.replace(mut l.tree, psi.Snapshot {})
     (f, without_repeats(l.errors))
 }
 
 /// The errors without those that are the same as one before. Only illegal escapes are noted more than once.
 priv fn without_repeats(errors: arena.Row<syntax.ErrorPtr>) -> arena.Row<syntax.ErrorPtr> needs { arena.Memory } {
+    if errors.len() <= 1 { return errors }
     let first = arena.Table.new<i64, syntax.ErrorPtr>()
     let kept = arena.Row<syntax.ErrorPtr> {}
     for i in 0i64..errors.len() {
@@ -85,27 +88,27 @@ pub fn Lowerer.note(mut l: Lowerer, refused: Refused) needs { arena.Memory } {
 /// outermost declaration around it, if no other declaration sees into that body (`is_private_body`), or else as code that can
 /// change what the module sees. An error of tokens alone, such as a stray brace, loses nothing, as in kotlinc.
 pub fn Lowerer.lose(mut l: Lowerer, n: psi.NodeRef) needs { arena.Memory } {
-    if !l.recovering || is_inert(n) { return }
+    if !l.recovering || is_inert(l.tree, n) { return }
     l.lost.dropped = l.lost.dropped.with(l.span(n))
     // The outermost body decides: a local declaration's callers are all inside it.
     let (top, body) = (psi.NodeRef {}, psi.NodeRef {})
-    let outer = n.parent()
+    let outer = l.tree.parent(n)
     while outer.exists() {
-        match outer.kind() {
+        match l.tree.kind(outer) {
             .Fun | .Property | .ClassInitializer | .SecondaryConstructor => top = outer
-            .Block => if outer.parent().kind() is .Fun | .PropertyAccessor | .ClassInitializer | .SecondaryConstructor { body = outer }
+            .Block => if l.tree.kind(l.tree.parent(outer)) is .Fun | .PropertyAccessor | .ClassInitializer | .SecondaryConstructor { body = outer }
             _ => {}
         }
-        outer = outer.parent()
+        outer = l.tree.parent(outer)
     }
-    if !top.exists() || !body.exists() || !is_private_body(body) {
+    if !top.exists() || !body.exists() || !is_private_body(l.tree, body) {
         l.lost.decls = true
         return
     }
     // An initializer shares the control flow of the class's property initializers.
-    if top.kind() == .ClassInitializer { top = top.parent().parent() }
+    if l.tree.kind(top) == .ClassInitializer { top = l.tree.parent(l.tree.parent(top)) }
     if l.lost_tops.get(top.id) { return }
-    l.lost_tops.set(top.id, true)
+    l.lost_tops.put(top.id, true)
     l.lost.bodies = l.lost.bodies.with(l.span(top))
 }
 
@@ -126,18 +129,17 @@ pub fn Lowerer.position_at(mut l: Lowerer, offset: i64) -> syntax.Pos needs { ar
 
 /// The position just after a node.
 pub fn Lowerer.end(mut l: Lowerer, n: psi.NodeRef) -> syntax.Pos needs { arena.Memory } {
-    l.position_at(n.range().end)
+    l.position_at(l.tree.range(n).end)
 }
 
 /// The position of an error element, and what the parser wrote about it.
 pub fn Lowerer.syntax_message(mut l: Lowerer, e: psi.NodeRef) -> (syntax.Pos, arena.Bytes) needs { arena.Memory } {
-    let range = e.range()
+    let range = l.tree.range(e)
     let at = l.position_at(range.start)
     // They are in the order of their nodes.
-    let diagnostics = l.tree.get().errors
-    let index = std.slice.partition_point(diagnostics.view(), { error => error.range.start < range.start }).to_i64()
-    while index < diagnostics.len() && diagnostics.at(index).range.start <= range.end {
-        if diagnostics.at(index).range.end <= range.end { return (at, diagnostics.at(index).message) }
+    let index = std.slice.partition_point(l.tree.errors, { error => error.range.start < range.start })
+    while index < l.tree.errors.len() && l.tree.errors[index].range.start <= range.end {
+        if l.tree.errors[index].range.end <= range.end { return (at, l.tree.errors[index].message) }
         index += 1
     }
     (at, arena.text("syntax error"))
@@ -215,7 +217,7 @@ pub const MISSING: [str; 3] = ["unexpected end of file", "expected an expression
 /// For a node that the grammar has no place for, or that is missing.
 pub fn Lowerer.unexpected(mut l: Lowerer, n: psi.NodeRef) -> Refused needs { arena.Memory } {
     if !n.exists() { return l.refused_at(l.position_at(l.tree.source().len()), "unexpected end of file") }
-    l.refused_word(n, "unexpected %s", characters.lower(n.kind().written()))
+    l.refused_word(n, "unexpected %s", characters.lower(l.tree.kind(n).written()))
 }
 
 priv const LABELED_KEYWORDS: psi.Kinds = psi.Kinds.of([.ThisExpression, .SuperExpression, .Return, .Break, .Continue])
@@ -223,41 +225,41 @@ priv const LABELED_KEYWORDS: psi.Kinds = psi.Kinds.of([.ThisExpression, .SuperEx
 /// The position of the last token of a node, other than a semicolon. A string literal counts as one token, and so does a
 /// keyword with its label, `this@L`.
 pub fn Lowerer.last_token(mut l: Lowerer, n: psi.NodeRef) -> syntax.Pos needs { arena.Memory } {
-    let id = n.subtree_end() - 1
-    while id > n.id && !is_token(l.tree.node(id)) { id -= 1 }
+    let id = l.tree.subtree_end(n) - 1
+    while id > n.id && !is_token(l.tree, l.tree.node(id)) { id -= 1 }
     let token = l.tree.node(id)
-    if !is_token(token) { return l.position(n) }
-    let outer = token.parent()
+    if !is_token(l.tree, token) { return l.position(n) }
+    let outer = l.tree.parent(token)
     while outer.exists() && outer.id >= n.id {
-        match outer.kind() {
+        match l.tree.kind(outer) {
             .StringTemplate => token = outer
             .LabelQualifier => {
-                let keyword = outer.parent()
-                if LABELED_KEYWORDS.has(keyword.kind()) && keyword.id >= n.id { token = keyword }
+                let keyword = l.tree.parent(outer)
+                if LABELED_KEYWORDS.has(l.tree.kind(keyword)) && keyword.id >= n.id { token = keyword }
             }
             _ => {}
         }
-        outer = outer.parent()
+        outer = l.tree.parent(outer)
     }
     l.position(token)
 }
 
-priv fn is_token(n: psi.NodeRef) -> bool needs { arena.Memory } {
-    n.is_leaf() && !n.is_trivia() && n.range().start != n.range().end && n.kind() != .Semicolon
+priv fn is_token(s: psi.Snapshot, n: psi.NodeRef) -> bool {
+    s.is_leaf(n) && !s.is_trivia(n) && s.range(n).start != s.range(n).end && s.kind(n) != .Semicolon
 }
 /// Which of the error elements is the first one from the node with a number on.
-pub fn Lowerer.first_error(mut l: Lowerer, id: u32) -> i64 needs { arena.Memory } {
-    std.slice.partition_point(l.error_elements.view(), { element => element < id }).to_i64()
+pub fn Lowerer.first_error(mut l: Lowerer, id: u32) -> u64 {
+    std.slice.partition_point(l.error_elements, { element => element < id })
 }
 
 /// Refuses a node with a syntax error, but for those in a class body: each member reports its own, so that the class keeps
 /// the others.
 pub fn Lowerer.syntax_error(mut l: Lowerer, n: psi.NodeRef) needs { arena.Memory } fails { Refused } {
-    let end = n.subtree_end()
+    let end = l.tree.subtree_end(n)
     let index = l.first_error(n.id)
-    while index < l.error_elements.len() && l.error_elements.at(index) < end {
-        let e = l.tree.node(l.error_elements.at(index))
-        let is_kept = is_lowered_apart(e, n, l.recovering) || is_reported_later(e, l.recovering) || (l.recovering && is_left_out(e))
+    while index < l.error_elements.len() && l.error_elements[index] < end {
+        let e = l.tree.node(l.error_elements[index])
+        let is_kept = is_lowered_apart(l.tree, e, n, l.recovering) || is_reported_later(l.tree, e, l.recovering) || (l.recovering && is_left_out(l.tree, e))
         if !is_kept { fail l.syntax_refused(e) }
         index += 1
     }
@@ -266,8 +268,8 @@ pub fn Lowerer.syntax_error(mut l: Lowerer, n: psi.NodeRef) needs { arena.Memory
 /// Reports a name of only underscores where something is declared. A single one may stand for no name at all.
 pub fn Lowerer.reserved(mut l: Lowerer, name: psi.NodeRef, may_be_unnamed: bool) needs { arena.Memory } {
     if !name.exists() { return }
-    let text = ident(name)
-    if !is_only_underscores(text) || is_in_backticks(name) { return }
+    let text = ident(l.tree, name)
+    if !is_only_underscores(text) || is_in_backticks(l.tree, name) { return }
     if !(may_be_unnamed && text.is("_")) { l.report(l.position(name), "UNDERSCORE_IS_RESERVED", RESERVED_NAME) }
 }
 
@@ -278,7 +280,7 @@ pub fn is_only_underscores(text: arena.Bytes) -> bool needs { arena.Memory } {
 
 /// Reports a name of only underscores where something is used.
 pub fn Lowerer.underscore_ref(mut l: Lowerer, name: psi.NodeRef) needs { arena.Memory } {
-    if is_only_underscores(name.text()) {
+    if is_only_underscores(l.tree.text(name)) {
         l.report(l.position(name), "UNDERSCORE_USAGE_WITHOUT_BACKTICKS", "names _, __, ___, ..., can be used only in back-ticks (`_`, `__`, `___`, ...)")
     }
 }
@@ -286,10 +288,10 @@ pub fn Lowerer.underscore_ref(mut l: Lowerer, name: psi.NodeRef) needs { arena.M
 /// As `underscore_ref`, for the name of a type. An alias of an import may have such a name: kotlinc looks at the name of
 /// the class.
 pub fn Lowerer.underscore_type(mut l: Lowerer, name: psi.NodeRef) needs { arena.Memory } {
-    if !l.import_aliases.has(name.text()) { l.underscore_ref(name) }
+    if !l.import_aliases.has(l.tree.text(name)) { l.underscore_ref(name) }
 }
 
 /// Whether there is a line break between two nodes.
 pub fn Lowerer.newline_between(mut l: Lowerer, a: psi.NodeRef, b: psi.NodeRef) -> bool needs { arena.Memory } {
-    l.tree.source().sub(a.range().end, token_start(l.tree, b.id)).contains(arena.text("\n"))
+    l.tree.source().sub(l.tree.range(a).end, token_start(l.tree, b.id)).contains(arena.text("\n"))
 }

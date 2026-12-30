@@ -8,7 +8,9 @@ priv const CHECKPOINT_BYTES: u64 = 512
 priv struct Positions { lines: Vec<i32>, bytes: Vec<i32>, units: Vec<i32> }
 
 priv fn positions(source: [u8]) -> Positions {
-    let p = Positions { lines: [0], bytes: [], units: [] }
+    let lines = Vec.with_capacity<i32>(source.len() / 32 + 4)
+    lines.push(0)
+    let p = Positions { lines: move lines, bytes: [], units: [] }
     let is_ascii = true
     for i in 0..source.len() {
         if source[i] == '\n' { p.lines.push((i + 1).to_i32()) }
@@ -46,115 +48,141 @@ priv fn is_boundary(source: [u8], offset: i64) -> bool {
     !rt.starts_char(source[start]) || start + character(source, start).1 <= at
 }
 
-/// Makes a snapshot of a tree.
-/// shortcut: copies the tree, so that a node can be a handle and a number. Remove this once the lowering owns the tree.
-priv fn snapshot_of(path: arena.Bytes, text: arena.Bytes, tree: Tree) -> SnapshotPtr needs { arena.Memory } {
+/// Makes a Blood-owned snapshot of a tree without copying nodes into the arena.
+priv fn snapshot_of(path: arena.Bytes, text: arena.Bytes, move tree: Tree) -> Snapshot needs { arena.Memory } {
     let errors = [
         Diagnostic { range: Range { start: error.start.to_i64(), end: error.end.to_i64() }, message: arena.Bytes.of(error.message) }
         for error in tree.errors
     ]
     let positions = positions(text.view())
-    SnapshotPtr.new_(Snapshot {
+    Snapshot {
         path: path
         source: text
-        nodes: arena.Row.at_handle<Node>(rt.alloc_dirty(node_bytes(tree.nodes.len())), tree.nodes)
-        errors: arena.Row.of<Diagnostic>(errors)
-        line_starts: arena.Row.of<i32>(positions.lines)
-        checkpoints: arena.Row.of<i32>(positions.bytes)
-        utf16_checkpoints: arena.Row.of<i32>(positions.units)
+        nodes: move tree.nodes
+        errors: move errors
+        line_starts: move positions.lines
+        checkpoints: move positions.bytes
+        utf16_checkpoints: move positions.units
+    }
+}
+
+/// Copies a snapshot's tree and position index into the arena for shared Compose function-span lookups.
+pub fn Snapshot.to_arena(s: Snapshot) -> ArenaSnapshotPtr needs { arena.Memory } {
+    ArenaSnapshotPtr.new_(ArenaSnapshot {
+        source: s.source
+        nodes: arena.Row.of<Node>(s.nodes)
+        line_starts: arena.Row.of<i32>(s.line_starts)
+        checkpoints: arena.Row.of<i32>(s.checkpoints)
+        utf16_checkpoints: arena.Row.of<i32>(s.utf16_checkpoints)
     })
 }
 
-/// Gives the memory of the nodes to the next file. Nobody may use the snapshot or its nodes afterwards.
-pub fn SnapshotPtr.release(s: SnapshotPtr) needs { arena.Memory } {
-    let snapshot = s.get()
-    let nodes = snapshot.nodes
-    if nodes.len() == 0 { return }
-    snapshot.nodes = arena.Row<Node> {}
-    (rt.Ptr<Snapshot> { h: s.h }).set(snapshot)
-    rt.recycle((nodes.start() / 8).to_u32(), node_bytes(nodes.len().to_u64()))
-}
-
-priv fn node_bytes(count: u64) -> u64 { count * std.mem.size_of<Node>() }
-
 @inline(always)
-pub fn SnapshotPtr.source(s: SnapshotPtr) -> arena.Bytes needs { arena.Memory } { s.get().source }
+pub fn Snapshot.source(s: Snapshot) -> arena.Bytes { s.source }
 
 /// The numbers of the error elements.
-pub fn SnapshotPtr.error_elements(s: SnapshotPtr) -> arena.Row<u32> needs { arena.Memory } {
-    let nodes = s.get().nodes
-    let found = arena.Row<u32> {}
-    for id in 1..nodes.len() { if nodes.at(id).kind == Kind.ErrorElement.index().to_u16() { found.push(id.to_u32()) } }
+pub fn Snapshot.error_elements(s: Snapshot) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for id in 1..s.nodes.len() { if s.nodes[id].kind == Kind.ErrorElement.index().to_u16() { found.push(id.to_u32()) } }
     found
 }
 
 /// The node with a number, or none.
-pub fn SnapshotPtr.node(s: SnapshotPtr, id: u32) -> NodeRef needs { arena.Memory } {
-    if id == 0 || id.to_i64() >= s.get().nodes.len() { NodeRef {} } else { NodeRef { tree: s, id: id } }
+@inline(always)
+pub fn Snapshot.node(s: Snapshot, id: u32) -> NodeRef {
+    if id == 0 || id.to_u64() >= s.nodes.len() { NodeRef {} } else { NodeRef { id: id } }
 }
 
-pub fn SnapshotPtr.root(s: SnapshotPtr) -> NodeRef needs { arena.Memory } { s.node(1) }
+@inline(always)
+pub fn Snapshot.root(s: Snapshot) -> NodeRef { s.node(1) }
 
-/// The token at an offset, or the last one at the end of the source.
-pub fn SnapshotPtr.node_at(s: SnapshotPtr, offset: i64) -> NodeRef needs { arena.Memory } {
-    let node = s.node(1)
-    if !node.exists() || offset < 0 || offset > s.source().len() { return NodeRef {} }
-    while !node.is_leaf() {
-        let last = NodeRef {}
-        let child = node.first_child()
-        while child.exists() {
-            let range = child.range()
-            if range.start < range.end {
-                last = child
-                if offset < range.end { break }
-            }
-            child = child.next_sibling()
-        }
-        let is_in_last = last.exists() && (offset < last.range().end || offset == s.source().len())
-        if !is_in_last { return node }
-        node = last
-    }
-    node
-}
-
-/// The offset in UTF-16 units of an offset in bytes, or none inside a character and outside the source.
-pub fn SnapshotPtr.utf16_offset(s: SnapshotPtr, offset: i64) -> Option<i64> needs { arena.Memory } {
-    if is_boundary(s.source().view(), offset) { .Some(s.utf16(offset)) } else { .None }
-}
-
-/// The line and the column in UTF-16 units of an offset, both from 1, or none as in `utf16_offset`.
-pub fn SnapshotPtr.position(s: SnapshotPtr, offset: i64) -> Option<(i64, i64)> needs { arena.Memory } {
-    if is_boundary(s.source().view(), offset) { .Some(s.line_and_column(offset, 1)) } else { .None }
+/// The line and the column in UTF-16 units of an offset, both from 1, or none inside a character and outside the source.
+pub fn Snapshot.position(s: Snapshot, offset: i64) -> Option<(i64, i64)> needs { arena.Memory } {
+    if is_boundary(s.source.view(), offset) { .Some(s.line_and_column(offset, 1)) } else { .None }
 }
 
 /// As `position`, for an offset where a character starts. Finds it faster if a line near it is known.
-pub fn SnapshotPtr.line_and_column(s: SnapshotPtr, offset: i64, near: i64) -> (i64, i64) needs { arena.Memory } {
-    let lines = s.get().line_starts
-    let line = last_up_to(lines, offset, std.num.max(std.num.min(near, lines.len()) - 1, 0))
-    let start = lines.at(line).to_i64()
-    let units = if s.get().checkpoints.len() == 0 { offset - start } else if offset - start <= CHECKPOINT_BYTES.to_i64() {
-        units_between(s.source().view(), start.to_u64(), offset.to_u64())
+pub fn Snapshot.line_and_column(s: Snapshot, offset: i64, near: i64) -> (i64, i64) needs { arena.Memory } {
+    let lines = s.line_starts
+    if lines.is_empty() { return (1, 1) }
+    let line = last_up_to(lines, offset, std.num.max(std.num.min(near, lines.len().to_i64()) - 1, 0))
+    let start = lines[line.to_u64()].to_i64()
+    let units = if s.checkpoints.is_empty() { offset - start } else if offset - start <= CHECKPOINT_BYTES.to_i64() {
+        units_between(s.source.view(), start.to_u64(), offset.to_u64())
     } else {
-        s.utf16(offset) - s.utf16(start)
+        utf16_in(s.source.view(), s.checkpoints, s.utf16_checkpoints, offset) - utf16_in(s.source.view(), s.checkpoints, s.utf16_checkpoints, start)
     }
     (line + 1, units + 1)
 }
 
-/// The offset in bytes of a line and a column in UTF-16 units, both from 1, if the source has a character there.
-pub fn SnapshotPtr.offset_at(s: SnapshotPtr, line: i64, column: i64) -> Option<i64> needs { arena.Memory } {
-    let (source, lines) = (s.source().view(), s.get().line_starts)
-    if line < 1 || line > lines.len() || column < 1 { return .None }
-    let start = lines.at(line - 1).to_i64()
+pub fn ArenaSnapshotPtr.offset_at(s: ArenaSnapshotPtr, line: i64, column: i64) -> Option<i64> needs { arena.Memory } {
+    let snap = s.get()
+    offset_at_in(snap.source.view(), snap.line_starts.view(), snap.checkpoints.view(), snap.utf16_checkpoints.view(), line, column)
+}
+
+pub fn ArenaSnapshotPtr.node_at(s: ArenaSnapshotPtr, offset: i64) -> NodeRef needs { arena.Memory } {
+    let snap = s.get()
+    node_at_in(snap.nodes.view(), snap.source.len(), offset)
+}
+
+pub fn ArenaSnapshotPtr.utf16_offset(s: ArenaSnapshotPtr, offset: i64) -> Option<i64> needs { arena.Memory } {
+    let snap = s.get()
+    utf16_offset_in(snap.source.view(), snap.checkpoints.view(), snap.utf16_checkpoints.view(), offset)
+}
+
+pub fn ArenaSnapshotPtr.kind(s: ArenaSnapshotPtr, n: NodeRef) -> Kind needs { arena.Memory } {
+    if !n.exists() { return .End }
+    Kind.of(s.get().nodes.at(n.id.to_i64()).kind.to_u64())
+}
+
+pub fn ArenaSnapshotPtr.parent(s: ArenaSnapshotPtr, n: NodeRef) -> NodeRef needs { arena.Memory } {
+    if !n.exists() { return NodeRef {} }
+    NodeRef { id: s.get().nodes.at(n.id.to_i64()).parent }
+}
+
+pub fn ArenaSnapshotPtr.range(s: ArenaSnapshotPtr, n: NodeRef) -> Range needs { arena.Memory } {
+    if !n.exists() { return Range {} }
+    let node = s.get().nodes.at(n.id.to_i64())
+    Range { start: node.start.to_i64(), end: node.end.to_i64() }
+}
+
+priv fn node_at_in(nodes: [Node], source_len: i64, offset: i64) -> NodeRef {
+    if nodes.len() <= 1 || offset < 0 || offset > source_len { return NodeRef {} }
+    let id = 1u32
+    while !nodes[id.to_u64()].is_leaf {
+        let last = 0u32
+        let child = first_child_of(nodes, id)
+        while child != 0 {
+            let c = nodes[child.to_u64()]
+            if c.start < c.end {
+                last = child
+                if offset < c.end.to_i64() { break }
+            }
+            child = next_sibling_of(nodes, child)
+        }
+        let is_in_last = last != 0 && (offset < nodes[last.to_u64()].end.to_i64() || offset == source_len)
+        if !is_in_last { return NodeRef { id: id } }
+        id = last
+    }
+    NodeRef { id: id }
+}
+
+fn utf16_offset_in(source: [u8], checkpoints: [i32], utf16_checkpoints: [i32], offset: i64) -> Option<i64> {
+    if is_boundary(source, offset) { .Some(utf16_in(source, checkpoints, utf16_checkpoints, offset)) } else { .None }
+}
+
+priv fn offset_at_in(source: [u8], lines: [i32], checkpoints: [i32], utf16_checkpoints: [i32], line: i64, column: i64) -> Option<i64> {
+    if line < 1 || line > lines.len().to_i64() || column < 1 { return .None }
+    let start = lines[(line - 1).to_u64()].to_i64()
     // Where the last character of the line starts, its `\n`, or the end of the source.
-    let end = if line < lines.len() { lines.at(line).to_i64() - 1 } else { source.len().to_i64() }
-    let checkpoints = s.get().checkpoints
-    if checkpoints.len() == 0 { return if column - 1 <= end - start { .Some(start + column - 1) } else { .None } }
-    let wanted = s.utf16(start) + column - 1
-    let checkpoint = last_up_to(s.get().utf16_checkpoints, wanted, 0)
+    let end = if line < lines.len().to_i64() { lines[line.to_u64()].to_i64() - 1 } else { source.len().to_i64() }
+    if checkpoints.is_empty() { return if column - 1 <= end - start { .Some(start + column - 1) } else { .None } }
+    let wanted = utf16_in(source, checkpoints, utf16_checkpoints, start) + column - 1
+    let checkpoint = last_up_to(utf16_checkpoints, wanted, 0)
     let (at, units) = (start, wanted - column + 1)
-    if checkpoints.at(checkpoint).to_i64() > start {
-        at = checkpoints.at(checkpoint).to_i64()
-        units = s.get().utf16_checkpoints.at(checkpoint).to_i64()
+    if checkpoints[checkpoint.to_u64()].to_i64() > start {
+        at = checkpoints[checkpoint.to_u64()].to_i64()
+        units = utf16_checkpoints[checkpoint.to_u64()].to_i64()
     }
     while units < wanted && at < end {
         let (width, size) = character(source, at.to_u64())
@@ -164,11 +192,10 @@ pub fn SnapshotPtr.offset_at(s: SnapshotPtr, line: i64, column: i64) -> Option<i
     if units == wanted && at <= end { .Some(at) } else { .None }
 }
 
-priv fn SnapshotPtr.utf16(s: SnapshotPtr, offset: i64) -> i64 needs { arena.Memory } {
-    let checkpoints = s.get().checkpoints
-    if checkpoints.len() == 0 { return offset }
+priv fn utf16_in(source: [u8], checkpoints: [i32], utf16_checkpoints: [i32], offset: i64) -> i64 {
+    if checkpoints.is_empty() { return offset }
     let checkpoint = last_up_to(checkpoints, offset, 0)
-    s.get().utf16_checkpoints.at(checkpoint).to_i64() + units_between(s.source().view(), checkpoints.at(checkpoint).to_u64(), offset.to_u64())
+    utf16_checkpoints[checkpoint.to_u64()].to_i64() + units_between(source, checkpoints[checkpoint.to_u64()].to_u64(), offset.to_u64())
 }
 
 /// How many UTF-16 units a part of the source has.
@@ -183,16 +210,17 @@ priv fn units_between(source: [u8], start: u64, end: u64) -> i64 {
 }
 
 /// The index of the last offset that isn't after another. The first is 0. Searches from an index in steps that double.
-priv fn last_up_to(offsets: arena.Row<i32>, offset: i64, near: i64) -> i64 needs { arena.Memory } {
+priv fn last_up_to(offsets: [i32], offset: i64, near: i64) -> i64 {
+    let len = offsets.len().to_i64()
     let (low, high, step) = (near, near + 1, 1i64)
-    if offsets.at(near).to_i64() <= offset {
-        while high < offsets.len() && offsets.at(high).to_i64() <= offset {
+    if offsets[near.to_u64()].to_i64() <= offset {
+        while high < len && offsets[high.to_u64()].to_i64() <= offset {
             low = high
-            high = std.num.min(high + step, offsets.len())
+            high = std.num.min(high + step, len)
             step *= 2
         }
     } else {
-        while low > 0 && offsets.at(low).to_i64() > offset {
+        while low > 0 && offsets[low.to_u64()].to_i64() > offset {
             high = low
             low = std.num.max(low - step, 0)
             step *= 2
@@ -200,7 +228,7 @@ priv fn last_up_to(offsets: arena.Row<i32>, offset: i64, near: i64) -> i64 needs
     }
     while high - low > 1 {
         let middle = (low + high) / 2
-        if offsets.at(middle).to_i64() <= offset { low = middle } else { high = middle }
+        if offsets[middle.to_u64()].to_i64() <= offset { low = middle } else { high = middle }
     }
     low
 }

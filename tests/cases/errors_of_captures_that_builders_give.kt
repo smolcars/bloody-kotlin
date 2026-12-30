@@ -209,3 +209,78 @@ fun h42(m: MutableMap<String, *>) { buildList { m.getOrPut("a") { this[0] }; add
 fun h43(m: MutableMap<String, *>) { buildList { m.getOrPut("a") { 1 }; add(2) } }
 fun h44(m: MutableMap<String, *>) { buildList { add(m.getOrPut("a") { 1 }) } }
 fun h45(m: MutableMap<String, *>) { buildList { add(2); addAll(m.getOrPut("a") { this }) } }
+// CASE: builders in a lambda that takes a captured type
+// NAMES:
+// ONLY JETBRAINS: Main.kt:5:62: ASSIGNMENT_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:13:64: ASSIGNMENT_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:15:80: ASSIGNMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:5:62: TYPE_MISMATCH
+// ONLY OURS: Main.kt:13:64: TYPE_MISMATCH
+// ONLY OURS: Main.kt:15:37: CANNOT_INFER_PARAMETER_TYPE
+// What a builder takes is no value of a captured type of a lambda around it.
+class Box<T>(var v: T) { fun upd(f: (T) -> T) { v = f(v) } }
+fun <T, R> both(b: Box<T>, f: (Box<T>) -> R): R = f(b)
+fun <T, R> ext(b: Box<T>, f: Box<T>.() -> R): R = b.f()
+fun g1(b: Box<*>) { both(b) { x -> buildList { add(1); x.v = first() } } }
+fun g2(b: Box<*>) { both(b) { x -> buildList { add(1); x.upd { first() } } } }
+fun g3(b: Box<*>) { both(b) { x -> buildList { add(1); x.upd { this[0] } } } }
+fun g4(b: Box<*>) { both(b) { x -> buildList { add(1); forEach { y -> x.v = y } } } }
+fun g5(b: Box<*>) { both(b) { x -> buildList { add(1); forEach { y -> x.upd { y } } } } }
+fun g6(b: Box<*>) { both(b) { x -> buildMap { put(1, 1); x.upd { getValue(1) } } } }
+fun g7(b: Box<*>) { ext(b) { buildList { add(1); upd { first() } } } }
+fun g8(b: Box<*>, c: Box<*>) { both(b) { x -> both(c) { y -> buildList { add(y.v); x.upd { first() } } } } }
+fun g9(b: Box<*>) { both(b) { x -> buildList { add(x.v); x.v = first() } } }
+fun g10(b: Box<*>) { both(b) { x -> buildList { add(x.v); x.upd { first() } } } }
+fun g11(b: Box<*>) { both(b) { x -> buildList { add(x.v); forEach { y -> x.v = y } } } }
+fun g12(b: Box<*>) { both(b) { x -> buildList { add(1); x.v = x.v; x.upd { it } } } }
+fun g13(b: Box<out Number>) { both(b) { x -> buildList { add(1); x.v = first() } } }
+fun g14(b: Box<in Number>) { both(b) { x -> buildList { add(1); x.v = first() } } }
+fun g15(b: Box<in Number>) { both(b) { x -> buildList { add("1"); x.v = first() } } }
+fun g16(b: Box<in Number>) { both(b) { x -> buildList { add(1); x.upd { first() } } } }
+fun g17(b: Box<*>) { both(b) { x -> buildList { add(1); val z = first(); x.v = z } } }
+fun g18(b: Box<*>) { both(b) { x -> sequence { yield(1); x.upd { 1 } } } }
+fun g19(b: Box<*>) { both(b) { x -> buildList { add(1); add(if (size > 1) 1 else x.v) } } }
+// CASE: builders beside other values for a captured type
+// NAMES:
+// ONLY JETBRAINS: Main.kt:9:31: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:10:31: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:13:43: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:14:73: ARGUMENT_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:15:43: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:16:36: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:20:40: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:21:41: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:22:55: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:9:42: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:10:42: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:13:61: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:15:61: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:16:31: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:16:47: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:16:52: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:20:51: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:21:52: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:22:66: ARGUMENT_TYPE_MISMATCH
+// The same for a builder beside another value.
+class Box<T>(var v: T)
+class Bd<T> { var l: T? = null; fun yield(x: T) { l = x } }
+fun <T> mn(b: Bd<T>.() -> Unit): T? { val d = Bd<T>(); d.b(); return d.l }
+fun <T> mk(b: Bd<T>.() -> Unit): T { val d = Bd<T>(); d.b(); return d.l!! }
+fun <T> id(x: T): T = x
+fun <T> nl(x: T): T? = x
+fun <T> give(b: Box<T>, f: () -> T) { b.v = f() }
+fun f1(b: Box<*>) { give(b) { mn { yield(1) } ?: 3 } }
+fun f2(b: Box<*>) { give(b) { mn { yield(1) } ?: b.v } }
+fun f3(b: Box<*>) { give(b) { nl(1) ?: 3 } }
+fun f4(b: Box<*>) { give(b) { nl(1) ?: b.v } }
+fun f5(b: Box<*>, c: Boolean) { give(b) { if (c) mn { yield(1) } else 3 } }
+fun f6(b: Box<*>, c: Boolean) { give(b) { mk { yield(1) } ?: mk { yield(2) } } }
+fun f7(b: Box<*>, c: Boolean) { give(b) { b.v ?: mk { yield(2) } } }
+fun f8(b: Box<String>) { give(b) { mn { yield(1) } ?: 3 } }
+fun f9(b: Box<String>) { give(b) { mn { yield("") } ?: "3" } }
+fun f10(b: Box<String>) { give(b) { mn { yield(1) } ?: b.v } }
+fun f11(b: Box<in String>) { give(b) { mn { yield("") } ?: "" } }
+fun f12(b: Box<in String>) { give(b) { mn { yield(1) } ?: 1 } }
+fun f13(b: Box<out String>) { give(b) { mn { yield("") } ?: "" } }
+fun f14(m: MutableMap<String, *>) { m.getOrPut("a") { mn { yield(1) } ?: mn { yield(2) } } }
+fun f15(b: Box<*>) { give(b) { b.v ?: b.v } }

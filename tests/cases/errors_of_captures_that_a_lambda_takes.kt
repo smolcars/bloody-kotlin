@@ -642,3 +642,22 @@ fun <W> two(b: Box<W>, x: W) {}
 fun m(s: S<*>) { two(s.box, s.run2 { 1 }) }
 fun n(s: S<*>) { two(s.box, s.v.let { 1 }) }
 fun o(s: S<Int>, p: S<*>) { val x: String = p.run2 { 1 } }
+// CASE: references to parts of one value
+// NAMES:
+// A reference reads the captured type of the value that it is a part of.
+class S<T>(val box: MutableList<T>, val other: G<T>, var vo: G<T>)
+fun <T> give(b: MutableList<T>, f: () -> T) { b.add(f()) }
+class G<T>(val v: T) { fun get(): T = v; val p: T get() = v }
+fun a1(s: S<*>, t: S<*>) { give(s.box, t.other::get) }
+fun a2(s: S<*>) { give(s.box, s.other::get) }
+fun a3(s: S<*>, a: G<*>) { give(s.box, a::get) }
+fun a4(s: MutableList<*>, a: G<*>) { give(s, a::get) }
+fun a5(s: S<*>) { give(s.box, s.vo::get) }
+fun a6(s: S<out Number>) { give(s.box, s.other::get) }
+fun a7(s: S<out Number>, t: S<out Number>) { give(s.box, t.other::p) }
+fun a8(s: S<*>) { val o = s.other; give(s.box, o::get) }
+fun a9(s: S<*>) { val b = s.box; give(b, s.other::get) }
+fun m(): S<*> = TODO()
+fun a10() { give(m().box, m().other::get) }
+fun a11(s: S<*>) { buildList { add(1); give(s.box, s.other::get) } }
+fun a12(s: S<*>, t: S<*>) { buildList { add(1); give(s.box, t.other::get) } }

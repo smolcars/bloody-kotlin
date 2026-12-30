@@ -204,3 +204,80 @@ fun main() {
     println(later { add { listOf<String>().firstOrNull() ?: 3 } })
     println(later { add { try { listOf("q").first() } catch (e: Exception) { 4 } } })
 }
+// CASE: lambdas that members take in a builder
+// The lambda of a member without type parameters of its own waits for the builder.
+import java.util.concurrent.Callable
+class Box<T>(var v: T) { fun upd(f: (T) -> T) { v = f(v) }; fun each(f: (T) -> Unit) = f(v); fun test(f: (T) -> Boolean) = f(v); fun rec(f: T.() -> T) { v = v.f() } ; fun sup(f: Callable<T>) { v = f.call() }; fun two(a: (T) -> T, b: T.(T) -> T) { v = v.b(a(v)) } ; inline fun inl(f: (T) -> T) { v = f(v) }; fun nul(f: ((T) -> T)?) { if (f != null) v = f(v) }; fun lst(f: (List<T>) -> List<T>) { v = f(listOf(v)).last() } }
+fun plain(f: () -> Int) = f()
+fun anyOf(f: () -> Any?) = f()
+fun unit(f: () -> Unit) = f()
+fun long(f: () -> Long) = f()
+fun str(a: Int = 1, f: (Int) -> String) = f(a)
+fun run2(r: Runnable) = r.run()
+fun a1(b: Box<Int>) = buildList { add(1); b.upd { first() + it }; add(b.v) }
+fun a2(b: Box<Int>) = buildList { add(1L); b.upd { size }; b.each { add(it.toLong()) } }
+fun a3(b: Box<Int>) = buildList { add(2); b.upd { first() }; b.upd { get(0) }; b.upd { this[0] }; b.upd { it } }
+fun a4(b: Box<String>) = buildList { b.each { add(it) }; b.rec { this + first() }; add(b.v) }
+fun a5(b: Box<Int>) = buildList { add(3); b.sup { first() }; b.sup { size }; add(b.v) }
+fun a6(b: Box<Int>) = buildList { add(4); b.two({ first() + it }, { o -> this + o + last() }); add(b.v) }
+fun a7(b: Box<Int>): List<Int> = buildList { add(5); b.inl { if (it > 100) return listOf(); first() }; add(b.v) }
+fun a8() = buildList { add(6); add(plain { first() }); add(plain { size }); anyOf { first() }; anyOf { add(8) }; unit { add(9) }; unit { first(); Unit } }
+fun a9() = buildList { add(6L); add(long { first() }); add(long { 7 }); add(1) }
+fun a10() = buildList { add(str { "a$it" }); add(str(2) { first() + it }); add(str { if (it > 1) "b" else first() }) }
+fun a11() = buildMap { put("a", 1); put(str { keys.first() }, plain { values.first() }); run2 { put("r", 2) } }
+fun a12() = sequence { yield(1); val x = plain { 3 }; yield(x); str { "$it" }.forEach { yield(it.code) } }
+fun a14(b: Box<Int?>) = buildList { add(1); b.upd { firstOrNull() }; b.upd { it ?: first() }; b.upd { null }; add(b.v) }
+fun a15(b: Box<Any>) = buildList { add(1); b.upd { first() }; b.upd { this }; b.upd { "s" }; add(b.v == "s") }
+fun a16(b: Box<List<Int>>) = buildList { add(1); b.upd { this.toList() }; addAll(b.v); b.upd { emptyList() }; b.upd { listOf(first()) } }
+fun a17(b: Box<Int>) = buildList { add(1); b.nul { first() + it }; b.nul(null); b.lst { this }; add(b.v) }
+fun a18(b: Box<Int>) = buildList { b.each { x -> add(x); b.each { y -> add(x + y); b.upd { first() } } } }
+fun a19(b: Box<Int>) = buildList { add(1); b.upd(fun(x: Int): Int { return first() + x }); b.upd(fun(x) = first()); add(b.v) }
+fun a20(b: Box<Int>) = buildList { add(1); if (b.test { it == first() }) add(2) else add(3); val t = b.test { first() == 1 }; if (t) add(4) }
+fun a21(b: Box<() -> Int>) = buildList { add(1); b.upd { { first() } }; add(b.v()); b.upd { val f = { size }; f }; add(b.v()) }
+fun a22(b: Box<Int>) = buildList { val o = b.also { it.upd { 5 } }; add(o.v); o.let { z -> z.upd { first() } }; with(o) { upd { first() + 1 }; add(v) } }
+fun a23(b: Box<Int>) = b.v.let { n -> buildList { repeat(n) { add(it); b.upd { size } } } }
+fun a24(b: Box<Double>) = buildList { add(1.5); b.upd { first() }; b.upd { it * 2 }; add(b.v) }
+fun main() {
+  println(a1(Box(1))); println(a2(Box(1))); println(a3(Box(1))); println(a4(Box("q"))); println(a5(Box(1))); println(a6(Box(1))); println(a7(Box(1))); println(a8()); println(a9()); println(a10()); println(a11()); println(a12().toList()); println(a14(Box(1))); println(a15(Box(1))); println(a16(Box(listOf(2)))); println(a17(Box(1))); println(a18(Box(1))); println(a19(Box(1))); println(a20(Box(1))); println(a21(Box({ 1 }))); println(a22(Box(1))); println(a23(Box(3))); println(a24(Box(1.0)))
+}
+// CASE: lambdas that a member of a projected type takes in a builder
+// What such a lambda takes from a projected type, it can give back.
+import java.util.concurrent.Callable
+import java.util.function.UnaryOperator
+class Box<T>(var v: T) { fun upd(f: (T) -> T) { v = f(v) }; fun sup(f: Callable<T>) { v = f.call() }; fun un(f: UnaryOperator<T>) { v = f.apply(v) }; fun <R> two(f: (T) -> T, g: (T) -> R): R { v = f(v); return g(v) }; fun nn(f: (T) -> T?) { v = f(v) ?: v }; fun li(f: (List<T>) -> List<T>) { v = f(listOf(v))[0] }; fun pr(f: (T) -> Pair<T, Int>) { v = f(v).first } ; fun hi(f: ((T) -> T) -> T) { v = f { it } } }
+fun a1(b: Box<*>) = buildList { add(1); b.upd { it } }
+fun a2(b: Box<*>) = buildList { add(1); b.upd { x -> println(x); x } }
+fun a3(b: Box<*>) = buildList { add(1); b.sup { b.v } }
+fun a4(b: Box<*>) = buildList { add(1); b.un { it } }
+fun a6(b: Box<*>) = buildList { add(1); b.nn { it } ; b.nn { null } }
+fun a7(b: Box<*>) = buildList { add(1); b.li { it } ; b.li { it.reversed() } }
+fun a8(b: Box<*>) = buildList { add(1); b.pr { it to 1 } }
+fun a9(b: Box<*>) = buildList { add(1); b.upd { if (size > 0) it else it } }
+fun a10(b: Box<*>) = buildList { add(1); b.upd { x -> if (size > 5) return@upd x; x } }
+fun a11(b: Box<out Number>) = buildList { add(1); b.upd { it }; b.upd { add(it.toInt()); it } }
+fun a12(b: Box<in Int>) = buildList { add(1); b.upd { it }; b.upd { 5 }; b.upd { first() } }
+fun a13(b: MutableList<*>) = buildList { add(1); b.replaceAll { it } }
+fun a14(b: Box<*>) = buildList { add(1); b.upd { throw Exception("x") } }
+fun t(n: Int, f: () -> Any?) = try { println("$n ${f()}") } catch (e: Throwable) { println("$n $e") }
+fun main() { t(1) { a1(Box(1)) }; t(2) { a2(Box(1)) }; t(3) { a3(Box(1)) }; t(4) { a4(Box(1)) }; t(6) { a6(Box(1)) }; t(7) { a7(Box(1)) }; t(8) { a8(Box(1)) }; t(9) { a9(Box(1)) }; t(10) { a10(Box(1)) }; t(11) { a11(Box(1)) }; t(12) { a12(Box(1)) }; t(13) { a13(mutableListOf(1)) }; t(14) { a14(Box(1)) } }
+// CASE: declarations with builders that a builder needs
+// Declarations whose types a builder's lambda needs have builders of their own.
+fun k1(c: Boolean) = buildList { add(m1().length); add(size) }
+fun m1() = buildList { add("a") }.first()
+fun k2() = buildList { add(m2()); add(null) }
+fun m2() = buildList { add(m3()) }.first().first()
+fun m3() = buildMap { put("k", p4) }.keys.toList()
+val p4 = buildList { val x = listOf(1).map { it + 1 }; add(x) }.first()
+fun k5() = buildList { m5()?.let { add(it) }; add("z") }
+fun m5() = listOf("b").firstOrNull { it.length == n5() }
+fun n5() = listOf(1L).map { it.toInt() }.fold(0) { a, b -> a + b }
+fun k6() = buildList { addAll(m6()) ; add(3.0) }
+fun m6() = if (n5() == 1) buildList { add(1) } else emptyList()
+fun k7() = mutableListOf<Any>().apply { add(buildList { add(m7()) }) }
+fun m7() = sequence { yield(1); yieldAll(listOf(2L)) }.toList().first()
+class A { val a = buildList { add(b); add(c()) }
+ val b get() = buildList { add("x") }.single()
+ fun c() = with(StringBuilder()) { append("y"); buildList { add(this@with.toString()) } }.first()
+ val d by lazy { buildList { add(e.first) ; add(c()) } }
+ val e by lazy { buildList { add(b to 1) }.first() } }
+fun main() { println(k1(true)); println(k2()); println(k5()); println(k6()); println(k7()); println(A().a); println(A().d) }

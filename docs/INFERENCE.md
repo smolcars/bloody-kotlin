@@ -361,6 +361,7 @@ written against the rules.
 | `same({ x: Byte? -> println(x) }, { 1 + 2 })`, also for a `Long`, a `Long?` or an unsigned number | refuses it | accepted, fails when it runs | The same step and for the same reason: an `Int` can still be a literal of another type |
 | `same({ x: U -> println(x) }, { 1 })` for a `<U : A>` | refuses it | accepted | The step that reports the inference's errors: the older rules give the literal the type `U` |
 | `id(name ?: same({ x: Int -> println(x) }, { "a" }))` for a `String?` | refuses it | accepted, fails when it runs | The step that reports the inference's errors: the call around the `?:` is finished by the older rules |
+| `buildList { add(1); addAll(list + first()) }` for a `list: List<Int>` | accepts it | refused | The step for overloads: which `plus` takes a builder's variable is chosen by the older rules |
 | `on(::a)` with an `on(KFunction<*>)` and an `on(Any?)` | calls the first | calls the second | The step for overloads: a reference that is no `KFunction` yet is given to the choice as a function |
 | `id(En::compareTo)` for an enum `En` | accepts it | refused, ambiguous | Nothing here: the checker has no type for what these name |
 | `sup(id(::ten))` for a `sup(Supplier<T>)` | converts the function | refused, a type mismatch | The step for overloads: only a value is converted to a fun interface |
@@ -375,7 +376,6 @@ written against the rules.
 | `feed(box) { x: Any -> … }` for a `Box<in Number>`, and `show(b.f, b.v)` for a `b: S<out Box<out Number>>` | refuses them | accepted, and they're safe | The step that reports the inference's errors |
 | `pipe({ s.v }, s::take)` for an `s: S<*>` with a `val v: T` and a `fun take(x: T)` | accepts it | refused | The step for the errors: the reference is checked with the checker's own types |
 | `f.convert(f.value)` for an `f: Field<*>` with a `val convert: (T) -> T` | accepts it | refused | The step that removes the older rules: calls without type parameters of their own don't go through the inference |
-| `give(s.box, s.other::get)` for an `s: S<*>` with a `val other: Box<T>` | accepts it | refused, `{ s.other.get() }` works | The step for the errors: a reference is only read from a variable |
 | `give(s.box, run { s::v })` for an `s: S<*>` | accepts it | refused, `run { s.v }` and `give(s.box, s::v)` work | The step in which the inference chooses overloads: the reference is checked before the call around it is read |
 | `show(n.s.f, n.s.v)` for an `n: N<*>` with a `val s: S<T>` | accepts it | refused | The step that removes the older rules |
 | `s.ml.addAll(s.l)` for an `s: S<*>` with a `val ml: MutableList<T>` and a `val l: List<T>`, outside a lambda that takes `s.ml` | accepts it | refused | Nothing here: both are read from one value, and a member that isn't generic is checked against the declared type |

@@ -46,9 +46,10 @@ fn CheckerPtr.java_call(c: CheckerPtr, x: syntax.CallPtr, member: syntax.MemberP
         c.refuse(member.get().expr_base.p, checks.MemberCallProblem.NotAFunction.error(), [name.to_str(), c.shown(c.kclass_of_java(element.get().ret))])
         return (c.refused_call(x), receiver)
     }
-    let hiding = c.hiding_exts(name, receiver, x)
-    if hiding.len() > 0 { return (c.resolve(x, hiding, want, sink), receiver) }
     let call = MemberCall { c: c, x: x, member: member, receiver: receiver, class: class, want: want, sink: sink }
+    let misfits: Option<arena.Row<syntax.ErrorPtr>> = .None
+    if call.on_hiding_extension(mut misfits) is .Some(t) { return (t, receiver) }
+    let errors = c.get().diagnostics.errs.len()
     let has_names = names_arguments(x)
     let methods = call.candidates()
     let others = call.members_of_other_types(methods, true)
@@ -56,11 +57,60 @@ fn CheckerPtr.java_call(c: CheckerPtr, x: syntax.CallPtr, member: syntax.MemberP
     if others.is_empty() && methods.len() > 0 && !c.any_may_take(methods, x) { others = call.members_of_other_types(methods, false) }
     methods = leaving_out(methods, { f => others.any({ other => c.same_params(receiver, f, other.callee.f) && call.comes_before(other.callee.f, f) }) })
     let t = if methods.len() == 0 && others.is_empty() { call.resolve_without_members() } else { call.resolve_with(methods, others) }
+    if misfits is .Some(misfits) && c.get().diagnostics.errs.len() > errors && !c.get().diagnostics.errs.from(errors).any_match({ e => !e.get().feature.is_empty() }) {
+        // The members don't take the arguments either.
+        c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, errors).with_all(misfits) }
+    }
     if has_names { c.ambiguous_named_args(x, class, receiver) }
     if x.get().sym is .Some(called) && !methods.contains(called) {
         for other in others { if called.get().owner == other.callee.f.get().owner { return (t, other.receiver) } }
     }
     (t, receiver)
+}
+
+/// Resolves the call to an extension that comes before the members, if there is one that takes the arguments: `m.forEach(::f)` of a `Map` is the standard library's for an `f` of an entry, and the
+/// member with a `BiConsumer` for an `f(key, value)`. If a reference shows that only when it's checked, `misfits` gets the errors.
+priv fn MemberCall.on_hiding_extension(call: MemberCall, mut misfits: Option<arena.Row<syntax.ErrorPtr>>) -> Option<types.Type> needs { arena.Memory } {
+    let (c, x, name) = (call.c, call.x, call.member.get().name)
+    let hiding = c.hiding_exts(name, call.receiver, x).duplicate().remove_matching({ callee => c.passes_object_for_function(callee.f, x) })
+    if hiding.len() == 0 { return .None }
+    let members = c.methods_on(call.receiver, call.class, name)
+    if c.needed_modifier(x) is .Some(modifier) && call.has_function_with(modifier, members) { hiding = hiding.remove_matching({ callee => !modifier.is_of(callee.f) }) }
+    if hiding.len() == 0 { return .None }
+    let args = x.get().args
+    if !c.any_may_take(members, x) { return .Some(c.resolve(x, hiding, call.want, call.sink)) }
+    if !args.any_match({ argument => is_reference(argument) }) { return if call.only_members_take(members, hiding) { .None } else { .Some(c.resolve(x, hiding, call.want, call.sink)) } }
+    // Both attempts share the values that references are bound to, which are checked once.
+    for argument in args.view() { if syntax.node(argument) is .Lambda(l) { c.bind_left_side(l) } }
+    let written = with_new_references(x).get().args
+    let (errors, warnings, constraints) = (c.get().diagnostics.errs.len(), c.get().diagnostics.warns.len(), c.mark_stub_cons())
+    let t = c.resolve(x, hiding, call.want, call.sink)
+    let found = c.get().diagnostics.errs.from(errors).duplicate()
+    // Other errors are those of the extension's call, as in K2: an ambiguous reference, or one with a type argument that can't be inferred.
+    if !found.any_match({ e => says_inapplicable(e.get().name) }) {
+        keep_stub_cons(constraints)
+        return .Some(t)
+    }
+    misfits = .Some(found)
+    c.take_back(errors, warnings)
+    let _ = c.take_stub_cons(constraints)
+    x.update { it => it.args = written }
+    .None
+}
+
+/// Whether the types of the arguments, none of them a reference, show that the call isn't one of the extensions `hiding` but of the members: a value of a function type with two parameters for a
+/// `BiConsumer`, or a lambda `{ x: String -> }`. The number of its parameters has decided for one that declares no types.
+priv fn MemberCall.only_members_take(call: MemberCall, members: arena.Row<types.FunSymPtr>, hiding: arena.Row<Callee>) -> bool needs { arena.Memory } {
+    let (c, x) = (call.c, call.x)
+    let args = x.get().args
+    if args.any_match({ argument => syntax.node(argument) is .Lambda(_) && !declares_param_types(argument) }) { return false }
+    let given = c.arg_types(x).duplicate()
+    for i in 0..given.len() {
+        // One that contains a lambda or a reference: `if (b) ::f else ::g`
+        // shortcut: not known in a builder's lambda (see `trial_type_of`), where the call is refused then. Add it when a program passes such a value there.
+        if given.at(i).kind == .Invalid && !(syntax.node(args.at(i)) is .Lambda(_)) { given.set(i, c.trial_type_of(args.at(i)) ?? types.INVALID_TYPE) }
+    }
+    !c.infer_takes(hiding, x, given) && c.infer_takes(c.member_callees(members, call.receiver), x, given)
 }
 
 /// The members that the call may be of.
@@ -78,14 +128,18 @@ priv fn MemberCall.candidates(call: MemberCall) -> arena.Row<types.FunSymPtr> ne
     // A member without the modifier that the call needs isn't applicable, so an extension that has it wins over it: `a minus b` of a member `minus` that isn't infix.
     // So does another member that has it.
     if c.needed_modifier(x) is .Some(modifier) && methods.any_match({ f => !modifier.is_of(f) }) {
-        let has_other = methods.any_match({ f => modifier.is_of(f) && c.may_take(f, x) }) || c.has_extension_with(modifier, name, call.receiver, x)
-        if has_other { methods = leaving_out(methods, { f => !modifier.is_of(f) }) }
+        if call.has_function_with(modifier, methods) { methods = leaving_out(methods, { f => !modifier.is_of(f) }) }
     }
     if methods.len() == 0 && name.is("get") && c.is_char_sequence(call.class) {
         // `s[i]` is `s.charAt(i)`.
         return arena.Row.of<types.FunSymPtr>([char_sequence_get(c.get().u.get().library.classes.class(arena.text("java/lang/CharSequence")))])
     }
     methods
+}
+
+/// Whether one of the members `methods` or an extension with the modifier may take the call.
+priv fn MemberCall.has_function_with(call: MemberCall, modifier: CallModifier, methods: arena.Row<types.FunSymPtr>) -> bool needs { arena.Memory } {
+    methods.any_match({ f => modifier.is_of(f) && call.c.may_take(f, call.x) }) || call.c.has_extension_with(modifier, call.member.get().name, call.receiver, call.x)
 }
 
 fn CheckerPtr.classes_of_bounds(c: CheckerPtr, t: types.Type) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
@@ -362,13 +416,13 @@ pub fn CheckerPtr.hidden_method_error(c: CheckerPtr, p: syntax.Pos, f: types.Fun
 priv fn MemberCall.resolve_with(call: MemberCall, own: arena.Row<types.FunSymPtr>, others: Vec<MemberOfType>) -> types.Type needs { arena.Memory } {
     let (c, x, name) = (call.c, call.x, call.member.get().name)
     let methods = if others.is_empty() { own } else { own.with_all(arena.Row.of<types.FunSymPtr>([other.callee.f for other in others])) }
-    // The JDK's own members of collections come after extensions: `xs.forEach { }` is `Iterable.forEach` of Kotlin, if the lambda fits.
-    // Those of Any don't: `x.hashCode()` isn't the extension `Any?.hashCode()`, which gives 0 for null. Nor does an ArrayList's
-    // toArray(), which Kotlin's own collections don't have.
+    // The JDK's members that K2 hides come after all extensions: `xs.reversed()` and `xs.sort()` of a list are Kotlin's. An ArrayList's toArray() isn't one, but has the name of one.
+    // shortcut: the JDK's other members come after the standard library's extensions, but in K2 before them: `xs.removeFirst()` is the member since Java 21. Call it when builders and null checks handle such members.
     if c.are_of_java_collections(methods) && !is_member_of_any(name) && !name.is("toArray") {
+        let is_hidden = name.is("sort") || name.is("reversed") || methods.any_match({ f => c.hidden_jdk_member(f) })
         let extensions = c.ext_callees(name, call.receiver).duplicate().remove_matching({ callee =>
-            // The member hides `getOrDefault(key, value)`.
-            !c.may_take(callee.f, x) || c.passes_object_for_function(callee.f, x) || is_platform_dependent_extension(callee.f)
+            let comes_first = is_hidden || callee.f.get().facade.starts_with(arena.text("kotlin/")) && !is_hiding_members(callee.f) && !is_platform_dependent_extension(callee.f)
+            !comes_first || !c.may_take(callee.f, x) || c.passes_object_for_function(callee.f, x)
         })
         if extensions.len() > 0 { return c.resolve(x, extensions, call.want, call.sink) }
     }

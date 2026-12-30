@@ -957,6 +957,9 @@ that returns one. None has a fix planned yet.
   function `reg` takes a `() -> String`: the class's `reg` is called, and `zero` doesn't fit it.
 - `text(::name)` for a `text(f: () -> String)` in a class with a `val name = 1`, where a property `name` of
   the file or of a class around is a `String`. The nearer property hides it. A function `name` is found.
+- `forEach("a")` in a subclass of `ArrayList<Int>` or `HashMap`, for a `forEach(s: String)` of the file, of a class
+  around or of the companion object, or for a property `val forEach: (String) -> Unit`: the call is taken for the
+  standard library's `this.forEach`, which doesn't fit.
 - `map.forEach(if (c) ::f else ::g)` and `map.forEach(object : BiConsumer<String, Int> { … })` in the lambda
   of a builder such as `buildList`, for an `f` and a `g` with a key and a value. See the `shortcut` in
   `compiler/check/member_calls.blood`.

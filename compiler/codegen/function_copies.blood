@@ -80,8 +80,9 @@ fn GenPtr.copy_function(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclP
     // The copy of a composable function has change flags of its own.
     let (flag_scope, compose) = (g.flag_scope(), g.get().compose)
     if f.get().composable && flag_scope.is_some() { g.enter_flag_scope(.Some(g.flag_scope_of_copy(x, d, mask))) }
+    let as_object = f.get().suspend && !raw_suspend_ret(f.get().ret) && size(f.get().ret) > 0 && d.get().body is .Some(body) && may_fall_through(body)
     let copy = codegen.SrcInline {
-        d, caller: if g.source_class() is .Some(source) { .Some(source) } else { g.this_class() }, r#self: this, captures, passes, reified, lambdas: lambdas.of, owners: lambdas.owners, passed_by: lambdas.passed_by, caller_reified: g.reified_subst(), type_arguments: call_type_arguments(x, f), no_lines: g.get().no_lines, lines: g.get().lines, place: g.place_of_caller(),
+        d, caller: if g.source_class() is .Some(source) { .Some(source) } else { g.this_class() }, r#self: this, as_object, captures, passes, reified, lambdas: lambdas.of, owners: lambdas.owners, passed_by: lambdas.passed_by, caller_reified: g.reified_subst(), type_arguments: call_type_arguments(x, f), no_lines: g.get().no_lines, lines: g.get().lines, place: g.place_of_caller(),
         // A lambda goes on with the copies around its caller while the others wait. A nested call must not append over those, also not if a library passes the lambda on.
         outer: g.get().src_inl.clipped(), inl: g.get().inl.len(), r#scope: flag_scope, tries: g.get().tries.len(),
         // The method that kotlinc copies, as the names that mark lambdas have it.
@@ -93,9 +94,22 @@ fn GenPtr.copy_function(g: codegen.GenPtr, x: syntax.CallPtr, d: syntax.FunDeclP
     g.write_inlined_body(codegen.SrcInline { groups: g.group_depth(), lambda_params: lambda_params, ..copy }, lines)
     g.end_scope(names)
     g.line(x.get().expr_base.p)
-    g.unspill(spilled, ret_desc(f.get().ret).view())
+    g.unspill(spilled, (if as_object { arena.text(OBJECT_DESCRIPTOR) } else { ret_desc(f.get().ret) }).view())
     g.end_locals(first)
     g.update { it => it.compose = compose }
+    if as_object && g.is_reachable() { g.cast_erased(types.Type.nullable(types.ANY_TYPE), f.get().ret) }
+}
+
+/// Whether `body` does not syntactically end in an unconditional `return` or `throw`, so its end may be reachable at the JVM level.
+priv fn may_fall_through(body: syntax.BlockPtr) -> bool needs { arena.Memory } {
+    let stmts = body.get().stmts.view()
+    if stmts.is_empty() { return true }
+    let last = stmts[stmts.len() - 1]
+    if syntax.node(last) is .ExprStmt(s) { last = s.get().x }
+    match syntax.node(last) {
+        .Jump(j) => !(j.get().kind == syntax.RETURN && j.get().lambda.is_none() || j.get().kind == syntax.THROW)
+        _ => true
+    }
 }
 
 /// Names the classes of the object expressions that get a class of their own in the copy of `d`. Inside of another copy of `d`, this one starts without the names and
@@ -116,10 +130,10 @@ priv fn GenPtr.name_objects_of_copy(g: codegen.GenPtr, d: syntax.FunDeclPtr, rei
 /// Lets the copy of `d` give the function's variables other locals until it ends.
 priv fn GenPtr.give_own_slots(g: codegen.GenPtr, d: syntax.FunDeclPtr) needs { arena.Memory } {
     let slots = g.declared_slots(d)
-    let hidden = g.hide_captured(slots)
+    let (hidden, hidden_fields) = g.hide_captured(slots)
     let around = g.get().stand_ins
     g.update { it => it.stand_ins = stand_ins_of_others(around, slots) }
-    g.undoable(.Slots { slots, hidden, stand_ins: around })
+    g.undoable(.Slots { slots, hidden, hidden_fields, stand_ins: around })
 }
 
 /// Maps the lines of the copy to the file of `d`, for the line of the outermost call. Its locals are named with one more `$iv`. None for a copy without lines.
@@ -299,7 +313,8 @@ priv fn GenPtr.store_defaults(g: codegen.GenPtr, copy: codegen.SrcInline, mask: 
 
 /// Writes the body of a copy, which leaves its result.
 priv fn GenPtr.write_inlined_body(g: codegen.GenPtr, copy: codegen.SrcInline, lines: Option<codegen.LineMapPtr>) needs { arena.Memory } {
-    let (d, f, end) = (copy.d, copy.d.get().symbol(), g.joint_of(copy.d.get().symbol().get().ret))
+    let (d, f) = (copy.d, copy.d.get().symbol())
+    let end = if copy.as_object { joint(OBJECT_DESCRIPTOR) } else { g.joint_of(f.get().ret) }
     let ctx = arena.Ref.new(codegen.SrcInline { end: .Some(end), depth: g.depth(), ..copy })
     g.update { it => it.src_inl = g.get().src_inl.with(ctx) }
     let mark: Option<CodeMark> = if lines.is_none() { .None } else { g.mark_code(joined(["$$i$$f$$", f.jvm().view()])) }
@@ -319,13 +334,7 @@ priv fn GenPtr.write_inlined_body(g: codegen.GenPtr, copy: codegen.SrcInline, li
             }
             let ret = f.get().ret
             if g.is_reachable() && size(ret) > 0 {
-                if f.get().suspend && !raw_suspend_ret(ret) {
-                    // shortcut: kotlinc has `Unit` here for each type, and casts it where the code needs that type, when a program that goes on with it matters.
-                    g.unit_value()
-                    g.cast_erased(types.ANY_TYPE, ret)
-                } else {
-                    g.missing_result(ret, desc(ret))
-                }
+                if copy.as_object { g.unit_value() } else { g.missing_result(ret, desc(ret)) }
             }
         } else {
             g.inferred_as(d.get().expression(), f.get().ret, inferred_ret(d))
@@ -347,11 +356,13 @@ fn GenPtr.return_from_copy(g: codegen.GenPtr, x: syntax.JumpPtr, ctx: arena.Ref<
         g.cast_result(x.get().value(), ret)
     } else if x.get().x is .Some(written_x) { g.expr_as(written_x, types.UNIT_TYPE) }
     if !g.is_reachable() { return }
-    let kept: Option<i64> = if size(ret) > 0 { .Some(g.keep_value(ret)) } else { .None }
+    let kept_type = if copy.as_object { types.Type.nullable(types.ANY_TYPE) } else { ret }
+    if copy.as_object { g.coerce(ret, kept_type) }
+    let kept: Option<i64> = if size(kept_type) > 0 { .Some(g.keep_value(kept_type)) } else { .None }
     if x.get().to_marker { g.to_marker(copy.marker) }
     let has_ended = g.leave_grouped(copy.tries, copy.groups, false)
     g.pop_to(copy.depth)
-    if kept is .Some(slot) { g.load(ret, slot) }
+    if kept is .Some(slot) { g.load(kept_type, slot) }
     if !has_ended { g.end_groups(copy.groups) }
     g.branch(jvm.GOTO, required(copy.end, "codegen: a return from a copy without an end"))
 }

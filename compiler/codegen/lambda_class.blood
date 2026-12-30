@@ -19,12 +19,22 @@ priv struct LambdaClass {
     /// The lines of the lambda's code.
     lines: Option<codegen.LineMapPtr>,
     fields: Vec<CapturedField>,
+    /// The variable holding a bound reference's receiver when kept in `CallableReference.receiver` rather than a field.
+    bound: Option<types.VarSymPtr>,
     /// The class of the enclosing object, if it captures that.
     outer: Option<arena.Bytes>,
     constructor: arena.Bytes,
 }
 
-priv fn LambdaClass.is_single(c: LambdaClass) -> bool { c.fields.is_empty() && c.outer is .None }
+priv fn LambdaClass.is_single(c: LambdaClass) -> bool { c.fields.is_empty() && c.outer is .None && c.bound.is_none() }
+
+/// The bound receiver variable that a reference's base class keeps in `CallableReference.receiver`, or none.
+priv fn bound_receiver_var(x: syntax.LambdaPtr, super: arena.Bytes) -> Option<types.VarSymPtr> needs { arena.Memory } {
+    if is_adapter(x) || !super.view().starts_with("kotlin/jvm/internal/") { return .None }
+    if x.get().kfun is .Some(_) { return x.get().reference().get().bound }
+    if x.get().kprop is .Some(property) && property.get().bound { return x.get().reference().get().bound }
+    .None
+}
 
 /// Whether it is a reference that is converted to a `fun interface`. As with kotlinc, the class implements that by calling the function, and
 /// `FunctionAdapter` by a `FunctionReference`: two of the same function are equal.
@@ -67,10 +77,17 @@ pub fn GenPtr.lambda_class(g: codegen.GenPtr, x: syntax.LambdaPtr) needs { arena
         file.update { it => it.signature = ref_signature(x, super, interface) }
     }
     if x.get().kfun.is_some() && x.get().suspend { file.update { it => it.interfaces.push(lasting_text("kotlin/coroutines/jvm/internal/SuspendFunction")) } }
+    let bound = bound_receiver_var(x, super)
+    let ctor_desc: Vec<u8> = ['(']
+    if x.get().this { ctor_desc.push_bytes(g.this_descriptor().view()) }
+    for v in x.get().captures.view() { ctor_desc.push_bytes((if bound == .Some(v) { arena.text(OBJECT_DESCRIPTOR) } else { storage_desc(v) }).view()) }
+    ctor_desc.push_bytes(")V")
     let c = LambdaClass {
-        x, file, name, super, interface, own: g.generator_for(file), lines: g.lines_of_lambda_class(file, x), fields: captured_fields(x),
+        x, file, name, super, interface, own: g.generator_for(file), lines: g.lines_of_lambda_class(file, x),
+        fields: [f for f in captured_fields(x) if bound != .Some(f.variable)],
+        bound,
         outer: if x.get().this { .Some(g.this_descriptor()) } else { .None },
-        constructor: lasting(["(", g.frame_desc(x).view(), ")V"]),
+        constructor: lasting_text(ctor_desc),
     }
     g.write_lambda_constructor(c, access & jvm.ACC_PUBLIC, method.params.len())
     if c.is_single() { c.own.write_instance() }
@@ -107,7 +124,14 @@ priv fn GenPtr.create_lambda_object(g: codegen.GenPtr, c: LambdaClass, is_reifie
         g.push_instance(c.name.view(), c.interface.view())
     } else {
         g.create(c.name.view())
-        g.load_frame(x)
+        if x.get().this {
+            g.load_this()
+            if g.class_of_this().get().value { g.box_value(g.class_of_this().this()) }
+        }
+        for v in x.get().captures.view() {
+            g.load_storage(v)
+            if c.bound == .Some(v) { g.box_receiver(on_stack(v.get().type)) }
+        }
         g.call_constructor(c.name.view(), c.constructor.view())
         if !x.get().composable || x.composable_ref() { g.cast(c.interface.view()) }
     }
@@ -213,7 +237,13 @@ priv fn GenPtr.write_lambda_constructor(g: codegen.GenPtr, c: LambdaClass, acces
     // The local with the receiver that a reference binds.
     let bound = -1i64
     let slots = arena.Table.new<types.VarSymPtr, i64>()
-    for f in c.fields {
+    for f in captured_fields(x) {
+        if c.bound == .Some(f.variable) {
+            let slot = own.new_local(OBJECT_DESCRIPTOR)
+            slots.set(f.variable, slot)
+            bound = slot
+            continue
+        }
         let slot = own.new_local(f.descriptor.view())
         slots.set(f.variable, slot)
         own.local(jvm.ALOAD, this)
@@ -225,11 +255,11 @@ priv fn GenPtr.write_lambda_constructor(g: codegen.GenPtr, c: LambdaClass, acces
     // The class of a reference keeps the context arguments too, for `equals` and `boundContextArguments`. The lambda's code reads them from
     // its own fields.
     if x.get().kprop.is_some() {
-        g.init_property_reference(own.code(), x, c.super.view(), bound, { v => own.local(storage_load_op(v), slots.get(v)) }, { => own.local(jvm.ALOAD, outer_slot) })
+        g.init_property_reference(own.code(), x, c.super.view(), bound, c.bound.is_some(), { v => own.local(storage_load_op(v), slots.get(v)) }, { => own.local(jvm.ALOAD, outer_slot) })
     } else if is_adapter(x) {
         own.call_constructor("java/lang/Object", "()V")
     } else if x.get().kfun.is_some() {
-        g.init_function_reference(own.code(), x, c.super.view(), bound, { v => own.local(storage_load_op(v), slots.get(v)) }, { => own.local(jvm.ALOAD, outer_slot) })
+        g.init_function_reference(own.code(), x, c.super.view(), bound, c.bound.is_some(), { v => own.local(storage_load_op(v), slots.get(v)) }, { => own.local(jvm.ALOAD, outer_slot) })
     } else if var_arity(x) || is_serializable(x) {
         own.int(arity.to_i32())
         own.call_constructor(c.super.view(), "(I)V")
@@ -286,7 +316,7 @@ priv fn GenPtr.write_lambda_methods(g: codegen.GenPtr, c: LambdaClass, method: I
 /// Writes a method of the class with the code of `x`: the lambda, or the setter of a reference to a property, whose captures are among the
 /// getter's.
 priv fn GenPtr.write_class_method(g: codegen.GenPtr, c: LambdaClass, x: syntax.LambdaPtr, method: InterfaceMethod, is_reified: arena.Ref<bool>) needs { arena.Memory } {
-    let frame = arena.Ref.new(LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), out: method.result, class: true })
+    let frame = arena.Ref.new(LambdaCtx { slots: arena.Table.new<types.VarSymPtr, i64>(), fields: arena.Table.new<types.VarSymPtr, LambdaField>(), out: method.result, class: true })
     let in_inline_fun = g.get().in_inline_fun || g.declared_in_copy(x)
     let own = GenPtr.new_(Gen {
         file: g.get().file, cls: .Some(c.file), owner: g.this_class(), code_of: g.source_class(), shared: g.get().shared, copied: g.copy_stack(), lambda_copies: g.own_copies(),
@@ -295,27 +325,21 @@ priv fn GenPtr.write_class_method(g: codegen.GenPtr, c: LambdaClass, x: syntax.L
     })
     let written = own.begin_in(c.file, jvm.ACC_PUBLIC | jvm.ACC_FINAL, method.name.view(), method.descriptor.view())
     own.update { it => it.ret_type = lambda_ret(x) }
-    let this = own.this_local()
+    let _ = own.this_local()
     let params = x.param_syms().view()
     if g.get().shared.get().opts.java_parameters { name_params(written, erased_names(params)) }
     let takes_array = var_arity(x) && method.params.len() > MOST_PARAMETERS
     let array = if takes_array { own.new_local("[Ljava/lang/Object;") } else { -1 }
     let slots = own.erased_locals(method.params)
     if takes_array { own.spread_arguments(array, slots.view()) }
-    let name = c.name.view()
     if x.get().this {
-        let outer = g.this_descriptor()
-        frame.update { it => it.this = own.new_local(outer.view()) }
-        own.local(jvm.ALOAD, this)
-        own.get_field(name, "this$0", outer.view())
-        own.local(jvm.ASTORE, frame.get().this)
+        frame.update { it => it.this_field = .Some(LambdaField { owner: c.name, name: arena.text("this$0"), descriptor: g.this_descriptor() }) }
     }
-    for f in captured_fields(x) {
-        let slot = own.new_local(f.descriptor.view())
-        own.local(jvm.ALOAD, this)
-        own.get_field(name, f.name.view(), f.descriptor.view())
-        own.local(storage_store_op(f.variable), slot)
-        frame.get().slots.set(f.variable, slot)
+    for f in c.fields {
+        frame.get().fields.set(f.variable, LambdaField { owner: c.name, name: f.name, descriptor: f.descriptor })
+    }
+    if c.bound is .Some(bound) {
+        frame.get().fields.set(bound, LambdaField { owner: c.name, name: arena.text("receiver"), descriptor: arena.text(OBJECT_DESCRIPTOR), as_type: .Some(bound.get().type) })
     }
     own.take_params(params, method.params, slots, in_inline_fun || is_serializable(x) || sam_impls(x) || var_arity(x))
     if x.get().composable { own.compose_lambda_start(x, slots.from(x.param_syms().len())) }

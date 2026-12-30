@@ -14,3 +14,111 @@ test "scan_descriptor_params handles standard descriptors and rejects non-standa
     assert scan_descriptor_params(b"(L;)V") is .None
     assert scan_descriptor_params(b"([V)V") is .None
 }
+
+priv fn check_library_loading_regressions() needs { arena.Memory } {
+    compiler.prepare_libraries()
+    let given = disk.variable("TMPDIR")
+    let folder = disk.within(if given.is_empty() { b"/tmp".to_vec() } else { given }, "javaload-${rt.random() & 0xffff_ffff}")
+    assert (try disk.make_folders(folder)) is .Ok(_)
+    defer {
+        for file in (try disk.files(folder)).ok() ?? [] { let _ = try disk.remove(file) }
+        let _ = try disk.remove(folder)
+    }
+
+    // 1. Abstract FullValueClasses class must set `full_value` in `read_value` before `ensure()`.
+    let decls = metadata.Declarations.new()
+    let cls_flags = metadata.DEFAULT_FLAGS | metadata.CLASS_VALUE | metadata.Modality.Abstract.flags()
+    let encoded = metadata.write_class(metadata.Class { flags: cls_flags, name: decls.texts.add("values/Base") }, decls)
+    let d1_vals = arena.Row.of([classfile.WrittenValue.Text(arena.Bytes.of(s)) for s in encoded.data])
+    let d2_vals = arena.Row.of([classfile.WrittenValue.Text(arena.Bytes.of(s)) for s in encoded.strings])
+    let base_draft = arena.Ref.new(classfile.ClassDraft.new(jvm.ACC_PUBLIC | jvm.ACC_ABSTRACT | jvm.ACC_SUPER, arena.text("values/Base"), arena.text("java/lang/Object")))
+    base_draft.update { it =>
+        it.annotations.add(classfile.WrittenAnnotation {
+            type: arena.text("Lkotlin/Metadata;"),
+            elements: arena.Row.of([
+                classfile.WrittenElement { name: arena.text("k"), value: .Int { tag: 'I', value: 1 } },
+                classfile.WrittenElement {
+                    name: arena.text("mv"),
+                    value: .Array(arena.Row.of([
+                        classfile.WrittenValue.Int { tag: 'I', value: 2 },
+                        classfile.WrittenValue.Int { tag: 'I', value: 5 },
+                        classfile.WrittenValue.Int { tag: 'I', value: 0 },
+                    ])),
+                },
+                classfile.WrittenElement { name: arena.text("d1"), value: .Array(d1_vals) },
+                classfile.WrittenElement { name: arena.text("d2"), value: .Array(d2_vals) },
+            ]),
+        }, true)
+    }
+    let base_bytes = base_draft.get().bytes({ _ => .None }).view().to_vec()
+
+    // 2. Nested Java class under `@CheckReturnValue` outer class must inherit MustUse in either loading order.
+    let outer_draft = arena.Ref.new(classfile.ClassDraft.new(jvm.ACC_PUBLIC | jvm.ACC_SUPER, arena.text("rv/Outer"), arena.text("java/lang/Object")))
+    outer_draft.update { it =>
+        it.annotations.add(classfile.WrittenAnnotation { type: arena.text("Lcom/google/errorprone/annotations/CheckReturnValue;") }, true)
+    }
+    let outer_bytes = outer_draft.get().bytes({ _ => .None }).view().to_vec()
+    let inner_draft = arena.Ref.new(classfile.ClassDraft.new(jvm.ACC_PUBLIC | jvm.ACC_SUPER, arena.text("rv/Outer$$Inner"), arena.text("java/lang/Object")))
+    inner_draft.update { it =>
+        let _ = it.add_method(jvm.ACC_PUBLIC, arena.text("work"), arena.text("()I"))
+        let _ = it.add_method(jvm.ACC_PUBLIC, arena.text("go(I)"), arena.text("(I)Ljava/lang/String;"))
+    }
+    let inner_bytes = inner_draft.get().bytes({ _ => .None }).view().to_vec()
+
+    let jar = archive.Jar.new()
+    jar.pack(b"values/Base.class", base_bytes)
+    jar.pack(b"rv/Outer.class", outer_bytes)
+    jar.pack(b"rv/Outer$Inner.class", inner_bytes)
+    let jar_path = disk.within(folder, "reg.jar")
+    assert (try disk.write(jar_path, (move jar).into_bytes())) is .Ok(_)
+
+    // Order A: load abstract full value class without ensure(); load Inner BEFORE Outer.
+    let .Ok(cp_a) = try classpath.open(arena.Bytes {}, 0, arena.Row.of([arena.Bytes.of(jar_path)]), arena.Row {}) else {
+        assert false
+        return
+    }
+    defer { cp_a.close() }
+    let table_a = check.ClassTable.new(cp_a, check.ReadingSettings {})
+    let .Some(val_sym) = table_a.class(arena.text("values/Base")) else {
+        assert false
+        return
+    }
+    assert val_sym.get().full_value && !val_sym.get().value
+
+    let .Some(inner_a) = table_a.class(arena.text("rv/Outer$$Inner")) else {
+        assert false
+        return
+    }
+    inner_a.ensure()
+    let work_a = inner_a.get().methods.get(arena.text("work"))
+    assert work_a.len() == 1 && work_a.at(0).get().return_value == .MustUse
+    // Covariant lookup matches method names containing '(' without splitting on first '('.
+    assert has_covariant_method(inner_a, arena.text("go(I)(I)"))
+
+    // Order B: load Outer BEFORE Inner.
+    let .Ok(cp_b) = try classpath.open(arena.Bytes {}, 0, arena.Row.of([arena.Bytes.of(jar_path)]), arena.Row {}) else {
+        assert false
+        return
+    }
+    defer { cp_b.close() }
+    let table_b = check.ClassTable.new(cp_b, check.ReadingSettings {})
+    let .Some(outer_b) = table_b.class(arena.text("rv/Outer")) else {
+        assert false
+        return
+    }
+    outer_b.ensure()
+    let .Some(inner_b) = table_b.class(arena.text("rv/Outer$$Inner")) else {
+        assert false
+        return
+    }
+    inner_b.ensure()
+    let work_b = inner_b.get().methods.get(arena.text("work"))
+    assert work_b.len() == 1 && work_b.at(0).get().return_value == .MustUse
+}
+
+test "abstract full value classes, enclosing CheckReturnValue loading orders, and paren method names" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } { check_library_loading_regressions() }
+    }
+}

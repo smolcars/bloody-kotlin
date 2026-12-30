@@ -4,17 +4,17 @@ namespace check
 /// Checks the branch `b`, which is expected to be a `want`, and returns its type. That of one that it adds to `pending` is Nothing, which says nothing to the others, if the value is used.
 ///
 /// `together` says that the branches are inferred by themselves, and not with a call that they are an argument of. `dependent` says that they belong to an expression that is an argument or a branch itself. `sink` is the system that takes the calls which stay open: that of the call around them, of the lambda that they end or of a whole tree, or none.
-pub fn CheckerPtr.if_branch(c: check.CheckerPtr, b: syntax.BlockPtr, want: types.Type, value_used: bool, together: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>, dependent: bool, sink: Option<check.SystemPtr>) -> types.Type needs { arena.Memory } {
+pub fn CheckerPtr.if_branch(c: check.CheckerPtr, b: syntax.BlockPtr, want: types.Type, value_used: bool, together: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>, dependent: bool, is_arg: bool, sink: Option<check.SystemPtr>) -> types.Type needs { arena.Memory } {
     let last = check.last_expr(.Some(b))
     let argument = c.get().checking.ela_arg
     // As an argument, an operand of an elvis isn't expected to have a type: the 1 in `val x: Any = if (c) y else aLong ?: 1` is a `Long`. Nor is a branch in a branch of a dependent `if` (see `lit_branch_want`).
     if check.own_branches(last) && (dependent || syntax.node(last) is .Binary(_)) { c.update { it => it.checking.ela_arg = last } }
-    let t = c.check_branch(b, want, value_used, together, pending, dependent, sink)
+    let t = c.check_branch(b, want, value_used, together, pending, dependent, is_arg, sink)
     c.update { it => it.checking.ela_arg = argument }
     t
 }
 
-priv fn CheckerPtr.check_branch(c: check.CheckerPtr, b: syntax.BlockPtr, want: types.Type, is_used: bool, is_alone: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>, is_dependent: bool, sink: Option<check.SystemPtr>) -> types.Type needs { arena.Memory } {
+priv fn CheckerPtr.check_branch(c: check.CheckerPtr, b: syntax.BlockPtr, want: types.Type, is_used: bool, is_alone: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>, is_dependent: bool, is_arg: bool, sink: Option<check.SystemPtr>) -> types.Type needs { arena.Memory } {
     let last = check.last_expr(.Some(b))
     let is_single = b.get().stmts.len() == 1
     // Branches in this one are a call in K2's call of the branches, and a star of the expected type is no bound for its variable. So the other branches in it tell its generic calls their types, but those around it don't: for a `Promise<*>`, the T of `materialize` is that of `p2` in `if (x) p1 else if (y) materialize() else p2`, and it can't be inferred in `if (x) p1 else materialize()`. It can in an argument or at the end of a lambda, as the type of a parameter isn't an expected type. An integer literal is still an Int for a `Comparable<*>`.
@@ -39,20 +39,25 @@ priv fn CheckerPtr.check_branch(c: check.CheckerPtr, b: syntax.BlockPtr, want: t
         }
     }
     if want.flex().has_receiver { c.mark_recv_param(last) }
-    let is_told = want.kind != .Invalid && want.kind != .Any && !want.has_vars()
+    let is_nullable_arg_call = is_used && is_arg && types.may_be_null(want) && !want.is_platform && !want.has_vars()
+        && syntax.node(last) is .Call(call) && call.type_arguments().len() == 0
+        && (call.get().args.len() == 0 || !want.non_null().is_numeric() && want.args.is_empty() && !call.get().args.any_match({ a => syntax.node(a) is .Lambda(_) }))
+    let is_told = want.kind != .Invalid && want.kind != .Any && !want.has_vars() && !is_nullable_arg_call
     if is_told || b.get().stmts.len() == 0 {
         let t = c.block(b, want, is_used)
         c.lambda_branch_mismatch(b, t, want, is_used)
         return t
     }
+    let want = if is_nullable_arg_call { check.NO_WANT } else { want }
     let .ExprStmt(statement) = syntax.node(b.get().stmts.at(b.get().stmts.len() - 1)) else { return c.block(b, want, is_used) }
     // The calls in it are inferred with all of the branches.
     let stays_open = is_used && sink.is_some() && c.stays_open(last)
     // An elvis with a literal at an end waits for an Any too.
     if is_used && !stays_open && (want.kind != .Any || check.elvis_operands(last).is_some()) && check.ends_in_lit(last) { return c.check_literal_branch(b, statement, want, pending) }
+    let is_nested_unused = !is_used && syntax.node(last) is .Try(tr) && tr.get().catches.len() == 0 && check.branch_calls(last)
     // The other branches also tell the calls in branches of this one their types. A collection literal has its class from `cl_branch_for`.
-    let has_calls = syntax.node(last) is .Call(_) || !is_used && last is .Some(end) && is_operator_end(end) || stays_open || is_used && check.nested_branches(b) && !c.cl_deep(.Some(b)) && check.branch_calls(last)
-    if has_calls { c.check_open_branch(b, statement, want, is_used, is_alone, pending, sink, stays_open) } else { c.block(b, want, is_used) }
+    let has_calls = syntax.node(last) is .Call(_) || !is_used && last is .Some(end) && is_operator_end(end) || stays_open || is_used && check.nested_branches(b) && !c.cl_deep(.Some(b)) && check.branch_calls(last) || is_nested_unused
+    if has_calls { c.check_open_branch(b, statement, want, is_used, is_nested_unused, is_alone, pending, sink, stays_open) } else { c.block(b, want, is_used) }
 }
 
 /// Checks a branch that may end with an integer literal, which takes the type of the other branches if it can (see `lit_branch`). `statement` is its last one.
@@ -68,29 +73,30 @@ priv fn CheckerPtr.check_literal_branch(c: check.CheckerPtr, b: syntax.BlockPtr,
 /// Checks a branch that ends with a call, or with branches that do, in a system of its own. It's added to `pending` if the others can tell the type of the call.
 ///
 /// The bounds of the variables alone don't make a type if the value is used, `want` has no variables and the branches are inferred by themselves (`is_alone`). K2 fixes the type of all branches first, and then the variables below it: in `if (c) get(key, T::class.java) else get(key)`, the T of `fun <T : Marker> get(key)` is that of the other branch and not `Marker`.
-priv fn CheckerPtr.check_open_branch(c: check.CheckerPtr, b: syntax.BlockPtr, statement: syntax.ExprStmtPtr, want: types.Type, is_used: bool, is_alone: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>, sink: Option<check.SystemPtr>, stays_open: bool) -> types.Type needs { arena.Memory } {
+priv fn CheckerPtr.check_open_branch(c: check.CheckerPtr, b: syntax.BlockPtr, statement: syntax.ExprStmtPtr, want: types.Type, is_used: bool, is_nested_unused: bool, is_alone: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>, sink: Option<check.SystemPtr>, stays_open: bool) -> types.Type needs { arena.Memory } {
     let system = check.new_system(c)
     let own = c.call_notes().get().own_branch
     c.call_notes().update({ mut notes => notes.own_branch = if stays_open { .None } else { .Some(system) } })
-    let whole = c.check_block_in(b, statement, want, is_used, system, stays_open && sink is .Some(outer) && outer.is_tree())
+    let whole = c.check_block_in(b, statement, want, is_used || is_nested_unused, system, stays_open && sink is .Some(outer) && outer.is_tree())
     c.call_notes().update({ mut notes => notes.own_branch = own })
     // The type of a block whose value isn't used isn't that of the call, which the others tell.
-    let t = if is_used { whole } else { syntax.node(statement.get().x).type() }
-    if system.get().vars.len() == 0 && system.get().fixups.len() == 0 { return whole }
+    let t = if is_used || is_nested_unused { whole } else { syntax.node(statement.get().x).type() }
+    let unused_whole = if is_nested_unused && whole.kind != .Nothing { types.UNIT_TYPE } else { whole }
+    if system.get().vars.len() == 0 && system.get().fixups.len() == 0 { return unused_whole }
     if is_used { system = c.as_open_want(statement.get().x, system, t) }
     // A call whose type is only that of integer literals takes that of the others.
     let has_literals = is_used && t.kind == .TypeVar && !t.is_nullable && c.open_lits(statement.get().x, system, t)
     let waits_for_sink = is_used && sink.is_some() && (system.open_branch(t) || c.stays_open(.Some(statement.get().x)))
     if !waits_for_sink && system.get().lambdas.len() == 0 && !has_literals && system.self_inferable(t) && !(is_alone && is_used && !want.has_vars() && system.upper_only(t)) {
         system.finish()
-        if !is_used { return whole }
         let final_type = system.final(t)
-        b.update { it => it.t = final_type }
-        return final_type
+        if is_used || is_nested_unused && final_type.kind != .Nothing { b.update { it => it.t = final_type } }
+        return if is_used { final_type } else { unused_whole }
     }
+    if is_nested_unused && whole.kind != .Nothing { b.update { it => it.t = types.UNIT_TYPE } }
     let run = c.free_stub_run(system)
     pending.set(pending.get().with(check.PendingBranch { sys: .Some(system), t: t, body: b, r#scope: c.get().last_block_scope, links: c.get().state.links, exit: c.get().last_block_exit, unused: !is_used, free: run, free_at: if run is .Some(r) { r.get().cons.len() } else { 0 } }))
-    if is_used { types.NOTHING_TYPE } else { whole }
+    if is_used { types.NOTHING_TYPE } else { unused_whole }
 }
 
 /// Checks the block with `system` for the call or the branches in its last statement. The branches in it are joined with those of a whole tree if `is_tree`.
@@ -116,5 +122,5 @@ priv fn CheckerPtr.check_block_in(c: check.CheckerPtr, b: syntax.BlockPtr, state
 
 /// `if_branch` for branches that nothing around them is inferred with.
 pub fn CheckerPtr.branch(c: check.CheckerPtr, b: syntax.BlockPtr, want: types.Type, value_used: bool, pending: rt.Ptr<arena.Row<check.PendingBranch>>) -> types.Type needs { arena.Memory } {
-    c.if_branch(b, want, value_used, false, pending, false, .None)
+    c.if_branch(b, want, value_used, false, pending, false, false, .None)
 }

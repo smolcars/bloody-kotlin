@@ -24,20 +24,105 @@ pub fn ClassTable.library(t: check.ClassTable) -> library.Library needs { arena.
 }
 
 /// The type of a Java class that Kotlin has a type of its own for.
-priv fn mapped_type(class: [u8]) -> Option<types.Type> needs { arena.Memory } {
-    if class == b"java/lang/String" { return .Some(types.Type.platform(types.STRING_TYPE)) }
-    if class == b"java/lang/Object" { return .Some(types.Type.platform(types.ANY_TYPE)) }
+priv fn mapped_type(class: [u8]) -> Option<types.Type> {
     if !std.bytes.starts_with(class, b"java/lang/") { return .None }
-    let kind = types.box_kind(arena.Bytes.of(class))
+    let tail = class[10..]
+    if tail == b"String" { return .Some(types.Type.platform(types.STRING_TYPE)) }
+    if tail == b"Object" { return .Some(types.Type.platform(types.ANY_TYPE)) }
+    let kind = if tail == b"Boolean" {
+        types.Kind.Bool
+    } else if tail == b"Integer" {
+        types.Kind.Int
+    } else if tail == b"Long" {
+        types.Kind.Long
+    } else if tail == b"Double" {
+        types.Kind.Double
+    } else if tail == b"Character" {
+        types.Kind.Char
+    } else if tail == b"Float" {
+        types.Kind.Float
+    } else if tail == b"Byte" {
+        types.Kind.Byte
+    } else if tail == b"Short" {
+        types.Kind.Short
+    } else {
+        types.Kind.Invalid
+    }
     if kind == .Invalid { .None } else { .Some((types.Type { kind: kind }).nullable().platform()) }
 }
 
 /// The class that types have for the library's `class`: the one that all have for `kotlin.Unit`.
 fn class_in_types(class: types.ClassSymPtr) -> types.ClassSymPtr needs { arena.Memory } { if class.get().name.is("kotlin/Unit") { types.UNIT_OBJECT } else { class } }
 
+/// Skips one JVM descriptor type starting at `at`, returning the end index or `.None` on non-standard syntax.
+priv fn skip_desc_type(bytes: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i < bytes.len() && bytes[i] == '[' { i += 1 }
+    if i >= bytes.len() { return .None }
+    match bytes[i] {
+        'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' => .Some(i + 1)
+        'L' => {
+            i += 1
+            let start = i
+            while i < bytes.len() && bytes[i] != ';' && bytes[i] != 0 { i += 1 }
+            if i == start || i >= bytes.len() || bytes[i] != ';' { .None } else { .Some(i + 1) }
+        }
+        _ => .None
+    }
+}
+
+/// Scans a JVM method descriptor without allocating, returning `(param_count, last_is_array)`.
+/// Returns `.None` on non-standard/malformed descriptors so callers can fall back to `jvm.Signature.of_descriptor`.
+fn scan_descriptor_params(bytes: [u8]) -> Option<(u64, bool)> {
+    if bytes.is_empty() || bytes[0] != '(' { return .None }
+    let i: u64 = 1
+    let count: u64 = 0
+    let last_is_array = false
+    while i < bytes.len() && bytes[i] != ')' {
+        last_is_array = bytes[i] == '['
+        i = skip_desc_type(bytes, i)?
+        count += 1
+    }
+    if i >= bytes.len() || bytes[i] != ')' { return .None }
+    i += 1
+    if i >= bytes.len() { return .None }
+    let end = if bytes[i] == 'V' { i + 1 } else { skip_desc_type(bytes, i)? }
+    if end != bytes.len() { return .None }
+    .Some((count, last_is_array))
+}
+
+priv fn ClassTable.parse_desc_type(t: check.ClassTable, descriptor: arena.Bytes, bytes: [u8], at: u64, in_class_file: bool) -> Option<(types.Type, bool, u64)> needs { arena.Memory } {
+    if at >= bytes.len() { return .None }
+    match bytes[at] {
+        'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' => .Some((types.Type { kind: types.desc_kind(bytes[at]) }, true, at + 1))
+        '[' => {
+            let (of, ok, next) = t.parse_desc_type(descriptor, bytes, at + 1, false)?
+            .Some((if ok { types.array_type(of).platform() } else { types.INVALID_TYPE }, ok, next))
+        }
+        'L' => {
+            let start = at + 1
+            let i = start
+            while i < bytes.len() && bytes[i] != ';' && bytes[i] != 0 { i += 1 }
+            if i == start || i >= bytes.len() || bytes[i] != ';' { return .None }
+            let raw = bytes[start..i]
+            if mapped_type(raw) is .Some(known) { return .Some((known, true, i + 1)) }
+            let name = descriptor.sub(start.to_i64(), i.to_i64())
+            if t.class_named(name) is .Some(class) { return .Some((types.class_type(.Some(class_in_types(class))).platform(), true, i + 1)) }
+            if !in_class_file { return .Some((types.INVALID_TYPE, false, i + 1)) }
+            let typ = if t.java_missing_class(name) is .Some(missing) { types.class_type(.Some(missing)).platform() } else { types.INVALID_TYPE }
+            .Some((typ, false, i + 1))
+        }
+        _ => .None
+    }
+}
+
 /// The type of a descriptor. Reference types are platform types. None if Kotlin can't have it.
 pub fn ClassTable.field_type(t: check.ClassTable, descriptor: arena.Bytes) -> Option<types.Type> needs { arena.Memory } {
-    let s = jvm.Signature.of_descriptor(descriptor.view())?
+    let bytes = descriptor.view()
+    if t.parse_desc_type(descriptor, bytes, 0, false) is .Some((typ, ok, next)) && next == bytes.len() {
+        return if ok { .Some(typ) } else { .None }
+    }
+    let s = jvm.Signature.of_descriptor(bytes)?
     let (typ, is_known) = t.descriptor_type(s, s.only_type()?, false)
     if is_known { .Some(typ) } else { .None }
 }
@@ -56,10 +141,11 @@ priv fn ClassTable.descriptor_type(t: check.ClassTable, s: jvm.Signature, part: 
         .Class(names) => {
             let name = s.name(names.at(s.classes, 0).name)
             if mapped_type(name) is .Some(known) { return (known, true) }
-            let class = t.class_named(arena.Bytes.of(name))
+            let lasting = arena.Bytes.lasting(name)
+            let class = t.class_named(lasting)
             if class is .Some(class) { return (types.class_type(.Some(class_in_types(class))).platform(), true) }
             if !in_class_file { return invalid }
-            let missing = t.java_missing_class(arena.Bytes.of(name))
+            let missing = t.java_missing_class(lasting)
             if missing is .Some(missing) { (types.class_type(.Some(missing)).platform(), false) } else { invalid }
         }
     }
@@ -76,45 +162,103 @@ priv fn parameters_of(s: jvm.Signature, is_vararg: bool) -> Option<Vec<arena.Id<
     .Some(move parts)
 }
 
-/// Whether the last parameter of a method is an array, as that of `T...`.
-fn ends_in_array(descriptor: [u8]) -> bool {
-    let s = jvm.Signature.of_descriptor(descriptor) ?? { return false }
-    parameters_of(s, true) is .Some(_)
-}
-
 priv fn java_parameter(typ: types.Type) -> types.VarSymPtr needs { arena.Memory } {
     types.VarSymPtr.new_(types.VarSym { name: arena.text("p"), type: typ, kind: .Param })
+}
+
+/// Gives a method its parameters (with `java_array` applied) and result from its JVM descriptor, returning
+/// `(all_supported, last_param_is_array)`.
+fn ClassTable.read_method_descriptor(
+    t: check.ClassTable, method: types.FunSymPtr, descriptor: arena.Bytes, is_vararg: bool, in_class_file: bool,
+) -> (bool, bool) needs { arena.Memory } {
+    let bytes = descriptor.view()
+    if scan_descriptor_params(bytes) is .Some((count, last_is_array)) {
+        let all_ok = !is_vararg || (count > 0 && last_is_array)
+        let params: Vec<types.VarSymPtr> = Vec.with_capacity(count)
+        let i: u64 = 1
+        let parsed = true
+        for p in 0..count {
+            let start = if is_vararg && p + 1 == count && bytes[i] == '[' { i + 1 } else { i }
+            let .Some((typ, ok, next)) = t.parse_desc_type(descriptor, bytes, start, in_class_file) else {
+                parsed = false
+                break
+            }
+            all_ok = all_ok && ok
+            params.push(java_parameter(java_array(typ)))
+            i = next
+        }
+        if parsed {
+            i += 1
+            let (result, ok) = if bytes[i] == 'V' {
+                (types.UNIT_TYPE, true)
+            } else if t.parse_desc_type(descriptor, bytes, i, in_class_file) is .Some((typ, ok, _)) {
+                (typ, ok)
+            } else {
+                (types.INVALID_TYPE, false)
+            }
+            let row = if params.is_empty() { arena.Row<types.VarSymPtr> {} } else { arena.Row.of<types.VarSymPtr>(params) }
+            method.update { it =>
+                it.params = row
+                it.ret = result
+            }
+            return (all_ok && ok, count > 0 && last_is_array)
+        }
+    }
+    let .Some(s) = jvm.Signature.of_descriptor(bytes) else { return (false, false) }
+    let last_is_array = parameters_of(s, true) is .Some(_)
+    let ok = t.read_descriptor(method, s, is_vararg, in_class_file)
+    for i in 0..method.get().params.len() {
+        let parameter = method.get().params.at(i)
+        parameter.update { it => it.type = java_array(it.type) }
+    }
+    (ok, last_is_array)
 }
 
 /// Gives a method its parameters and its result by its descriptor, and says whether Kotlin can have all these types.
 pub fn ClassTable.read_descriptor(t: check.ClassTable, method: types.FunSymPtr, s: jvm.Signature, is_vararg: bool, in_class_file: bool) -> bool needs { arena.Memory } {
     let known = parameters_of(s, is_vararg)
     let all_ok = known is .Some(_)
-    for part in known ?? s.parts.clone() {
+    let parts = known ?? s.parts.clone()
+    let params: Vec<types.VarSymPtr> = Vec.with_capacity(parts.len())
+    for part in parts {
         let (typ, ok) = t.descriptor_type(s, part, in_class_file)
         all_ok = all_ok && ok
-        method.update { it => it.params = method.get().params.with(java_parameter(typ)) }
+        params.push(java_parameter(typ))
     }
-    let .Some(part) = s.result else { return false }
+    let row = if params.is_empty() { arena.Row<types.VarSymPtr> {} } else { arena.Row.of<types.VarSymPtr>(params) }
+    let .Some(part) = s.result else {
+        method.update { it => it.params = row }
+        return false
+    }
     let (result, ok) = t.descriptor_type(s, part, in_class_file)
-    method.update { it => it.ret = result }
+    method.update { it =>
+        it.params = row
+        it.ret = result
+    }
     all_ok && ok
 }
 
-/// Gives a method its type parameters, and the types in its generic signature if Kotlin can have them, which it says.
-pub fn ClassTable.read_method_signature(t: check.ClassTable, method: types.FunSymPtr, member: library.JavaMember, details: library.MemberDetails, class: types.ClassSymPtr, marked: bool) -> bool needs { arena.Memory } {
+/// Gives a method its type parameters, and the types in its generic signature (with `java_array` applied) if Kotlin can have them.
+fn ClassTable.read_method_signature_for(
+    t: check.ClassTable, method: types.FunSymPtr, member: library.JavaMember, details: library.MemberDetails, class: types.ClassSymPtr, marked: bool, expected_params: i64,
+) -> bool needs { arena.Memory } {
     let .Some(s) = jvm.Signature.of(member.signature.view()) else { return false }
     let parameters = parameters_of(s, member.has(library.VARARGS)) ?? { return false }
     let r = SignatureReader { table: t, signature: move s, marked: marked }
     if !method.get().static { r.known = class.get().type_params.view().to_vec() }
     if t.java_source(class) { r.source = .Some(class) }
     let value = arena.Row.of<types.TypeParamSymPtr>(r.type_parameters(.Function(method), details.bounds, details.type_nulls, false))
-    method.update { it => it.type_params = value }
-    let read = [java_parameter(r.typ(part)) for part in parameters]
+    if value.len() > 0 { method.update { it => it.type_params = value } }
+    if parameters.len().to_i64() != expected_params { return false }
+    let read: Vec<types.VarSymPtr> = Vec.with_capacity(parameters.len())
+    for part in parameters { read.push(java_parameter(java_array(r.typ(part)))) }
     let result = r.typ(r.signature.result ?? { return false })
-    if !r.ok || read.len().to_i64() != method.get().params.len() { return false }
-    method.update { it => it.params = arena.Row.of<types.VarSymPtr>(read) }
-    method.update { it => it.ret = result }
+    if !r.ok { return false }
+    let row = if read.is_empty() { arena.Row<types.VarSymPtr> {} } else { arena.Row.of<types.VarSymPtr>(read) }
+    method.update { it =>
+        it.params = row
+        it.ret = result
+    }
     true
 }
 
@@ -216,6 +360,35 @@ priv fn java_parameter_type(parameter: types.TypeParamSymPtr) -> types.Type need
 }
 
 priv fn SignatureReader.class(mut r: SignatureReader, names: arena.List<jvm.NamedClass>) -> types.Type needs { arena.Memory } {
+    if names.len == 1 {
+        let part = names.at(r.signature.classes, 0)
+        if part.arguments.len == 0 {
+            if !r.ok { return types.INVALID_TYPE }
+            let raw = r.signature.name(part.name)
+            if mapped_type(raw) is .Some(known) { return known }
+            let lasting = arena.Bytes.lasting(raw)
+            let class = r.table.class(lasting) ?? {
+                let missing = r.table.java_missing_class(lasting) ?? { return types.INVALID_TYPE }
+                return types.class_type(.Some(missing)).platform()
+            }
+            return types.class_type(.Some(class_in_types(class))).platform()
+        }
+        let arguments: Vec<types.Arg> = Vec.with_capacity(part.arguments.len.to_u64())
+        for j in 0..part.arguments.len { arguments.push(r.argument(part.arguments.at(r.signature.arguments, j))) }
+        if !r.ok { return types.INVALID_TYPE }
+        let raw = r.signature.name(part.name)
+        if r.table.settings().java_types && !r.in_bound && !r.marked { r.table.make_stars_flexible(raw, mut arguments) }
+        if mapped_type(raw) is .Some(known) { return known }
+        let lasting = arena.Bytes.lasting(raw)
+        let class = r.table.class(lasting) ?? {
+            let missing = r.table.java_missing_class(lasting) ?? { return types.INVALID_TYPE }
+            return types.class_type(.Some(missing)).platform()
+        }
+        if raw == b"java/lang/Iterable" || raw == b"java/util/Iterator" {
+            for i in 0..arguments.len() { if arguments[i].variance == .In { arguments[i] = types.Arg { variance: .Star } } }
+        }
+        return types.generic_type(.Some(class_in_types(class)), arena.Row.of<types.Arg>(arguments)).platform()
+    }
     let name: Vec<u8> = []
     // The type arguments of an inner class come before those of the class around it, like its type parameters.
     let arguments: Vec<types.Arg> = []
@@ -287,10 +460,10 @@ priv fn SignatureReader.type_parameters(mut r: SignatureReader, owner: types.Own
     let declared = r.signature.type_parameters.clone()
     if declared.is_empty() { return [] }
     // All exist before the bounds are read, because a bound can name each: `E extends Enum<E>`.
-    let own: Vec<types.TypeParamSymPtr> = []
+    let own: Vec<types.TypeParamSymPtr> = Vec.with_capacity(declared.len())
     for i in 0..declared.len() {
         own.push(types.TypeParamSymPtr.new_(types.TypeParamSym {
-            name: arena.Bytes.of(r.signature.name(declared[i].name)), index: i.to_i64(), owner: owner, library: true,
+            name: arena.Bytes.lasting(r.signature.name(declared[i].name)), index: i.to_i64(), owner: owner, library: true,
         }))
     }
     let known = own.clone()

@@ -13,8 +13,12 @@ struct JavaLoad {
     makes_types: bool
     /// Whether it's from the program's own Java sources. Then the symbol also has the members that Kotlin can't use, apart.
     is_source: bool
+    /// Whether the class came from a friend path.
+    is_friend: bool = false
     /// Whether Kotlin code can be in its package, which sees the package-private members: not in the JDK's.
     shares_package: bool = false
+    /// Cached result of `class_must_use_return_values` for this class and its enclosing classes/package.
+    class_must_use: Option<bool> = .None
     /// What jSpecify's annotations make the code of its members, if they make types.
     mark: Option<jvm.Marked> = .None
     /// The defaults of JSR-305's qualifiers around its members.
@@ -40,28 +44,28 @@ struct SuperClass {
 /// Fills in a class's supertypes and the members that Kotlin code can use.
 pub fn ClassTable.load(t: check.ClassTable, symbol: types.ClassSymPtr) needs { arena.Memory } {
     let name = symbol.get().name
-    let found = t.cp().class(name.view())
+    let cp = t.cp()
+    let located = cp.find(name)
+    let found: Option<arena.Ref<library.JavaClass>> = if located is .Some(loc) { loc.class(name.view()) } else { .None }
     let .Some(found) = found else {
         if t.only_builtin(name) is .Some(builtin) { t.load_builtin(symbol, builtin) } else { symbol.update { it => it.missing = true } }
         return
     }
     let written = found.get()
     let settings = t.settings().nullness
+    let is_source = located is .Some(loc) && loc.is_source_of(cp)
+    let is_friend = located is .Some(loc) && loc.is_friend()
+    let is_kotlin_friend = located is .Some(loc) && t.friend_at(name, loc)
     let l = JavaLoad {
         table: t, symbol: symbol, library: t.library(), written: written, class: written.under(settings),
-        makes_types: t.settings().java_types, is_source: t.cp().is_source(name),
+        makes_types: t.settings().java_types, is_source: is_source, is_friend: is_friend,
     }
     l.read_facts()
     if l.class.access & jvm.ANNOTATION != 0 { l.read_annotation_class() }
     symbol.update { it => it.method_annotations = .Some(t) }
-    if t.has_kotlin() && l.load_kotlin() { return }
+    if t.has_kotlin() && l.load_kotlin(is_kotlin_friend) { return }
     l.read_modifiers()
     l.read_supertypes()
-    symbol.update { it =>
-        it.methods = arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()
-        it.statics = arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()
-        it.fields = arena.Table.new<arena.Bytes, types.VarSymPtr>()
-    }
     if l.is_source { symbol.update { it => it.java_hidden = .Some(types.JavaHiddenPtr.new_(types.JavaHidden {})) } }
     if l.makes_types {
         l.scopes = l.library.scopes(l.class)
@@ -92,14 +96,22 @@ pub fn ClassTable.load(t: check.ClassTable, symbol: types.ClassSymPtr) needs { a
 /// What it says about itself, whether it's Java's or Kotlin's.
 priv fn JavaLoad.read_facts(l: JavaLoad) needs { arena.Memory } {
     let (t, symbol, class) = (l.table, l.symbol, l.class)
-    let methods = arena.Table.with_room<arena.Bytes, u16>(class.methods.len())
-    for m in class.methods.view() { methods.set(m.name.concat(m.descriptor), m.access) }
-    symbol.update { it => it.jvm_methods = methods }
-    symbol.update { it => it.stability_inferred = if class.stability is .Some(n) { n.to_i64() } else { -1 } }
-    symbol.update { it => it.deprecated = deprecation_symbol(class.versions.at(t.settings().api.view(), class.metadata_version()).0) }
-    symbol.update { it => it.opt_in_level = class.annotation.opt_in_level }
-    symbol.update { it => it.subclass_opt_in = texts(class.subclass_opt_in) }
-    symbol.update { it => it.java_sealed = class.sealed }
+    let stability = if class.stability is .Some(n) { n.to_i64() } else { -1 }
+    let deprecated = deprecation_symbol(class.versions.at(t.settings().api.view(), class.metadata_version()).0)
+    let must_use = is_must_use(class)
+    let value_based = class.visible.has(b"Ljdk/internal/ValueBased;") || class.invisible.has(b"Ljdk/internal/ValueBased;")
+    symbol.update { it =>
+        it.library_methods = class.methods
+        it.stability_inferred = stability
+        it.deprecated = deprecated
+        it.opt_in_level = class.annotation.opt_in_level
+        it.subclass_opt_in = texts(class.subclass_opt_in)
+        it.java_sealed = class.sealed
+        it.record_components = texts(class.record_components)
+        it.must_use_return_values = must_use
+        it.value_based = value_based
+        it.annotation_values = l.written.annotations
+    }
     if class.sealed && !class.permitted.is_empty() {
         // A `when` over it needs no `else` if it covers these, as in kotlinc.
         for name in class.permitted.view() {
@@ -108,10 +120,6 @@ priv fn JavaLoad.read_facts(l: JavaLoad) needs { arena.Memory } {
         }
         symbol.update { it => it.sealed = symbol.get().subclasses.len() > 0 }
     }
-    symbol.update { it => it.record_components = texts(class.record_components) }
-    symbol.update { it => it.must_use_return_values = is_must_use(class) }
-    symbol.update { it => it.value_based = class.visible.has(b"Ljdk/internal/ValueBased;") || class.invisible.has(b"Ljdk/internal/ValueBased;") }
-    symbol.update { it => it.annotation_values = l.written.annotations }
     for list in [l.written.invisible, l.written.visible] {
         for annotation in list.view() {
             if annotation.len() < 2 || annotation.view()[0] != 'L' { continue }
@@ -160,28 +168,35 @@ priv fn JavaLoad.read_annotation_class(l: JavaLoad) needs { arena.Memory } {
 }
 
 /// Fills in the rest of a class of Kotlin's, and says whether it is one.
-priv fn JavaLoad.load_kotlin(l: JavaLoad) -> bool needs { arena.Memory } {
+priv fn JavaLoad.load_kotlin(l: JavaLoad, is_friend: bool) -> bool needs { arena.Memory } {
     let data = (l.class.kotlin ?? { return false }).get()
     let class = l.class.kotlin_class() ?? { return false }
-    l.symbol.update { it => it.from_kotlin = true }
-    l.symbol.update { it => it.pre_release = data.flags & 2 != 0 }
-    l.table.load_kotlin_class(l.symbol, l.class, class.get())
+    l.symbol.update { it =>
+        it.from_kotlin = true
+        it.pre_release = data.flags & 2 != 0
+    }
+    l.table.load_kotlin_class(l.symbol, l.class, class.get(), .Some(is_friend))
     true
 }
 
 priv fn JavaLoad.read_modifiers(mut l: JavaLoad) needs { arena.Memory } {
     let (t, symbol, class) = (l.table, l.symbol, l.class)
     let name = symbol.get().name
-    symbol.update { it => it.interface = class.has(library.INTERFACE) }
-    symbol.update { it => it.abstract = class.has(library.INTERFACE | library.ABSTRACT) }
-    symbol.update { it => it.final = class.has(library.FINAL) }
-    symbol.update { it => it.private = !class.has(library.PUBLIC) }
-    symbol.update { it => it.package_private = symbol.get().private && !(class.outer is .Some(outer) && outer.has(library.PRIVATE)) }
-    symbol.update { it => it.protected_nested = class.outer is .Some(outer) && outer.has(library.PROTECTED) }
-    if (symbol.get().protected_nested || symbol.get().private && !symbol.get().package_private) && symbol.get().outer.is_none() {
+    let is_private = !class.has(library.PUBLIC)
+    let is_package_private = is_private && !(class.outer is .Some(outer) && outer.has(library.PRIVATE))
+    let is_protected_nested = class.outer is .Some(outer) && outer.has(library.PROTECTED)
+    symbol.update { it =>
+        it.interface = class.has(library.INTERFACE)
+        it.abstract = class.has(library.INTERFACE | library.ABSTRACT)
+        it.final = class.has(library.FINAL)
+        it.private = is_private
+        it.package_private = is_package_private
+        it.protected_nested = is_protected_nested
+    }
+    if (is_protected_nested || is_private && !is_package_private) && symbol.get().outer.is_none() {
         if std.bytes.rfind_byte(name.view(), '$') is .Some(end) && end > 0 { symbol.update { it => it.java_outer = t.class(name.sub(0, end.to_i64())) } }
     }
-    l.shares_package = symbol.get().package_private || !library.is_in_jdk(name.view()) || l.is_source || t.cp().is_friend(name)
+    l.shares_package = is_package_private || !library.is_in_jdk(name.view()) || l.is_source || l.is_friend
 }
 
 priv fn JavaLoad.read_supertypes(mut l: JavaLoad) needs { arena.Memory } {
@@ -236,10 +251,21 @@ priv fn JavaLoad.read_bounds_for_warnings(l: JavaLoad, parameters: arena.Row<typ
     }
 }
 
+priv fn JavaLoad.return_value_of(mut l: JavaLoad, f: types.FunSymPtr, annotations: arena.Row<arena.Bytes>) -> checks.ReturnValueStatus needs { arena.Memory } {
+    let must_use = match l.class_must_use {
+        .Some(v) => v
+        .None => {
+            let v = l.table.class_must_use_return_values(l.symbol)
+            l.class_must_use = .Some(v)
+            v
+        }
+    }
+    l.table.java_return_value(l.symbol, f, annotations, .Some(must_use))
+}
+
 priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) needs { arena.Memory } {
     let (t, symbol, class) = (l.table, l.symbol, l.class)
     let m = class.methods.view()[number]
-    let d = m.details()
     let name = m.name
     if class.access & jvm.ANNOTATION != 0 {
         if !m.has(library.SYNTHETIC | library.STATIC) && std.bytes.starts_with(m.descriptor.view(), b"()") {
@@ -252,60 +278,69 @@ priv fn JavaLoad.read_method(mut l: JavaLoad, number: u64, has_jdk_types: bool) 
     let is_hidden = !m.has(library.PUBLIC | library.PROTECTED) && !is_package_private
     if is_hidden && m.is_constructor() && m.has(library.PRIVATE) { symbol.update { it => it.private_ctors = true } }
     if is_hidden && !l.is_source { return }
+    let has_details = m.has_details()
+    let d = if has_details { m.details() } else { library.MemberDetails {} }
+    let mark = if m.marked.is_some() && l.makes_types && l.library.settings.reads_defaults() { m.marked } else { l.mark }
+    let is_marked = mark == .Some(.NullMarked)
+    let is_varargs = m.has(library.VARARGS)
+    let is_abstract = m.has(library.ABSTRACT)
+    let is_ctor = m.is_constructor()
+    let class_name = symbol.get().name
+    let annotations = texts(l.written.methods.view()[number].annotations)
+    let (deprecation, hidden): (Option<library.Deprecation>, bool) = if has_details { d.versions.at(t.settings().api.view(), class.metadata_version()) } else { (.None, false) }
+    let polymorphic = is_varargs && m.has(library.NATIVE) && std.bytes.starts_with(m.descriptor.view(), b"([Ljava/lang/Object;)")
+        && (class_name.is("java/lang/invoke/MethodHandle") || class_name.is("java/lang/invoke/VarHandle"))
     let f = types.FunSymPtr.new_(types.FunSym {
         name: name, owner: .Some(symbol), desc: m.descriptor, static: m.has(library.STATIC), resolved: true,
         protected: m.has(library.PROTECTED), package_private: is_package_private, final: m.has(library.FINAL) || symbol.get().final,
-        private: is_hidden && m.has(library.PRIVATE),
+        private: is_hidden && m.has(library.PRIVATE), abstract: is_abstract, polymorphic: polymorphic,
+        annotations: annotations, deprecated: deprecation_symbol(deprecation), hidden: hidden,
     })
-    let mark = if m.marked.is_some() && l.makes_types && l.library.settings.reads_defaults() { m.marked } else { l.mark }
-    let is_marked = mark == .Some(.NullMarked)
     let is_supported = l.read_method_types(f, m, d, is_marked)
-    if d.parameter_names.len().to_i64() > 0 && d.parameter_names.len().to_i64() <= f.get().params.len() {
+    if has_details && d.parameter_names.len().to_i64() > 0 && d.parameter_names.len().to_i64() <= f.get().params.len() {
         // Those of a source are for the last parameters: the constructor of an inner class takes the outer instance first.
         let names = arena.Row.zeros<arena.Bytes>(f.get().params.len())
         let _ = arena.Row.copy_from<arena.Bytes>(names.from(f.get().params.len() - d.parameter_names.len().to_i64()), texts(d.parameter_names))
         f.update { it => it.java_names = names }
         if d.takes_names { for i in 0..names.len() { f.get().params.at(i).update { it => it.name = names.at(i) } } }
     }
-    if d.takes_names { f.update { it => it.kotlin_names = true } }
+    if has_details && d.takes_names { f.update { it => it.kotlin_names = true } }
+    let is_plain = !has_details && m.annotations.is_empty() && l.scopes.is_empty() && mark.is_none()
     if l.makes_types {
-        l.enhance(f, m, d, mark)
+        if !is_plain { l.enhance(f, m, d, mark) }
         l.merge_overridden(f, m)
-        if !l.scopes.is_empty() || !m.annotations.is_empty() || d.parameters.len() > 0 || d.type_nulls.len() > 0 {
+        if !is_plain && (!l.scopes.is_empty() || !m.annotations.is_empty() || d.parameters.len() > 0 || d.type_nulls.len() > 0) {
             l.read_warnings(f, m, d)
             if f.get().warn_ret != .Unsaid || f.get().params.any_match({ p => p.get().warn_null != .Unsaid }) { l.agree_with_overridden(f, m) }
         }
-    } else if m.has(library.ABSTRACT) {
+    } else if is_abstract && has_details {
         keep_not_null_parameters(f, d)
     }
     if is_supported {
-        if has_jdk_types { enhance_jdk_member(symbol.get().name, f) }
+        if has_jdk_types { enhance_jdk_member(class_name, f) }
         java_suspend(f)
     }
-    if m.has(library.VARARGS) && f.get().params.len() > 0 {
+    if is_varargs && f.get().params.len() > 0 {
         let last = f.get().params.at(f.get().params.len() - 1)
-        last.update { it => it.vararg = true }
-        last.update { it => it.type = types.vararg_array(last.get().type) }
+        last.update { it =>
+            it.vararg = true
+            it.type = types.vararg_array(it.type)
+        }
     }
-    f.update { it => it.operator = may_be_operator(f) }
-    f.update { it => it.unsupported = !is_supported }
-    f.update { it => it.abstract = m.has(library.ABSTRACT) }
-    f.update { it => it.polymorphic = m.has(library.VARARGS) && m.has(library.NATIVE) && std.bytes.starts_with(m.descriptor.view(), b"([Ljava/lang/Object;)")
-        && (symbol.get().name.is("java/lang/invoke/MethodHandle") || symbol.get().name.is("java/lang/invoke/VarHandle")) }
-    let (deprecation, hidden) = d.versions.at(t.settings().api.view(), class.metadata_version())
-    f.update { it => it.annotations = texts(l.written.methods.view()[number].annotations) }
-    f.update { it => it.deprecated = deprecation_symbol(deprecation) }
-    let value = t.java_return_value(symbol, f, f.get().annotations)
-    f.update { it => it.return_value = value }
-    // Kotlin's @Deprecated with the level HIDDEN hides a method of Java from calls.
-    f.update { it => it.hidden = hidden }
-    hide_jdk(symbol.get().name, f)
-    if is_result_of_kotlin(symbol.get().name, f) {
-        f.update { it =>
+    let op = may_be_operator(f)
+    let value = l.return_value_of(f, annotations)
+    let kotlin_ret = is_result_of_kotlin(class_name, f)
+    f.update { it =>
+        it.operator = op
+        it.unsupported = !is_supported
+        it.return_value = value
+        if is_ctor { it.ret = types.class_type(.Some(symbol)) }
+        if kotlin_ret {
             it.ret.is_nullable = false
             it.ret.is_platform = false
         }
     }
+    hide_jdk(class_name, f)
     l.add_method(f, m, is_hidden)
 }
 
@@ -320,21 +355,25 @@ priv fn is_result_of_kotlin(class: arena.Bytes, f: types.FunSymPtr) -> bool need
 /// Gives a method its parameters and its result, and says whether Kotlin can have all their types.
 priv fn JavaLoad.read_method_types(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMember, d: library.MemberDetails, is_marked: bool) -> bool needs { arena.Memory } {
     let (t, symbol) = (l.table, l.symbol)
-    let is_supported = match jvm.Signature.of_descriptor(m.descriptor.view()) {
-        .Some(s) => t.read_descriptor(f, s, m.has(library.VARARGS), !l.is_source)
-        .None => false
+    let is_vararg = m.has(library.VARARGS)
+    let is_inner_ctor = m.is_constructor() && symbol.get().inner
+    if !m.signature.is_empty() && !is_inner_ctor {
+        if scan_descriptor_params(m.descriptor.view()) is .Some((desc_count, last_is_array)) {
+            if t.read_method_signature_for(f, m, d, symbol, is_marked, desc_count.to_i64()) {
+                return !is_vararg || (desc_count > 0 && last_is_array)
+            }
+            let _ = t.read_method_descriptor(f, m.descriptor, is_vararg, !l.is_source)
+            return false
+        }
     }
-    if is_supported && m.is_constructor() && symbol.get().inner && f.get().params.len() > 0 && f.get().params.at(0).get().type.non_null().class == symbol.get().outer {
+    let (is_supported, last_is_array) = t.read_method_descriptor(f, m.descriptor, is_vararg, !l.is_source)
+    if is_supported && is_inner_ctor && f.get().params.len() > 0 && f.get().params.at(0).get().type.non_null().class == symbol.get().outer {
         // The outer instance, which the signature doesn't have. Kotlin passes it in front: `outer.Inner(x)`.
         f.update { it => it.params = f.get().params.from(1) }
     }
-    if !m.signature.is_empty() { is_supported = t.read_method_signature(f, m, d, symbol, is_marked) }
-    for i in 0..f.get().params.len() {
-        let parameter = f.get().params.at(i)
-        parameter.update { it => it.type = java_array(parameter.get().type) }
-    }
+    if !m.signature.is_empty() { is_supported = t.read_method_signature_for(f, m, d, symbol, is_marked, f.get().params.len()) }
     // Its generic signature doesn't make up for a `T...` that is no array.
-    is_supported && (!m.has(library.VARARGS) || ends_in_array(m.descriptor.view()))
+    is_supported && (!is_vararg || last_is_array)
 }
 
 /// Without annotations that make types, a parameter of an abstract method still is `T & Any` if it's a type parameter's and
@@ -657,6 +696,7 @@ priv fn JavaLoad.agree_with_overridden(mut l: JavaLoad, f: types.FunSymPtr, m: l
 }
 
 priv fn parameter_count_of(m: library.JavaMember) -> u64 needs { arena.Memory } {
+    if scan_descriptor_params(m.descriptor.view()) is .Some((count, _)) { return count }
     if jvm.Signature.of_descriptor(m.descriptor.view()) is .Some(s) { s.parts.len() } else { 0 }
 }
 
@@ -671,7 +711,6 @@ priv fn JavaLoad.add_method(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMemb
     let symbol = l.symbol
     let name = f.get().name
     if name.is("<clinit>") { return }
-    if m.is_constructor() { f.update { it => it.ret = types.class_type(.Some(symbol)) } }
     if is_hidden {
         let first = b"(Ljava/lang/String;I"
         let is_enum_constructor = m.is_constructor() && l.class.has(library.ENUM) && std.bytes.starts_with(m.descriptor.view(), first)
@@ -685,9 +724,10 @@ priv fn JavaLoad.add_method(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMemb
         symbol.update { it => it.ctors = symbol.get().ctors.with(f) }
         let names = throwable_parameters(symbol.get().name, f.get().desc)
         if names.len() == f.get().params.len() { for i in 0..names.len() { f.get().params.at(i).update { it => it.name = names.at(i) } } }
+    } else if f.get().static {
+        symbol.update { it => it.statics.put(name, it.statics.get(name).with(f)) }
     } else {
-        let members = if f.get().static { symbol.get().statics } else { symbol.get().methods }
-        members.set(name, members.get(name).with(f))
+        symbol.update { it => it.methods.put(name, it.methods.get(name).with(f)) }
     }
 }
 
@@ -695,7 +735,7 @@ priv fn JavaLoad.add_method(l: JavaLoad, f: types.FunSymPtr, m: library.JavaMemb
 /// though Java's `byteValue()` and `shortValue()` aren't: a subclass implements them and has Java's as bridges.
 priv fn add_conversions(symbol: types.ClassSymPtr) needs { arena.Memory } {
     for (kotlin, java) in library.NUMBER_CONVERSIONS {
-        let (kotlin, java) = (arena.Bytes.of(kotlin), arena.Bytes.of(java))
+        let (kotlin, java) = (arena.text(kotlin), arena.text(java))
         let methods = symbol.get().methods.get(java)
         for i in 0..methods.len() {
             let conversion = types.FunSymPtr.new_(methods.at(i).get())
@@ -704,7 +744,7 @@ priv fn add_conversions(symbol: types.ClassSymPtr) needs { arena.Memory } {
                 it.jvm_name = java
                 it.abstract = true
             }
-            symbol.get().methods.set(kotlin, symbol.get().methods.get(kotlin).with(conversion))
+            symbol.update { it => it.methods.put(kotlin, it.methods.get(kotlin).with(conversion)) }
         }
     }
     // Java has no toChar(). kotlinc compiles its calls as `toInt().toChar()`.
@@ -716,7 +756,7 @@ priv fn add_conversions(symbol: types.ClassSymPtr) needs { arena.Memory } {
     let to_char = types.FunSymPtr.new_(types.FunSym {
         name: name, owner: .Some(symbol), ret: types.CHAR_TYPE, builtin: .ToChar, desc: arena.text("()C"), resolved: true, deprecated: .Some(deprecation),
     })
-    symbol.get().methods.set(name, symbol.get().methods.get(name).with(to_char))
+    symbol.update { it => it.methods.put(name, it.methods.get(name).with(to_char)) }
 }
 
 priv fn JavaLoad.read_field(l: JavaLoad, field: library.JavaMember) needs { arena.Memory } {
@@ -849,7 +889,7 @@ priv fn JavaLoad.read_static_field(l: JavaLoad, field: library.JavaMember, is_pa
             maybe_const: !d.kotlin_reads.is_empty(), const_reads: texts(d.kotlin_reads), deprecated: deprecation_symbol(deprecation),
         })
         l.read_field_warnings(variable, field, d, typ)
-        symbol.get().fields.set(name, variable)
+        symbol.update { it => it.fields.put(name, variable) }
     }
     if field.has(library.ENUM) {
         let entries = symbol.get().entries.with(name)

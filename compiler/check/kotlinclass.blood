@@ -13,12 +13,17 @@ struct KotlinClassLoad {
 /// Says that a class is a value class, whose values are held unboxed, before anyone sees it. False for one that kotlinc can't
 /// see: its metadata says that it's a class of Kotlin's, but has neither its data nor a version, as a Java class with
 /// `@Metadata(k = 1)` has it.
-fn ClassTable.read_value(t: check.ClassTable, symbol: types.ClassSymPtr) -> bool needs { arena.Memory } {
+fn ClassTable.read_value(t: check.ClassTable, symbol: types.ClassSymPtr, located: classpath.Located) -> bool needs { arena.Memory } {
     let name = symbol.get().name.view()
     if library.is_from_java(name) { return true }
-    let found = t.cp().class(name) ?? { return true }
-    let data = (found.get().kotlin ?? { return true }).get()
+    let found = located.class(name) ?? { return true }
+    let c = found.get()
+    let data = (c.kotlin ?? { return true }).get()
     if data.kind_written && data.kind == 1 && data.data.len() == 0 && data.version.len() == 0 { return false }
+    // Value classes are always final concrete classes with kind == 1 and CLASS_VALUE in metadata field 1.
+    if data.kind != 1 || !c.has(library.FINAL) || c.has(library.INTERFACE | library.ABSTRACT | library.ENUM | jvm.ANNOTATION) { return true }
+    let .Ok(flags) = try metadata.class_flags([part.view() for part in data.data.view()]) else { return true }
+    if flags & metadata.CLASS_VALUE == 0 { return true }
     if data.class() is .Some(class) { t.read_underlying(symbol, class.get()) }
     true
 }
@@ -54,18 +59,16 @@ priv fn underlying_property(symbol: types.ClassSymPtr, class: library.KotlinClas
 }
 
 /// Fills in a class from its metadata.
-fn ClassTable.load_kotlin_class(t: check.ClassTable, symbol: types.ClassSymPtr, file: library.JavaClass, class: library.KotlinClass) needs { arena.Memory } {
+fn ClassTable.load_kotlin_class(t: check.ClassTable, symbol: types.ClassSymPtr, file: library.JavaClass, class: library.KotlinClass, is_friend: Option<bool> = .None) needs { arena.Memory } {
     let start = rt.monotonic()
-    let load = KotlinLoad { owner: .Some(symbol), class: symbol.get().name, is_friend: t.friend(symbol.get().name), ..t.reading(class.declared) }
+    let friend = is_friend ?? t.friend(symbol.get().name)
+    let load = KotlinLoad { owner: .Some(symbol), class: symbol.get().name, is_friend: friend, ..t.reading(class.declared) }
     let l = KotlinClassLoad { load: load, symbol: symbol, file: file, class: class }
     l.read_modifiers()
     let has_bounds = l.read_type_params()
     l.read_supertypes(has_bounds)
     for a in class.declared.aliases(class.class.aliases) { l.read_alias(a) }
     symbol.update { it =>
-        it.methods = arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()
-        it.statics = arena.Table.new<arena.Bytes, arena.Row<types.FunSymPtr>>()
-        it.fields = arena.Table.new<arena.Bytes, types.VarSymPtr>()
         it.has_kotlin_members = true
         it.kprops = arena.Table.new<arena.Bytes, types.KPropPtr>()
     }
@@ -227,15 +230,21 @@ priv fn KotlinClassLoad.read_entries(l: KotlinClassLoad) needs { arena.Memory } 
     for field in l.file.fields.view() {
         if !field.has(library.ENUM) { continue }
         let name = field.name
-        symbol.update { it => it.entries = symbol.get().entries.with(name) }
-        symbol.get().fields.set(name, types.VarSymPtr.new_(types.VarSym {
+        let field_sym = types.VarSymPtr.new_(types.VarSym {
             name: name, type: typ, kind: .Static, owner: .Some(symbol), resolved: true, annotations: texts(field.annotations),
-        }))
+        })
+        symbol.update { it =>
+            it.entries = it.entries.with(name)
+            it.fields.put(name, field_sym)
+        }
     }
     let value = types.VarSymPtr.new_(types.VarSym { name: arena.text("value"), type: types.STRING_TYPE, kind: .Param })
     let value_of = types.FunSym { name: arena.text("valueOf"), owner: .Some(symbol), static: true, params: arena.Row.of<types.VarSymPtr>([value]), ret: typ, resolved: true }
     let values = types.FunSym { name: arena.text("values"), owner: .Some(symbol), static: true, ret: types.array_type(typ), resolved: true }
-    for f in [value_of, values] { symbol.get().statics.set(f.name, arena.Row.of<types.FunSymPtr>([types.FunSymPtr.new_(f)])) }
+    for f in [value_of, values] {
+        let ptr = types.FunSymPtr.new_(f)
+        symbol.update { it => it.statics.put(f.name, arena.Row.of<types.FunSymPtr>([ptr])) }
+    }
 }
 
 /// The `const` and `@JvmField` properties of an object are static fields of it, and those of a companion are fields of the class
@@ -268,10 +277,11 @@ priv fn KotlinClassLoad.read_fields_of(l: KotlinClassLoad, object: Option<librar
         let .Some(typ) = of_field else { continue }
         if typ.kind == .Unit { continue }
         let name = field.name
-        l.symbol.get().fields.set(name, types.VarSymPtr.new_(types.VarSym {
+        let field_sym = types.VarSymPtr.new_(types.VarSym {
             name: name, type: typ, kind: .Static, owner: .Some(l.symbol), resolved: true, constant: field_value(field, field.details().constant),
             mutable: !field.has(library.FINAL), protected: field.has(library.PROTECTED), internal: is_internal,
-        }))
+        })
+        l.symbol.update { it => it.fields.put(name, field_sym) }
     }
 }
 
@@ -376,9 +386,9 @@ priv fn KotlinClassLoad.read_function(l: KotlinClassLoad, f: metadata.Function) 
             it.companion_block = true
             it.final = true
         }
-        symbol.get().statics.set(name, symbol.get().statics.get(name).with(made))
+        symbol.update { it => it.statics.put(name, it.statics.get(name).with(made)) }
     } else {
-        symbol.get().methods.set(name, symbol.get().methods.get(name).with(made))
+        symbol.update { it => it.methods.put(name, it.methods.get(name).with(made)) }
     }
 }
 
@@ -551,6 +561,14 @@ priv fn KotlinClassLoad.annotate_components(l: KotlinClassLoad) needs { arena.Me
 /// kotlinx.serialization that the plugin's code uses.
 pub fn ClassTable.friend(t: ClassTable, class: arena.Bytes) -> bool needs { arena.Memory } {
     if t.cp().is_none() { return false }
-    let is_for_plugin = class.starts_with(arena.text("kotlinx/serialization/internal/")) || class.is("kotlinx/serialization/UnknownFieldException")
-    t.cp().is_friend(class) || is_for_plugin && t.settings().befriends_serialization
+    t.cp().is_friend(class) || t.is_plugin_friend(class)
+}
+
+pub fn ClassTable.friend_at(t: ClassTable, class: arena.Bytes, located: classpath.Located) -> bool needs { arena.Memory } {
+    located.is_friend() || t.is_plugin_friend(class)
+}
+
+priv fn ClassTable.is_plugin_friend(t: ClassTable, class: arena.Bytes) -> bool needs { arena.Memory } {
+    t.settings().befriends_serialization
+        && (class.starts_with(arena.text("kotlinx/serialization/internal/")) || class.is("kotlinx/serialization/UnknownFieldException"))
 }

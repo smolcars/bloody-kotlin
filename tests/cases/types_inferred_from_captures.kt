@@ -115,3 +115,53 @@ fun u(x: Inv<out CharSequence>) = x.foo { a -> val o = object { val q = a }; o.q
 fun v(x: Inv<out CharSequence>) = x.foo { a -> var o = a; o }
 fun w(x: Inv<out CharSequence>) = x.self { val y = it; y }
 fun main() {}
+// CASE: calls that give what a lambda got from a projection
+class Inv<E>(val e: E) { fun foo(f: (E) -> E): E = f(e); fun bar(f: (E) -> E, i: Int): E = f(e) }
+fun <T> id(t: T): T = t
+fun <T> T.self(): T = this
+fun <T> two(t: T, u: T): T = t
+fun <T> gen(f: () -> T): T = f()
+fun a(x: Inv<out CharSequence>) = x.foo { id(it) }
+fun b(x: Inv<out CharSequence>) = x.foo { it.self() }
+fun c(x: Inv<out CharSequence>) = x.foo { two(it, it) }
+fun d(x: Inv<out CharSequence>) = x.foo { return@foo id(it) }
+fun e(x: Inv<out CharSequence>) = x.foo { gen { it } }
+fun i(x: Inv<out CharSequence>) = x.foo { y -> id(y) }
+fun j(x: Inv<out CharSequence>) = x.foo { if (it.length > 1) id(it) else it }
+fun k(x: Inv<out CharSequence>) = x.foo { (id(it)) }
+fun main() { val x = Inv("abc"); println(a(x)); println(b(x)); println(c(x)); println(d(x)); println(e(x)); println(i(x)); println(j(x)); println(k(x)) }
+// CASE: a literal in a branch beside a value with a star
+class Box<T>(val t: T)
+fun <T> maybe(t: T): T? = t
+fun <T, V> second(b: Box<T>, v: V): V = v
+fun f(box: Box<*>, on: Boolean) { val r = second(box, if (on) maybe(1) ?: 2 else 3L); println(r); println((r as Any).javaClass) }
+fun main() { f(Box(1), true); f(Box(1), false) }
+// CASE: values of a star whose parameter keeps null out or has other bounds than the function
+import java.util.concurrent.atomic.AtomicReference
+fun <T> value(r: AtomicReference<T>): T = r.get()
+fun <T> values(r: AtomicReference<T>): List<T> = listOf(r.get())
+class Box<T>(val t: T)
+fun <T> boxed(r: AtomicReference<T>): Box<T> = Box(r.get())
+fun java(r: AtomicReference<*>) {
+    val a: Any = value(r); println(a)
+    val b: List<Any> = values(r); println(b)
+    val c: Any = boxed(r).t; println(c)
+    val d: Box<out Any> = boxed(r); println(d.t)
+    println(value(r).hashCode() == a.hashCode())
+}
+interface Element { fun name() = "element" }
+interface Owner<E> where E : Owner<E>, E : Element
+interface Variable<F : Variable<F>> : Element, Owner<F> { fun type() = "type" }
+interface Symbol<E> where E : Owner<E>, E : Element { val owner: E }
+interface VariableSymbol<D : Variable<D>> : Symbol<D>
+fun <D> Symbol<D>.phased(): D where D : Element, D : Owner<D> = owner
+fun <T> T.give(f: (T) -> Unit) = f(this)
+class Local : Variable<Local>
+class LocalSymbol(override val owner: Local) : VariableSymbol<Local>
+fun bounds(s: Symbol<*>, v: VariableSymbol<*>) {
+    v.phased().give { println(it.name() + it.type()) }
+    val x = v.phased(); println(x.type())
+    if (s !is VariableSymbol) return
+    s.phased().give { println(it.type()) }
+}
+fun main() { java(AtomicReference("a")); bounds(LocalSymbol(Local()), LocalSymbol(Local())) }

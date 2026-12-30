@@ -25,17 +25,24 @@ pub fn captured_subst(sub: arena.Table<types.TypeParamSymPtr, types.Arg>, recv: 
     let walk = recv.walk()
     while walk.next() is .Some((p, argument)) {
         if argument.variance == .Invariant || argument.t.has_vars() || !mentions_the_parameter(t, p) { continue }
-        // What a function type takes is approximated: an Any? for a `*`.
-        if argument.variance != .Out && is_function || argument.variance == .In && method is .Some(method) && method.get().ret.has_params() { continue }
+        // What a function type takes is approximated: an Any? for a `*` without a bound.
+        if is_function && (argument.variance == .In || argument.variance == .Star && !is_within_class(p)) || argument.variance == .In && method is .Some(method) && method.get().ret.has_params() { continue }
         if captured.len() == 0 { captured = sub.duplicate() }
         // The capture of an `out X & Z` reads as the intersection itself.
         let is_intersection = argument.variance == .Out && argument.t.is_intersection()
-        captured.put(p, types.Arg { t: if is_intersection { argument.t } else { capture_of(argument, types.subst_apply(recv, types.param_type(p))) } })
+        captured.put(p, types.Arg { t: if is_intersection { argument.t } else { capture_of(argument, seen_through(recv, p, argument)) } })
     }
     captured
 }
 
-priv fn capture_of(argument: types.Arg, seen: types.Type) -> types.Type needs { arena.Memory } {
+priv fn is_within_class(p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { p.get().bounds.len() == 1 && p.get().bounds.at(0).kind == .Class }
+
+/// What the values of the parameter `p` are known to be on a receiver with the type arguments `recv`. That of a `*` is within the bound: the T of a `Box<*>` for a `Box<T : Number>` is a Number.
+priv fn seen_through(recv: arena.Table<types.TypeParamSymPtr, types.Arg>, p: types.TypeParamSymPtr, argument: types.Arg) -> types.Type needs { arena.Memory } {
+    if argument.variance == .Star && is_within_class(p) { types.star_bound(recv, p) } else { types.subst_apply(recv, types.param_type(p)) }
+}
+
+fn capture_of(argument: types.Arg, seen: types.Type) -> types.Type needs { arena.Memory } {
     types.param_type(types.TypeParamSymPtr.new_(types.TypeParamSym { name: arena.Bytes.of("CapturedType(${argument.string().to_str()})"), bounds: arena.Row.of<types.Type>([seen]), projection: argument }))
 }
 
@@ -129,6 +136,8 @@ priv struct ArgumentUse {
     v: types.TypeParamSymPtr
     kind: u8
     argument: types.Arg
+    /// The capture itself, if the argument is one: that of the `it` of `box.nest { it }`
+    own: Option<types.TypeParamSymPtr> = .None
 }
 
 /// Whether `declared`, an argument of a parameter's type, is just a variable, without a projection or an `& Any`
@@ -148,7 +157,10 @@ priv fn variable_uses(given: types.Type, param: types.Type) -> Vec<ArgumentUse> 
             }
             .In => { continue }
             _ => {
-                if argument.variance == .Invariant { continue }
+                if argument.variance == .Invariant {
+                    if argument.t.is_capture() { uses.push(ArgumentUse { v: declared.t.param(), kind: IS_CAPTURE, argument: argument.t.param().get().projection, own: .Some(argument.t.param()) }) }
+                    continue
+                }
                 IS_CAPTURE
             }
         }
@@ -160,7 +172,8 @@ priv fn variable_uses(given: types.Type, param: types.Type) -> Vec<ArgumentUse> 
 /// Whether the argument type `arg` for a parameter of the type `param`, which is a `want` once it's inferred, has a capture that conflicts with another one. K2 makes the variable in an invariant place equal to the capture of a projection there. Only the capture itself is equal to it, and only it and Nothing are subtypes of it:
 /// - two `MutableList<out Number>`s for `cp(a: MutableList<T>, b: MutableList<T>)`, even of the same value,
 /// - a `Map<*, *>` for `foo(m: Map<T, T>)`, where the capture for the value is below T,
-/// - a `MutableList<out Number>` and a `List<Int>` for `one(a: MutableList<T>, b: List<T>)`.
+/// - a `MutableList<out Number>` and a `List<Int>` for `one(a: MutableList<T>, b: List<T>)`,
+/// - the `it` of `list.let2 { cp(it, other) }`, whose capture has a name already, and any other list. `cp(it, it)` fits.
 ///
 /// `capts` has what the arguments before say of the variables, and gets what this one does. Returns the expected type, with the captures as K2 writes them, and the last variable that conflicts though no argument before mentions it, which K2 can't infer then. None if there is no conflict.
 pub fn CheckerPtr.second_capture(c: check.CheckerPtr, arg: types.Type, param: types.Type, want: types.Type, capts: arena.Table<types.TypeParamSymPtr, check.CaptureUse>) -> Option<(arena.Bytes, Option<types.TypeParamSymPtr>)> needs { arena.Memory } {
@@ -174,17 +187,23 @@ pub fn CheckerPtr.second_capture(c: check.CheckerPtr, arg: types.Type, param: ty
     for u in uses {
         let noted = capts.find(u.v) ?? check.CaptureUse {}
         let known = noted.kinds
-        if known != 0 && (known | u.kind) & IS_CAPTURE != 0 && !c.is_below_capture(noted, u) {
+        if known != 0 && (known | u.kind) & IS_CAPTURE != 0 && !is_same_capture(noted, u) && !c.is_below_capture(noted, u) {
             has_conflict = true
             if !used_before.has(u.v) { own = .Some(u.v) }
         }
-        if u.kind == IS_CAPTURE && known & IS_CAPTURE == 0 { noted.capt = u.argument }
+        if u.kind == IS_CAPTURE && known & IS_CAPTURE == 0 {
+            noted.capt = u.argument
+            noted.own = u.own
+        }
         if u.kind == IS_ABOVE { noted.lower = noted.lower.with(u.type_above()) }
         noted.kinds = known | u.kind
         capts.set(u.v, noted)
     }
     if has_conflict { .Some((expected_captures(given, param, want.is_nullable, capts), own)) } else { .None }
 }
+
+/// Whether both are the same capture, and no argument says anything else.
+priv fn is_same_capture(noted: check.CaptureUse, added: ArgumentUse) -> bool needs { arena.Memory } { noted.kinds == IS_CAPTURE && added.kind == IS_CAPTURE && noted.own is .Some(own) && added.own == .Some(own) }
 
 /// Whether one of `noted` and `added` is the capture of an `in X`, and what the other says is below X, as a `List<Int>` beside a `MutableList<in Number>`.
 priv fn CheckerPtr.is_below_capture(c: check.CheckerPtr, noted: check.CaptureUse, added: ArgumentUse) -> bool needs { arena.Memory } {

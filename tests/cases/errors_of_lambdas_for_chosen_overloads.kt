@@ -1,24 +1,14 @@
 // CASE: wrong lambdas for a function among several
 // NAMES:
 // OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
-// ONLY JETBRAINS: Main.kt:13:51: RETURN_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:14:53: RETURN_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:21:35: UNRESOLVED_REFERENCE
 // ONLY JETBRAINS: Main.kt:40:60: RETURN_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:42:60: RETURN_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:43:77: RETURN_TYPE_MISMATCH
-// ONLY JETBRAINS: Main.kt:44:58: RETURN_TYPE_MISMATCH
-// ONLY OURS: Main.kt:13:12: TYPE_MISMATCH
-// ONLY OURS: Main.kt:14:12: TYPE_MISMATCH
 // ONLY OURS: Main.kt:21:34: UNSAFE_CALL
 // ONLY OURS: Main.kt:26:13: CANNOT_INFER_PARAMETER_TYPE
 // ONLY OURS: Main.kt:26:17: ARGUMENT_TYPE_MISMATCH
+// ONLY OURS: Main.kt:40:63: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:29:23: warning: RETURN_VALUE_NOT_USED
 // ONLY OURS: Main.kt:37:29: warning: RETURN_VALUE_NOT_USED
-// ONLY OURS: Main.kt:40:63: RETURN_TYPE_MISMATCH
-// ONLY OURS: Main.kt:42:21: TYPE_MISMATCH
-// ONLY OURS: Main.kt:43:38: TYPE_MISMATCH
-// ONLY OURS: Main.kt:44:19: TYPE_MISMATCH
 class P { fun hi() = "hi" }
 class Q
 fun <T> over(x: Int, f: (T) -> Unit, g: () -> T): String { f(g()); return "int" }

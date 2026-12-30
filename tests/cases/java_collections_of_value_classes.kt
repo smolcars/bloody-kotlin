@@ -41,6 +41,8 @@ open class JN : ConcurrentSkipListMap<N, N>()
 open class BI : Hashtable<Int, Int>()
 open class BU : Hashtable<UInt, UInt>()
 open class BN : Hashtable<N, N>()
+open class RemovesU : ArrayList<UInt>() { override fun remove(element: UInt) = super.remove(element) }
+open class RemovesI : ArrayList<Int>() { override fun remove(element: Int) = super.remove(element) }
 open class TX : TreeMap<Int, UInt>()
 // FILE: lib/J.java
 package l;
@@ -152,6 +154,14 @@ class Inferred : HashMap<UInt, UInt>() { override fun getOrDefault(key: UInt, de
 class RemoveInt : Vector<Int>() { override fun remove(element: Int) = super.remove(element) }
 class RemoveUInt : ArrayList<UInt>() { override fun remove(element: UInt) = super.remove(element) }
 class Beside : CopyOnWriteArrayList<N>() { fun contains(element: String) = false; override fun contains(element: N): Boolean { log += "c"; return super.contains(element) } }
+open class LocalU : ArrayList<UInt>()
+class R1 : LocalU() { override fun remove(element: UInt): Boolean { log += "1"; return false } }
+class R2 : LU() { override fun remove(element: UInt): Boolean { log += "2"; return false } }
+class R3 : LI() { override fun remove(element: Int): Boolean { log += "3"; return false } }
+class R4 : RemovesU() { override fun remove(element: UInt): Boolean { log += "4"; return false } }
+class R5 : RemovesI() { override fun remove(element: Int): Boolean { log += "5"; return false } }
+class R6 : LocalU() { override fun remove(element: UInt) = false }
+fun <T> removes(x: MutableList<T>, v: T) = t("removes") { x.add(v); "${x.remove(v)} ${x.remove(v)} ${x.size}" }
 class FinalKeys : J<UInt, UInt>()
 open class Backed : AbstractMutableList<UInt>() { val l = mutableListOf(1u); override val size get() = l.size; override fun get(index: Int) = l[index]; override fun set(index: Int, element: UInt) = l.set(index, element)
   override fun add(index: Int, element: UInt) = l.add(index, element); override fun removeAt(index: Int) = l.removeAt(index) }
@@ -219,6 +229,7 @@ fun run4() {
   t("SubTX") { val y: MutableMap<Int, UInt> = SubTX(); y[1] = 2u; "${y.getOrDefault(1, 3u)} ${y.getOrDefault(2, 3u)}" }; t("FinalKeys") { val x = FinalKeys(); x[1u] = 2u; "${x.keys} ${(x as Map<UInt, UInt>).keys}" }
   t("Inferred") { val y: MutableMap<UInt, UInt> = Inferred(); y[1u] = 2u; @Suppress("UNCHECKED_CAST") "${y.getOrDefault(1u, 3u)} ${(y as Map<Any?, UInt>).getOrDefault(null, 3u)}" }; nulls("RemoveInt", RemoveInt(), 1); nulls("RemoveUInt", RemoveUInt(), 1u)
   t("Beside") { val y: MutableList<N> = Beside(); y.add(N("a")); y.contains(N("a")) }
+  removes(R1(), 1u); removes(R2(), 1u); removes(R3(), 1); removes(R4(), 1u); removes(R5(), 1); nulls("R6", R6(), 1u); t("own") { val x = R4(); x.add(1u); val y = RemovesU(); y.add(1u); val z = RemovesI(); z.add(1); "${x.remove(1u)} ${y.remove(1u)} ${z.remove(1)}" }
   t("SubBacked") { SubBacked().size }
   for (c in listOf(VI::class.java, VU::class.java, LI::class.java, LU::class.java, HI::class.java, HU::class.java, TI::class.java, TU::class.java, CI::class.java, CU::class.java, JI::class.java, JU::class.java, BI::class.java, BU::class.java)) lists(c)
 }

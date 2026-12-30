@@ -11,6 +11,8 @@ inline fun crl(crossinline b: () -> String): String { val f = { b() }; return f(
 inline fun cro(crossinline b: () -> String): String = object { fun q() = b() }.q()
 inline fun <T> cr1(t: T, crossinline b: (T) -> String): String { val f = { b(t) }; return f() }
 inline fun <T> act(crossinline b: (T) -> String): Act<T> = Act { b(it) }
+inline fun obj(s: Size, crossinline b: (Size) -> String): String = object { fun r() = b(s) }.r()
+inline fun two(s: Size, crossinline a: (Size) -> String, noinline b: (Size) -> String): String = { a(s) + b(s) }()
 class K { inline fun m(crossinline b: () -> String) = { b() }(); inline fun n(crossinline b: K.() -> String) = b() }
 interface Src<T> { suspend fun each(f: suspend (T) -> Unit) }
 class Of<T>(vararg val all: T) : Src<T> { override suspend fun each(f: suspend (T) -> Unit) { for (x in all) f(x) } }
@@ -24,6 +26,7 @@ fun ord(b: () -> String) = b()
 inline fun mix(a: () -> String, crossinline b: () -> String) = a() + b()
 inline fun dflt(s: Size, crossinline b: (Size) -> String = { x -> val g: (Size) -> String = { "d=${it as Any}" }; g(x) }) = b(s)
 inline fun viaInline(s: Size) = cr { val g: (Size) -> String = { "vi=${it as Any}" }; g(s) }
+inline fun own(s: Size, crossinline b: (Size) -> String): String = object { fun r() = { b(s) }() }.r()
 fun p(s: String) = println(s)
 fun f1(s: Size) {
   p(cr { val f: (Size) -> String = { "1=${it as Any}" }; f(s) })
@@ -61,6 +64,8 @@ fun f1(s: Size) {
   p(listOf(s, s).sortedWith(compareBy { x -> val f: (Size) -> String = { "34=${it as Any}".also(::p) }; f(x) }).size.toString())
   p(listOf(s, s).sortedWith(compareBy { x -> object { fun r(): String { val f: (Size) -> String = { "35=${it as Any}".also(::p) }; return f(x) } }.r() }).size.toString())
   p(cr(fun(): String { val f: (Size) -> String = { "36=${it as Any}" }; return f(s) }))
+  p(cr1(s) { "50=${it as Any}" }); p(act<Size> { "51=${it as Any}" }.go(s)); p(two(s, { "52=${it as Any}" }, { "53=${it as Any}" })); p(obj(s) { "54=${it as Any}" }); p(obj(s, fun(x: Size) = "55=${x as Any}")); p(own(s) { "56=${it as Any}" })
+  val h: (Size) -> String = { "57=${it as Any}" }; p(obj(s, h)); p(cr { obj(s) { "58=${it as Any}" } }); p(inl { obj(s) { "59=${it as Any}" } })
   p(cr { val z = { val f: (Size) -> String = { "37=${it as Any}" }; f(s) }; z() })
 }
 class H(val s: Size) { val a = cr { val f: (Size) -> String = { "38=${it as Any}" }; f(s) }; val b by lazy { cr { val f: (Size) -> String = { "39=${it as Any}" }; f(s) } } }
@@ -75,6 +80,7 @@ fun main() { f1(Size(1.0)); p(H(Size(1.0)).a); p(H(Size(1.0)).b); p(top); p(get)
     s.to { x -> val g: (Size) -> String = { "46=${it as Any}" }; g(x) }.each(::println)
     s.to { x -> object { fun r(): String { val g: (Size) -> String = { "47=${it as Any}" }; return g(x) } }.r() }.each(::println)
     s.to { x -> val g: suspend (Size) -> String = { "48=${it as Any}" }; g(x) }.each(::println)
+    s.to { "60=${it as Any}" }.each(::println); s.to { x -> s.each { println("61=${it as Any}") }; "62=${x as Any}" }.each { println("63=${it as Any}") }
     s.each { x -> val g: (Size) -> String = { "49=${it as Any}" }; println(g(x)) }
   }.startCoroutine(Continuation(EmptyCoroutineContext) { it.getOrThrow() })
 }

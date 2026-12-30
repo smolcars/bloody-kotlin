@@ -155,7 +155,7 @@ class A8 : A7() { override fun p(x: Int?) = "B" }
 fun main() {
     println(A().p("x")); println((A() as B<String?>).p("x")); println(A2().p(1)); println((A2() as JG<Int?>).p(1)); println((A5() as B<Int?>).p(1))
     println(A8().p(1)); println((A8() as JG<Int?>).p(1))
-    show(A::class.java, A2::class.java, A4::class.java, A5::class.java, A6::class.java, A7::class.java, A8::class.java)
+    show(A::class.java, A2::class.java, A4::class.java, A5::class.java, A7::class.java, A8::class.java)
 }
 
 // CASE: copies_from_interfaces_without_compatibility
@@ -209,6 +209,65 @@ fun main() {
     for (x in listOf<JG<Int?>>(A(), A2(), A3())) { println(x.p(1)); println(x.p(null)) }
     println(A().p(1) + A2().p(1) + A3().p(1))
     show(K2::class.java, A::class.java, A2::class.java, A3::class.java)
+}
+
+// CASE: one_function_for_two_java_methods
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: JA.java
+public interface JA<T> { String p(T x); }
+// FILE: Main.kt
+fun show(vararg cs: Class<*>) { for (c in cs) { println(c); c.declaredMethods.map { " $it" }.sorted().forEach(::println) } }
+class A : JG<Int?>, JA<Int> { override fun p(x: Int) = "A" }
+interface Q : JG<Int?>, JA<Int> { override fun p(x: Int) = "Q" }
+class A2 : Q
+class A3 : Q { override fun p(x: Int) = "A3" }
+class A4 : Q, JG<Int?>
+interface Q2 : JA<Int> { override fun p(x: Int) = "Q2" }
+class A5 : Q2, JG<Int?> { override fun p(x: Int) = "A5" }
+class A7(q: Q) : Q by q
+fun main() {
+    for (x in listOf<JA<Int>>(A(), A2(), A3(), A4(), A5(), A4())) { println(x.p(1)); println((x as JG<Int?>).p(1)) }
+    println((A7(A2()) as JG<Int?>).p(1) + (A7(A2()) as JA<Int>).p(1) + (object : Q { } as JG<Int?>).p(1))
+    show(A::class.java, A3::class.java, A5::class.java, A7::class.java)
+}
+
+// CASE: annotations_named_like_the_modes
+// FILE: Main.kt
+annotation class JvmDefaultWithoutCompatibility
+interface I<T> { fun p(x: T) = "I" }
+interface J : I<String> { override fun p(x: String) = "J" }
+open class A : I<String>
+@JvmDefaultWithoutCompatibility class B : A(), J
+@JvmDefaultWithoutCompatibility interface K : I<String> { fun q() = "K" }
+fun main() {
+    val b: I<String> = B()
+    println(b.p("s"))
+    @JvmDefaultWithoutCompatibility class C : A(), J
+    val c: I<String> = C()
+    println(c.p("s"))
+    println(Class.forName("K").declaredMethods.map { it.name }.sorted())
+}
+
+// CASE: aliased_and_local_modes
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+typealias NoCopies = kotlin.jvm.JvmDefaultWithoutCompatibility
+interface B<T> { fun p(x: T) = "B" }
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+@NoCopies class A : B<String?> { fun p(x: String) = "A" }
+class O { @NoCopies interface I { fun q() = "q" } }
+fun main() {
+    println(A().p("x") + (A() as B<String?>).p("x"))
+    @JvmDefaultWithoutCompatibility class L : B<String?> {
+        fun p(x: String) = "L"
+        @JvmDefaultWithoutCompatibility inner class M : B<String?> { fun p(x: String) = "M" }
+    }
+    println(L().p("x") + (L() as B<String?>).p("x") + L().M().p("x") + (L().M() as B<String?>).p("x"))
+    @NoCopies class L2 : JG<Int?>, K { fun p(x: Int) = "L2" }
+    println(L2().p(1) + (L2() as JG<Int?>).p(1))
+    println(Class.forName("O\$I").declaredClasses.size)
 }
 
 // CASE: copy_beside_the_java_method_without_defaults

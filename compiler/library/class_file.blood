@@ -1,27 +1,269 @@
 /// Makes the description of a class from its class file.
 namespace library
 
-/// Reads a class file. Its bytes have to live until the compile ends, because names stay where they are.
+/// Reads a class file, keeping all members and packing only the referenced texts into the arena.
 pub fn JavaClass.read(file: [u8]) -> JavaClass needs { arena.Memory } fails { jvm.ReadError } {
+    read_class_file(file, false)?
+}
+
+/// Reads a class file for the class path, omitting parts of Java classes that Kotlin never reads:
+/// `throws` clauses, `<clinit>`, private non-`<init>` methods, and the descriptor/signature/annotations/details
+/// of private fields (retaining private field names so `javasrc.Outside.constant` still sees field hiding).
+/// Non-private bridge and synthetic methods stay for `jvm_methods` and `DefaultImpls`.
+pub fn JavaClass.read_library(file: [u8]) -> JavaClass needs { arena.Memory } fails { jvm.ReadError } {
+    read_class_file(file, true)?
+}
+
+priv const MARK_TEXT: u8 = 1
+priv const MARK_RAW: u8 = 2
+
+priv fn read_class_file(file: [u8], slim: bool, slab_limit: u64 = arena.MAX_BYTES) -> JavaClass needs { arena.Memory } fails { jvm.ReadError } {
     let constants = jvm.Constants.of(file)?
     let reader = jvm.Reader.open(file, constants)
     let class = reader.class()?
-    let texts = Texts { pool: reader.pool, values: reader.values }
-    texts.class(class)
+    let skip_java_private = slim && class.kotlin.is_none()
+    let keep_throws = !skip_java_private
+    let spans: Vec<u64> = Vec.filled(reader.pool.len(), 0u64)
+    mark_class(class, reader.pool, reader.values, skip_java_private, keep_throws, mut spans)
+    let (slabs, text_spans, raw_entries) = pack_texts(reader.pool, move spans, slab_limit)
+    let texts = Texts {
+        pool: reader.pool, values: reader.values, slabs: slabs, text_spans: text_spans, raw_entries: raw_entries,
+    }
+    texts.class(class, skip_java_private, keep_throws)
+}
+
+priv const SPAN_LEN_MASK: u64 = 0xf_ffff
+priv const SPAN_START_MASK: u64 = 0xfff_ffff
+
+/// Packs `(slab, start, len)` into one `u64`: 16-bit slab index, 28-bit start (< `arena.MAX_BYTES`),
+/// and 20-bit length (JVM constant-pool UTF-8 lengths are `u16` and `decode_modified` never expands).
+priv fn pack_span(slab: u16, start: u32, len: u64) -> u64 {
+    (slab.to_u64() << 48) | (start.to_u64() << 20) | len
+}
+
+priv fn append_slab(mut slabs: Vec<arena.Bytes>, mut buf: Vec<u8>, data: [u8], slab_limit: u64) -> (u16, u32) needs { arena.Memory } {
+    if !buf.is_empty() && buf.len() + data.len() > slab_limit {
+        slabs.push(arena.Bytes.of(buf))
+        buf.clear()
+    }
+    let slab = slabs.len().to_u16()
+    let start = buf.len().to_u32()
+    buf.push_bytes(data)
+    (slab, start)
+}
+
+/// Packs all marked constant pool texts for one class into contiguous `arena.Bytes` slabs
+/// (one for ordinary classes; more if referenced texts exceed `slab_limit`), overwriting `spans`
+/// in place with packed `(slab, start, len)` entries so repeated pool references stay deduplicated.
+priv fn pack_texts(pool: jvm.Pool, move spans: Vec<u64>, slab_limit: u64) -> (Vec<arena.Bytes>, Vec<u64>, Vec<(u16, u16, u32, u32)>) needs { arena.Memory } {
+    let est: u64 = 0
+    for i in 1..spans.len() {
+        let m = spans[i]
+        if m == 0 { continue }
+        let n = pool.raw(jvm.Text { number: i.to_u16() }).len()
+        est += if m == (MARK_TEXT | MARK_RAW).to_u64() { n * 2 } else { n }
+    }
+    let slabs: Vec<arena.Bytes> = []
+    let buf: Vec<u8> = Vec.with_capacity(std.num.min(est, slab_limit))
+    let raw_entries: Vec<(u16, u16, u32, u32)> = []
+    for i in 1..spans.len() {
+        let m = spans[i].to_u8()
+        if m == 0 { continue }
+        spans[i] = 0
+        let raw = pool.raw(jvm.Text { number: i.to_u16() })
+        if raw.is_empty() { continue }
+        if m & MARK_TEXT != 0 {
+            if std.bytes.is_ascii(raw) {
+                let (slab, start) = append_slab(mut slabs, mut buf, raw, slab_limit)
+                spans[i] = pack_span(slab, start, raw.len())
+                if m & MARK_RAW != 0 { raw_entries.push((i.to_u16(), slab, start, raw.len().to_u32())) }
+            } else {
+                let decoded = jvmstring.decode_modified(raw)
+                let bytes = std.bytes.of_str(decoded)
+                if !bytes.is_empty() {
+                    let (slab, start) = append_slab(mut slabs, mut buf, bytes, slab_limit)
+                    spans[i] = pack_span(slab, start, bytes.len())
+                }
+                if m & MARK_RAW != 0 {
+                    let (rslab, rstart) = append_slab(mut slabs, mut buf, raw, slab_limit)
+                    raw_entries.push((i.to_u16(), rslab, rstart, raw.len().to_u32()))
+                }
+            }
+        } else {
+            let (rslab, rstart) = append_slab(mut slabs, mut buf, raw, slab_limit)
+            raw_entries.push((i.to_u16(), rslab, rstart, raw.len().to_u32()))
+        }
+    }
+    if !buf.is_empty() { slabs.push(arena.Bytes.of(buf)) }
+    (move slabs, move spans, move raw_entries)
+}
+
+priv fn is_private_java_field(m: jvm.Member, skip_java_private: bool) -> bool {
+    skip_java_private && m.access & PRIVATE != 0
+}
+
+priv fn skip_method(pool: jvm.Pool, m: jvm.Member, skip_java_private: bool) -> bool {
+    if !skip_java_private { return false }
+    if m.access & PRIVATE != 0 { return !pool.is(m.name, b"<init>") }
+    pool.is(m.name, b"<clinit>")
+}
+
+priv fn mark_one(t: jvm.Text, flag: u8, mut marks: Vec<u64>) {
+    let i = t.number.to_u64()
+    if i != 0 && i < marks.len() { marks[i] = marks[i] | flag.to_u64() }
+}
+
+priv fn mark_all(texts: [jvm.Text], flag: u8, mut marks: Vec<u64>) {
+    for t in texts { mark_one(t, flag, mut marks) }
+}
+
+priv fn mark_lists(lists: [Vec<jvm.Text>], mut marks: Vec<u64>) {
+    for i in 0..lists.len() { mark_all(lists[i], MARK_TEXT, mut marks) }
+}
+
+priv fn mark_type_nulls(nulls: [jvm.TypeNull], mut marks: Vec<u64>) {
+    for i in 0..nulls.len() { mark_one(nulls[i].annotation, MARK_TEXT, mut marks) }
+}
+
+priv fn mark_versions(deprecation: Option<jvm.Deprecation>, since: Option<jvm.Since>, mut marks: Vec<u64>) {
+    if deprecation is .Some(.Kotlin { message, .. }) { mark_one(message, MARK_TEXT, mut marks) }
+    if since is .Some(s) {
+        mark_one(s.version, MARK_TEXT, mut marks)
+        mark_one(s.warning, MARK_TEXT, mut marks)
+        mark_one(s.error, MARK_TEXT, mut marks)
+        mark_one(s.hidden, MARK_TEXT, mut marks)
+    }
+}
+
+priv fn mark_constant(c: jvm.Constant, mut marks: Vec<u64>) {
+    if c is .String(t) { mark_one(t, MARK_TEXT, mut marks) }
+}
+
+priv fn mark_value(v: jvm.Value, values: view jvm.Values, mut marks: Vec<u64>) {
+    match v {
+        .Constant(c) => mark_constant(c, mut marks)
+        .Enum { class, name } => {
+            mark_one(class, MARK_TEXT, mut marks)
+            mark_one(name, MARK_TEXT, mut marks)
+        }
+        .Class(d) => mark_one(d, MARK_TEXT, mut marks)
+        .Annotation(id) => {
+            let a = id.of(values.annotations)
+            mark_one(a.class, MARK_TEXT, mut marks)
+            for i in 0..a.elements.len {
+                let e = a.elements.at(values.elements, i)
+                mark_one(e.name, MARK_TEXT, mut marks)
+                mark_value(e.value, values, mut marks)
+            }
+        }
+        .Array(list) => {
+            for i in 0..list.len { mark_value(list.at(values.values, i), values, mut marks) }
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_member(m: jvm.Member, values: view jvm.Values, keep_throws: bool, mut marks: Vec<u64>) {
+    mark_one(m.name, MARK_TEXT, mut marks)
+    mark_one(m.descriptor, MARK_TEXT, mut marks)
+    mark_one(m.signature, MARK_TEXT, mut marks)
+    mark_all(m.annotations, MARK_TEXT, mut marks)
+    if m.constant is .Some(c) { mark_constant(c, mut marks) }
+    if m.default is .Some(v) { mark_value(v, values, mut marks) }
+    if keep_throws { mark_all(m.throws, MARK_TEXT, mut marks) }
+    mark_lists(m.params, mut marks)
+    mark_lists(m.bounds, mut marks)
+    mark_type_nulls(m.type_nulls, mut marks)
+    mark_versions(m.deprecation, m.since, mut marks)
+}
+
+priv fn mark_class(c: jvm.Class, pool: jvm.Pool, values: view jvm.Values, skip_java_private: bool, keep_throws: bool, mut marks: Vec<u64>) {
+    mark_one(c.name, MARK_TEXT, mut marks)
+    mark_one(c.super, MARK_TEXT, mut marks)
+    mark_all(c.interfaces, MARK_TEXT, mut marks)
+    mark_one(c.signature, MARK_TEXT, mut marks)
+    for i in 0..c.fields.len() {
+        if is_private_java_field(c.fields[i], skip_java_private) {
+            // Keep only the name so `javasrc.Outside.constant` still sees field hiding without retaining details.
+            mark_one(c.fields[i].name, MARK_TEXT, mut marks)
+        } else {
+            mark_member(c.fields[i], values, keep_throws, mut marks)
+        }
+    }
+    for i in 0..c.methods.len() {
+        if !skip_method(pool, c.methods[i], skip_java_private) { mark_member(c.methods[i], values, keep_throws, mut marks) }
+    }
+    if c.inner is .Some(inner) { mark_one(inner.outer, MARK_TEXT, mut marks) }
+    if c.kotlin is .Some(data) {
+        mark_all(data.data, MARK_RAW, mut marks)
+        mark_all(data.strings, MARK_TEXT, mut marks)
+        mark_one(data.extra_string, MARK_TEXT, mut marks)
+        mark_one(data.package, MARK_TEXT, mut marks)
+    }
+    mark_all(c.visible, MARK_TEXT, mut marks)
+    mark_all(c.invisible, MARK_TEXT, mut marks)
+    mark_lists(c.bounds, mut marks)
+    mark_type_nulls(c.type_nulls, mut marks)
+    mark_versions(c.deprecation, c.since, mut marks)
+    mark_all(c.permitted, MARK_TEXT, mut marks)
+    mark_all(c.record_components, MARK_TEXT, mut marks)
+    mark_one(c.retention, MARK_TEXT, mut marks)
+    mark_one(c.repeatable, MARK_TEXT, mut marks)
+    mark_all(c.kotlin_targets, MARK_TEXT, mut marks)
+    mark_all(c.java_targets, MARK_TEXT, mut marks)
+    if c.opt_in is .Some(.Named(level)) { mark_one(level, MARK_TEXT, mut marks) }
+    if c.qualifier_default is .Some(places) { mark_all(places, MARK_TEXT, mut marks) }
+    mark_one(c.migration_status, MARK_TEXT, mut marks)
+    mark_one(c.serializer, MARK_TEXT, mut marks)
+    mark_all(c.subclass_opt_in, MARK_TEXT, mut marks)
+    mark_one(c.purely_implements, MARK_TEXT, mut marks)
 }
 
 /// A class file's texts and the values of its annotations.
-struct Texts { pool: jvm.Pool, values: view jvm.Values }
+struct Texts {
+    pool: jvm.Pool
+    values: view jvm.Values
+    slabs: [arena.Bytes] = []
+    text_spans: [u64] = []
+    raw_entries: [(u16, u16, u32, u32)] = []
+}
 
 fn Texts.text(t: Texts, text: jvm.Text) -> arena.Bytes needs { arena.Memory } {
     if text.is_empty() { return arena.Bytes {} }
+    let i = text.number.to_u64()
+    if i < t.text_spans.len() {
+        let packed = t.text_spans[i]
+        let len = packed & SPAN_LEN_MASK
+        if len == 0 { return arena.Bytes {} }
+        let slab = packed >> 48
+        let start = (packed >> 20) & SPAN_START_MASK
+        return t.slabs[slab].sub(start.to_i64(), (start + len).to_i64())
+    }
     let raw = t.pool.raw(text)
     if std.bytes.is_ascii(raw) { arena.Bytes.lasting(raw) } else { arena.Bytes.of(jvmstring.decode_modified(raw)) }
 }
 
-fn Texts.names(t: Texts, texts: [jvm.Text]) -> Names needs { arena.Memory } { Names.of([t.text(text) for text in texts]) }
+priv fn Texts.raw_text(t: Texts, text: jvm.Text) -> arena.Bytes needs { arena.Memory } {
+    if text.is_empty() { return arena.Bytes {} }
+    let (lo, hi): (u64, u64) = (0, t.raw_entries.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (number, slab, start, len) = t.raw_entries[mid]
+        if number == text.number {
+            return if len == 0 { arena.Bytes {} } else { t.slabs[slab.to_u64()].sub(start.to_i64(), (start + len).to_i64()) }
+        }
+        if number < text.number { lo = mid + 1 } else { hi = mid }
+    }
+    arena.Bytes.lasting(t.pool.raw(text))
+}
+
+fn Texts.names(t: Texts, texts: [jvm.Text]) -> Names needs { arena.Memory } {
+    if texts.is_empty() { return Names {} }
+    Names.of([t.text(text) for text in texts])
+}
 
 priv fn Texts.lists(t: Texts, lists: [Vec<jvm.Text>]) -> arena.Row<Names> needs { arena.Memory } {
+    if lists.is_empty() { return arena.Row {} }
     arena.Row.of([t.names(lists[i]) for i in 0..lists.len()])
 }
 
@@ -31,12 +273,24 @@ priv fn Texts.object(t: Texts, descriptor: jvm.Text) -> arena.Bytes needs { aren
     if text.is_empty() { text } else { text.sub(1, text.len() - 1) }
 }
 
-priv fn Texts.class(t: Texts, c: jvm.Class) -> JavaClass needs { arena.Memory } {
+priv fn Texts.class(t: Texts, c: jvm.Class, skip_java_private: bool, keep_throws: bool) -> JavaClass needs { arena.Memory } {
     let (visible, invisible) = (t.names(c.visible), t.names(c.invisible))
+    let fields: Vec<JavaMember> = Vec.with_capacity(c.fields.len())
+    for i in 0..c.fields.len() {
+        if is_private_java_field(c.fields[i], skip_java_private) {
+            fields.push(JavaMember { access: c.fields[i].access, name: t.text(c.fields[i].name), descriptor: arena.Bytes {} })
+        } else {
+            fields.push(t.member(c.fields[i], false, keep_throws))
+        }
+    }
+    let methods: Vec<JavaMember> = Vec.with_capacity(c.methods.len())
+    for i in 0..c.methods.len() {
+        if !skip_method(t.pool, c.methods[i], skip_java_private) { methods.push(t.member(c.methods[i], true, keep_throws)) }
+    }
     JavaClass {
         access: c.access, name: t.text(c.name), super: t.text(c.super), interfaces: t.names(c.interfaces), signature: t.text(c.signature),
-        fields: arena.Row.of([t.member(c.fields[i], false) for i in 0..c.fields.len()]),
-        methods: arena.Row.of([t.member(c.methods[i], true) for i in 0..c.methods.len()]),
+        fields: if fields.is_empty() { arena.Row {} } else { arena.Row.of(fields) },
+        methods: if methods.is_empty() { arena.Row {} } else { arena.Row.of(methods) },
         outer: if c.inner is .Some(inner) { .Some(Outer { class: t.text(inner.outer), access: inner.access }) } else { .None },
         kotlin: if c.kotlin is .Some(data) { .Some(arena.Ref.new(t.kotlin(data))) } else { .None },
         visible: visible, invisible: invisible, marked: marked_by([visible, invisible]), bounds: t.lists(c.bounds),
@@ -60,31 +314,38 @@ priv fn Texts.class(t: Texts, c: jvm.Class) -> JavaClass needs { arena.Memory } 
     }
 }
 
-priv fn Texts.member(t: Texts, m: jvm.Member, is_method: bool) -> JavaMember needs { arena.Memory } {
+priv fn Texts.member(t: Texts, m: jvm.Member, is_method: bool, keep_throws: bool) -> JavaMember needs { arena.Memory } {
     let annotations = t.names(m.annotations)
     let made = JavaMember {
         access: m.access, name: t.text(m.name), descriptor: t.text(m.descriptor), signature: t.text(m.signature), annotations: annotations,
         marked: if is_method { marked_by([annotations]) } else { .None },
     }
-    let is_plain = m.constant.is_none() && m.default.is_none() && m.throws.is_empty() && m.nonnull is .Always && m.params.is_empty()
-        && m.params_nonnull.is_empty() && m.bounds.is_empty() && m.type_nulls.is_empty() && m.deprecation.is_none() && !m.hidden
-        && m.since.is_none() && !m.low_priority
-    if is_plain { return made }
+    let has_throws = keep_throws && !m.throws.is_empty()
+    let has_details = m.default.is_some() || has_throws || !(m.nonnull is .Always) || !m.params.is_empty()
+        || !m.params_nonnull.is_empty() || !m.bounds.is_empty() || !m.type_nulls.is_empty() || m.deprecation.is_some()
+        || m.hidden || m.since.is_some() || m.low_priority
+    if !has_details {
+        return match m.constant {
+            .Some(constant) => JavaMember.with_constant(made, t.constant(constant))
+            .None => made
+        }
+    }
     JavaMember.new(made, MemberDetails {
         constant: if m.constant is .Some(constant) { .Some(t.constant(constant)) } else { .None },
-        default: if m.default is .Some(value) { .Some(t.value(value)) } else { .None }, throws: t.names(m.throws),
+        default: if m.default is .Some(value) { .Some(t.value(value)) } else { .None },
+        throws: if keep_throws { t.names(m.throws) } else { Names {} },
         nonnull: t.nonnull(m.nonnull), parameters: t.lists(m.params),
-        parameters_nonnull: arena.Row.of([t.nonnull(when) for when in m.params_nonnull]), bounds: t.lists(m.bounds),
-        type_nulls: t.type_nulls(m.type_nulls), versions: t.versions(m.deprecation, m.hidden, m.since),
+        parameters_nonnull: if m.params_nonnull.is_empty() { arena.Row {} } else { arena.Row.of([t.nonnull(when) for when in m.params_nonnull]) },
+        bounds: t.lists(m.bounds), type_nulls: t.type_nulls(m.type_nulls), versions: t.versions(m.deprecation, m.hidden, m.since),
         low_priority: m.low_priority,
     })
 }
 
 priv fn Texts.kotlin(t: Texts, m: jvm.Metadata) -> KotlinData needs { arena.Memory } {
     KotlinData {
-        kind: m.kind, kind_written: m.kind_written, version: arena.Row.of(m.version),
-        data: arena.Row.of([arena.Bytes.lasting(t.pool.raw(text)) for text in m.data]), strings: t.names(m.strings),
-        extra_string: t.text(m.extra_string), package: t.text(m.package), flags: m.flags,
+        kind: m.kind, kind_written: m.kind_written, version: if m.version.is_empty() { arena.Row {} } else { arena.Row.of(m.version) },
+        data: if m.data.is_empty() { arena.Row {} } else { arena.Row.of([t.raw_text(text) for text in m.data]) },
+        strings: t.names(m.strings), extra_string: t.text(m.extra_string), package: t.text(m.package), flags: m.flags,
         decoded: parallel.Lazy.new<Option<arena.Ref<KotlinClass>>>(),
     }
 }
@@ -118,7 +379,8 @@ priv fn Texts.versions(t: Texts, deprecation: Option<jvm.Deprecation>, hidden: b
 
 /// The kinds of places are the ones that `jvm` keeps: JVMS 4.7.20.1.
 priv fn Texts.type_nulls(t: Texts, nulls: [jvm.TypeNull]) -> arena.Row<TypeNull> needs { arena.Memory } {
-    let list: arena.Row<TypeNull> = arena.Row {}
+    if nulls.is_empty() { return arena.Row {} }
+    let list: arena.Row<TypeNull> = arena.Row.with_room(nulls.len().to_i64())
     for i in 0..nulls.len() {
         let target = nulls[i].target
         let place: Place = match target.kind {
@@ -129,7 +391,8 @@ priv fn Texts.type_nulls(t: Texts, nulls: [jvm.TypeNull]) -> arena.Row<TypeNull>
             0x14 => .Result
             _ => .Parameter(target.index)
         }
-        list.push(TypeNull { place: place, path: arena.Row.of(target.path), annotation: t.text(nulls[i].annotation) })
+        let path: arena.Row<jvm.PathStep> = if target.path.is_empty() { arena.Row {} } else { arena.Row.of(target.path) }
+        list.push(TypeNull { place: place, path: path, annotation: t.text(nulls[i].annotation) })
     }
     list
 }
@@ -138,8 +401,8 @@ priv fn Texts.constant(t: Texts, constant: jvm.Constant) -> Constant needs { are
     match constant {
         .Int(n) => .Int(n)
         .Long(n) => .Long(n)
-        .Float(n) => .Float(n)
-        .Double(n) => .Double(n)
+        .Float(x) => .Float(x)
+        .Double(x) => .Double(x)
         .String(text) => .String(t.text(text))
     }
 }
@@ -151,12 +414,12 @@ priv fn Texts.value(t: Texts, value: jvm.Value) -> Value needs { arena.Memory } 
         .Enum { class, name } => .Enum { class: t.text(class), name: t.text(name) }
         .Class(descriptor) => .Class(t.text(descriptor))
         .Annotation(id) => .Annotation(arena.Ref.new(t.annotation(id.of(t.values.annotations))))
-        .Array(list) => .Array(arena.Row.of([t.value(list.at(t.values.values, i)) for i in 0..list.len]))
+        .Array(list) => .Array(if list.len == 0 { arena.Row {} } else { arena.Row.of([t.value(list.at(t.values.values, i)) for i in 0..list.len]) })
     }
 }
 
 fn Texts.annotation(t: Texts, a: jvm.Annotation) -> Annotation needs { arena.Memory } {
-    let elements: arena.Row<Element> = arena.Row {}
+    let elements: arena.Row<Element> = if a.elements.len == 0 { arena.Row {} } else { arena.Row.with_room(a.elements.len.to_i64()) }
     for i in 0..a.elements.len {
         let e = a.elements.at(t.values.elements, i)
         elements.push(Element { name: t.text(e.name), value: t.value(e.value) })

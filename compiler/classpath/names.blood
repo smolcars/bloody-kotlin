@@ -19,42 +19,84 @@ pub fn hash_of(name: [u8]) -> u64 { hash_from(EMPTY_HASH, name) }
 /// and `rest` follow: a class's in a package or in another class.
 pub fn hash_after(start: u64, sep: u8, rest: [u8]) -> u64 { hash_from((start ^ sep.to_u64()).wrapping_mul(PRIME), rest) }
 
-/// A place of a hash table: a number from 1 and a part of its name's hash, or 0 if it
-/// is free.
+/// A place of a hash table: high 8 bits hold a hash tag, low 24 bits hold `number + 1`, or 0 if free.
+@repr(transparent)
 @derive(Copy)
-pub struct Slot { tag: u32, number: u32 }
+pub struct Slot { bits: u32 = 0 }
+
+priv const SLOT_TAG_MASK: u32 = 0xff00_0000
+priv const SLOT_NUM_MASK: u32 = 0x00ff_ffff
 
 /// Finds numbers by the hashes of their names. A number is in the first free place
-/// from the one that its hash gives. At least half of the places stay free.
+/// from the one that its hash gives. Load factor stays at or below 2/3.
 @derive(Copy)
 pub struct Table { slots: [Slot] }
 
-priv fn new_slots(names: u64) -> Vec<Slot> { Vec.filled(1u64 << (64 - (names * 2).leading_zeros()), Slot { tag: 0, number: 0 }) }
+priv fn new_slots(names: u64) -> Vec<Slot> {
+    if names == 0 { return [] }
+    let need = names + names / 2 + 1
+    Vec.filled(1u64 << (64 - (need - 1).leading_zeros()), Slot {})
+}
 
-/// The first place for a hash, of so many, and its tag. The upper bits of the product
-/// depend on all of the hash, whose own upper bits say little of a short name.
+/// The first place for a hash, of so many, and its 8-bit tag in the high byte. The upper bits
+/// of the product depend on all of the hash, whose own upper bits say little of a short name.
+@inline(always)
 priv fn place_of(hash: u64, places: u64) -> (u64, u32) {
-    let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-    ((mixed >> 32) & (places - 1), mixed.to_u32())
+    let hi = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32
+    (hi & (places - 1), hi.to_u32() & SLOT_TAG_MASK)
 }
 
 /// The first number whose name has this hash and for which `right` holds. The
 /// numbers of a few other hashes also get that far.
 pub fn Table.find(t: Table, hash: u64, right: (u32) -> bool) -> Option<u32> {
     if t.slots.is_empty() { return .None }
+    let mask = t.slots.len() - 1
     let (at, tag) = place_of(hash, t.slots.len())
-    while t.slots[at].number != 0 {
-        let slot = t.slots[at]
-        if slot.tag == tag && right(slot.number - 1) { return .Some(slot.number - 1) }
-        at = (at + 1) & (t.slots.len() - 1)
+    loop {
+        let bits = t.slots[at].bits
+        if bits == 0 { return .None }
+        if (bits & SLOT_TAG_MASK) == tag {
+            let n = (bits & SLOT_NUM_MASK) - 1
+            if right(n) { return .Some(n) }
+        }
+        at = (at + 1) & mask
     }
-    .None
 }
 
 priv fn put(mut slots: Vec<Slot>, hash: u64, number: u32) {
+    let mask = slots.len() - 1
     let (at, tag) = place_of(hash, slots.len())
-    while slots[at].number != 0 { at = (at + 1) & (slots.len() - 1) }
-    slots[at] = Slot { tag: tag, number: number + 1 }
+    while slots[at].bits != 0 { at = (at + 1) & mask }
+    slots[at] = Slot { bits: tag | (number + 1) }
+}
+
+/// 64 KiB blocked Bloom filter: 8192 words of 64 bits, 4 bits tested in one word load.
+/// shortcut: fixed 64 KiB filter increases false positives above ~100k classes, size by class count if huge classpaths regress `may_have`.
+priv const BLOOM_WORDS: u64 = 8192
+
+@inline(always)
+priv fn bloom_loc(hash: u64) -> (u64, u64) {
+    let x = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let m = x ^ (x >> 27)
+    let word = m >> 51
+    let mask = (1u64 << (m & 63)) | (1u64 << ((m >> 6) & 63)) | (1u64 << ((m >> 12) & 63)) | (1u64 << ((m >> 18) & 63))
+    (word, mask)
+}
+
+priv fn bloom_add(mut words: Vec<u64>, hash: u64) {
+    let (word, mask) = bloom_loc(hash)
+    words[word] = words[word] | mask
+}
+
+priv fn bloom_or(mut dst: Vec<u64>, src: [u64]) {
+    for i in 0..src.len() { dst[i] = dst[i] | src[i] }
+}
+
+@inline(always)
+priv fn bloom_has(bloom: arena.Row<u64>, hash: u64) -> bool needs { arena.Memory } {
+    if bloom.len() == 0 { return false }
+    let (word, mask) = bloom_loc(hash)
+    (bloom.at(word.to_i64()) & mask) == mask
 }
 
 /// The package of a class, or the package that a package is in: "" for one

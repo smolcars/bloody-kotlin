@@ -101,6 +101,21 @@ enum class EnumClashingPriv {
     fun check() = "${`$VALUES`}:${`$ENTRIES`}:$name"
 }
 
+enum class EnumClashingVisible {
+    A;
+    companion object {
+        @JvmField val `$VALUES` = emptyArray<EnumClashingVisible>()
+        @JvmField val `$ENTRIES`: kotlin.enums.EnumEntries<EnumClashingVisible> = entries
+    }
+}
+
+class EscapedCompanion {
+    companion object `A$B` {
+        @JvmField val B: `A$B`? = null
+        fun check() = "${B == null}:${this::class.simpleName}"
+    }
+}
+
 class CompPrivateCompanion {
     companion object {
         private val Companion = this
@@ -180,6 +195,8 @@ fun main() {
     println(DelegPropCompPrivate().check())
     println(NoAmbiguousFieldSig().check())
     println(EnumClashingPriv.A.check())
+    println("${EnumClashingVisible.A}:${EnumClashingVisible.`$VALUES`.size}:${EnumClashingVisible.entries.size}")
+    println(EscapedCompanion.`A$B`.check())
     println(CompPrivateCompanion.check())
     println(Extd().check())
     println(Extd2().check())
@@ -238,4 +255,29 @@ enum class ClashEnumEntry {
 // REJECT: platform declaration clash
 class ClashCompanionField {
     companion object { lateinit var Companion: ClashCompanionField.Companion }
+}
+
+// CASE: clash_delegate_suffix_priv
+// REJECT: platform declaration clash
+interface I { fun f(): String }
+class ClashDelegateSuffixPriv(i: I) : I by i {
+    @JvmField val `$$delegate_0` = i
+    val `$$delegate_0$1` = i
+}
+
+// CASE: clash_delegate_suffix_vis
+// REJECT: platform declaration clash
+interface I { fun f(): String }
+class ClashDelegateSuffixVis(i: I) : I by i {
+    @JvmField val `$$delegate_0` = i
+    @JvmField val `$$delegate_0$1` = i
+}
+
+// CASE: clash_annotated_enum_entry
+// REJECT: platform declaration clash
+annotation class Ann
+enum class ClashAnnEnum {
+    @Ann
+    A;
+    companion object { @JvmField val A: ClashAnnEnum? = null }
 }

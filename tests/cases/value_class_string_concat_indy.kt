@@ -56,6 +56,14 @@ fun <T : Size> tSizeVarCapInl(t: T): String { var v = t; return run { v = t; "sv
 fun <T : Size> tSizeVarInlOnly(t: T): String { return run { var v = t; v = t; "svio=$v" } }
 fun <T : Size> tSizeVarAfterInl(t: T): String { var v = t; run { v = t }; return "svai=$v" }
 fun <T : Size> tSizeVarPlain(t: T): String { var v = t; v = t; return "svp=$v" }
+fun <T : Size> tSizeVarCapAsAny(t: T): String { var a = t; val f = { "a=$a,${a as Any},${(a as Any?)!!}" }; a = t; return "${f()}:${a as Any}" }
+fun <T : Name> tNameVarCapAsAny(t: T): String { var a = t; val f = { "na=$a,${a as Any}" }; a = t; return "${f()}:${a as Any}" }
+fun <T : Size> tSizeLocalClassCap(t: T): String { var b = t; class L { fun r() = "slc=$b" }; b = t; return "${L().r()}:$b" }
+fun <T : Name> tNameLocalClassCap(t: T): String { var b = t; class L { fun r() = "nlc=$b" }; b = t; return "${L().r()}:$b" }
+fun <T : Size> tSizeDeferredVal(t: T): String { val c: T; run { c = t }; return "sdv=$c:${c as Any}" }
+fun <T : Size> tSizeDeferredValPlain(t: T): String { val c: T; c = t; return "sdvp=$c" }
+fun <T : Size> tSizeParamWrappers(t: T): String { val f: (T) -> String = { "w=$it,${it!!},${it!! as Any},${it as T}" }; return f(t) }
+fun sSerializableLam(s: Size): String { val f: (Size) -> String = @kotlin.jvm.JvmSerializableLambda { "ser=${it as Any}" }; return f(s) }
 fun sParamAs(s: Size): String { val fn: (Size) -> String = { "spa=${it as Any}" }; return fn(s) }
 fun sRecvAs(s: Size): String { val fn: Size.() -> String = { "sra=${this as Any}" }; return s.fn() }
 fun sNestedAs(s: Size): String { val fn: (Size) -> String = { x -> val g: () -> String = { "sna=${x as Any}" }; g() }; return fn(s) }
@@ -173,6 +181,14 @@ fun main() {
     println("tSizeVarInlOnly: ${tSizeVarInlOnly(size)}")
     println("tSizeVarAfterInl: ${tSizeVarAfterInl(size)}")
     println("tSizeVarPlain: ${tSizeVarPlain(size)}")
+    println("tSizeVarCapAsAny: ${tSizeVarCapAsAny(size)}")
+    println("tNameVarCapAsAny: ${tNameVarCapAsAny(name)}")
+    println("tSizeLocalClassCap: ${tSizeLocalClassCap(size)}")
+    println("tNameLocalClassCap: ${tNameLocalClassCap(name)}")
+    println("tSizeDeferredVal: ${tSizeDeferredVal(size)}")
+    println("tSizeDeferredValPlain: ${tSizeDeferredValPlain(size)}")
+    println("tSizeParamWrappers: ${tSizeParamWrappers(size)}")
+    println("sSerializableLam: ${sSerializableLam(size)}")
     println("sParamAs: ${sParamAs(size)}")
     println("sRecvAs: ${sRecvAs(size)}")
     println("sNestedAs: ${sNestedAs(size)}")

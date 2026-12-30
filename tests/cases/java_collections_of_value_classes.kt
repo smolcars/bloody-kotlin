@@ -179,6 +179,7 @@ class O11 : LSI(), Gen { override fun <T> contains(x: Int): Boolean { log += "o"
 class O12 : LocalU() { fun <T> remove(x: UInt): Boolean { log += "o"; return false } }
 class O10 : AbstractMutableMap<Int, String>() { override val entries = HashMap<Int, String>().entries; override fun put(key: Int, value: String): String? = null
   fun remove(key: Int, value: String): Boolean { log += "r"; return true } }
+class O13 : TreeMap<Int?, String>(compareBy<Int?> { it }) { fun remove(k: Int, v: String): Boolean { log += "o"; return false } }
 fun <T> removes(x: MutableCollection<T>, v: T) = t("removes") { x.add(v); "${x.remove(v)} ${x.remove(v)} ${x.size}" }
 class FinalKeys : J<UInt, UInt>()
 open class Backed : AbstractMutableList<UInt>() { val l = mutableListOf(1u); override val size get() = l.size; override fun get(index: Int) = l[index]; override fun set(index: Int, element: UInt) = l.set(index, element)
@@ -247,7 +248,7 @@ fun run4() {
   t("SubTX") { val y: MutableMap<Int, UInt> = SubTX(); y[1] = 2u; "${y.getOrDefault(1, 3u)} ${y.getOrDefault(2, 3u)}" }; t("FinalKeys") { val x = FinalKeys(); x[1u] = 2u; "${x.keys} ${(x as Map<UInt, UInt>).keys}" }
   t("Inferred") { val y: MutableMap<UInt, UInt> = Inferred(); y[1u] = 2u; @Suppress("UNCHECKED_CAST") "${y.getOrDefault(1u, 3u)} ${(y as Map<Any?, UInt>).getOrDefault(null, 3u)}" }; nulls("RemoveInt", RemoveInt(), 1); nulls("RemoveUInt", RemoveUInt(), 1u)
   t("Beside") { val y: MutableList<N> = Beside(); y.add(N("a")); y.contains(N("a")) }
-  t("O10") { val x: MutableMap<Int, String> = O10(); x.remove(1, "a") }; removes(O7(), 1); removes(O11(), 1); removes(O12(), 1u); t("O8") { val x: MutableList<Int> = O8(); x.add(1); x.contains(1) }; t("O9") { val x: MutableMap<Int, String> = O9(); x[1] = "a"; x[1] }; removes(O6(), 1); t("O4") { val x: MutableList<Int?> = O4(); x.add(1); x.add(null); "${x.contains(1)} ${x.contains(null)}" }; t("O5") { val x: MutableMap<Int?, String> = O5(); x[1] = "a"; x[null] = "b"; "${x[1]} ${x[null]}" }
+  t("O13") { val x: MutableMap<Int?, String> = O13(); x[1] = "a"; x.remove(1, "a") }; t("O10") { val x: MutableMap<Int, String> = O10(); x.remove(1, "a") }; removes(O7(), 1); removes(O11(), 1); removes(O12(), 1u); t("O8") { val x: MutableList<Int> = O8(); x.add(1); x.contains(1) }; t("O9") { val x: MutableMap<Int, String> = O9(); x[1] = "a"; x[1] }; removes(O6(), 1); t("O4") { val x: MutableList<Int?> = O4(); x.add(1); x.add(null); "${x.contains(1)} ${x.contains(null)}" }; t("O5") { val x: MutableMap<Int?, String> = O5(); x[1] = "a"; x[null] = "b"; "${x[1]} ${x[null]}" }
   removes(O1(), "a"); removes(O2(), 1); removes(O2(), null); removes(O3(), 1u); t("overloads") { "${O1().remove(1)} ${O2().remove(1)}" }
   removes(R1(), 1u); removes(R2(), 1u); removes(R3(), 1); removes(R4(), 1u); removes(R5(), 1); nulls("R6", R6(), 1u); t("own") { val x = R4(); x.add(1u); val y = RemovesU(); y.add(1u); val z = RemovesI(); z.add(1); "${x.remove(1u)} ${y.remove(1u)} ${z.remove(1)}" }
   t("SubBacked") { SubBacked().size }

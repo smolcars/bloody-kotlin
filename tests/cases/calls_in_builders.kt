@@ -299,6 +299,10 @@ fun main() {
     println(generate { yield("q"); yield(7); val l = if (all.size > 1) newest else run { "k" }; yield(l); yield('c') })
     println(generate { yield(1); val l = when (all.size) { 1 -> newest; else -> run { 2 } }; yield(l); yield("s") })
     println(generate { yield(1); val l = all.firstOrNull() ?: run { 2 }; yield(l); yield("s") })
+    val any: List<*> = listOf(1)
+    println(buildList { println(any.any { it == null }); add(listOf("a")); println(flatten()) })
+    println(buildList { any.forEach { println(it) }; add(listOf("a")); println(toList().flatten()) })
+    println(buildList { mapOf("a" to 1).toMap<Any, Any?>().forEach { (k, v) -> add(listOf(k, "$v")) }; println(flatMap { it }) })
 }
 // CASE: builders beside reads of captured types
 class Box<T>(var value: T) { fun change(f: (T) -> T) { value = f(value) }; fun lists(f: (List<T>) -> List<T>) { value = f(listOf(value)).first() } }

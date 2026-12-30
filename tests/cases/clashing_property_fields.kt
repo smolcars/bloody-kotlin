@@ -281,3 +281,57 @@ enum class ClashAnnEnum {
     A;
     companion object { @JvmField val A: ClashAnnEnum? = null }
 }
+
+// CASE: clash_delegate_suffix_ctor
+// REJECT: platform declaration clash
+interface I { fun f(): String }
+class ClashDelegateSuffixCtor(
+    i: I,
+    @JvmField val `$$delegate_0`: I,
+    val `$$delegate_0$1`: I
+) : I by i
+
+// CASE: clash_delegate_suffix_comp
+// REJECT: platform declaration clash
+interface I { fun f(): String }
+class ClashDelegateSuffixComp(i: I) : I by i {
+    @JvmField val `$$delegate_0`: I = i
+    companion object {
+        @JvmField val `$$delegate_0$1`: I = object : I { override fun f() = "" }
+    }
+}
+
+// CASE: clash_enum_values_suffix_comp
+// REJECT: platform declaration clash
+enum class ClashValuesSuffixComp {
+    A;
+    companion object {
+        @JvmField val `$VALUES` = emptyArray<ClashValuesSuffixComp>()
+        @JvmField val `$VALUES$1` = emptyArray<ClashValuesSuffixComp>()
+    }
+}
+
+// CASE: clash_enum_values_suffix_inst
+// REJECT: platform declaration clash
+enum class ClashValuesSuffixInst {
+    A;
+    val `$VALUES$1` = emptyArray<ClashValuesSuffixInst>()
+    companion object {
+        @JvmField val `$VALUES` = emptyArray<ClashValuesSuffixInst>()
+    }
+}
+
+// CASE: escaped_companion_lib
+// FILE: lib/l/Lib.kt
+package l
+class R {
+    companion object `A$B` {
+        @JvmField val B: `A$B`? = null
+        fun check() = "ok"
+    }
+}
+// FILE: Main.kt
+import l.R
+fun main() {
+    println("${R.B == null}:${R.check()}:${R.`A$B`.check()}")
+}

@@ -12,7 +12,10 @@ priv struct LowerState {
     bounds: arena.Table<types.TypeParamSymPtr, types.Arg>,
     seen: arena.Table<u32, bool>,
     param_exprs: arena.Table<syntax.Node, bool>,
+    /// Mutable `var` locals of a held-param type (boxed by kotlinc if referenced in any deeper scope).
     var_depth: arena.Table<types.VarSymPtr, i64>,
+    /// Non-mutable `val` locals without an initializer of a held-param type (boxed by kotlinc only if assigned in a deeper scope).
+    deferred_depth: arena.Table<types.VarSymPtr, i64>,
     captured_vars: arena.Table<types.VarSymPtr, bool>,
     var_idents: arena.Table<syntax.Node, types.VarSymPtr>,
     depth: arena.Ref<i64>,
@@ -39,19 +42,30 @@ pub fn lower_held_params(files: arena.Row<syntax.FilePtr>) -> HeldParams needs {
             seen: arena.Table.new<u32, bool>(),
             param_exprs,
             var_depth: arena.Table.new<types.VarSymPtr, i64>(),
+            deferred_depth: arena.Table.new<types.VarSymPtr, i64>(),
             captured_vars,
             var_idents: arena.Table.new<syntax.Node, types.VarSymPtr>(),
             depth: arena.Ref.new(0i64),
         }
         syntax.file_parts(file, { part => lower_types(part, state) })
-        // A mutable or deferred-init local of type `T : ValueClass` referenced from a nested lambda/class/function
-        // (even an inlined lambda like `run`) is boxed in `Ref.ObjectRef` by kotlinc.
+        // A mutable local referenced from a nested scope, or a deferred-init `val` assigned in a nested scope
+        // (even an inlined lambda like `run`), is boxed in `Ref.ObjectRef` by kotlinc.
         let walk = state.var_idents.walk()
         while walk.next() is .Some((node, v)) {
             if state.captured_vars.get(v) { param_exprs.set(node, false) }
         }
     }
     HeldParams { exprs: param_exprs, captured_vars }
+}
+
+priv fn record_var_stmt(s: syntax.VarStmtPtr, state: LowerState) needs { arena.Memory } {
+    let v = s.get().sym ?? { return }
+    if !v.get().type.is_param() || !state.bounds.has(v.get().type.param()) { return }
+    if s.get().mutable {
+        state.var_depth.set(v, state.depth.get())
+    } else if s.get().init.is_none() {
+        state.deferred_depth.set(v, state.depth.get())
+    }
 }
 
 /// `seen` has the records already visited, because a node can point back to one around it.
@@ -77,9 +91,13 @@ priv fn lower_types(part: syntax.Part, state: LowerState) needs { arena.Memory }
                 if syntax.node(node) is .ClassLit(x) && !x.get().bound { return }
                 match syntax.node(node) {
                     .Lambda(_) | .ObjectExpr(_) | .LocalFun(_) | .LocalClass(_) => { enters_scope = true }
-                    .VarStmt(s) => {
-                        if (s.get().mutable || s.get().init.is_none()) && s.get().sym is .Some(v) && v.get().type.is_param() && state.bounds.has(v.get().type.param()) {
-                            state.var_depth.set(v, state.depth.get())
+                    .VarStmt(s) => record_var_stmt(s, state)
+                    .Destructure(d) => {
+                        for s in d.get().stmts.view() { record_var_stmt(s, state) }
+                    }
+                    .Assign(a) => {
+                        if syntax.node(a.get().target) is .Ident(id) && id.get().sym is .Some(v) && state.deferred_depth.find(v) is .Some(d) {
+                            if state.depth.get() > d { state.captured_vars.set(v, true) }
                         }
                     }
                     .Ident(id) => {
@@ -93,7 +111,7 @@ priv fn lower_types(part: syntax.Part, state: LowerState) needs { arena.Memory }
                     let t = node.type()
                     if t.is_param() && state.bounds.has(t.param()) {
                         state.param_exprs.set(node, true)
-                        if syntax.node(node) is .Ident(id) && id.get().sym is .Some(v) && v.get().kind == .Local && state.var_depth.has(v) {
+                        if syntax.node(node) is .Ident(id) && id.get().sym is .Some(v) && v.get().kind == .Local && (state.var_depth.has(v) || state.deferred_depth.has(v)) {
                             state.var_idents.set(node, v)
                         }
                     }

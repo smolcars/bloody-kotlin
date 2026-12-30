@@ -121,3 +121,16 @@ open class S : JG<Int?>
 class A : JG<Int?>, K { fun p(x: Int) = "A" }
 class B : S(), K { fun p(x: Int) = "B" }
 fun main() {}
+
+// CASE: interface_without_copies
+// OPTIONS: -jvm-default=no-compatibility
+// FILE: JG.java
+public interface JG<T> { default String p(T x) { return "J"; } }
+// FILE: Main.kt
+interface K : JG<Int?> { override fun p(x: Int?) = "K" }
+class A : JG<Int?>, K { fun p(x: Int) = "A" }
+class C3 : K { fun p(x: Int) = "C" }
+interface B<T> { fun p(x: T): Any = "B" }
+class D : B<String?> { override fun p(x: String?): String = "D"; fun p(x: String): Any = "D2" }
+fun main() { val x: JG<Int?> = A(); println(x.p(1)); println((C3() as JG<Int?>).p(1)) 
+ for (c in listOf(A::class.java, C3::class.java, D::class.java)) c.declaredMethods.map { "$it" }.sorted().forEach(::println) }

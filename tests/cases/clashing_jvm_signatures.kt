@@ -317,3 +317,55 @@ abstract class A : (Int) -> Int {
     @JvmName("invoke") fun foo(x: Any?): Any = 1
 }
 fun main() { println(A::class) }
+
+// CASE: delegated_function_types
+class W1<T>(f: () -> T) : () -> T by f
+class W2(f: (Any?) -> Any?) : (Any?) -> Any? by f
+class W3(f: (Int) -> Int) : (Int) -> Int by f
+class W4(f: suspend () -> Any?) : suspend () -> Any? by f
+class W5(l: List<Int>) : List<Int> by l
+class W6(l: Map<String, Int>) : Map<String, Int> by l
+class W7(l: MutableList<Any?>) : MutableList<Any?> by l
+class W8(c: CharSequence) : CharSequence by c
+class W9(c: Comparable<Any?>) : Comparable<Any?> by c
+abstract class W10(f: (Any) -> Any) : (Any) -> Any by f
+class W11(m: Map.Entry<Any?, Any?>) : Map.Entry<Any?, Any?> by m
+class W12<A, B>(f: A.(B) -> Any?) : (A, B) -> Any? by f
+interface F1 : (Any?) -> Any? { override fun invoke(p1: Any?): Any? = 1 }
+class W13 : F1
+class W14(f: F1) : F1 by f
+interface G<T> { fun invoke(x: T): Any? }
+class W15(g: G<Any?>) : G<Any?> by g
+fun main() {
+    println(W1 { "ok" }()); println(W2 { it }(1)); println(W3 { it }(1)); println(W5(listOf(1)).size); println(W6(mapOf("" to 1)).size); println(W7(mutableListOf(1)).size)
+    println(W8("abc").length); println(W12<Int, Int> { it }(1, 2)); println(W13()(1)); println(W14(W13())(1))
+}
+
+// CASE: delegated_functions_beside_java_methods
+// REJECT: the same JVM signature
+interface I { fun invoke(x: Any?): Any? }
+interface J { fun size(): Int }
+interface K1 { fun getMessage(): String? }
+abstract class A1(i: I) : I by i, (Int) -> Int
+abstract class A2(j: J) : J by j, Collection<Int>
+abstract class A3(k: K1) : K1 by k, Throwable()
+class A5(i: I) : I by i, (Int) -> Int { override fun invoke(x: Int) = 1 }
+fun main() {}
+
+// CASE: overrides_beside_overloads
+interface B<T> { fun p(x: T): Any = "B"; val T.v: Any get() = "Bv"; fun n(x: T, y: Int): Any = 1 }
+class D : B<String?> {
+    override fun p(x: String?): String = "D"
+    fun p(x: String): Any = "D2"
+    override fun n(x: String?, y: Int): Int = 1
+    companion object { @JvmStatic fun n(x: String, y: Int): Any = 2 }
+}
+open class E : B<String?> { override fun p(x: String?): String = "E" }
+class F : E() { fun p(x: String): Any = "F2" }
+class G : B<Int?> { override fun p(x: Int?): Int = 5; fun p(x: Int): Any = "G" }
+fun main() {
+    println(D().p("x")); println((D() as B<String?>).p(null))
+    println(F().p("x")); println((F() as B<String?>).p(null)); println((F() as B<String?>).p("x"))
+    println(G().p(1)); println((G() as B<Int?>).p(1))
+    println(D.n("", 1)); println((D() as B<String?>).n("", 1))
+}

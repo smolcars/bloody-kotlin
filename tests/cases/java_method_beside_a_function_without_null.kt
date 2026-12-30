@@ -154,6 +154,7 @@ class A8 : A7() { override fun p(x: Int?) = "B" }
 fun main() {
     println(A().p("x")); println((A() as B<String?>).p("x")); println(A2().p(1)); println((A2() as JG<Int?>).p(1)); println((A5() as B<Int?>).p(1))
     println(A8().p(1)); println((A8() as JG<Int?>).p(1))
+    println(A6::class.java.declaredMethods.map { "$it" }.sorted())
 }
 
 // CASE: copies_from_interfaces_without_compatibility
@@ -247,6 +248,16 @@ fun main() {
     }
     println(o.f().p("s"))
 }
+
+// CASE: a_mode_named_like_another_annotation
+// FILE: Main.kt
+typealias JvmInline = kotlin.jvm.JvmDefaultWithoutCompatibility
+interface B<T> { fun p(x: T) = "B" }
+@[JvmInline] interface I : B<String?> { fun p(x: String) = "I" }
+@[JvmInline] class A : B<String?> { fun p(x: String) = "A" }
+interface U { val a: Unit get() = Unit }
+@kotlin.jvm.JvmInline @JvmInline value class V(val i: Int) : U
+fun main() { println(A().p("s") + (A() as B<String?>).p("s")); println((V(1) as U).a) }
 
 // CASE: annotation_in_a_cycle
 // REJECT: cycle in the inheritance hierarchy

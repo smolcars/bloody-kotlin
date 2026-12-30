@@ -323,9 +323,11 @@ also builds the compiler and compares all 19,348 of JetBrains' cases, the
 small programs and the generated ones with their baselines. A changed row fails the check, better or worse. Changes to
 documentation alone don't start it.
 
-A run takes three and a half minutes (eleven runner minutes) when the binaries
-are cached, so when neither the compiler nor its builder changed. A change to
-the compiler adds an optimized build of about eight minutes, twelve in all
-(26 runner minutes). Most of that is link-time optimization, which starts over
-after any change. Release builds, server measurements and app tests stay
+A run with a change to the compiler takes about four minutes and a quarter
+(24 runner minutes, measured on 2026-12-30), where one after another on one
+machine took ten (13.5 runner minutes). The tests already use all four cores,
+so only more machines make it faster. A run starts eight jobs and 20 run at a
+time, so the third pull request at the same moment has to wait for some. A
+change to how the tools call JetBrains' compiler makes it compile every program
+again once, 13 minutes in all. Release builds, server measurements and app tests stay
 local.

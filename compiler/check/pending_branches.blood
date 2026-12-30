@@ -26,11 +26,72 @@ pub fn CheckerPtr.complete_branches(c: check.CheckerPtr, pending: arena.Row<chec
             result = c.joined_or_first(result, t)
         } else if branch.sys is .Some(system) {
             let t = c.complete_call(branch, system, result, calls, want, value_used, jumps)
-            result = c.joined_or_first(result, t)
+            // The type of all is only for the other branches then, of which K2 says nothing here.
+            if branch.is_dropped && branch.unused && c.shared_run().is_some() { continue }
+            result = if branch.is_dropped { c.only_comparing({ => c.joined_or_first(result, t) }) } else { c.joined_or_first(result, t) }
             calls = c.joined_or_first(calls, t)
         }
     }
     result
+}
+
+/// Checks the branch `body` of `x` with `check_`, which returns its type and may add it to `pending`. If `x` ends a lambda that returns `Unit`, K2 expects a `Unit` of what ends the branch too, if that can be one. So the `get()` of a builder's value is a `Unit` in `if (b) get() else add(42)`, whatever the lambda does later, and so is a `make()` that nothing else infers.
+fn CheckerPtr.with_unit_end(c: check.CheckerPtr, x: syntax.Node, body: syntax.BlockPtr, pending: rt.Ptr<arena.Row<check.PendingBranch>>, check_: () -> types.Type) -> types.Type needs { arena.Memory } {
+    if c.get().checking.unit_branches != .Some(x) { return check_() }
+    let last = check.uncheck(check.last_expr(.Some(body)))
+    let outer = c.get().checking.unit_last
+    c.update { it =>
+        it.checking.unit_branches = last
+        if syntax.node(last) is .Call(_) { it.checking.unit_last = last }
+    }
+    let t = check_()
+    c.update { it =>
+        it.checking.unit_branches = .Some(x)
+        it.checking.unit_last = outer
+    }
+    // The branches of another `if` have got it themselves, and K2 doesn't expect it of the sides of an elvis.
+    let is_apart = match syntax.node(last) {
+        .If(_) | .When(_) => true
+        .Binary(e) => e.get().op == syntax.ELVIS
+        _ => false
+    }
+    let last = last ?? { return t }
+    if is_apart { return t }
+    let branches = pending.get()
+    let at = branches.find_index({ p => p.body == body }) ?? {
+        let is_unit = c.stub_branch(last.type())
+        return if is_unit && c.is_stub(t) && !t.is_nullable { types.UNIT_TYPE } else { t }
+    }
+    let branch = branches.at(at)
+    let system = branch.sys ?? { return t }
+    if check.excludes_unit(branch) || system.with_upper(branch.t, types.UNIT_TYPE).is_none() { return t }
+    pending.set(branches.first(at).with_all(branches.from(at + 1)))
+    branch.open = true
+    let own = c.complete_call(branch, system, types.UNIT_TYPE, types.NOTHING_TYPE, types.UNIT_TYPE, false, false)
+    if c.get().builders.open_ends.has(body) { c.get().builders.open_ends.remove(body) }
+    if branch.unused { t } else if c.is_stub(own) && c.stub_branch(own) { types.UNIT_TYPE } else { own }
+}
+
+/// Notes that the branch `b` ends with a call of the type `t`, which `system` infers, for `share_discarded`. One with lambdas is noted once these are checked.
+pub fn CheckerPtr.note_open_end(c: check.CheckerPtr, b: syntax.BlockPtr, system: check.SystemPtr, t: types.Type) needs { arena.Memory } {
+    if c.shared_run().is_none() { return }
+    c.update { it => it.builders.open_ends.make() }
+    if t.has_vars() && system.get().ok && system.get().lambdas.len() == 0 && !system.depends_on_stub() {
+        c.get().builders.open_ends.set(b, check.PendingBranch { sys: .Some(check.SystemPtr.clone_(system)), t: t, body: b })
+    } else { c.get().builders.open_ends.remove(b) }
+}
+
+/// The type of what `b` ends with, before its value is dropped.
+fn end_type(b: syntax.BlockPtr) -> types.Type needs { arena.Memory } { if check.uncheck(check.last_expr(.Some(b))) is .Some(last) { last.type() } else { types.INVALID_TYPE } }
+
+/// The branches `bodies`, with those of another `if` or `when` in place of the one it ends.
+fn branch_ends(bodies: arena.Row<syntax.BlockPtr>) -> arena.Row<syntax.BlockPtr> needs { arena.Memory } {
+    let ends = arena.Row<syntax.BlockPtr> {}
+    for body in bodies.view() {
+        let inner = check.branch_bodies(check.last_expr(.Some(body)))
+        if inner.len() > 0 { ends.push_all(branch_ends(inner)) } else { ends.push(body) }
+    }
+    ends
 }
 
 /// The common supertype of `a` and `b`, or `a` if they have none.
@@ -38,6 +99,14 @@ priv fn CheckerPtr.joined_or_first(c: check.CheckerPtr, a: types.Type, b: types.
 
 /// Completes the generic call that a branch ends with, of the system `own`, and returns its type. The type of the other branches is `result`, and `calls` is that of the calls among them which are complete.
 priv fn CheckerPtr.complete_call(c: check.CheckerPtr, branch: check.PendingBranch, own: check.SystemPtr, result: types.Type, calls: types.Type, want: types.Type, is_used: bool, jumps: bool) -> types.Type needs { arena.Memory } {
+    if branch.is_dropped && c.shared_run().is_some() {
+        // The builder's variable tells the others its type, not the call.
+        let last = check.uncheck(check.last_expr(.Some(branch.body)))
+        if last is .Some(x) && call_behind(x) is .Some(call) && c.call_notes().get().functions.find(call) is .Some(cd) && c.solve_call(call, cd, own, check.NO_WANT) is .Some(t) {
+            own.finish()
+            return t
+        }
+    }
     let has_lambdas = own.get().lambdas.len() > 0
     // If its value isn't used, a call with lambdas takes only the types of the calls completed before it (see `unused_join`).
     let target = if branch.unused && has_lambdas { calls } else { result }
@@ -46,8 +115,8 @@ priv fn CheckerPtr.complete_call(c: check.CheckerPtr, branch: check.PendingBranc
     // With a branch that may be null, a jump is a `Nothing?`: the M of `if (b) make() else TODO()` for `fun <M> make(): M?`.
     if is_jump { target = if result.kind == .Nothing && branch.t.is_nullable && !branch.t.is_platform { types.NULL_TYPE } else { result } }
     let system = own
-    let is_forced = false
-    let is_open = is_used || branch.open
+    // Without a use or an expected type, the other branches say nothing of a builder's variables either: `if (b) removeLast() else { }`.
+    let is_open = is_used || branch.open && !(branch.is_free && want.kind == .Invalid)
     let is_nested_unit_java = branch.unused && branch.t.kind == .TypeVar && branch.t.is_platform && target.kind == .Unit && !(syntax.node(check.last_expr(.Some(branch.body))) is .Call(_))
     if is_open && target.kind != .Invalid && !target.has_vars() {
         let fit_target = if is_nested_unit_java {
@@ -61,21 +130,17 @@ priv fn CheckerPtr.complete_call(c: check.CheckerPtr, branch: check.PendingBranc
             system = within
         } else if !types.may_be_null(fit_target) && !(fit_target.kind is .Unit | .Nothing | .Null) && c.system_within(branch, own, fit_target.nullable(), result, want, is_used && !is_jump) is .Some(within) {
             system = within
-        } else {
-            // The last statement of a lambda that returns Unit is only coerced to it. That doesn't make the `V?` of `put` a Unit in `buildMap { put("a", listOf(1)) }`.
-            is_forced = !is_jump && branch.free is .Some(_) && !(branch.unused && target.kind == .Unit)
         }
     }
-    if is_open && c.has_stub(target) {
+    if is_open && !branch.unused && c.has_stub(target) {
         // As a call that is expected to be a variable of a builder, that in the branch joins the builder's inference (see `stub_constraint`): `x = if (c) listOf() else emptySet()` in `buildBox { }`, where the `var x` of a `Box<Z>` is a Z.
         let trial = check.SystemPtr.clone_(system)
         trial.sub(branch.t, target)
         if trial.get().ok { system.sub(branch.t, target) }
     }
     c.run_lambdas_of(branch, system, want.kind == .Invalid && target.kind != .Invalid)
+    if branch.unused && has_lambdas && system == own { c.note_open_end(branch.body, system, branch.t) }
     system.finish()
-    // K2 infers the call with the builder's variables. Nothing was a bound of them when the branch was checked, so the join of the branches is an upper bound, whatever the lambda does later: `add(42)` after a `removeLast()` in the branches of an `if` doesn't fit its Boolean.
-    if is_forced && branch.free is .Some(run) && run.get().joined.any_match({ joined => joined == system }) { run.force(branch.free_at, branch.t, target) }
     let t = system.final(branch.t)
     let is_java_variable = branch.t.kind == .TypeVar && branch.t.is_platform
     let is_unit_branch = is_java_variable && target.kind == .Unit && !branch.unused && system.takes(branch.t, target)
@@ -110,7 +175,7 @@ priv fn CheckerPtr.system_within(c: check.CheckerPtr, branch: check.PendingBranc
     // A `Unit?` is of the class `kotlin.Unit`.
     let unit = if branch.t.is_nullable && !branch.t.is_platform && want.kind == .Invalid { c.unit_or_null(target, types.NULL_TYPE) } else { types.INVALID_TYPE }
     if c.branch_trial(own, branch.t, if unit.kind == .Invalid { target } else { unit }) is .Some((within, _)) { return .Some(within) }
-    if !may_be_joined || branch.free is .Some(_) || !types.Type.same(target, result) { return .None }
+    if !may_be_joined || branch.is_free || !types.Type.same(target, result) { return .None }
     let (joined, _) = c.branch_trial(own, branch.t, c.join_with_known(branch.t, own, result))?
     .Some(joined)
 }

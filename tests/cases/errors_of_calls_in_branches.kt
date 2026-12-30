@@ -1,11 +1,10 @@
 // CASE: wrong calls that end branches
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY JETBRAINS: Main.kt:13:51: RETURN_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:7:33: warning: INFERRED_TYPE_VARIABLE_INTO_EMPTY_INTERSECTION_WARNING
 // ONLY JETBRAINS: Main.kt:8:27: warning: INFERRED_TYPE_VARIABLE_INTO_EMPTY_INTERSECTION_WARNING
 // ONLY JETBRAINS: Main.kt:15:43: warning: INFERRED_TYPE_VARIABLE_INTO_EMPTY_INTERSECTION_WARNING
-// ONLY JETBRAINS: Main.kt:16:49: warning: UNUSED_EXPRESSION
-// ONLY JETBRAINS: Main.kt:16:66: warning: UNUSED_EXPRESSION
 // ONLY OURS: Main.kt:13:69: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:13:88: RETURN_TYPE_MISMATCH
 fun <T> ret(use: (T) -> Unit, make: () -> T): T { val made = make(); use(made); return made }

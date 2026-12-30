@@ -1,0 +1,13 @@
+// A class over Kotlin's collection interfaces whose superclass is no collection: none of its types come from Java.
+@JvmInline value class N(val s: String)
+var log = ""
+class A(val l: MutableList<Int> = mutableListOf()) : MutableList<Int> by l { override fun contains(element: Int): Boolean { log += "c$element"; return l.contains(element) }; override fun remove(element: Int): Boolean { log += "r$element"; return l.remove(element) }; override fun indexOf(element: Int): Int { log += "i$element"; return l.indexOf(element) } }
+class B(val l: MutableList<UInt> = mutableListOf()) : Thread(), MutableList<UInt> by l { override fun contains(element: UInt): Boolean { log += "c$element"; return l.contains(element) }; override fun remove(element: UInt): Boolean { log += "r$element"; return l.remove(element) }; override fun removeAt(index: Int): UInt { log += "a$index"; return l.removeAt(index) } }
+class C(val l: MutableSet<Int?> = mutableSetOf()) : Thread(), MutableSet<Int?> by l { override fun contains(element: Int?): Boolean { log += "c$element"; return l.contains(element) }; override fun remove(element: Int?): Boolean { log += "r$element"; return l.remove(element) } }
+class D(val l: MutableMap<Int, N> = mutableMapOf()) : java.util.Observable(), MutableMap<Int, N> by l { override fun get(key: Int): N? { log += "g$key"; return l[key] }; override fun containsKey(key: Int): Boolean { log += "k$key"; return l.containsKey(key) }; override fun containsValue(value: N): Boolean { log += "v$value"; return l.containsValue(value) }; override fun remove(key: Int): N? { log += "r$key"; return l.remove(key) } }
+fun p(n: String, f: () -> Any?) { log = ""; val r = try { f() } catch (e: Throwable) { e.javaClass.simpleName }; println("$n $r $log") }
+fun any(c: MutableCollection<*>, x: Any?) { @Suppress("UNCHECKED_CAST") val a = c as MutableCollection<Any?>; p("any contains") { a.contains(x) }; p("any remove") { a.remove(x) } }
+fun <T> t(c: MutableCollection<T>, x: T) { p("add") { c.add(x) }; p("contains") { c.contains(x) }; any(c, null); any(c, "s"); p("remove") { c.remove(x) }; p("size") { c.size } }
+fun main() { t(A(), 1); t(B(), 1u); t(C(), 1); t(C(), null)
+  val b: MutableList<UInt> = B(); b.add(3u); p("at") { b.removeAt(0) }; val a: List<Int> = A(); p("index") { a.indexOf(5) }
+  val d: MutableMap<Int, N> = D(); d[1] = N("x"); p("get") { d[1] }; p("key") { d.containsKey(1) }; p("value") { d.containsValue(N("x")) }; @Suppress("UNCHECKED_CAST") val e = d as MutableMap<Any?, Any?>; p("null") { "${e[null]} ${e.containsKey(null)} ${e.containsValue(null)} ${e.remove(null)}" }; p("rm") { d.remove(1) } }

@@ -1,48 +1,97 @@
 /// Sets of slots for locals.
 namespace classfile
 
-/// A bit for each slot. The words can be fewer than the slots need.
+/// A bit for each slot. Slots 0..63 stay inline in `low`; higher slots spill into `extra`.
 @derive(Copy)
-struct Slots { words: arena.Row<u64> = arena.Row {} }
+struct Slots { low: u64 = 0, extra: arena.Buf<u64> = arena.Buf {} }
 
-fn Slots.word(s: Slots, i: u64) -> u64 needs { arena.Memory } { if i < s.words.count.to_u64() { s.words.view()[i] } else { 0 } }
-
-fn Slots.has(s: Slots, slot: u64) -> bool needs { arena.Memory } { s.word(slot / 64) >> slot % 64 & 1 != 0 }
-
-fn Slots.add(mut s: Slots, slot: u64) needs { arena.Memory } {
-    while s.words.count.to_u64() <= slot / 64 { s.words.push(0) }
-    s.words.set((slot / 64).to_i64(), s.words.view()[slot / 64] | 1u64 << slot % 64)
+@inline(always)
+fn Slots.word(s: Slots, i: u64) -> u64 needs { arena.Memory } {
+    if i == 0 { s.low } else if i - 1 < s.extra.count.to_u64() { s.extra.view()[i - 1] } else { 0 }
 }
 
-fn Slots.remove(s: Slots, slot: u64) needs { arena.Memory } {
-    if s.has(slot) { s.words.set((slot / 64).to_i64(), s.words.view()[slot / 64] & ~(1u64 << slot % 64)) }
+@inline(always)
+fn Slots.has(s: Slots, slot: u64) -> bool needs { arena.Memory } {
+    if slot < 64 { (s.low >> slot) & 1 != 0 } else { (s.word(slot >> 6) >> (slot & 63)) & 1 != 0 }
+}
+
+fn Slots.add(mut s: Slots, slot: u64) needs { arena.Memory } {
+    if slot < 64 {
+        s.low |= 1u64 << slot
+        return
+    }
+    let idx = (slot >> 6) - 1
+    while s.extra.count.to_u64() <= idx { s.extra.push(0) }
+    s.extra.set(idx.to_i64(), s.extra.view()[idx] | (1u64 << (slot & 63)))
+}
+
+fn Slots.remove(mut s: Slots, slot: u64) needs { arena.Memory } {
+    if slot < 64 {
+        s.low &= ~(1u64 << slot)
+        return
+    }
+    let idx = (slot >> 6) - 1
+    if idx < s.extra.count.to_u64() { s.extra.set(idx.to_i64(), s.extra.view()[idx] & ~(1u64 << (slot & 63))) }
 }
 
 /// The same slots in a set of its own.
-fn Slots.copy_of(s: Slots) -> Slots needs { arena.Memory } { Slots { words: arena.Row.of(s.words.view()) } }
+fn Slots.copy_of(s: Slots) -> Slots needs { arena.Memory } {
+    Slots { low: s.low, extra: if s.extra.count == 0 { arena.Buf {} } else { arena.Buf.of(s.extra.view()) } }
+}
+
+/// Replaces `s` with the contents of `other`, reusing `s.extra` when present.
+fn Slots.assign(mut s: Slots, other: Slots) needs { arena.Memory } {
+    s.low = other.low
+    s.extra.truncate(0)
+    if other.extra.count > 0 { s.extra.append(other.extra.view()) }
+}
 
 /// The slots below one, as a set of its own.
 fn Slots.below(s: Slots, end: u64) -> Slots needs { arena.Memory } {
-    let lower = Slots {}
-    for i in 0..std.num.min(s.words.count.to_u64(), (end + 63) / 64) { lower.words.push(if i < end / 64 { s.word(i) } else { s.word(i) & (1u64 << end % 64) - 1 }) }
-    lower
+    if end == 0 { return Slots {} }
+    if end < 64 { return Slots { low: s.low & ((1u64 << end) - 1) } }
+    if end == 64 || s.extra.count == 0 { return Slots { low: s.low } }
+    let words = std.num.min(s.extra.count.to_u64(), (end - 64 + 63) / 64)
+    let extra = arena.Buf.with_room<u64>(words.to_i64())
+    for i in 0..words {
+        let w = s.extra.view()[i]
+        let rem = end - 64 - i * 64
+        extra.push(if rem >= 64 { w } else { w & ((1u64 << rem) - 1) })
+    }
+    Slots { low: s.low, extra: extra }
 }
 
 /// The slots that are in one of two sets, as a set of its own.
 fn Slots.or(a: Slots, b: Slots) -> Slots needs { arena.Memory } {
-    let all = Slots {}
-    for i in 0..std.num.max(a.words.count.to_u64(), b.words.count.to_u64()) { all.words.push(a.word(i) | b.word(i)) }
-    all
+    let low = a.low | b.low
+    let n = std.num.max(a.extra.count.to_u64(), b.extra.count.to_u64())
+    if n == 0 { return Slots { low: low } }
+    let extra = arena.Buf.with_room<u64>(n.to_i64())
+    for i in 0..n { extra.push(a.word(i + 1) | b.word(i + 1)) }
+    Slots { low: low, extra: extra }
 }
 
 /// Takes the slots out that aren't in another set.
-fn Slots.keep_only(s: Slots, other: Slots) needs { arena.Memory } { for i in 0..s.words.count.to_u64() { s.words.set(i.to_i64(), s.word(i) & other.word(i)) } }
+fn Slots.keep_only(mut s: Slots, other: Slots) needs { arena.Memory } {
+    s.low &= other.low
+    for i in 0..s.extra.count.to_u64() { s.extra.set(i.to_i64(), s.extra.view()[i] & other.word(i + 1)) }
+}
 
 /// Takes the slots out that are in another set.
-fn Slots.leave_out(s: Slots, other: Slots) needs { arena.Memory } { for i in 0..s.words.count.to_u64() { s.words.set(i.to_i64(), s.word(i) & ~other.word(i)) } }
+fn Slots.leave_out(mut s: Slots, other: Slots) needs { arena.Memory } {
+    s.low &= ~other.low
+    for i in 0..s.extra.count.to_u64() { s.extra.set(i.to_i64(), s.extra.view()[i] & ~other.word(i + 1)) }
+}
 
 /// Whether it has all slots of another set.
 fn Slots.covers(s: Slots, other: Slots) -> bool needs { arena.Memory } {
-    for i in 0..other.words.count.to_u64() { if other.word(i) & ~s.word(i) != 0 { return false } }
+    if other.low & ~s.low != 0 { return false }
+    for i in 0..other.extra.count.to_u64() { if other.extra.view()[i] & ~s.word(i + 1) != 0 { return false } }
     true
+}
+
+/// Recycles any spilled word buffer. Idempotent.
+fn Slots.dispose(mut s: Slots) needs { arena.Memory } {
+    s.low = 0
+    s.extra.free()
 }

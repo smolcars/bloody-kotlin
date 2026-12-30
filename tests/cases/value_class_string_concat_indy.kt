@@ -19,6 +19,17 @@ fun <T : BoxInt> tInt(t: T) = "x=$t"
 fun <T : BoxAny> tAny(t: T) = "x=$t"
 fun <T : Named> tNamed(t: T) = "x=$t"
 fun <T> tUnbounded(t: T) = "x=$t"
+fun <T> gid(x: T): T = x
+class GenBox<T>(val v: T)
+class Bs<T : Size>(val t: T) { fun g() = "x=${this.t}" }
+inline fun <reified T> showReified(v: BoxInt) = "r=${v as T}"
+fun <T> showNonReified(v: BoxInt) = "nr=${v as T}"
+fun <T : Size> tVararg(vararg t: T) = "x=${t[0]}"
+fun <T : Size> tArray(t: Array<T>) = "x=${t[0]}"
+fun <T : Size> tNullBang(t: T?) = "x=${t!!}"
+fun <T : Size> tJoin(vararg t: T) = t.joinToString { "i=$it" }
+fun <T : Size> tCapture(t: T): String { val fn: () -> String = { "c=$t" }; return fn() }
+fun <T : Size> tParamLambda(t: T): String { val fn: (T) -> String = { "p=$it" }; return fn(t) }
 fun mkName(): Name = Name("m")
 fun mkSize(): Size = Size(2.0)
 
@@ -87,6 +98,34 @@ fun main() {
     println("tAny: ${tAny(ba)}")
     println("tNamed: ${tNamed(name)}")
     println("tUnbounded: ${tUnbounded(name)}")
+    println("reified Any: ${showReified<Any>(bi)}")
+    println("reified String: " + try { showReified<String>(bi) } catch (e: ClassCastException) { "cce" })
+    println("nonReified Any: ${showNonReified<Any>(bi)}")
+    val ln = listOf(name)
+    val fn: () -> Name = { name }
+    val an: Any = name
+    println("list as Any: x=${ln[0] as Any}")
+    println("first as Any?: x=${ln.first() as Any?}")
+    println("genBox as Any: x=${GenBox(name).v as Any}")
+    println("gid as Any: x=${gid(name) as Any}")
+    println("let as Any: x=${name.let { it } as Any}")
+    println("fn as Any: x=${fn() as Any}")
+    println("smartCast as Any: " + if (an is Name) "x=${an as Any}" else "")
+    println("list as Any toString: x=${(ln[0] as Any).toString()}")
+    println("tVararg: ${tVararg(size)}")
+    println("tArray: ${tArray(arrayOf(size))}")
+    println("tNullBang: ${tNullBang(size)}")
+    println("tJoin: ${tJoin(size)}")
+    println("tCapture: ${tCapture(size)}")
+    println("tParamLambda: ${tParamLambda(size)}")
+    println("Bs: ${Bs(size).g()}")
+    println("notNull as Any?: x=${(name as Any?)!!}")
+    println("nn notNull as Any?: x=${(nn as Any?)!!}")
+    println("nnull notNull as Any?: " + try { "x=${(nnull as Any?)!!}" } catch (e: NullPointerException) { "npe" })
+    println("sn notNull as Any?: x=${(sn as Any?)!!}")
+    println("sn!! as Any: x=${sn!! as Any}")
+    println("nn!! as Any: x=${nn!! as Any}")
+    println("notNull as Name?: x=${(name as Name?)!!}")
 }
 
 // CASE: builder18

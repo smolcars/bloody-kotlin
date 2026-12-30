@@ -329,7 +329,7 @@ priv fn GenPtr.push_argument(g: codegen.GenPtr, it: ConcatItem) -> arena.Bytes n
         g.text(text.view())
         return arena.text("Ljava/lang/String;")
     }
-    let from_param = t.is_param() || it is .Value { x, .. } && is_from_param(g.get().shared.get().opts.param_exprs, x)
+    let from_param = t.is_param() || it is .Value { x, .. } && is_from_param(g, x)
     if types.unboxed(t) && !from_param {
         g.push_item(it, t)
         g.show_value(t)
@@ -340,10 +340,13 @@ priv fn GenPtr.push_argument(g: codegen.GenPtr, it: ConcatItem) -> arena.Bytes n
         return arena.text("Lkotlin/Unit;")
     }
     if it is .Value { x, .. } | .Shown { x, .. } {
-        if unwrapped_value_cast(x) is .Some(inner) {
+        if unwrapped_value_cast(x) is .Some((inner, check_null)) {
             let inner_t = type_of(inner)
             g.expr_as(inner, inner_t)
-            return descriptor_of(inner_t)
+            let uncast = g.uncast_erased()
+            let result_desc = if uncast is .Some(erased) { descriptor_of(erased) } else { descriptor_of(inner_t) }
+            if check_null && is_reference(result_desc.view()) { g.check_not_null_value() }
+            return result_desc
         }
         if generic_result(x) is .Some(result) {
             // kotlinc doesn't cast or unbox it.
@@ -353,27 +356,55 @@ priv fn GenPtr.push_argument(g: codegen.GenPtr, it: ConcatItem) -> arena.Bytes n
     }
     let shown = shown_type(t)
     g.push_item(it, unchecked(shown))
+    if from_param && g.uncast_erased() is .Some(erased) { return descriptor_of(erased) }
     descriptor_of(types.erase(shown))
 }
 
-/// Whether `x` (or the expression inside a checker conversion wrapper) originally had a type parameter bounded by a value class.
-priv fn is_from_param(param_exprs: arena.Table<syntax.Node, bool>, x: syntax.Node) -> bool needs { arena.Memory } {
+/// Checks that the reference on top of the stack isn't null (leaving it on the stack), as for `!!`.
+priv fn GenPtr.check_not_null_value(g: codegen.GenPtr) needs { arena.Memory } {
+    g.op(jvm.DUP)
+    if g.get().shared.get().opts.stdlib {
+        g.call_intrinsic("checkNotNull", "(Ljava/lang/Object;)V")
+    } else {
+        let present = classfile.Label.new()
+        g.branch(jvm.IFNONNULL, present)
+        g.throw_npe()
+        g.place(present)
+    }
+}
+
+/// Whether `x` (or the expression inside a checker conversion wrapper) originally had a type parameter bounded by a value class,
+/// and wasn't received boxed as a parameter of a non-inlined lambda.
+priv fn is_from_param(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    let param_exprs = g.get().shared.get().opts.param_exprs
     let cur = x
     loop {
-        if param_exprs.get(cur) { return true }
+        if param_exprs.get(cur) {
+            if syntax.node(cur) is .Ident(id) && id.get().sym is .Some(v) && g.get().lam is .Some(frame) && frame.get().boxed_params is .Some(boxed) && boxed.get(v) { return false }
+            return true
+        }
         cur = converted_from(cur) ?? { return false }
     }
 }
 
-/// The unboxed value-class expression beneath one or more upcasts `x as T`, for `StringConcatFactory` on Java 9+.
-/// kotlinc drops such upcasts and passes the underlying value directly without boxing or calling `toString-impl`.
-priv fn unwrapped_value_cast(x: syntax.Node) -> Option<syntax.Node> needs { arena.Memory } {
+/// The unboxed value-class expression beneath one or more upcasts `x as T` (optionally wrapped in `!!`), for `StringConcatFactory` on Java 9+.
+/// kotlinc drops such non-reified upcasts and passes the underlying value directly without boxing or calling `toString-impl`.
+/// The second element says whether a null check is still needed for an outer `!!`.
+priv fn unwrapped_value_cast(x: syntax.Node) -> Option<(syntax.Node, bool)> needs { arena.Memory } {
     let targets: Vec<types.Type> = []
     let cur = x
+    let check_null = false
+    loop {
+        let node = converted_from(cur) ?? cur
+        let .NotNull(nn) = syntax.node(node) else { break }
+        check_null = true
+        cur = nn.get().x
+    }
     loop {
         let node = converted_from(cur) ?? cur
         let .As(a) = syntax.node(node) else { break }
         if a.get().safe { return .None }
+        if a.get().target.is_param() && a.get().target.param().get().reified { return .None }
         targets.push(a.get().target)
         cur = a.get().x
     }
@@ -381,7 +412,7 @@ priv fn unwrapped_value_cast(x: syntax.Node) -> Option<syntax.Node> needs { aren
     let inner_t = type_of(cur)
     if !types.unboxed(inner_t) { return .None }
     if !targets.all({ target => value_subtype(inner_t, target) }) { return .None }
-    .Some(cur)
+    .Some((cur, check_null))
 }
 
 /// Pushes an item as a type.
@@ -440,7 +471,7 @@ priv fn generic_call_result(c: Option<syntax.CallPtr>) -> Option<types.Type> nee
     let sym = c.get().sym ?? { return .None }
     if c.get().ctor.is_some() || c.get().builtin != .None || c.get().sam { return .None }
     let result = sym.get().ret
-    if !result.is_param() || types.held_as(result).is_primitive() { return .None }
+    if !result.is_param() || types.held_as(result).is_primitive() || types.unboxed(result) { return .None }
     if syntax.node(c.get().fun) is .Member(m) && m.get().safe { return .None }
     let erased = types.erase(types.jvm_ret(sym))
     if is_reference(desc(erased).view()) { .Some(erased.nullable()) } else { .None }
@@ -456,7 +487,7 @@ priv fn generic_getter_result(x: syntax.MemberPtr) -> Option<types.Type> needs {
     } else if property is .Some(property) && property.get().owner.is_some() && types.getter_type(property).is_param() {
         result = types.getter_type(property)
     }
-    if result.kind == .Invalid { return .None }
+    if result.kind == .Invalid || types.held_as(result).is_primitive() || types.unboxed(result) { return .None }
     let boxed = types.erase(result).nullable()
     if is_reference(desc(boxed).view()) { .Some(boxed) } else { .None }
 }
@@ -488,9 +519,16 @@ priv fn add_items(mut items: Vec<ConcatItem>, x: syntax.Node) needs { arena.Memo
             return
         }
         .Call(call) => if concat_receiver(call) is .Some(receiver) {
-            if call.get().builtin != .StrPlus && (call.get().builtin == .ToString && type_of(receiver).is_platform || types.unboxed(type_of(receiver))) {
-                items.push(.Shown { x: receiver, t: type_of(receiver) })
-                return
+            if call.get().builtin != .StrPlus {
+                let recv_t = type_of(receiver)
+                if recv_t.is_platform && types.unboxed(recv_t) {
+                    items.push(.Value { x, t: type_of(x) })
+                    return
+                }
+                if call.get().builtin == .ToString && recv_t.is_platform || types.unboxed(recv_t) {
+                    items.push(.Shown { x: receiver, t: recv_t })
+                    return
+                }
             }
             add_items(mut items, receiver)
             if call.get().builtin == .StrPlus { add_items(mut items, call.get().args.at(0)) }

@@ -1,7 +1,9 @@
+// CASE: renamed_fields
 import kotlin.reflect.KProperty
 
 interface I { fun f(): Int = 7 }
 class D { operator fun getValue(t: Any?, p: KProperty<*>) = "prop:${p.name}" }
+class D2(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = "$v:${p.name}" }
 
 class PrivateBesideConst {
     private val x = 1
@@ -47,15 +49,65 @@ class Deleg(i: I) : I by i {
     fun check() = "${`$$delegate_0`}:${f()}"
 }
 
+class DelegJvm(i: I) : I by i {
+    @JvmField val `$$delegate_0`: I = i
+    fun check() = "${`$$delegate_0`.f()}:${f()}"
+}
+
 class DelegByProp(val x: I) : I by x {
     fun check() = "${x.f()}:${f()}:${DelegByProp.x}"
     companion object { const val x = 99 }
+}
+
+class DelegByDollarProp(val `$$x`: I) : I by `$$x` {
+    fun check() = "${`$$x`.f()}:${f()}:${DelegByDollarProp.`$$x`}"
+    companion object { const val `$$x` = 1 }
 }
 
 class DelegProp {
     val `$$delegatedProperties` = "dp"
     val p: String by D()
     fun check() = "${`$$delegatedProperties`}:$p"
+}
+
+class DelegPropJvm {
+    @JvmField val `$$delegatedProperties`: String = "dpj"
+    val p: String by D()
+    fun check() = "${`$$delegatedProperties`}:$p"
+}
+
+class Extd {
+    val String.x by D2("se")
+    val Int.x by D2("ie")
+    fun check() = "${"a".x}:${1.x}:${Extd.x}"
+    companion object { val x by D2("c") }
+}
+
+class Extd2 {
+    val String.x by D2("se")
+    val x by D2("m")
+    fun check() = "${"a".x}:$x:${Extd2.x}"
+    companion object { val x by D2("c") }
+}
+
+class InternalLateinit {
+    internal lateinit var x: String
+    fun check() = "$x:${InternalLateinit.x}"
+    companion object { internal lateinit var x: String }
+}
+
+class PrivateSetLateinit {
+    lateinit var x: String
+        private set
+    fun init(v: String) { x = v }
+    fun check() = "$x:${PrivateSetLateinit.x}"
+    companion object { lateinit var x: String }
+}
+
+class DiffDescLateinit {
+    lateinit var x: String
+    fun check() = "$x:${DiffDescLateinit.x}"
+    companion object { lateinit var x: CharSequence }
 }
 
 @JvmInline value class ValueBesideConst(val x: Int) {
@@ -73,8 +125,53 @@ fun main() {
     val jf = Outer().InnerJvmField()
     println("${jf.`this$0`}:${jf.check()}")
     println(Deleg(object : I {}).check())
+    println(DelegJvm(object : I { override fun f() = 11 }).check())
     println(DelegByProp(object : I {}).check())
+    println(DelegByDollarProp(object : I { override fun f() = 13 }).check())
     println(DelegProp().check())
+    println(DelegPropJvm().check())
+    println(Extd().check())
+    println(Extd2().check())
+    val il = InternalLateinit()
+    il.x = "inst"
+    InternalLateinit.x = "comp"
+    println(il.check())
+    val psl = PrivateSetLateinit()
+    psl.init("ps")
+    PrivateSetLateinit.x = "comp2"
+    println(psl.check())
+    val ddl = DiffDescLateinit()
+    ddl.x = "str"
+    DiffDescLateinit.x = "cs"
+    println(ddl.check())
     val v: Any = ValueBesideConst(5)
     println("${(v as ValueBesideConst).read()}:$v")
+}
+
+// CASE: clash_lateinit
+// REJECT: platform declaration clash
+class ClashLateinit {
+    lateinit var x: String
+    companion object { lateinit var x: String }
+}
+
+// CASE: clash_jvmfield_lateinit
+// REJECT: platform declaration clash
+class ClashJvmFieldLateinit {
+    @JvmField val x: String = ""
+    companion object { lateinit var x: String }
+}
+
+// CASE: clash_lateinit_const
+// REJECT: platform declaration clash
+class ClashLateinitConst {
+    lateinit var x: String
+    companion object { const val x: String = "" }
+}
+
+// CASE: clash_protected_lateinit
+// REJECT: platform declaration clash
+open class ClashProtectedLateinit {
+    protected lateinit var x: String
+    companion object { lateinit var x: String }
 }

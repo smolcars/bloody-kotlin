@@ -7,6 +7,14 @@
     fun pub(): String = "pub"
     private fun priv(): String = "priv"
     fun callPriv(): String = priv()
+    inline fun inl(): Int = 42
+    operator fun plus(x: Int): Int = s.length + x
+    operator fun plus(other: Name): String = s + other.s
+    operator fun invoke(): String = "inv:$s"
+    operator fun unaryMinus(): String = "-$s"
+    operator fun not(): Boolean = s.isEmpty()
+    operator fun compareTo(other: Name): Int = s.compareTo(other.s)
+    operator fun contains(x: Int): Boolean = s.length == x
     override fun toString() = "Name($s)"
 }
 @JvmInline value class NName(val s: String?) {
@@ -46,7 +54,21 @@ fun main() {
     step("val .extPropNull") { val name = J.get<Name>(); name.extPropNull }
     step("val .mutProp set") { val name = J.get<Name>(); name.mutProp = "x"; "ok" }
     step("val .s as String?") { val name = J.get<Name>(); val s: String? = name.s; s }
+    step("val .inl") { val name = J.get<Name>(); name.inl() }
+    step("val + 1") { val name = J.get<Name>(); name + 1 }
+    step("val + Name") { val name = J.get<Name>(); name + Name("a") }
+    step("val ()") { val name = J.get<Name>(); name() }
+    step("val -") { val name = J.get<Name>(); -name }
+    step("val !") { val name = J.get<Name>(); !name }
+    step("val <") { val name = J.get<Name>(); name < Name("a") }
+    step("val in") { val name = J.get<Name>(); 1 in name }
+    step("val tpl toString") { val name = J.get<Name>(); "x${name.toString()}" }
+    step("val plus toString") { val name = J.get<Name>(); "x" + name.toString() }
+    step("val single toString") { val name = J.get<Name>(); "${name.toString()}" }
+    step("val tpl raw") { val name = J.get<Name>(); "x$name" }
     step("non-null .s") { val name = J.same(Name("hi")); name.s }
+    step("non-null .inl") { val name = J.same(Name("hi")); name.inl() }
+    step("non-null ops") { val name = J.same(Name("hi")); "${name + 1}:${name()}:${-name}:${!name}:${name < Name("z")}:${2 in name}:${"x${name.toString()}"}" }
     step("nname .s") { val n = J.get<NName>(); n.s }
     step("size .v") { val sz = J.get<Size>(); sz.v }
 }

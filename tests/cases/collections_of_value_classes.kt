@@ -6,6 +6,9 @@ class LocalL : ArrayList<Name>()
 class SubU : LibU() {
     override fun removeAt(index: Int): UInt = super.removeAt(index)
 }
+open class OverloadU : ArrayList<UInt>() {
+    open fun addAll(items: Collection<String>, flag: Boolean) = flag
+}
 class OwnList : AbstractMutableList<UInt>() {
     private val backing = mutableListOf<UInt>()
     override val size: Int get() = backing.size
@@ -54,6 +57,11 @@ fun main() {
     ll.add(Name("x"))
     ll.add(Name("y"))
     println("LibL: ${ll.removeAt(0)} $ll")
+
+    val ou = OverloadU()
+    println("OverloadU: ${ou.addAll(listOf("a"), true)}")
+    val sig = OverloadU::class.java.getMethod("addAll", Collection::class.java, Boolean::class.javaPrimitiveType).genericParameterTypes[0].typeName
+    println("OverloadU sig: $sig")
 }
 // FILE: lib/l/Lib.kt
 package l

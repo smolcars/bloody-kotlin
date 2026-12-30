@@ -62,14 +62,19 @@ import lib.*
 fun main() { println(ofObject(true, arrayOf(1), arrayOf(2.5)).get()) }
 // CASE: a suspend lambda in a private function
 // LIBRARY: friend
-// KNOWN BUG: jetbrains then ours: IllegalAccessError
-// KNOWN BUG: ours then ours: IllegalAccessError
 // FILE: lib/lib.kt
 package lib
 import hidden.*
 private inline fun privateSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>): suspend () -> Int = { first(flag, a, b) }
 internal inline fun ofSuspend(flag: Boolean, a: Array<Int>, b: Array<Number>) = privateSuspend(flag, a, b)
+private inline fun privateLambda(n: Int): () -> Int = { n + 1 }
+internal inline fun ofLambda(n: Int) = privateLambda(n)
+private inline fun privateConst(): () -> Int = { 42 }
+internal inline fun ofConst() = privateConst()
 // FILE: Main.kt
 import kotlin.coroutines.*
 import lib.*
-fun main() = ofSuspend(true, arrayOf(1), arrayOf(2.5)).startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
+fun main() {
+    println("${ofLambda(1)()}:${ofConst()()}")
+    ofSuspend(true, arrayOf(1), arrayOf(2.5)).startCoroutine(Continuation(EmptyCoroutineContext) { println(it) })
+}

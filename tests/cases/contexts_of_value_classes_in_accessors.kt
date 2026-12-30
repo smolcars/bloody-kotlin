@@ -1,0 +1,50 @@
+// A context parameter of a type parameter arrives boxed in the accessors that override those of the supertype, also where their names are the same.
+// FILE: lib/Lib.kt
+package l
+@JvmInline value class V(val v: Any?)
+@JvmInline value class S(val v: String)
+interface B<T> { context(t: T) var p: String; context(t: T) val T.x: T; context(t: T, u: T) val q: String; context(t: T) fun f(): String; context(n: Int, t: T) var r: T }
+abstract class A<T> { context(t: T) open var p: String get() = "A$t"; set(x) { println("set$t$x") } }
+open class LV : B<V> { var s = ""
+  context(t: V) override var p: String get() = "g${t.v}$s"; set(x) { s = x + t.v }
+  context(t: V) override val V.x: V get() = if (t.v == null) this else t
+  context(t: V, u: V) override val q: String get() = "${t.v}${u.v}"
+  context(t: V) override fun f() = "f${t.v}"
+  var h = V("h"); context(n: Int, t: V) override var r: V get() = if (n == 1) t else h; set(x) { h = if (n == 1) t else x } }
+// FILE: Main.kt
+import l.*
+class CR : B<Result<String>> { var s = ""
+  context(t: Result<String>) override var p: String get() = "g${t.getOrNull()}$s"; set(x) { s = x + t.getOrNull() }
+  context(t: Result<String>) override val Result<String>.x: Result<String> get() = if (t.isSuccess) this else t
+  context(t: Result<String>, u: Result<String>) override val q: String get() = "${t.getOrNull()}${u.getOrNull()}"
+  context(t: Result<String>) override fun f() = "f${t.getOrNull()}"
+  var h: Result<String> = Result.success("h"); context(n: Int, t: Result<String>) override var r: Result<String> get() = if (n == 1) t else h; set(x) { h = if (n == 1) t else x } }
+class CV : B<V> { var s = ""
+  context(t: V) override var p: String get() = "g${t.v}$s"; set(x) { s = x + t.v }
+  context(t: V) override val V.x: V get() = if (t.v == null) this else t
+  context(t: V, u: V) override val q: String get() = "${t.v}${u.v}"
+  context(t: V) override fun f() = "f${t.v}"
+  var h = V("h"); context(n: Int, t: V) override var r: V get() = if (n == 1) t else h; set(x) { h = if (n == 1) t else x } }
+class AV : A<V>() { context(t: V) override var p: String get() = super.p + t.v; set(x) { super.p = x + t.v } }
+class AR : A<Result<String>>() { context(t: Result<String>) override var p: String get() = super.p + t.getOrNull(); set(x) { super.p = x + t.getOrNull() } }
+open class M1 : A<V>() { context(t: V) override var p: String get() = "m" + t.v; set(x) { println(x + t.v) } }
+class M2 : M1() { context(t: V) override var p: String get() = "n" + t.v + super.p; set(x) { super.p = "n$x" } }
+fun <T> go(b: B<T>, t: T, u: T) { with(b) { context(t) { println(b.p); b.p = "x"; println(b.p); println(f()); println(u.x); println(q); context(7) { println(r); r = u; println(r) }; context(1) { println(r); r = u; println(r) } } } }
+fun <T> ga(a: A<T>, t: T) { with(a) { context(t) { println(p); p = "y" } } }
+fun main() { go(CS(), S("a"), S("b")); go(LV(), V("a"), V("b")); go(Sub(), V("a"), V("b")); go(By(CV()), V("a"), V("b"))
+  val j: P = Joined(); context(V("j")) { println(j.p); j.p = "x"; println(j.p) }
+  go(CR(), Result.success("a"), Result.success("b")); go(CV(), V("a"), V("b"))
+  ga(AV(), V("k")); ga(AR(), Result.success("r")); ga(M1(), V("1")); ga(M2(), V("2")); ga(object : A<V>() {}, V("o"))
+  val c = CR(); context(Result.success("z")) { c.p = "1"; println(c.p) }; val d = CV(); context(V("z")) { d.p = "1"; println(d.p) }
+}
+class CS : B<S> { var s = ""
+  context(t: S) override var p: String get() = "g${t.v}$s"; set(x) { s = x + t.v }
+  context(t: S) override val S.x: S get() = t
+  context(t: S, u: S) override val q: String get() = "${t.v}${u.v}"
+  context(t: S) override fun f() = "f${t.v}"
+  var h = S("h"); context(n: Int, t: S) override var r: S get() = if (n == 1) t else h; set(x) { h = if (n == 1) t else x } }
+class Sub : LV() { context(t: V) override var p: String get() = "sub${t.v}" + super.p; set(x) { super.p = "sub$x" } }
+class By(b: B<V>) : B<V> by b
+interface P { context(t: V) var p: String }
+open class Has { var s = ""; context(t: V) open var p: String get() = "has${t.v}$s"; set(x) { s = x + t.v } }
+class Joined : Has(), P

@@ -10,4 +10,5 @@ fun main() { val f: (String) -> Unit = { println(it) }; listOf(1).stream().forEa
 fun main() { val g: (String) -> Boolean = { true }; mutableListOf(1).removeIf(g) }
 // CASE: a function of a Stream whose result is inferred
 // REJECT: cannot infer type
+// REJECT: type mismatch
 fun main() { val h: (String) -> Int = { 1 }; println(listOf(1).stream().map(h).count()) }

@@ -15,6 +15,8 @@ struct MemberOrigin {
     is_setter: bool = false
     /// The Java method that overrides a member of a Kotlin class above it.
     through: Option<types.FunSymPtr> = .None
+    /// Whether it is the form with boxes that `@JvmExposeBoxed` makes. There are none before `expose_boxed`.
+    is_boxed: bool = false
     /// Where kotlinc reports it.
     position: syntax.Pos = syntax.Pos {}
 }
@@ -35,6 +37,21 @@ priv fn declared(signature: arena.Bytes, origin: MemberOrigin, is_static: bool, 
 
 priv fn added(signature: arena.Bytes, at: syntax.Pos, is_static: bool) -> checks.JvmMember<MemberOrigin> needs { arena.Memory } {
     checks.JvmMember<MemberOrigin> { signature: signature.to_str(), origin: MemberOrigin { position: at }, is_static: is_static, is_added: true }
+}
+
+/// Adds the form with boxes that the function of `origin` has for Java if it has an `exposure`. kotlinc reports it `at` the keyword of the declaration.
+priv fn add_boxed(exposure: Option<types.ExposurePtr>, f: types.FunSymPtr, origin: MemberOrigin, at: syntax.Pos, is_static: bool, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { arena.Memory } {
+    let exposure = exposure ?? { return }
+    let descriptor = check.jvm_desc(types.boxed_form(f, exposure.get().name))
+    if descriptor.is_empty() { return }
+    let form = added(exposure.get().name.concat(descriptor), at, is_static)
+    form.origin = MemberOrigin { is_boxed: true, position: at, ..origin }
+    found.push(form)
+}
+
+/// The keyword of the property `p`, or the `accessor` if that is written behind it.
+priv fn keyword_of(p: types.VarSymPtr, accessor: syntax.Pos) -> syntax.Pos needs { arena.Memory } {
+    if syntax.node(p.get().decl) is .PropDecl(d) && check.before(accessor, d.get().p) { d.get().p } else { accessor }
 }
 
 /// The descriptor of the method `f`, as `member_desc`, or "" if its receiver, a context parameter or a parameter has no JVM type,
@@ -100,6 +117,7 @@ fn CheckerPtr.members_of_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> V
             // The generated copy. A declared copy(vararg x: Int) clashes with that of data class D(val x: IntArray).
             let descriptor = check.jvm_desc(f)
             if !descriptor.is_empty() { found.push(declared(types.instance_jvm(f).concat(descriptor), MemberOrigin { function: .Some(f), position: name }, false, false)) }
+            add_boxed(f.get().exposed, f, MemberOrigin { function: .Some(f), position: name }, name, false, mut found)
             // All its parameters have default values.
             add_defaults_method(f, .Some(class), false, name, mut found)
         }
@@ -109,6 +127,7 @@ fn CheckerPtr.members_of_class(c: check.CheckerPtr, d: syntax.ClassDeclPtr) -> V
                 if f.get().decl.is_some() { continue }
                 let descriptor = check.jvm_desc(f)
                 if !descriptor.is_empty() { found.push(declared(types.instance_jvm(f).concat(descriptor), MemberOrigin { function: .Some(f), position: name }, false, false)) }
+                add_boxed(f.get().exposed, f, MemberOrigin { function: .Some(f), position: name }, name, false, mut found)
             }
         }
     }
@@ -145,7 +164,7 @@ fn members_of_value_class(class: types.ClassSymPtr, own: [checks.JvmMember<Membe
     let value = class.get().underlying ?? { return found }
     let of_value = types.desc(value.get().type)
     for member in own {
-        if member.is_field {
+        if member.is_field || member.origin.is_boxed {
             found.push(member.clone())
             continue
         }
@@ -253,7 +272,7 @@ fn CheckerPtr.static_copies(c: check.CheckerPtr, companion: types.ClassSymPtr) -
                 let modifiers = p.modifiers()
                 let has_getter = has_jvm_static(modifiers) || modifiers.find(arena.text("get"), arena.text("JvmStatic")).is_some()
                 let has_setter = has_jvm_static(modifiers) || modifiers.find(arena.text("set"), arena.text("JvmStatic")).is_some()
-                if !has_getter && !has_setter || p.get().modifiers.visibility == syntax.PRIVATE { continue }
+                if !has_getter && !has_setter { continue }
                 let accessors: Vec<checks.JvmMember<MemberOrigin>> = []
                 if p.get().recv.is_none() {
                     if p.get().sym is .Some(sym) { add_property(sym, false, accessor_places(p, true), mut accessors) }
@@ -292,7 +311,9 @@ priv fn CheckerPtr.add_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, class
     let is_static = class.is_none() || f.get().static
     // kotlinc reports a companion block's static at its fun keyword, without annotations and modifiers.
     let at = if f.get().companion_block { d.get().p } else { d.modifiers().start(d.get().p) }
-    found.push(declared(exposed_name(d, f).concat(descriptor), MemberOrigin { function: .Some(f), position: at }, is_static, d.get().modifiers.visibility == syntax.PRIVATE))
+    let origin = MemberOrigin { function: .Some(f), position: at }
+    found.push(declared(exposed_name(d, f).concat(descriptor), origin, is_static, d.get().modifiers.visibility == syntax.PRIVATE))
+    add_boxed(f.get().exposed, f, origin, d.get().p, is_static, mut found)
     // An interface and a value class have no overloads.
     if class is .Some(class) && (class.get().interface || class.get().value) { return }
     let versions = Map.new<str, bool>()
@@ -302,6 +323,7 @@ priv fn CheckerPtr.add_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, class
             let descriptor = check.jvm_desc(overload)
             if descriptor.is_empty() { continue }
             found.push(added(exposed_name(d, overload).concat(descriptor), at, is_static))
+            if types.boxes_values(overload) { add_boxed(f.get().exposed, overload, origin, d.get().p, is_static, mut found) }
             versions.insert(descriptor.to_str(), true)
         }
     }
@@ -315,6 +337,7 @@ priv fn CheckerPtr.add_function(c: check.CheckerPtr, d: syntax.FunDeclPtr, class
         // Not one that is a version's overload, which kotlinc writes instead (CONFLICT_VERSION_AND_JVM_OVERLOADS_ANNOTATION).
         if descriptor.is_empty() || versions.contains(descriptor.to_str()) { continue }
         found.push(added(exposed_name(d, overload).concat(descriptor), at, is_static))
+        if types.boxes_values(overload) { add_boxed(f.get().exposed, overload, origin, d.get().p, is_static, mut found) }
     }
 }
 
@@ -419,12 +442,17 @@ priv fn add_property(p: types.VarSymPtr, is_private: bool, places: AccessorPlace
     let is_in_companion = if p.get().owner is .Some(owner) { owner.get().companion_of.is_some() } else { true }
     if types.desc(types.getter_type(p)) is .Some(of_getter) && !p.get().getter_private {
         let signature = types.instance_getter_jvm(p).concat(start).concat(arena.text(")")).concat(of_getter)
-        found.push(declared(signature, MemberOrigin { property: .Some(p), position: places.getter }, p.get().static_getter && !is_in_companion, is_private))
+        let (origin, is_static) = (MemberOrigin { property: .Some(p), position: places.getter }, p.get().static_getter && !is_in_companion)
+        found.push(declared(signature, origin, is_static, is_private))
+        add_boxed(p.get().exposed_getter, types.FunSymPtr.new_(types.FunSym { contexts: p.get().contexts, ret: types.getter_type(p) }), origin, keyword_of(p, places.getter), is_static, mut found)
     }
     if !p.get().mutable || p.get().setter_private { return }
     if types.param_desc(types.field_type(p)) is .Some(of_value) {
         let signature = types.instance_setter_jvm(p).concat(start).concat(of_value).concat(arena.text(")V"))
-        found.push(declared(signature, MemberOrigin { property: .Some(p), is_setter: true, position: places.setter }, p.get().static_setter && !is_in_companion, is_private))
+        let (origin, is_static) = (MemberOrigin { property: .Some(p), is_setter: true, position: places.setter }, p.get().static_setter && !is_in_companion)
+        found.push(declared(signature, origin, is_static, is_private))
+        let setter = types.FunSym { params: arena.Row.of<types.VarSymPtr>([new_value_parameter(types.field_type(p))]), contexts: p.get().contexts, ret: types.UNIT_TYPE }
+        add_boxed(p.get().exposed_setter, types.FunSymPtr.new_(setter), origin, keyword_of(p, places.setter), is_static, mut found)
     }
 }
 
@@ -436,12 +464,14 @@ priv fn add_extension_property(d: syntax.PropDeclPtr, places: AccessorPlaces, mu
     if !descriptor.is_empty() {
         let origin = MemberOrigin { function: .Some(getter), extension_property: d.get().name, extension_declaration: .Some(d), position: places.getter }
         found.push(declared(types.instance_jvm(getter).concat(descriptor), origin, false, is_private))
+        if d.get().sym is .Some(p) { add_boxed(p.get().exposed_getter, getter, origin, keyword_of(p, places.getter), false, mut found) }
     }
     let setter = getter.get().ext_setter ?? { return }
     let descriptor = check.jvm_desc(setter)
     if descriptor.is_empty() { return }
     let origin = MemberOrigin { function: .Some(setter), extension_property: d.get().name, extension_declaration: .Some(d), is_setter: true, position: places.setter }
     found.push(declared(types.instance_jvm(setter).concat(descriptor), origin, false, is_private || d.get().setter_vis == syntax.PRIVATE))
+    if d.get().sym is .Some(p) { add_boxed(p.get().exposed_setter, setter, origin, keyword_of(p, places.setter), false, mut found) }
 }
 
 /// The methods that `class` inherits from the program's declarations, each with its own erasure, as the bridges have them. Value
@@ -507,6 +537,122 @@ priv fn CheckerPtr.add_inherited(c: check.CheckerPtr, s: types.ClassSymPtr, mut 
         }
     }
 }
+
+/// The members with a body that `class` inherits from interfaces, with the signatures of the methods that it gets for them. The type arguments are in these: the
+/// `p(x: T)` of a `Base<List<String>>` is `p(List)`. Not those that its superclass has. `is_boxed` is whether a result that becomes a primitive is its box.
+fn CheckerPtr.inherited_bodies(c: check.CheckerPtr, class: types.ClassSymPtr, is_boxed: bool) -> Vec<checks.JvmMember<MemberOrigin>> needs { arena.Memory } {
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    let this = class.this()
+    class.supertypes({ s =>
+        let has_methods = s != class && s.get().interface && !s.get().func && (!s.get().external || s.get().from_kotlin && s.get().kotlin_name.is_empty())
+        if has_methods && !(class.get().super is .Some(super) && super.is_subclass_of(s)) {
+            let members: Vec<checks.JvmMember<MemberOrigin>> = []
+            if s.get().external { add_library_bodies(s, mut members) } else { c.add_inherited(s, mut members) }
+            let known = c.member_subst(this, .Some(s))
+            for member in members {
+                if !member.has_body { continue }
+                let seen = member.clone()
+                if known.len() > 0 && signature_with(member, known, is_boxed) is .Some(signature) { seen.signature = signature }
+                found.push(seen)
+            }
+        }
+        true
+    })
+    found
+}
+
+/// Adds the functions and accessors with a body that `s`, a Kotlin interface of the class path, declares.
+priv fn add_library_bodies(s: types.ClassSymPtr, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { arena.Memory } {
+    let walk = s.get().methods.walk()
+    while walk.next() is .Some((_, named)) { for f in named.view() { add_library_body(s, f, MemberOrigin { function: .Some(f) }, mut found) } }
+    for p in s.get().props.view() {
+        if p.get().getter is .Some(getter) { add_library_body(s, getter, MemberOrigin { property: .Some(p) }, mut found) }
+        if p.get().setter is .Some(setter) { add_library_body(s, setter, MemberOrigin { property: .Some(p), is_setter: true }, mut found) }
+    }
+}
+
+priv fn add_library_body(s: types.ClassSymPtr, f: types.FunSymPtr, origin: MemberOrigin, mut found: Vec<checks.JvmMember<MemberOrigin>>) needs { arena.Memory } {
+    if f.get().abstract || f.get().private || f.get().static || f.get().owner != .Some(s) { return }
+    let descriptor = check.jvm_desc(f)
+    if !descriptor.is_empty() { found.push(declared(types.instance_jvm(f).concat(descriptor), origin, false, false)) }
+}
+
+/// The signature of a member with these type arguments, if the types have one.
+priv fn signature_with(member: checks.JvmMember<MemberOrigin>, known: arena.Table<types.TypeParamSymPtr, types.Arg>, is_boxed: bool) -> Option<str> needs { arena.Memory } {
+    let start = member.signature.find("(") ?? { return .None }
+    let f = member.origin.accessor()?
+    let result = types.subst_apply(known, f.get().ret)
+    // A suspend function returns an object, and so does one whose result becomes `Unit`.
+    if f.get().suspend || result.kind == .Unit { result = f.get().ret } else if is_boxed && result.is_primitive() && !f.get().ret.is_primitive() { result = result.nullable() }
+    let seen = types.FunSymPtr.new_(types.FunSym {
+        jvm_name: arena.Bytes {}, desc: arena.Bytes {}, ret: result, recv: types.subst_apply(known, f.get().recv), params: params_with(f.get().params, known), contexts: params_with(f.get().contexts, known), ..f.get()
+    })
+    let descriptor = check.jvm_desc(seen)
+    if descriptor.is_empty() { return .None }
+    // A type argument that is a value class adds a hash to the name.
+    let name = if types.is_hashed(seen) && !types.is_hashed(f) { types.mangled_name(seen).concat(f.get().module).to_str() } else { member.signature[0..start].clone() }
+    .Some("$name${descriptor.to_str()}")
+}
+
+priv fn params_with(params: arena.Row<types.VarSymPtr>, known: arena.Table<types.TypeParamSymPtr, types.Arg>) -> arena.Row<types.VarSymPtr> needs { arena.Memory } {
+    arena.Row.of<types.VarSymPtr>([types.VarSymPtr.new_(types.VarSym { type: types.subst_apply(known, p.get().type), ..p.get() }) for p in params.view()])
+}
+
+/// The function that it is, or that its accessor would be.
+priv fn MemberOrigin.accessor(o: MemberOrigin) -> Option<types.FunSymPtr> needs { arena.Memory } {
+    let p = o.property ?? { return o.function }
+    let owner = p.get().owner
+    .Some(types.FunSymPtr.new_(if o.is_setter {
+        types.FunSym { name: types.setter_name(p.get().name), owner, contexts: p.get().contexts, params: arena.Row.of<types.VarSymPtr>([new_value_parameter(types.field_type(p))]), ret: types.UNIT_TYPE }
+    } else {
+        types.FunSym { name: types.getter_name(p.get().name), owner, contexts: p.get().contexts, ret: types.getter_type(p) }
+    }))
+}
+
+/// The getters that `class` has for the properties of Kotlin's collections, whose methods have other names in Java: `getSize()` for the `size()` of a `Collection`. None if the class
+/// declares such a property itself, and none that its Kotlin superclass has.
+fn CheckerPtr.getters_of_collections(c: check.CheckerPtr, class: types.ClassSymPtr, at: syntax.Pos) -> Vec<checks.JvmMember<MemberOrigin>> needs { arena.Memory } {
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    if class.get().interface { return found }
+    // The one of a value class is static and takes the value.
+    let value = if class.get().underlying is .Some(value) { types.desc(value.get().type) ?? { return found } } else { arena.Bytes {} }
+    let names: Vec<str> = []
+    for method in RENAMED_IN_JAVA {
+        if method.property.is_empty() || names.contains(method.property) || !c.is_subclass_of_java(class, arena.text(method.class)) || class.prop(arena.text(method.property)).is_some() { continue }
+        if class.get().super is .Some(super) && !check.is_java_class(super) && c.is_subclass_of_java(super, arena.text(method.class)) { continue }
+        names.push(method.property.clone())
+        let result = method.signature.find(")") ?? { continue }
+        let name = types.getter_name(arena.text(method.property)).to_str()
+        let suffix = if value.is_empty() { "" } else { "-impl" }
+        let getter = added(arena.Bytes.of("$name$suffix(${value.to_str()}${method.signature[result..]}"), at, !value.is_empty())
+        // A property of another interface is one with it.
+        getter.origin.property = .Some(types.VarSymPtr.new_(types.VarSym { name: arena.text(method.property), kind: .Prop, owner: .Some(class), resolved: true }))
+        found.push(getter)
+    }
+    found
+}
+
+/// Whether a function of `class` with the signature takes the place of the Java method for a property of a collection, or for the `get` of a `CharSequence`. A class with a
+/// superclass of Kotlin's that has that method can have it if it overrides the property.
+fn CheckerPtr.replaces_java_method(c: check.CheckerPtr, class: types.ClassSymPtr, signature: str) -> bool needs { arena.Memory } {
+    RENAMED_IN_JAVA.any({ method =>
+        method.signature == signature && c.is_subclass_of_java(class, arena.text(method.class))
+            && !(class.prop(arena.text(method.property)).is_some() && class.get().super is .Some(super) && !check.is_java_class(super) && c.is_subclass_of_java(super, arena.text(method.class)))
+    })
+}
+
+priv struct RenamedInJava { class: str, property: str, signature: str }
+
+/// The methods of Java that are properties in Kotlin's collections, or that have another name there.
+priv const RENAMED_IN_JAVA: [RenamedInJava; 7] = [
+    RenamedInJava { class: "java/util/Collection", property: "size", signature: "size()I" },
+    RenamedInJava { class: "java/util/Map", property: "size", signature: "size()I" },
+    RenamedInJava { class: "java/util/Map", property: "keys", signature: "keySet()Ljava/util/Set;" },
+    RenamedInJava { class: "java/util/Map", property: "values", signature: "values()Ljava/util/Collection;" },
+    RenamedInJava { class: "java/util/Map", property: "entries", signature: "entrySet()Ljava/util/Set;" },
+    RenamedInJava { class: "java/lang/CharSequence", property: "length", signature: "length()I" },
+    RenamedInJava { class: "java/lang/CharSequence", property: "", signature: "charAt(I)C" },
+]
 
 /// Whether it's an accessor of a `var` with a value or default accessors. A Java method that overrides one isn't it, to kotlinc
 /// (KT-66392): a Kotlin class that inherits both has a clash, unless the Java class overrides the getter and the setter

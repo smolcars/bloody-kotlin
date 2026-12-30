@@ -27,9 +27,13 @@ priv fn CheckerPtr.report_accidental_override(c: check.CheckerPtr, at: syntax.Po
 
 /// Reports the members of one class or file that have the same signature.
 priv fn CheckerPtr.report_clashing(c: check.CheckerPtr, members: [checks.JvmMember<MemberOrigin>]) needs { arena.Memory } {
-    let clashing = checks.clashing_members(members, { a, b =>
+    c.report_pairs(members, { a, b =>
         if c.has_conflict(a.function) && c.has_conflict(b.function) { .Reported } else if syntax.Pos.same(a.position, b.position) { .AtOnePlace } else { .AtBoth }
     })
+}
+
+priv fn CheckerPtr.report_pairs(c: check.CheckerPtr, members: [checks.JvmMember<MemberOrigin>], pair: (MemberOrigin, MemberOrigin) -> checks.Pair) needs { arena.Memory } {
+    let clashing = checks.clashing_members(members, pair)
     // kotlinc reports only one clash of a declaration that has several, as an enum's name, but one for each accessor of a property that is no static copy.
     let reported: Vec<(syntax.Pos, bool)> = []
     for i in clashing {
@@ -40,6 +44,58 @@ priv fn CheckerPtr.report_clashing(c: check.CheckerPtr, members: [checks.JvmMemb
         reported.push((origin.position, is_setter))
         c.report_clash(origin.position, members[i].signature)
     }
+}
+
+/// Reports the forms with boxes that `@JvmExposeBoxed` makes and that have the signature of another method. They are known only once
+/// all code is checked, and `check_clashes` has reported the other clashes.
+pub fn CheckerPtr.check_boxed_clashes(c: check.CheckerPtr) needs { arena.Memory } {
+    c.report_boxed(c.members_of_file())
+    for d in c.get().classes.view() {
+        let class = d.get().sym ?? { continue }
+        if d.get().modifiers.expect || d.get().modifiers.annotation { continue }
+        c.report_boxed(boxed_constructors(d))
+        let own = c.members_of_class(d)
+        if class.get().value { own = members_of_value_class(class, own) }
+        if class.get().companion is .Some(companion) { for copy in c.static_copies(companion) { own.push(copy.clone()) } }
+        c.report_boxed(own)
+    }
+}
+
+/// Reports the clashes among `members` that a form with boxes has. One that is another method of its own function already, as an override's bridge in a value
+/// class, is none.
+priv fn CheckerPtr.report_boxed(c: check.CheckerPtr, members: [checks.JvmMember<MemberOrigin>]) needs { arena.Memory } {
+    if !members.any({ member => member.origin.is_boxed }) { return }
+    c.report_pairs(members, { a, b =>
+        let is_one = a.function.is_some() && a.function == b.function || a.property.is_some() && a.property == b.property && a.is_setter == b.is_setter
+        if is_one || !a.is_boxed && !b.is_boxed { .Reported } else if syntax.Pos.same(a.position, b.position) { .AtOnePlace } else { .AtBoth }
+    })
+}
+
+/// The constructors of the class `d` and their forms with boxes. A value class has only the latter: the others are static methods.
+priv fn boxed_constructors(d: syntax.ClassDeclPtr) -> Vec<checks.JvmMember<MemberOrigin>> needs { arena.Memory } {
+    let class = d.get().symbol()
+    let found: Vec<checks.JvmMember<MemberOrigin>> = []
+    let all: Vec<(types.FunSymPtr, syntax.Pos)> = []
+    if d.get().has_primary && d.get().ctor is .Some(ctor) { all.push((ctor, d.get().p)) }
+    for constructor in d.secondaries().view() { if constructor.get().sym is .Some(f) { all.push((f, constructor.get().p)) } }
+    if !all.any({ one => one.0.get().exposed.is_some() }) { return found }
+    let start = arena.text("<init>(").concat(arena.Bytes.of(start_of_constructor(class)))
+    for (f, at) in all {
+        for (form, is_boxed) in [(f, false), (types.boxed_form(f, arena.Bytes {}), true)] {
+            if if is_boxed { f.get().exposed.is_none() } else { class.get().value } { continue }
+            let descriptor = types.params_desc(form.get().params) ?? { continue }
+            let method = added(start.concat(descriptor.from(1)).concat(arena.text("V")), at, false)
+            method.origin = MemberOrigin { function: .Some(f), position: at, is_boxed }
+            found.push(method)
+        }
+    }
+    // One without parameters if the value has a default.
+    if class.get().value && class.get().ctor is .Some(ctor) && ctor.get().exposed.is_some() && d.get().ctor_params.len() > 0 && d.get().ctor_params.at(0).get().param.default.is_some() {
+        let empty = added(start.concat(arena.text(")V")), d.get().p, false)
+        empty.origin.is_boxed = true
+        found.push(empty)
+    }
+    found
 }
 
 /// Whether `f` is reported as one of conflicting overloads.
@@ -84,47 +140,86 @@ pub fn CheckerPtr.class_clashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) nee
     let class = d.get().sym ?? { return }
     if d.get().modifiers.expect { return }
     if !d.get().modifiers.annotation { c.check_constructor_clashes(d) }
-    let own = c.members_of_class(d)
-    if class.get().value { own = members_of_value_class(class, own) }
+    let written = c.members_of_class(d)
+    let own = if class.get().value { members_of_value_class(class, written) } else { written.clone() }
     let companion = class.get().companion
     let copies = if companion is .Some(companion) { c.static_copies(companion) } else { [] }
+    let at = name_pos(d.get().name_p, d.get().p)
+    for getter in c.getters_of_collections(class, at) { own.push(getter.clone()) }
     let count = own.len()
     for copy in copies { own.push(copy.clone()) }
     c.report_clashing(own)
     if d.get().modifiers.annotation { return }
     // Beside the statics of the class's companion blocks, the copies are like these.
     if check.companion_blocks(d).len() == 0 { own.truncate(count) }
-    c.check_renamed_fields(d)
     if has_several_big_functions(class) {
         c.report(d.get().p, "CONFLICTING_INHERITED_JVM_DECLARATIONS", "inherited platform declarations clash: class '${class.display_name().to_str()}' implements several function types with more than 22 parameters")
     }
     let inherited = c.inherited_members(class)
-    let in_default_impls = c.check_accidental_overrides(class, own, inherited)
-    if class.get().interface {
-        // Methods with a body that clash do so in the interface's DefaultImpls class too. kotlinc reports that at the interface.
-        let clash = if in_default_impls.is_some() { in_default_impls } else { checks.clash_of_bodies(own) }
-        if clash is .Some(signature) { c.report_clash(d.modifiers().start(d.get().p), signature) }
+    if class.get().value { c.check_unit_getters(written, inherited) }
+    let settings = c.get().u.get().library
+    let has_bodies = settings.has_no_jvm_default || settings.is_jvm_default_compatible
+    // A class has a method for each member with a body that it inherits.
+    let bodies = if has_bodies && !class.get().interface { c.inherited_bodies(class, true) } else { [] }
+    let all = inherited.clone()
+    for body in bodies { all.push(body.clone()) }
+    c.check_accidental_overrides(class, own, all)
+    // So has the interface's `DefaultImpls`. kotlinc reports those that clash at the interface.
+    if class.get().jvm_compat && c.clash_of_bodies(class, own) is .Some(signature) { c.report_clash(d.modifiers().start(d.get().p), signature) }
+    c.check_static_copies(class, own, copies, all)
+    let clash = c.clash_of_inherited(class, own, inherited)
+    if clash.is_none() { clash = c.clash_of_inherited(class, own, bodies) }
+    if clash.is_none() && class.get().value {
+        // So has the getter for an inherited body: see `check_unit_getters`.
+        for member in bodies { if clash.is_none() && is_unit_getter(member) && !own.any({ mine => mine.signature == member.signature }) { clash = .Some(member.signature.clone()) } }
     }
-    c.check_static_copies(class, own, copies, inherited)
-    let this = class.this()
-    let clash = checks.clash_of_inherited(own, inherited, { a, b => c.is_same_member(this, a, b) }, { a, b =>
-        c.is_same_inherited(class, a, b) || c.is_same_member(this, a, b) && !c.differ_in_nullability(a.function, b.function, a.through, b.through)
-    })
     if clash is .Some(signature) {
         c.report(d.get().p, "CONFLICTING_INHERITED_JVM_DECLARATIONS", "inherited platform declarations clash: the following declarations have the same JVM signature (${signature})")
     }
 }
 
-/// Reports the class's own members that override an inherited one on the JVM, but not in Kotlin. The result is the first signature
-/// that two of them with a body have.
-priv fn CheckerPtr.check_accidental_overrides(c: check.CheckerPtr, class: types.ClassSymPtr, own: [checks.JvmMember<MemberOrigin>], inherited: [checks.JvmMember<MemberOrigin>]) -> Option<str> needs { arena.Memory } {
-    let of_bodies: Option<str> = .None
+priv fn CheckerPtr.clash_of_inherited(c: check.CheckerPtr, class: types.ClassSymPtr, own: [checks.JvmMember<MemberOrigin>], inherited: [checks.JvmMember<MemberOrigin>]) -> Option<str> needs { arena.Memory } {
+    let this = class.this()
+    checks.clash_of_inherited(own, inherited, { a, b => c.is_same_member(this, a, b) }, { a, b =>
+        c.is_same_inherited(class, a, b) || c.is_same_member(this, a, b) && !c.differ_in_nullability(a.function, b.function, a.through, b.through)
+    })
+}
+
+/// Reports the getters of a value class that override one of type `Unit`: kotlinc sees a `getA()V` in both that isn't one method.
+/// shortcut: only for interfaces of the program, until a library has one.
+priv fn CheckerPtr.check_unit_getters(c: check.CheckerPtr, own: [checks.JvmMember<MemberOrigin>], inherited: [checks.JvmMember<MemberOrigin>]) needs { arena.Memory } {
+    for member in own {
+        if is_unit_getter(member) && inherited.any({ other => is_unit_getter(other) && other.signature == member.signature }) { c.report_accidental_override(member.origin.position, member.signature) }
+    }
+}
+
+priv fn is_unit_getter(member: checks.JvmMember<MemberOrigin>) -> bool needs { arena.Memory } {
+    let o = member.origin
+    let t = if o.property is .Some(p) { p.get().type } else if !o.extension_property.is_empty() && o.function is .Some(f) { f.get().ret } else { return false }
+    !o.is_setter && t.kind == .Unit && !t.is_nullable
+}
+
+/// The signature of an accessor in the interface `class` that two different members with a body have in its `DefaultImpls`.
+priv fn CheckerPtr.clash_of_bodies(c: check.CheckerPtr, class: types.ClassSymPtr, own: [checks.JvmMember<MemberOrigin>]) -> Option<str> needs { arena.Memory } {
+    let bodies = [member.clone() for member in own if member.has_body && !member.is_private && !member.is_static]
+    for body in c.inherited_bodies(class, false) { bodies.push(body.clone()) }
+    let clash = c.clash_of_inherited(class, [], bodies)?
+    let start = clash.find("(") ?? { return .None }
+    .Some("access$$${clash[0..start]}$$jd(L${class.get().name.to_str()};${clash[start + 1..]}")
+}
+
+/// Reports the class's own members that override an inherited one on the JVM, but not in Kotlin.
+priv fn CheckerPtr.check_accidental_overrides(c: check.CheckerPtr, class: types.ClassSymPtr, own: [checks.JvmMember<MemberOrigin>], inherited: [checks.JvmMember<MemberOrigin>]) needs { arena.Memory } {
     let count = Map.new<str, u64>()
     for member in own { count.insert(member.signature.clone(), 1 + (count.get(member.signature) ?? 0)) }
     for member in own {
         let origin = member.origin
-        if member.is_private || member.is_field { continue }
         let is_function = origin.function.is_some() && origin.property.is_none() && origin.extension_property.is_empty()
+        if is_function && !member.is_static && !member.is_added && (count.get(member.signature) ?? 0) == 1 && c.takes_java_method(class, origin.method(), member.signature) {
+            c.report_accidental_override(origin.position, member.signature)
+            continue
+        }
+        if member.is_private || member.is_field { continue }
         if is_function && !member.is_static && !member.is_added && c.check_mixed_override(class, origin) { continue }
         if !class.get().interface && !member.is_static && checks.is_final_in_object(member.signature) {
             c.report_accidental_override(origin.position, member.signature)
@@ -132,15 +227,15 @@ priv fn CheckerPtr.check_accidental_overrides(c: check.CheckerPtr, class: types.
         }
         // If the class's own declarations clash, kotlinc reports only that, as for two delegated members with one signature.
         if (count.get(member.signature) ?? 0) > 1 { continue }
-        if is_function && !member.is_static && !member.is_added && c.is_getter_of_throwable(class, member.signature) {
-            c.report_accidental_override(origin.position, member.signature)
-            continue
-        }
-        let overridden = checks.accidentally_overridden(member, inherited, { own, other => c.relation(class, own, other) }) ?? { continue }
-        c.report_accidental_override(origin.position, member.signature)
-        if of_bodies.is_none() && member.has_body && inherited[overridden].has_body { of_bodies = .Some(member.signature.clone()) }
+        if checks.accidentally_overridden(member, inherited, { own, other => c.relation(class, own, other) }).is_some() { c.report_accidental_override(origin.position, member.signature) }
     }
-    of_bodies
+}
+
+/// Whether the function `f` of `class`, which overrides nothing in Kotlin, has the signature of a method that Kotlin has under another name or not at all: `size()` in a `Collection`, `getMessage()` in
+/// an exception, or `invoke(Any?)` in an `(Int) -> Int`.
+priv fn CheckerPtr.takes_java_method(c: check.CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, signature: str) -> bool needs { arena.Memory } {
+    if class.get().value || has_override(f) { return false }
+    c.is_getter_of_throwable(class, signature) || c.replaces_java_method(class, signature) || f.get().name.is("invoke") && c.has_library_method(class, signature, true)
 }
 
 /// How Kotlin sees a member of `class` and an inherited one with its signature.
@@ -369,8 +464,8 @@ priv fn CheckerPtr.check_static_copies(
     let places: Vec<syntax.Pos> = []
     for copy in copies {
         let at = copy.origin.position
-        if copy.is_private || copy.is_field || places.any({ place => syntax.Pos.same(place, at) }) || own.any({ member => member.signature == copy.signature }) { continue }
-        if !inherited.any({ member => member.signature == copy.signature }) && !c.has_library_method(class, copy.signature) { continue }
+        if copy.is_field || places.any({ place => syntax.Pos.same(place, at) }) || own.any({ member => member.signature == copy.signature }) { continue }
+        if !inherited.any({ member => member.signature == copy.signature }) && !c.has_library_method(class, copy.signature, false) { continue }
         places.push(at)
         c.report_accidental_override(at, copy.signature)
     }
@@ -378,11 +473,11 @@ priv fn CheckerPtr.check_static_copies(
 
 /// Whether a class of the class path above `class` has a method of this signature that `class` inherits. The class files are asked, as Kotlin hides some
 /// methods, such as a Throwable's `getMessage()`. A static method of a Kotlin class is a copy of a companion object's itself, which counts for nothing.
-/// So do Object's `clone()` and `finalize()`, which `Any` doesn't have.
-priv fn CheckerPtr.has_library_method(c: check.CheckerPtr, class: types.ClassSymPtr, signature: str) -> bool needs { arena.Memory } {
+/// So do Object's `clone()` and `finalize()`, which `Any` doesn't have. `of_function_type` is whether only function types are asked.
+priv fn CheckerPtr.has_library_method(c: check.CheckerPtr, class: types.ClassSymPtr, signature: str, of_function_type: bool) -> bool needs { arena.Memory } {
     let (library, is_found) = (c.get().u.get().library.classes.library(), false)
     class.jvm_supertypes({ s =>
-        if s != class && s.get().external && library.class(s.get().name.view()) is .Some(above) {
+        if s != class && (s.get().func || s.get().external && !of_function_type) && library.class(s.get().name.view()) is .Some(above) {
             let has_no_statics = above.kotlin.is_some() || above.access & jvm.ACC_INTERFACE != 0
             let is_object = s.get().name.is("java/lang/Object")
             is_found = above.methods.view().any({ method =>
@@ -395,39 +490,20 @@ priv fn CheckerPtr.has_library_method(c: check.CheckerPtr, class: types.ClassSym
     is_found
 }
 
-/// A property with a backing field on a class (from its body or primary constructor) and where clashes are reported.
+/// A field of a class file.
 @derive(Copy)
-priv struct FieldProp { sym: types.VarSymPtr, name: arena.Bytes, pos: syntax.Pos }
+priv struct ClassField { name: arena.Bytes, descriptor: Option<arena.Bytes>, at: syntax.Pos, is_visible: bool = false, is_static: bool = true }
 
-/// Reports the fields of the companion object of the class `d` that kotlinc copies into the class under a name that is taken.
-priv fn CheckerPtr.check_renamed_fields(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
-    let class = d.get().symbol()
-    if class.get().companion.is_none() || class.get().interface { return }
-    let companion: Option<syntax.ClassDeclPtr> = .None
-    for i in 0..d.get().members.len() {
-        if syntax.node(d.get().members.at(i)) is .ClassDecl(member) && member.get().sym == class.get().companion { companion = .Some(member) }
-    }
-    let companion = companion ?? { return }
-    let (in_class, in_companion) = (properties_with_fields(d), properties_with_fields(companion))
-    for field in checks.renamed_fields([p.get().name.to_str() for p in in_class], [p.get().name.to_str() for p in in_companion]) {
-        let taken = in_companion[field.taken]
-        let type_of_copied = types.desc(types.field_type(in_companion[field.copied].get().symbol())) ?? { continue }
-        let type_of_taken = types.desc(types.field_type(taken.get().symbol())) ?? { continue }
-        if !type_of_copied.eq(type_of_taken) { continue }
-        let signature = taken.get().name.concat(type_of_copied).to_str()
-        c.report_clash(taken.get().p, signature)
-        c.report_clash(in_class[field.in_class].get().p, signature)
-    }
-}
-
-/// Reports synthetic fields (`$$delegate_N`, enum `$VALUES`/`$ENTRIES`, `$$delegatedProperties`) forced to rename to `$1`
-/// when a class, constructor, or hoisted companion property already claims that name and descriptor.
-/// Runs after `check_bodies` and `prop_refs` so delegate expression types and `kprops` are populated.
-pub fn CheckerPtr.check_synthetic_field_clashes(c: check.CheckerPtr) needs { arena.Memory } {
+/// Reports the fields that clash once kotlinc has renamed those with a taken name. It runs after `check_bodies` and `prop_refs`, when the
+/// types of delegates and the `kprops` are known.
+pub fn CheckerPtr.check_field_clashes(c: check.CheckerPtr) needs { arena.Memory } {
+    let of_file: Vec<ClassField> = []
+    if c.get().file.get().kprops.len() > 0 { of_file.push(properties_array(syntax.Pos { line: 1, col: 1 })) }
+    add_property_fields(c.get().file.get().decls.view(), .None, mut of_file)
+    c.report_field_clashes(of_file)
     let seen = arena.Table.new<syntax.ClassDeclPtr, bool>()
-    let work: Vec<syntax.ClassDeclPtr> = []
-    for i in 0..c.get().classes.len() { work.push(c.get().classes.at(i)) }
-    for i in 0..c.get().file.get().anon.len() { work.push(c.get().file.get().anon.at(i)) }
+    let work = c.get().classes.view().to_vec()
+    for d in c.get().file.get().anon.view() { work.push(d) }
     let next = 0u64
     while next < work.len() {
         let d = work[next]
@@ -435,106 +511,90 @@ pub fn CheckerPtr.check_synthetic_field_clashes(c: check.CheckerPtr) needs { are
         if seen.get(d) { continue }
         seen.set(d, true)
         for member in d.get().members.view() { if syntax.node(member) is .ClassDecl(nested) { work.push(nested) } }
-        if d.get().sym.is_some() { c.check_class_synthetic_field_clashes(d) }
+        if d.get().sym is .Some(class) && !class.get().interface { c.report_field_clashes(fields_of_class(d, class)) }
     }
 }
 
-priv fn CheckerPtr.check_class_synthetic_field_clashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
-    let has_delegate = d.get().supers.view().any({ s => s.get().delegate.is_some() && !s.get().is_prop && !s.get().field.is_empty() })
-    if !has_delegate && !d.get().modifiers.is_enum && d.get().kprops.len() == 0 { return }
-    let class = d.get().symbol()
-    let all_class = all_class_field_props(d)
-    let hoisted_companion: Vec<FieldProp> = []
-    if class.get().companion.is_some() && !class.get().interface {
-        for i in 0..d.get().members.len() {
-            if syntax.node(d.get().members.at(i)) is .ClassDecl(companion) && companion.get().sym == class.get().companion {
-                for p in properties_with_fields(companion) {
-                    let sym = p.get().symbol()
-                    if sym.static_field() || sym.get().is_const { hoisted_companion.push(FieldProp { sym, name: p.get().name, pos: p.modifiers().start(p.get().p) }) }
-                }
-            }
+/// The fields of a class, those of one kind in the order in which kotlinc has them.
+/// shortcut: not those for the outer instance and for captured variables, until a program names a private property `this$0`.
+priv fn fields_of_class(d: syntax.ClassDeclPtr, class: types.ClassSymPtr) -> Vec<ClassField> needs { arena.Memory } {
+    let name = name_pos(d.get().name_p, d.get().p)
+    let found: Vec<ClassField> = []
+    let of_class: Option<arena.Bytes> = .Some(class.descriptor())
+    for entry in d.get().entries.view() { found.push(ClassField { name: entry.get().name, descriptor: of_class, at: entry.get().p, is_visible: true }) }
+    if d.get().object && class.get().companion_of.is_none() { found.push(ClassField { name: arena.text("INSTANCE"), descriptor: of_class, at: name, is_visible: true }) }
+    if d.get().kprops.len() > 0 { found.push(properties_array(name)) }
+    if class.get().companion is .Some(companion) {
+        found.push(ClassField { name: types.companion_field_name(class, companion), descriptor: .Some(companion.descriptor()), at: name, is_visible: true })
+        for member in d.get().members.view() {
+            if syntax.node(member) is .ClassDecl(inside) && inside.get().sym == .Some(companion) { add_property_fields(inside.get().members.view(), .Some(class), mut found) }
         }
+    }
+    if d.get().modifiers.is_enum {
+        found.push(ClassField { name: arena.text("$$VALUES"), descriptor: .Some(arena.text("[").concat(class.descriptor())), at: name })
+        if d.get().entries_list { found.push(ClassField { name: arena.text("$$ENTRIES"), descriptor: .Some(arena.text("Lkotlin/enums/EnumEntries;")), at: name }) }
     }
     for s in d.get().supers.view() {
         let delegate = s.get().delegate ?? { continue }
         if s.get().is_prop || s.get().field.is_empty() { continue }
-        let dt = syntax.node(delegate).type()
-        let of_delegate: Option<arena.Bytes> = if dt.kind == .Nothing || dt.kind == .Null {
-            .Some(arena.text("Ljava/lang/Void;"))
-        } else {
-            types.desc(if dt.kind != .Invalid { dt } else { s.get().t })
-        }
-        if of_delegate is .Some(of_delegate) {
-            c.check_synthetic_suffix_clash(s.get().field, of_delegate, s.get().type.get().p, all_class, hoisted_companion)
-        }
+        let t = syntax.node(delegate).type()
+        found.push(ClassField { name: s.get().field, descriptor: types.desc(if t.kind == .Invalid { s.get().t } else { t }), at: s.get().type.get().p, is_static: false })
     }
-    if d.get().modifiers.is_enum {
-        let of_class = arena.text("L").concat(class.get().name).concat(arena.text(";"))
-        let at = name_pos(d.get().name_p, d.get().p)
-        c.check_synthetic_suffix_clash(arena.text("$$VALUES"), arena.text("[").concat(of_class), at, all_class, hoisted_companion)
-        if d.get().entries_list {
-            c.check_synthetic_suffix_clash(arena.text("$$ENTRIES"), arena.text("Lkotlin/enums/EnumEntries;"), at, all_class, hoisted_companion)
-        }
-    }
-    if d.get().kprops.len() > 0 {
-        c.check_synthetic_suffix_clash(arena.text("$$$$delegatedProperties"), arena.text("[Lkotlin/reflect/KProperty;"), name_pos(d.get().name_p, d.get().p), all_class, hoisted_companion)
-    }
-}
-
-/// Reports a clash if `base` is claimed by a visible class field or hoisted companion field (forcing the synthetic field to `base$1`)
-/// and a class, constructor, or hoisted companion property already has name `base$1` and descriptor `of_synth`.
-priv fn CheckerPtr.check_synthetic_suffix_clash(
-    c: check.CheckerPtr, base: arena.Bytes, of_synth: arena.Bytes, synth_pos: syntax.Pos, all_class: [FieldProp], hoisted_companion: [FieldProp],
-) needs { arena.Memory } {
-    let claimed = all_class.any({ p => p.name.eq(base) && is_visible_field(p.sym) }) || hoisted_companion.any({ p => p.name.eq(base) })
-    if !claimed { return }
-    let renamed = base.concat(arena.text("$$1"))
-    let signature = renamed.concat(of_synth).to_str()
-    let reported_synth = false
-    for p in all_class {
-        if !p.name.eq(renamed) { continue }
-        let of_prop = types.desc(types.field_type(p.sym)) ?? { continue }
-        if !of_synth.eq(of_prop) { continue }
-        if !reported_synth {
-            c.report_clash(synth_pos, signature)
-            reported_synth = true
-        }
-        c.report_clash(p.pos, signature)
-    }
-    for p in hoisted_companion {
-        if !p.name.eq(renamed) { continue }
-        let of_prop = types.desc(types.field_type(p.sym)) ?? { continue }
-        if !of_synth.eq(of_prop) { continue }
-        if !reported_synth {
-            c.report_clash(synth_pos, signature)
-            reported_synth = true
-        }
-        c.report_clash(p.pos, signature)
-    }
-}
-
-priv fn all_class_field_props(d: syntax.ClassDeclPtr) -> Vec<FieldProp> needs { arena.Memory } {
-    let found: Vec<FieldProp> = []
-    for i in 0..d.get().ctor_params.len() {
-        let p = d.get().ctor_params.at(i)
-        if p.get().prop_sym is .Some(sym) && sym.has_field() {
-            found.push(FieldProp { sym, name: p.get().param.name, pos: p.get().start_p })
-        }
-    }
-    for i in 0..d.get().members.len() {
-        if syntax.node(d.get().members.at(i)) is .PropDecl(p) && p.get().sym is .Some(sym) && p.get().recv.is_none() && sym.has_field() {
-            found.push(FieldProp { sym, name: p.get().name, pos: p.modifiers().start(p.get().p) })
-        }
-    }
+    for p in d.get().ctor_params.view() { if p.get().prop_sym is .Some(sym) { add_property_field(sym, p.get().start_p, .Some(class), mut found) } }
+    add_property_fields(d.get().members.view(), .Some(class), mut found)
     found
 }
 
-priv fn properties_with_fields(d: syntax.ClassDeclPtr) -> Vec<syntax.PropDeclPtr> needs { arena.Memory } {
-    let found: Vec<syntax.PropDeclPtr> = []
-    for i in 0..d.get().members.len() {
-        if syntax.node(d.get().members.at(i)) is .PropDecl(p) && p.get().sym is .Some(sym) && p.get().recv.is_none() && sym.has_field() { found.push(p) }
+priv fn properties_array(at: syntax.Pos) -> ClassField needs { arena.Memory } { ClassField { name: arena.text("$$$$delegatedProperties"), descriptor: .Some(arena.text("[Lkotlin/reflect/KProperty;")), at } }
+
+/// Adds the fields of the properties among `declarations` that `class` has, or the file's class.
+priv fn add_property_fields(declarations: [syntax.Node], class: Option<types.ClassSymPtr>, mut found: Vec<ClassField>) needs { arena.Memory } {
+    for d in declarations {
+        let .PropDecl(p) = syntax.node(d) else { continue }
+        let sym = p.get().sym ?? { continue }
+        // The field of a delegate is at the property.
+        let written = p.get().delegate_of ?? p
+        if p.get().recv.is_none() { add_property_field(sym, written.modifiers().start(written.get().p), class, mut found) }
     }
-    found
+}
+
+priv fn add_property_field(p: types.VarSymPtr, at: syntax.Pos, class: Option<types.ClassSymPtr>, mut found: Vec<ClassField>) needs { arena.Memory } {
+    if !p.has_field() { return }
+    let is_static = class.is_none() || p.static_field() || p.get().is_const
+    // A companion object's own field, or one that the class around it has.
+    if class is .Some(class) && (if is_static { p.const_owner() != class } else { p.get().owner != .Some(class) }) { return }
+    found.push(ClassField { name: p.field_name(), descriptor: types.desc(types.field_type(p)), at, is_visible: is_visible_field(p), is_static })
+}
+
+/// Reports the fields that have the name and the type of another one after kotlinc's `RenameFieldsLowering`: it numbers all but the first of
+/// those with one name, unless they're public or protected. These come first, and then static ones.
+priv fn CheckerPtr.report_field_clashes(c: check.CheckerPtr, fields: [ClassField]) needs { arena.Memory } {
+    let count = arena.Table.new<arena.Bytes, i64>()
+    let renamed: Vec<ClassField> = []
+    let has_new_name = false
+    for rank in 0i64..3 {
+        for written in fields {
+            let field = written
+            let own_rank: i64 = if field.is_visible { 0 } else if field.is_static { 1 } else { 2 }
+            if own_rank != rank { continue }
+            let before = count.get(field.name)
+            count.set(field.name, before + 1)
+            if before > 0 && !field.is_visible {
+                field.name = field.name.concat3(arena.text("$$"), arena.Bytes.from_i64(before))
+                has_new_name = true
+            }
+            renamed.push(field)
+        }
+    }
+    if !has_new_name { return }
+    for field in renamed {
+        let descriptor = field.descriptor ?? { continue }
+        // Two visible ones are reported by `report_clashing`.
+        let has_clash = renamed.any({ other =>
+            !syntax.Pos.same(other.at, field.at) && !(other.is_visible && field.is_visible) && other.name.eq(field.name) && other.descriptor is .Some(there) && there.eq(descriptor)
+        })
+        if has_clash { c.report_clash(field.at, field.name.concat(descriptor).to_str()) }
+    }
 }
 
 /// Reports the constructors of the class `d` that have the same descriptor, but not the same types: one that takes a value class
@@ -558,20 +618,24 @@ priv fn CheckerPtr.check_constructor_clashes(c: check.CheckerPtr, d: syntax.Clas
         places.push(constructor.get().p)
         constructors.push(described_constructor(class, sym, constructor.modifiers(), constructor.get().params, arena.Row<syntax.CtorParamPtr> {}, has_overloads))
     }
-    // What a descriptor starts with: an inner class's outer instance, or an enum entry's name and number.
-    let start = if class.get().inner && class.get().outer is .Some(outer) {
-        check.desc_of(outer.this()).to_str()
-    } else if class.get().is_enum {
-        "Ljava/lang/String;I"
-    } else {
-        ""
-    }
+    let start = start_of_constructor(class)
     for clash in checks.constructor_clashes(constructors, { a, b => c.have_same_types(functions[a], functions[b]) }) {
         c.report_clash(places[clash.constructor], "<init>(${start}${clash.parameters})V")
     }
     if !has_overloads { return }
     if checks.marker_clash(constructors) is .Some(parameters) {
         c.report_clash(if d.get().name_p.line == 0 { d.get().p } else { d.get().name_p }, "<init>(${start}${parameters}Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+    }
+}
+
+/// What the descriptor of a constructor of `class` starts with: an inner class's outer instance, or an enum entry's name and number.
+priv fn start_of_constructor(class: types.ClassSymPtr) -> str needs { arena.Memory } {
+    if class.get().inner && class.get().outer is .Some(outer) {
+        check.desc_of(outer.this()).to_str()
+    } else if class.get().is_enum {
+        "Ljava/lang/String;I"
+    } else {
+        ""
     }
 }
 

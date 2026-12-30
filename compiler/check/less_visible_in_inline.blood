@@ -113,6 +113,32 @@ priv fn CheckerPtr.check_visible_at(c: check.CheckerPtr, n: syntax.Node, user: I
             }
         }
         .Call(x) => c.check_visible_call(x, user)
+        .Binary(x) => {
+            if x.get().call is .Some(call) {
+                c.check_visible_call(call, user)
+            } else if (x.get().op == syntax.LT || x.get().op == syntax.LE || x.get().op == syntax.GT || x.get().op == syntax.GE) && x.get().op_type.kind == .Class {
+                let left = syntax.node(x.get().x).type()
+                c.check_used_signature(user, x.get().expr_base.p, arena.text("fun compareTo"), [left])
+            }
+        }
+        .Unary(x) => if x.get().call is .Some(call) { c.check_visible_call(call, user) }
+        .Index(x) => if x.get().call is .Some(call) { c.check_visible_call(call, user) }
+        .For(loop_) => {
+            let at = syntax.node(loop_.get().range).pos()
+            let recv_type = syntax.node(loop_.get().range).type()
+            let iter_recv: Option<types.Type> = if loop_.get().iter_t.kind != .Invalid { .Some(loop_.get().iter_t) } else { .None }
+            if loop_.get().iter is .Some(iter) { c.check_visible_fun(iter, at, user, .Some(recv_type), .None, false) }
+            if loop_.get().has_next is .Some(has_next) { c.check_visible_fun(has_next, at, user, iter_recv, .None, false) }
+            if loop_.get().next is .Some(next) { c.check_visible_fun(next, at, user, iter_recv, .None, false) }
+        }
+        .When(choice) => {
+            for i in 0..choice.get().branches.len() {
+                let conditions = choice.get().branches.at(i).get().conds
+                for j in 0..conditions.len() {
+                    if conditions.at(j).call is .Some(call) { c.check_visible_call(call, user) }
+                }
+            }
+        }
         .Is(x) => if x.get().ref is .Some(written_ref) { c.check_named_type(user, written_ref.get().p, x.get().target) }
         .As(x) => c.check_named_type(user, x.get().ref.get().p, x.get().target)
         .ClassLit(x) => {
@@ -123,7 +149,13 @@ priv fn CheckerPtr.check_visible_at(c: check.CheckerPtr, n: syntax.Node, user: I
                 c.check_named_type(user, syntax.start_pos(written_x), types.class_type(x.get().class.class))
             }
         }
-        .VarStmt(x) => if x.get().type is .Some(type) && x.get().sym is .Some(sym) { c.check_named_type(user, type.get().p, sym.get().type) }
+        .VarStmt(x) => {
+            if x.get().type is .Some(type) && x.get().sym is .Some(sym) { c.check_named_type(user, type.get().p, sym.get().type) }
+            if x.get().delegate.is_some() {
+                if x.get().getter_call is .Some(call) { c.check_visible_call(call, user) }
+                if x.get().setter_call is .Some(call) { c.check_visible_call(call, user) }
+            }
+        }
         .Lambda(x) => {
             for i in 0..x.get().params.len() {
                 let p = x.get().params.at(i)
@@ -138,13 +170,53 @@ priv fn CheckerPtr.check_visible_at(c: check.CheckerPtr, n: syntax.Node, user: I
 
 priv fn CheckerPtr.check_visible_member(c: check.CheckerPtr, m: syntax.MemberPtr, user: InlineUser) needs { arena.Memory } {
     if m.get().x is .Some(receiver) { user.receivers.set(receiver, true) }
+    let recv_type: Option<types.Type> = if m.get().x is .Some(r) { .Some(syntax.node(r).type()) } else { .None }
     if m.get().object is .Some(object) {
         c.check_used_object(user, m.get().expr_base.p, object, user.receivers.get(m.as_node()))
     } else if m.get().prop is .Some(prop) {
-        c.check_used_variable(user, m.get().expr_base.p, prop, user.unbound_reads.get(m))
+        c.check_used_variable_on(user, m.get().expr_base.p, prop, user.unbound_reads.get(m), recv_type, m.get().static)
     } else if m.get().field is .Some(field) {
-        c.check_used_variable(user, m.get().expr_base.p, field, false)
+        c.check_used_variable_on(user, m.get().expr_base.p, field, false, recv_type, m.get().static)
+    } else if m.get().getter is .Some(getter) {
+        c.check_visible_accessor(user, m.get().expr_base.p, m.get().name, getter, m.get().setter, recv_type)
     }
+}
+
+/// Checks a synthetic or library property accessed via its getter/setter accessors.
+priv fn CheckerPtr.check_visible_accessor(
+    c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, name: arena.Bytes, getter: types.FunSymPtr, setter: Option<types.FunSymPtr>, recv_type: Option<types.Type>,
+) needs { arena.Memory } {
+    if getter.get().decl.is_some() || is_in_local_class(getter.get().owner) { return }
+    let used: Vec<types.Type> = [getter.get().ret]
+    if setter is .Some(s) { add_parameter_types(s, mut used) }
+    if getter.get().owner is .Some(owner) && !getter.get().static {
+        used.push(c.library_dispatch_type(user, owner, recv_type))
+    }
+    let keyword = if setter.is_some() { arena.text("var ") } else { arena.text("val ") }
+    let text = keyword.concat(name).concat(arena.text(": ")).concat(getter.get().ret.string())
+    c.check_used_signature(user, at, text, used)
+}
+
+/// The receiver type to check for a non-static library member declared on `owner`: the expression's receiver if known, else enclosing class or `owner`.
+priv fn CheckerPtr.library_dispatch_type(c: check.CheckerPtr, user: InlineUser, owner: types.ClassSymPtr, recv_type: Option<types.Type>) -> types.Type needs { arena.Memory } {
+    if recv_type is .Some(rt) && rt.kind != .Invalid { return rt }
+    if owner.get().package_private && user.function.get().symbol().get().owner is .Some(cls) { return cls.this() }
+    types.class_type(.Some(owner))
+}
+
+/// Whether `t` (or a bound of an intersection type `t`) names a package-private Java class in the current file's package.
+priv fn CheckerPtr.has_same_package_private(c: check.CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if t.is_param() && t.param().get().intersection {
+        let bounds = t.param().get().bounds
+        for i in 0..bounds.len() {
+            if c.has_same_package_private(bounds.at(i)) { return true }
+        }
+        return false
+    }
+    if t.kind != .Class { return false }
+    let class = t.class ?? { return false }
+    class.ensure()
+    class.get().external && class.get().package_private && c.same_package(class)
 }
 
 priv fn CheckerPtr.check_visible_call(c: check.CheckerPtr, x: syntax.CallPtr, user: InlineUser) needs { arena.Memory } {
@@ -163,9 +235,17 @@ priv fn CheckerPtr.check_visible_call(c: check.CheckerPtr, x: syntax.CallPtr, us
         c.check_visible_constructor(x, at, user)
         return
     }
-    // A library's functions can't use the program's classes.
-    let .FunDecl(d) = syntax.node(f.get().decl) else { return }
-    if d == user.function || is_in_local_class(f.get().owner) { return }
+    let recv_type: Option<types.Type> = if check.accessed_member(x.get().fun) is .Some(m) {
+        if m.get().x is .Some(r) { .Some(syntax.node(r).type()) } else if m.get().expr_base.t.kind == .Class { .Some(m.get().expr_base.t) } else { .None }
+    } else { .None }
+    let named_static: Option<types.ClassSymPtr> = if check.accessed_member(x.get().fun) is .Some(m) { m.get().static } else { .None }
+    c.check_visible_fun(f, at, user, recv_type, named_static, user.unbound_calls.get(x))
+}
+
+priv fn CheckerPtr.check_visible_fun(
+    c: check.CheckerPtr, f: types.FunSymPtr, at: syntax.Pos, user: InlineUser, recv_type: Option<types.Type>, named_static: Option<types.ClassSymPtr>, is_unbound: bool,
+) needs { arena.Memory } {
+    if syntax.node(f.get().decl) is .FunDecl(d) && d == user.function || is_in_local_class(f.get().owner) { return }
     let used: Vec<types.Type> = [f.get().ret]
     add_parameter_types(f, mut used)
     if f.get().ext && f.get().recv.kind != .Invalid { used.push(f.get().recv) }
@@ -173,7 +253,23 @@ priv fn CheckerPtr.check_visible_call(c: check.CheckerPtr, x: syntax.CallPtr, us
         let bounds = f.get().type_params.at(i).get().bounds
         for j in 0..bounds.len() { used.push(bounds.at(j)) }
     }
-    if !user.unbound_calls.get(x) && f.get().owner is .Some(owner) && !f.get().static { used.push(types.class_type(.Some(owner))) }
+    if f.get().static {
+        if f.get().decl.is_none() {
+            let static_cls: Option<types.ClassSymPtr> = if named_static is .Some(cls) { .Some(cls) } else { f.get().owner }
+            if static_cls is .Some(cls) { used.push(types.class_type(.Some(cls))) }
+        }
+    } else if !is_unbound && f.get().owner is .Some(owner) {
+        let dispatch = if f.get().decl.is_none() {
+            if owner.get().name.is("java/lang/Object") {
+                if recv_type is .Some(rt) && c.has_same_package_private(rt) { rt } else { types.class_type(.Some(owner)) }
+            } else {
+                c.library_dispatch_type(user, owner, recv_type)
+            }
+        } else {
+            types.class_type(.Some(owner))
+        }
+        used.push(dispatch)
+    }
     let text = text_of_function(f)
     c.check_used_signature(user, at, text, used)
     c.check_private_member(user, at, f.get().owner, text)
@@ -236,19 +332,30 @@ priv fn CheckerPtr.check_used_object(c: check.CheckerPtr, user: InlineUser, at: 
 
 /// Checks the use of the variable `v`. `is_unbound` is set for the read of an unbound reference, `C::p`.
 priv fn CheckerPtr.check_used_variable(c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, v: types.VarSymPtr, is_unbound: bool) needs { arena.Memory } {
+    c.check_used_variable_on(user, at, v, is_unbound, .None, .None)
+}
+
+priv fn CheckerPtr.check_used_variable_on(
+    c: check.CheckerPtr, user: InlineUser, at: syntax.Pos, v: types.VarSymPtr, is_unbound: bool, recv_type: Option<types.Type>, named_static: Option<types.ClassSymPtr>,
+) needs { arena.Memory } {
     match v.get().kind {
         // Those of lambdas are the function's own.
         .Param => if is_parameter_of(v, user.function) { c.check_used_signature(user, at, v.get().name, [v.get().type]) }
         .Global | .Prop => {
             if is_in_local_class(v.get().owner) { return }
             let used: Vec<types.Type> = [v.get().type]
-            if v.get().owner is .Some(owner) && !is_unbound { used.push(types.class_type(.Some(owner))) }
+            if v.get().owner is .Some(owner) && !is_unbound {
+                if owner.get().external { used.push(c.library_dispatch_type(user, owner, recv_type)) } else { used.push(types.class_type(.Some(owner))) }
+            }
             let text = text_of_variable(v)
             c.check_used_signature(user, at, text, used)
             c.check_private_member(user, at, v.get().owner, text)
         }
         // A static field of a Java class, whose class kotlinc takes for its receiver.
-        .Static => if v.get().owner is .Some(owner) { c.check_used_signature(user, at, text_of_variable(v), [v.get().type, types.class_type(.Some(owner))]) }
+        .Static => {
+            let receiver_cls: Option<types.ClassSymPtr> = if named_static is .Some(cls) { .Some(cls) } else { v.get().owner }
+            if receiver_cls is .Some(owner) { c.check_used_signature(user, at, text_of_variable(v), [v.get().type, types.class_type(.Some(owner))]) }
+        }
         _ => {}
     }
 }
@@ -295,6 +402,13 @@ fn InlineUser.level(user: InlineUser) -> arena.Bytes needs { arena.Memory } { if
 
 /// The visibility that hides `t`, or a type among its arguments, from the callers of the function, and that type.
 priv fn InlineUser.hidden_type(user: InlineUser, t: types.Type) -> Option<(checks.EffectiveVisibility, types.Type)> needs { arena.Memory } {
+    if t.is_param() && t.param().get().intersection {
+        let bounds = t.param().get().bounds
+        for i in 0..bounds.len() {
+            if user.hidden_type(bounds.at(i)) is .Some(found) { return .Some(found) }
+        }
+        return .None
+    }
     if t.kind != .Class { return .None }
     let class = t.class ?? { return .None }
     if user.visibility_that_hides(class) is .Some(why) { return .Some((why, t)) }

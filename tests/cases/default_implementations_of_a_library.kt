@@ -38,9 +38,6 @@ fun main() {
     check(got == 11)
 }
 // CASE: delegated
-// Our library has create$default only in the interface.
-// KNOWN BUG: ours then jetbrains: NoClassDefFoundError: lib/Creator$DefaultImpls
-// KNOWN BUG: ours then ours: NoClassDefFoundError: lib/Creator$DefaultImpls
 import lib.*
 fun main() {
     check(Factory.create() == "OK")

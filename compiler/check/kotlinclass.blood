@@ -73,10 +73,10 @@ fn ClassTable.load_kotlin_class(t: check.ClassTable, symbol: types.ClassSymPtr, 
         it.kprops = arena.Table.new<arena.Bytes, types.KPropPtr>()
     }
     if class.kind() == .Enum { l.read_entries() }
+    l.read_methods()
     l.read_static_fields()
     // Its members would name type parameters that kc doesn't support.
     if symbol.get().type_params.len() == 0 && !class.class.type_params.is_empty() { return }
-    l.read_methods()
     for f in class.functions() { l.read_function(f) }
     for p in class.properties() { l.read_property(p) }
     if class.kind() == .Annotation { l.read_annotation_params() }
@@ -115,12 +115,13 @@ priv fn KotlinClassLoad.read_modifiers(l: KotlinClassLoad) needs { arena.Memory 
     }
     symbol.update { it => it.data = class.has(metadata.CLASS_DATA) }
     if file.outer is .Some(outer) && !outer.class.is_empty() {
+        let around = t.class(outer.class)
+        symbol.update { it => it.source_outer = around }
         // A companion can be loaded before the class around it, whose metadata can also leave it out.
-        if kind == .Companion { symbol.update { it => it.companion_of = t.class(outer.class) } }
+        if kind == .Companion { symbol.update { it => it.companion_of = around } }
         // The constructors of an inner class take the outer instance first, which a subclass's call passes. It sees the type
         // parameters of the classes around it, after its own.
         if class.has(metadata.CLASS_INNER) {
-            let around = t.class(outer.class)
             if around is .Some(around) {
                 symbol.update { it =>
                     it.inner = true
@@ -140,6 +141,7 @@ priv fn KotlinClassLoad.read_modifiers(l: KotlinClassLoad) needs { arena.Memory 
     let is_public = file.has(library.PUBLIC)
     symbol.update { it => it.private = !is_public || !l.load.sees_member(class.flags) && !checks.is_builtin_companion(symbol.get().name.to_str()) }
     symbol.update { it => it.internal = is_public && metadata.Visibility.of(class.flags) == .Internal }
+    symbol.update { it => it.published_api = file.invisible.has(b"Lkotlin/PublishedApi;") || file.visible.has(b"Lkotlin/PublishedApi;") }
 }
 
 priv fn KotlinClassLoad.companion_name(l: KotlinClassLoad) -> arena.Bytes needs { arena.Memory } {
@@ -254,21 +256,30 @@ priv fn KotlinClassLoad.read_static_fields(l: KotlinClassLoad) needs { arena.Mem
     if !l.class.class.companion.is_empty() {
         let name = l.companion_name()
         let companion: Option<library.KotlinClass> = .None
-        if t.owner_of(name).cp().class(name.view()) is .Some(file) && file.get().kotlin_class() is .Some(class) { companion = .Some(class.get()) }
-        l.read_fields_of(companion, library.PUBLIC | library.PROTECTED, l.load.declared.text(l.class.class.companion).view())
+        let companion_load: Option<KotlinLoad> = .None
+        let companion_hidden = false
+        if t.owner_of(name).cp().class(name.view()) is .Some(file) && file.get().kotlin_class() is .Some(class) {
+            companion = .Some(class.get())
+            companion_load = .Some(KotlinLoad { methods: .Some(t.methods_of(file.get())), ..t.reading(class.get().declared) })
+            companion_hidden = metadata.Visibility.of(class.get().class.flags) == .Internal && !file.get().invisible.has(b"Lkotlin/PublishedApi;") && !file.get().visible.has(b"Lkotlin/PublishedApi;")
+        }
+        l.read_fields_of(companion, companion_load, library.PUBLIC | library.PROTECTED, l.load.declared.text(l.class.class.companion).view(), companion_hidden)
     }
     let kind = l.class.kind()
-    if kind == .Object || kind == .Companion && checks.is_builtin_companion(l.symbol.get().name.to_str()) { l.read_fields_of(.Some(l.class), library.PUBLIC, b"INSTANCE") }
+    if kind == .Object || kind == .Companion && checks.is_builtin_companion(l.symbol.get().name.to_str()) { l.read_fields_of(.Some(l.class), .Some(l.load), library.PUBLIC, b"INSTANCE", false) }
 }
 
-priv fn KotlinClassLoad.read_fields_of(l: KotlinClassLoad, object: Option<library.KotlinClass>, visible: u16, instance: [u8]) needs { arena.Memory } {
+priv fn KotlinClassLoad.read_fields_of(l: KotlinClassLoad, object: Option<library.KotlinClass>, prop_load: Option<KotlinLoad>, visible: u16, instance: [u8], companion_hidden: bool) needs { arena.Memory } {
     let t = l.load.table
+    let meta_load = prop_load ?? l.load
     let properties: Option<library.FieldProperties> = if object is .Some(class) { .Some(class.field_properties()) } else { .None }
     for field in l.file.fields.view() {
         if !field.has(visible) || !field.has(library.STATIC) || field.has(library.SYNTHETIC | library.ENUM) || field.name.view() == instance { continue }
         let property: Option<metadata.Property> = if properties is .Some(known) { known.find(field.name.view()) } else { .None }
         let of_field = t.field_type(field.descriptor)
         let is_internal = property is .Some(p) && !l.load.sees_member(p.flags)
+        let is_friend_internal = companion_hidden || property is .Some(p) && metadata.Visibility.of(p.flags) == .Internal
+        let is_published = !companion_hidden && (field.annotations.has(b"Lkotlin/PublishedApi;") || property is .Some(p) && meta_load.property_published_api(p))
         if property is .Some(p) && object is .Some(class) {
             // The field of a `lateinit` one is as visible as its setter, but Kotlin code uses the accessors.
             if p.getter is .Some(_) { continue }
@@ -279,7 +290,7 @@ priv fn KotlinClassLoad.read_fields_of(l: KotlinClassLoad, object: Option<librar
         let name = field.name
         let field_sym = types.VarSymPtr.new_(types.VarSym {
             name: name, type: typ, kind: .Static, owner: .Some(l.symbol), resolved: true, constant: field_value(field, field.details().constant),
-            mutable: !field.has(library.FINAL), protected: field.has(library.PROTECTED), internal: is_internal,
+            mutable: !field.has(library.FINAL), protected: field.has(library.PROTECTED), internal: is_internal, friend_internal: is_friend_internal, published_api: is_published,
         })
         l.symbol.update { it => it.fields.put(name, field_sym) }
     }
@@ -446,6 +457,12 @@ priv fn KotlinClassLoad.read_property(l: KotlinClassLoad, p: metadata.Property) 
         return
     }
     if !is_inherited { l.keep_internal(arena.text("prop ").concat(name), p.flags) }
+    if symbol.get().underlying is .Some(u) && u.get().name.eq(name) {
+        u.update { it =>
+            it.friend_internal = metadata.Visibility.of(p.flags) == .Internal
+            it.published_api = load.property_published_api(p)
+        }
+    }
     if p.getter is .None && p.field is .Some(field) && is_seen && l.has_instance_field(load.declared.text(field.name)) {
         l.read_jvm_field(p, name, load.declared.text(field.name))
         return
@@ -468,6 +485,7 @@ priv fn KotlinClassLoad.read_jvm_field(l: KotlinClassLoad, p: metadata.Property,
     let variable = types.VarSymPtr.new_(types.VarSym {
         name: field, type: typ, kind: .Prop, owner: .Some(l.symbol), resolved: true, final: true, jvm_field: true, mutable: p.is_var(),
         return_value: p.result_status(), protected: metadata.Visibility.of(p.flags) == .Protected,
+        friend_internal: metadata.Visibility.of(p.flags) == .Internal, published_api: l.load.property_published_api(p),
     })
     l.load.annotate_variable(variable, p)
     let is_hidden = variable.get().deprecated is .Some(d) && d.get().level.is("HIDDEN")
@@ -531,7 +549,7 @@ priv fn KotlinClassLoad.read_constructor(l: KotlinClassLoad, k: metadata.Constru
     let (params, is_supported) = load.params(k.params, load.scope)
     let made = types.FunSymPtr.new_(types.FunSym {
         name: arena.text("<init>"), owner: .Some(symbol), desc: descriptor, ret: typ, resolved: true, marker: takes_marker, return_value: k.result_status(),
-        protected: metadata.Visibility.of(k.flags) == .Protected, params: params, unsupported: !is_supported,
+        protected: metadata.Visibility.of(k.flags) == .Protected, internal: metadata.Visibility.of(k.flags) == .Internal, params: params, unsupported: !is_supported,
     })
     match_jvm(made)
     load.annotate(made, .Some(k.signature))

@@ -119,6 +119,7 @@ fun e20(m: MutableList<out Number>) { m.replaceAll { mk { yield(1) } } }
 fun e21(m: Array<out Number>) { m.fill(mk { yield(1) }) }
 // CASE: builders inside each other for a captured type
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY OURS: Main.kt:55:75: warning: RETURN_VALUE_NOT_USED_COERCION
 // ONLY OURS: Main.kt:56:75: warning: RETURN_VALUE_NOT_USED_COERCION
 // ONLY JETBRAINS: Main.kt:17:47: MEMBER_PROJECTED_OUT

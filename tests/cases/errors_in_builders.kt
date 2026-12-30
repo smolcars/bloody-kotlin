@@ -1,5 +1,6 @@
 // CASE: wrong calls in builders
 // NAMES:
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 // ONLY JETBRAINS: Main.kt:18:35: warning: RETURN_VALUE_NOT_USED
 // ONLY JETBRAINS: Main.kt:7:32: warning: RETURN_VALUE_NOT_USED_COERCION
 // ONLY OURS: Main.kt:11:5: warning: RETURN_VALUE_NOT_USED

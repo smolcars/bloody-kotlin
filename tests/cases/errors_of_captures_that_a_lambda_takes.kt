@@ -600,3 +600,46 @@ fun d(b: Box<out String?>) = feed(b) { x: String -> x.length }
 fun e(b: Box<out String?>) = feed(b) { x: Any -> 1 }
 fun f(b: Box<out String>) = feed(b) { x: Any -> 1 }
 fun g(b: Box<*>) = feed(b) { x: Any? -> 1 }
+// CASE: a call in a lambda that needs a captured type
+// NAMES:
+class Box<T>(var v: T)
+class S<T>(val v: T, val box: Box<T>) { fun <R> run2(g: (T) -> R) = g(v) }
+fun <U> give(b: Box<U>, f: () -> U) { b.v = f() }
+fun <R> rn(f: () -> R): R = f()
+fun <T> id(x: T) = x
+fun a(s: S<*>) { give(s.box) { s.run2 { 1 } } }
+fun b(s: S<*>) { give(s.box) { rn { 1 } } }
+fun c(s: S<*>) { give(s.box) { id(1) } }
+fun d(s: S<*>) { give(s.box) { run { "a" } } }
+fun e(s: S<*>) { give(s.box) { s.run2 { "a" } } }
+fun f(s: S<*>) { give(s.box) { s.v.let { 1 } } }
+fun g(s: S<*>) { give(s.box) { s.run2 { x -> x } } }
+fun h(s: S<*>, t: S<*>) { give(s.box) { t.run2 { it } } }
+fun i(s: S<*>, t: S<*>) { give(s.box) { t.v.let { it } } }
+fun j(s: S<*>) { give(s.box) { val r = s.run2 { 1 }; r } }
+// CASE: calls beside a captured type
+// NAMES:
+// ONLY JETBRAINS: Main.kt:14:48: RETURN_TYPE_MISMATCH
+// ONLY JETBRAINS: Main.kt:15:41: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:14:55: RETURN_TYPE_MISMATCH
+// ONLY OURS: Main.kt:15:50: RETURN_TYPE_MISMATCH
+class Box<T>(var v: T)
+class S<T>(val v: T, val box: Box<T>) { fun <R> run2(g: (T) -> R) = g(v); fun <R> run3(g: () -> R): R = g(); fun <R> run4(x: R) = x; fun <R> run5(g: (T) -> R): R = g(v) }
+class P { fun <R> run2(g: () -> R) = g(); fun <R> run6(g: (Int) -> R): R = g(1) }
+fun <U> give(b: Box<U>, f: () -> U) { b.v = f() }
+fun a(s: S<*>) { give(s.box) { s.run2 { 1 } } }
+fun b(s: S<*>) { give(s.box) { s.run3 { 1 } } }
+fun c(s: S<*>) { give(s.box) { s.run4(1) } }
+fun d(s: S<*>) { give(s.box) { s.run5 { "a" } } }
+fun e(s: S<*>, p: P) { give(s.box) { p.run2 { "a" } } }
+fun f(s: S<*>, p: P) { give(s.box) { p.run6 { "a" } } }
+fun g(s: S<*>, p: S<Int>) { give(s.box) { p.run2 { "a" } } }
+fun h(s: Box<*>, p: S<Int>) { give(s) { p.run2 { "a" } } }
+fun i(s: Box<*>, p: S<*>) { give(s) { p.run2 { "a" } } }
+fun j(s: Box<out Number>, p: S<*>) { give(s) { p.run2 { "a" } } }
+fun k(s: Box<Int>, p: S<*>) { give(s) { p.run2 { "a" } } }
+fun l(s: S<*>) { give(s.box) { s.run2 { x: Any? -> "a" } } }
+fun <W> two(b: Box<W>, x: W) {}
+fun m(s: S<*>) { two(s.box, s.run2 { 1 }) }
+fun n(s: S<*>) { two(s.box, s.v.let { 1 }) }
+fun o(s: S<Int>, p: S<*>) { val x: String = p.run2 { 1 } }

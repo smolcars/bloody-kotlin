@@ -106,6 +106,19 @@ programs in which one file copies the inline functions of the other 10 times
 each, and fails if the classes aren't always the same. `--compiler` checks
 another executable. `proof` has the [tools in Blood](INDEPENDENCE.md#tools-in-blood).
 
+A server has to give the same as a process that compiles one program: the same
+class files, messages and exit code, whatever it compiled before. CI repeats
+some of the programs of every suite for that. This repeats all of them:
+
+```sh
+proof record-outputs --repeat 1 FOLDER cases programs generated box diagnostics
+```
+
+A program that the suite compiles in a server is also compiled alone, and then
+a second time in the server. One that it compiles alone is also compiled twice in a new
+server. With `--repeat 4` it's one in four, others in each run. If something
+differs, the output names the program and the file, and the suite fails.
+
 To compare the speed of two versions, keep the older executable outside the
 checkout and pass it to `proof check-server` with `--baseline`. The order
 alternates, and the median times leave out three warm-up requests.

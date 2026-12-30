@@ -14,6 +14,9 @@ the source layout, test prerequisites and verification commands.
 - Mark a deliberate limit with `shortcut: <the limit>, <when to upgrade>`.
 - Read the diff before committing. Update the task list and the evidence for
   completed work in the same commit.
+- Open work is in the GitHub issues: gaps under #629, speed under #664, the
+  inference in #675. Before a merge, add each gap that the change finds but doesn't
+  fix to the issue that fits, and tick what it fixes.
 
 ## Correct first, then fast
 

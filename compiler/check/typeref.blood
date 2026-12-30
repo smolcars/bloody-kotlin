@@ -293,7 +293,7 @@ priv fn CheckerPtr.resolve_function_type(c: check.CheckerPtr, ref: syntax.TypeRe
         parameters.push(p)
     }
     if c.is_first(.ParameterNames, ref.h) {
-        if has_repeated_parameter(ref) { c.refuse_type(ref.get().p, .DuplicateParameterName, []) }
+        if c.has_repeated_parameter(ref) { c.refuse_type(ref.get().p, .DuplicateParameterName, []) }
         c.update { it => it.function_types = c.get().function_types.with(ref) }
     }
     let result = c.resolve_type(ref.get().result_type())
@@ -307,6 +307,19 @@ priv fn CheckerPtr.resolve_function_type(c: check.CheckerPtr, ref: syntax.TypeRe
         parameters = contexts.with_all(parameters)
     }
     let .Some(t) = c.function_type_of(ref, parameters, result) else { return invalid }
+    if ref.get().params.len() > 0 {
+        let param_names = arena.Row<arena.Bytes> {}
+        let has_names = false
+        for i in 0..ref.get().params.len() {
+            let n = c.function_parameter_name(ref, i, true)
+            if !n.is_empty() { has_names = true }
+            param_names.push(n)
+        }
+        if has_names {
+            let start = ref.get().contexts.len() + (if ref.get().recv.is_some() { 1 } else { 0 })
+            t = types.with_param_names(t, start, param_names)
+        }
+    }
     if ref.get().recv.is_some() { t = t.with_receiver() }
     if ref.get().contexts.len() > 0 { t = t.with_contexts(ref.get().contexts.len()) }
     c.nullable(t, ref)
@@ -340,21 +353,49 @@ priv fn CheckerPtr.function_type_of(c: check.CheckerPtr, ref: syntax.TypeRefPtr,
     }
 }
 
-/// The name of a function type's parameter: the written one, or that of the first `@ParameterName` of its type. kotlinc compares `_` too.
-fn function_parameter_name(ref: syntax.TypeRefPtr, i: i64) -> arena.Bytes needs { arena.Memory } {
-    if i < ref.get().names.len() && !ref.get().names.at(i).is_empty() { return ref.get().names.at(i) }
-    let annotations = ref.get().params.at(i).get().annotations
+/// The name of a function type's parameter: the written one, or that of the first `@kotlin.ParameterName` of its type. kotlinc compares `_` too.
+/// When `distinct_non_literal` is true (for `types.Arg.param_name`), a non-literal constant expression gets a per-site marker (`\0N<id>`) so K2's
+/// type-identity rules keep it distinct from literals and other `@ParameterName(CONST)` sites, while literals starting with NUL are escaped as `\0L<lit>`.
+fn CheckerPtr.function_parameter_name(c: check.CheckerPtr, ref: syntax.TypeRefPtr, i: i64, distinct_non_literal: bool) -> arena.Bytes needs { arena.Memory } {
+    if i < ref.get().names.len() && !ref.get().names.at(i).is_empty() {
+        let name = ref.get().names.at(i)
+        return if distinct_non_literal { types.escape_param_name(name) } else { name }
+    }
+    c.parameter_name_annotation(ref.get().params.at(i), distinct_non_literal)
+}
+
+priv fn CheckerPtr.is_parameter_name_annotation(c: check.CheckerPtr, a: syntax.AnnotationPtr) -> bool needs { arena.Memory } {
+    let cls: Option<types.ClassSymPtr> = if c.lookup_alias(a.get().name) is .Some(alias) {
+        c.resolve_alias(alias)
+        c.class_of_type(alias.get().type)
+    } else {
+        c.lookup_class(a.get().name)
+    }
+    cls is .Some(cls) && cls.get().name.is("kotlin/ParameterName")
+}
+
+priv fn CheckerPtr.parameter_name_annotation(c: check.CheckerPtr, ref: syntax.TypeRefPtr, distinct_non_literal: bool) -> arena.Bytes needs { arena.Memory } {
+    let annotations = ref.get().annotations
     for j in 0..annotations.len() {
         let a = syntax.AnnotationPtr { h: std.NonZeroU32(rt.handle(annotations.addr(j))) }
-        if a.get().target.is_empty() && a.is(arena.text("ParameterName")) { return a.str(arena.text("name")) ?? arena.Bytes {} }
+        if !a.get().target.is_empty() || !c.is_parameter_name_annotation(a) { continue }
+        if a.str(arena.text("name")) is .Some(literal) {
+            return if distinct_non_literal { types.escape_param_name(literal) } else { literal }
+        }
+        if distinct_non_literal && a.arg(0, arena.text("name")) is .Some(arg) && arg.get().x.is_some() {
+            let out: Vec<u8> = [0u8, 'N']
+            out.push_bytes("${a.h.to_u64()}")
+            return arena.Bytes.of(out)
+        }
+        return arena.Bytes {}
     }
     arena.Bytes {}
 }
 
-priv fn has_repeated_parameter(ref: syntax.TypeRefPtr) -> bool needs { arena.Memory } {
+priv fn CheckerPtr.has_repeated_parameter(c: check.CheckerPtr, ref: syntax.TypeRefPtr) -> bool needs { arena.Memory } {
     let names = arena.Row<arena.Bytes> {}
     for i in 0..ref.get().params.len() {
-        let name = function_parameter_name(ref, i)
+        let name = c.function_parameter_name(ref, i, false)
         if name.is_empty() { continue }
         if names.any_match({ other => other.eq(name) }) { return true }
         names.push(name)
@@ -403,7 +444,9 @@ pub fn CheckerPtr.hides_builtin(c: check.CheckerPtr, name: arena.Bytes) -> bool 
         if alias is .Some(a) && !c.is_hidden_alias(a) && !c.is_skipped(Classifier { alias: alias }) { return true }
     }
     let library_class = c.library_package_class(name)
-    library_class is .Some(library_class) && !c.is_skipped(Classifier { cls: .Some(library_class) })
+    if library_class is .Some(library_class) && !c.is_skipped(Classifier { cls: .Some(library_class) }) { return true }
+    let library_alias = c.library_package_alias(name)
+    library_alias is .Some(library_alias) && !c.is_skipped(Classifier { alias: .Some(library_alias) })
 }
 
 /// The same for the name `x` as a value or before a dot. As a value, a class without an object doesn't hide it.
@@ -413,12 +456,24 @@ pub fn CheckerPtr.hides_builtin_value(c: check.CheckerPtr, x: syntax.IdentPtr) -
     if class is .Some(class) { check.object_of(class).is_some() || c.get().checking.dot_recv is .Some(dot_recv) && dot_recv.get().x == .Some(x.as_node()) } else { true }
 }
 
-/// The class of the file's package that a library declares with the name of a built-in type, or nil.
+/// The class (or class behind a simple typealias) of the file's package that a library declares with the name of a built-in type, or nil.
 pub fn CheckerPtr.library_package_class(c: check.CheckerPtr, name: arena.Bytes) -> Option<types.ClassSymPtr> needs { arena.Memory } {
     let path = c.get().file.get().package.replace_all(arena.text("."), arena.text("/"))
     if path.is("kotlin") || c.renamed_away(c.get().pkg.name, name) { return .None }
-    let class = c.get().u.get().library.classes.class_in(path, classpath.hash_of(path.view()), name)
+    let ext = c.get().u.get().library.classes
+    let class: Option<types.ClassSymPtr> = if ext.has_kotlin() { ext.pkg_class(c.get().file.get().package, name) } else { .None }
+    if class.is_none() { class = ext.class_in(path, classpath.hash_of(path.view()), name) }
     if class is .Some(class) && !(check.private_class(class)) { .Some(class) } else { .None }
+}
+
+/// The typealias of the file's package that a library declares with the name of a built-in type, or nil.
+pub fn CheckerPtr.library_package_alias(c: check.CheckerPtr, name: arena.Bytes) -> Option<types.AliasSymPtr> needs { arena.Memory } {
+    let ext = c.get().u.get().library.classes
+    if !ext.has_kotlin() { return .None }
+    let pkg = c.get().file.get().package
+    if pkg.is("kotlin") || c.renamed_away(c.get().pkg.name, name) { return .None }
+    let alias = ext.pkg_alias(pkg, name) ?? { return .None }
+    if c.is_hidden_alias(alias) { .None } else { .Some(alias) }
 }
 
 /// Has type names look past the built-in types once the program declares a class or typealias with the name of one. Files are checked at the same time, so this
@@ -475,7 +530,12 @@ priv fn CheckerPtr.apply_type_arguments(c: check.CheckerPtr, class: types.ClassS
     // `Foo<Unresolved>` and `Foo<_>` are reported, but as in FIR they are still a `Foo`, whose members resolve.
     let arguments = arena.Row<types.Arg> {}
     for i in 0..count {
-        arguments.push(c.resolve_argument(own.at(i)))
+        let arg = c.resolve_argument(own.at(i))
+        if class.get().func && i + 1 < count && own.at(i).get().variance != .Star {
+            let pname = c.parameter_name_annotation(own.at(i).get().argument_type(), true)
+            if !pname.is_empty() { arg = types.Arg { param_name: pname, ..arg } }
+        }
+        arguments.push(arg)
         if own.at(i).get().variance != .Star { c.projection(own.at(i), parameters.at(i), class) }
     }
     if further.len() > 0 {

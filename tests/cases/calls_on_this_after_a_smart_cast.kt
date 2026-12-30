@@ -713,3 +713,586 @@ fun main() {
     val c = C()
     println(c.functions(c) + "\n" + c.parts(c))
 }
+
+// CASE: anonymous objects and local classes inside a smart cast of this
+// FILE: Main.kt
+open class S {
+    private fun f() = "S"
+    fun obj() = if (this is C) object { fun z() = f() + this@S.f() }.z() else "no"
+    fun loc(): String {
+        if (this is C) {
+            class L { fun z() = f() + this@S.f() }
+            return L().z()
+        }
+        return "no"
+    }
+    fun nested() = if (this is C) object {
+        fun z() = object { fun w() = f() + this@S.f() }.w()
+    }.z() else "no"
+}
+class C : S() {
+    fun f() = "C"
+}
+fun main() {
+    val c = C()
+    println(c.obj() + " " + c.loc() + " " + c.nested())
+}
+
+// CASE: private property of the same type as a library interface property
+// FILE: Main.kt
+open class S {
+    private val size: Int = 99
+    fun a() = if (this is Collection<*>) "$size ${this.size}" else "no"
+    fun b(s: S) = if (s is Collection<*>) "${s.size}" else "no"
+}
+class C(private val items: List<String>) : S(), Collection<String> by items
+fun main() {
+    val c = C(listOf("a", "b", "c"))
+    println(c.a() + " " + c.b(c))
+}
+
+// CASE: private function values beside intersections, type parameters, aliases and other receivers
+// FILE: Main.kt
+typealias Fn = (Int) -> String
+open class Inv(val n: String) { operator fun invoke(x: Int) = n }
+class Sub(n: String) : Inv(n)
+class Box<T>
+interface J {
+    val f: (Int) -> String get() = { "J" }
+    val g: (Any) -> String get() = { "J" }
+    val h: (CharSequence) -> String get() = { "J" }
+    val sub: Sub get() = Sub("J")
+    val fn1: (Int) -> String get() = { "J" }
+    val nested: (Int) -> (Int) -> String get() = { { "J" } }
+    val named: (Int) -> String get() = { "J" }
+    val star: (List<*>) -> String get() = { "J" }
+    val proj: (Box<out Any?>) -> String get() = { "J" }
+    val nul: (Int?) -> String get() = { "J" }
+    val same: (Int) -> String get() = { "J" }
+}
+interface K {
+    val f: (Any) -> String
+}
+open class S {
+    private val src: (Int) -> String = { "S" }
+    private val f: Fn = { "S" }
+    private val g: (Int) -> String = { "S" }
+    private val h: (String) -> String = { "S" }
+    private val sub: Inv = Inv("S")
+    private val fn1: Function1<Int, String> = { "S" }
+    private val nested = { x: Int -> { y: Int -> "S" } }
+    private val named: (x: Int) -> String = { "S" }
+    private val star: (List<Any?>) -> String = { "S" }
+    private val proj: (Box<*>) -> String = { "S" }
+    private val nul: (Int) -> String = { "S" }
+    private val same = src
+    fun anyCast(s: Any) = if (s is S && s is J) s.g(1) + s.f(1) else "no"
+    fun <T> boundedJS(t: T) where T : J, T : S = t.g(1) + t.f(1)
+    fun <T> boundedSJ(t: T) where T : S, T : J = t.g(1) + t.f(1)
+    fun withAliasAndSub(s: S) = if (s is J) s.f(1) + s.sub(1) + s.same(1) + s.fn1(1) + s.nested(1)(2) else "no"
+    fun withWiderK(s: S) = if (s is J && s is K) s.f(1) else "no"
+    fun outerCastRun(s: S) = if (s is J) s.run { h("") } else "no"
+    fun onThis() = if (this is J) named(1) + star(listOf(1)) + proj(Box<Int>()) + nul(1) + fn1(1) + nested(1)(2) else "no"
+}
+class C : S(), J, K {
+    override val f: (Any) -> String get() = { "C" }
+}
+open class SG<T> {
+    private val f: (T) -> String = { "SG" }
+    fun call(s: SG<Int>) = if (s is J) s.f(1) else "no"
+}
+class CG : SG<Int>(), J
+fun main() {
+    val c = C()
+    println(c.anyCast(c))
+    println(c.boundedJS(c) + " " + c.boundedSJ(c))
+    println(c.withAliasAndSub(c))
+    println(c.withWiderK(c))
+    println(c.outerCastRun(c))
+    println(c.onThis())
+    val cg = CG()
+    println(cg.call(cg))
+}
+
+// CASE: cross-file typealiases and inferred or delegated private function values
+// FILE: p/Aliases.kt
+package p
+typealias Fn = (Int) -> String
+typealias FnNamed = (id: Int) -> String
+
+// FILE: j/J.kt
+package j
+import p.Fn
+import p.FnNamed
+interface J {
+    val a: Fn get() = { "J" }
+    val b: FnNamed get() = { "J" }
+    val c: (Int) -> String get() = { "J" }
+    val d: (Int) -> String get() = { "J" }
+    val e: (Int) -> String get() = { "J" }
+}
+
+// FILE: Main.kt
+import j.J
+fun mk(): (Int) -> String = { "S" }
+fun mkNamed(): (id: Int) -> String = { "S" }
+open class S {
+    private val a: (Int) -> String = { "S" }
+    private val b: (Int) -> String = { "S" }
+    private val c = mk()
+    private val d = mkNamed()
+    private val e by lazy { { x: Int -> "S" } }
+    fun onS(s: S) = if (s is J) "a" + s.a(1) + " b" + s.b(1) + " c" + s.c(1) + " d" + s.d(1) + " e" + s.e(1) else ""
+    fun onThis() = if (this is J) "a" + a(1) + " b" + b(1) + " c" + c(1) + " d" + d(1) + " e" + e(1) else ""
+    fun onAny(s: Any) = if (s is S && s is J) "a" + s.a(1) + " b" + s.b(1) + " c" + s.c(1) + " d" + s.d(1) + " e" + s.e(1) else ""
+}
+class C : S(), J
+fun main() {
+    val c = C()
+    println(c.onS(c))
+    println(c.onThis())
+    println(c.onAny(c))
+}
+
+// CASE: non-function invoke overloads, generic invokes, generic typealiases, and inferred named-parameter values
+// FILE: Main.kt
+typealias Fn<T> = (id: Int) -> T
+typealias Same = Fn<(x: Int) -> String>
+
+class Multi(val tag: String) {
+    operator fun invoke(x: Int) = "$tag:int"
+    operator fun invoke(x: Any) = "$tag:any"
+}
+class ExtP(val tag: String)
+operator fun ExtP.invoke(x: Int) = "$tag:ext"
+class Gen<T>(val tag: String) { operator fun invoke(x: T) = "$tag:gen" }
+open class Inv(val tag: String) { operator fun invoke(x: Int) = "$tag:inv" }
+class Sub(tag: String) : Inv(tag)
+
+fun mkN(): (id: Int) -> String = { "S" }
+fun mkNJ(): (id: Int) -> String = { "J" }
+fun mkU(): (Int) -> String = { "S" }
+fun <T> same(x: T): T = x
+class Mk {
+    val named: (id: Int) -> String = { "S" }
+    fun mk(): (id: Int) -> String = { "S" }
+}
+
+interface J {
+    val multi: Multi get() = Multi("J")
+    val extp: ExtP get() = ExtP("J")
+    val gen: Gen<Any> get() = Gen("J")
+    val sub: Sub get() = Sub("J")
+    val ta: Same get() = { { "J" } }
+    val chain: (Int) -> String get() = { "J" }
+    val lazyN: (Int) -> String get() = { "J" }
+    val memberN: (Int) -> String get() = { "J" }
+    val ifN: (Int) -> String get() = { "J" }
+    val ifMixed: (Int) -> String get() = { "J" }
+    val ifMixedRev: (Int) -> String get() = { "J" }
+    val getN: (Int) -> String get() = { "J" }
+    val letN: (Int) -> String get() = { "J" }
+    val sameN: (Int) -> String get() = { "J" }
+    val elvisN: (Int) -> String get() = { "J" }
+    val asN: (Int) -> String get() = { "J" }
+    val jGet get() = mkNJ()
+}
+
+open class S {
+    private val flag = true
+    private val maybe: ((id: Int) -> String)? = null
+    private val raw: Any = mkN()
+    private val source: (arg: Int) -> String = { "S" }
+    private val multi = Multi("S")
+    private val extp = ExtP("S")
+    private val gen: Gen<Int> = Gen("S")
+    private val sub: Inv = Inv("S")
+    private val ta: (Int) -> (Int) -> String = { { "S" } }
+    private val chain = this.source
+    private val lazyN by lazy { mkN() }
+    private val memberN = Mk().named
+    private val ifN = if (flag) mkN() else mkN()
+    private val ifMixed = if (flag) mkN() else mkU()
+    private val ifMixedRev = if (flag) mkU() else mkN()
+    private val getN get() = mkN()
+    private val letN = Mk().let { it.mk() }
+    private val sameN = same(mkN())
+    private val elvisN = maybe ?: mkN()
+    private val asN = raw as (id: Int) -> String
+    private val jGet: (Int) -> String = { "S" }
+
+    fun onS(s: S) = if (s is J) {
+        listOf(
+            s.multi(1), s.extp(1), s.gen(1), s.sub(1), s.ta(1)(2), s.chain(1),
+            s.lazyN(1), s.memberN(1), s.ifN(1), s.ifMixed(1), s.ifMixedRev(1), s.getN(1),
+            s.letN(1), s.sameN(1), s.elvisN(1), s.asN(1), s.jGet(1)
+        ).joinToString(" ")
+    } else ""
+
+    fun onThis() = if (this is J) {
+        listOf(
+            multi(1), extp(1), gen(1), sub(1), ta(1)(2), chain(1),
+            lazyN(1), memberN(1), ifN(1), ifMixed(1), ifMixedRev(1), getN(1),
+            letN(1), sameN(1), elvisN(1), asN(1), jGet(1)
+        ).joinToString(" ")
+    } else ""
+
+    fun onAny(s: Any) = if (s is S && s is J) {
+        listOf(
+            s.multi(1), s.extp(1), s.gen(1), s.sub(1), s.ta(1)(2), s.chain(1),
+            s.lazyN(1), s.memberN(1), s.ifN(1), s.ifMixed(1), s.ifMixedRev(1), s.getN(1),
+            s.letN(1), s.sameN(1), s.elvisN(1), s.asN(1), s.jGet(1)
+        ).joinToString(" ")
+    } else ""
+}
+class C : S(), J
+
+fun main() {
+    val c = C()
+    println(c.onS(c))
+    println(c.onThis())
+    println(c.onAny(c))
+}
+
+// CASE: sibling invokes, overriding invokes, explicit generic type args, locals, and unknown expressions
+// FILE: Main.kt
+open class BaseInv(val tag: String) { operator fun invoke(x: Int) = tag }
+class LeftInv : BaseInv("S")
+class RightInv : BaseInv("J")
+open class OverInv(val s: String) { open operator fun invoke(x: Int) = s }
+class OverSub(s: String) : OverInv(s) { override operator fun invoke(x: Int) = "Sub$s" }
+class BoxVal<T>(val v: T)
+object Ob { val u: (Int) -> String = { "S" } }
+fun <T> idFn(x: T): T = x
+fun mkNamed(): (id: Int) -> String = { "S" }
+fun mkPlain(): (Int) -> String = { "S" }
+fun blkNamed() = run { val z = mkNamed(); z }
+
+interface GenI<T> { val gProp: T }
+interface J : GenI<(Int) -> String> {
+    val sib: RightInv get() = RightInv()
+    val ovF: OverSub get() = OverSub("J")
+    val ovG: OverInv get() = OverInv("J")
+    val expU: (Int) -> String get() = { "J" }
+    val expN: (Int) -> String get() = { "J" }
+    val fromLocal: (Int) -> String get() = { "J" }
+    val tryU: (Int) -> String get() = { "J" }
+    val tryN: (Int) -> String get() = { "J" }
+    val idxU: (Int) -> String get() = { "J" }
+    val boxU: (Int) -> String get() = { "J" }
+    val deepU: (Int) -> String get() = { "J" }
+    val compU: (Int) -> String get() = { "J" }
+    val obU: (Int) -> String get() = { "J" }
+    val firstU: (Int) -> String get() = { "J" }
+    val elvisU: (Int) -> String get() = { "J" }
+    val mapU: (Int) -> String get() = { "J" }
+}
+
+open class S {
+    companion object { val DEF: (Int) -> String = { "S" } }
+    private val hs = listOf(mkPlain())
+    private val sib = LeftInv()
+    private val ovF: OverInv = OverInv("S")
+    private val ovG = OverSub("S")
+    private val expU = idFn<(Int) -> String>(mkNamed())
+    private val expN = idFn<(id: Int) -> String> { "S" }
+    private val fromLocal = blkNamed()
+    private val tryU = try { mkPlain() } catch (e: Exception) { mkPlain() }
+    private val tryN = try { mkNamed() } catch (e: Exception) { mkNamed() }
+    private val idxU = hs[0]
+    private val boxU = BoxVal(mkPlain()).v
+    private val deepU = idFn(idFn(idFn(mkPlain())))
+    private val compU = DEF
+    private val obU = Ob.run { u }
+    private val firstU = hs.first()
+    private val elvisU = emptyList<(Int) -> String>().firstOrNull() ?: mkPlain()
+    private val mapU = mapOf("a" to mkPlain()).getValue("a")
+    private val gProp: (Int) -> String = { "S" }
+
+    fun onS(s: S) = if (s is J) {
+        listOf(
+            s.sib(1), s.ovF(1), s.ovG(1), s.expU(1), s.expN(1), s.fromLocal(1),
+            s.tryU(1), s.tryN(1), s.idxU(1), s.boxU(1), s.deepU(1),
+            s.compU(1), s.obU(1), s.firstU(1), s.elvisU(1), s.mapU(1), s.gProp(1)
+        ).joinToString(" ")
+    } else ""
+
+    fun onThis() = if (this is J) {
+        listOf(
+            sib(1), ovF(1), ovG(1), expU(1), expN(1), fromLocal(1),
+            tryU(1), tryN(1), idxU(1), boxU(1), deepU(1),
+            compU(1), obU(1), firstU(1), elvisU(1), mapU(1), gProp(1)
+        ).joinToString(" ")
+    } else ""
+}
+class C : S(), J {
+    override val gProp: (Int) -> String get() = { "J" }
+}
+
+fun main() {
+    val c = C()
+    println(c.onS(c))
+    println(c.onThis())
+}
+
+// CASE: generic superclass invoke substitution overrides, underscore type args, indexed/generic-super named functions
+// FILE: Main.kt
+abstract class UseCase<P> {
+    abstract val s: String
+    operator fun invoke(x: P) = s
+}
+class LoadA(override val s: String) : UseCase<Int>()
+class LoadB(override val s: String) : UseCase<Int>()
+open class MidUseCase(override val s: String) : UseCase<Int>()
+class SubMidA(s: String) : MidUseCase(s)
+class SubMidB(s: String) : MidUseCase(s)
+open class GenAfterMid<T>(s: String) : MidUseCase(s)
+class AfterMidA : GenAfterMid<Int>("S")
+class AfterMidB : GenAfterMid<Int>("J")
+interface GI<T> { val tag: String; operator fun invoke(x: T) = tag }
+interface GN : GI<Int>
+class G3(override val tag: String) : GN, GI<Int>
+class G4(override val tag: String) : GN
+open class UnusedT<T>(val tag: String) { operator fun invoke(x: Int) = tag }
+class UnusedA : UnusedT<Int>("S")
+class UnusedB : UnusedT<Int>("J")
+class CustomGet<T>(val v: T) { operator fun get(x: Int): (Int) -> String = { "S" } }
+class Duo<A, B>(val a: A, val b: B) { operator fun get(x: Int): A = a }
+fun <A, B> flipDuo(a: A, b: B): Duo<B, A> = Duo(b, a)
+
+fun <T, U> chooseArg(t: T, u: U): T = t
+fun <R> otherLam(x: (id: Int) -> String, block: ((Int) -> String) -> R): R = block(x)
+fun <R> passNamed(x: (id: Int) -> String, block: ((id: Int) -> String) -> R): R = block(x)
+fun <R> passRecvNamed(x: (id: Int) -> String, block: ((id: Int) -> String).() -> R): R = x.block()
+fun <T, R> secondParamLam(k: Int, x: T, block: (T) -> R): R = block(x)
+fun <R> namedBlockLam(x: (Int) -> String, block: ((id: Int) -> String) -> R): R = block(x)
+fun mkNamedFn(): (id: Int) -> String = { "S" }
+fun mkUnnamedFn(): (Int) -> String = { "S" }
+
+interface NamedParent<T> {
+    val pNamed: T
+    val pNestedF: () -> T
+    val pNestedG: (T) -> String
+}
+interface J : NamedParent<(id: Int) -> String> {
+    val genSib: LoadB get() = LoadB("J")
+    val genSup: UseCase<Int> get() = LoadB("J")
+    val midSib: SubMidB get() = SubMidB("J")
+    val afterMid: AfterMidB get() = AfterMidB()
+    val redSup: G4 get() = G4("J")
+    val unusedSib: UnusedB get() = UnusedB()
+    val idxNamed: (Int) -> String get() = { "J" }
+    val firstNamed: (Int) -> String get() = { "J" }
+    val underNamed: (Int) -> String get() = { "J" }
+    val letItNamed: (Int) -> String get() = { "J" }
+    val withThisNamed: (Int) -> String get() = { "J" }
+    val chkNamed: (Int) -> String get() = { "J" }
+    val lazyValNamed: (Int) -> String get() = { "J" }
+    val expListFirst: (Int) -> String get() = { "J" }
+    val expListIdx: (Int) -> String get() = { "J" }
+    val expChk: (Int) -> String get() = { "J" }
+    val custGet: (Int) -> String get() = { "J" }
+    val otherIt: (Int) -> String get() = { "J" }
+    val duoGet: (Int) -> String get() = { "J" }
+    val mapGet: (Int) -> String get() = { "J" }
+    val passIt: (Int) -> String get() = { "J" }
+    val passThis: (Int) -> String get() = { "J" }
+    val mapFirst: (Int) -> String get() = { "J" }
+    val secondIt: (Int) -> String get() = { "J" }
+    val namedBlock: (Int) -> String get() = { "J" }
+    val infMapIdx: (Int) -> String get() = { "J" }
+    val infMapVal: (Int) -> String get() = { "J" }
+    val infPairFirst: (Int) -> String get() = { "J" }
+    val infDuoIdx: (Int) -> String get() = { "J" }
+    val infMapIdxed: (Int) -> String get() = { "J" }
+    val flipNamed: (Int) -> String get() = { "J" }
+    val flipUnnamed: (Int) -> String get() = { "J" }
+    val typedMapLam: (Int) -> String get() = { "J" }
+    val expSecondIt: (Int) -> String get() = { "J" }
+}
+
+open class S {
+    private val xs: List<(id: Int) -> String> = listOf({ "S" })
+    private val duo: Duo<(id: Int) -> String, Int> = Duo({ "S" }, 1)
+    private val mp: Map<String, (id: Int) -> String> = mapOf("k" to { "S" })
+    private val infMap = mapOf("k" to mkNamedFn())
+    private val infPair = Pair(mkNamedFn(), 1)
+    private val infDuo = Duo(mkNamedFn(), 1)
+    private val genSib = LoadA("S")
+    private val genSup = LoadA("S")
+    private val midSib = SubMidA("S")
+    private val afterMid = AfterMidA()
+    private val redSup = G3("S")
+    private val unusedSib = UnusedA()
+    private val pNamed: (Int) -> String = { "S" }
+    private val pNestedF: () -> (id: Int) -> String = { { "S" } }
+    private val pNestedG: ((id: Int) -> String) -> String = { "S" }
+    private val idxNamed = xs[0]
+    private val firstNamed = listOf(mkNamedFn()).first()
+    private val underNamed = chooseArg<_, Int>(mkNamedFn(), 1)
+    private val letItNamed = mkNamedFn().let { it }
+    private val withThisNamed = with(mkNamedFn()) { this }
+    private val chkNamed = checkNotNull(mkNamedFn())
+    private val lazyValNamed = lazy { mkNamedFn() }.value
+    private val expListFirst = listOf<(Int) -> String>(mkNamedFn()).first()
+    private val expListIdx = listOf<(Int) -> String>(mkNamedFn())[0]
+    private val expChk = checkNotNull<(Int) -> String>(mkNamedFn())
+    private val custGet = CustomGet(mkNamedFn())[0]
+    private val otherIt = otherLam(mkNamedFn()) { it }
+    private val duoGet = duo[0]
+    private val mapGet = mp["k"]!!
+    private val passIt = passNamed(mkNamedFn()) { it }
+    private val passThis = passRecvNamed(mkNamedFn()) { this }
+    private val mapFirst = listOf(mkNamedFn()).map { it }.first()
+    private val secondIt = secondParamLam(1, mkNamedFn()) { it }
+    private val namedBlock = namedBlockLam(mkUnnamedFn()) { it }
+    private val infMapIdx = infMap["k"]!!
+    private val infMapVal = infMap.getValue("k")
+    private val infPairFirst = infPair.first
+    private val infDuoIdx = infDuo[0]
+    private val infMapIdxed = listOf(mkNamedFn()).mapIndexed { _, f -> f }.first()
+    private val flipNamed = flipDuo<(Int) -> String, (id: Int) -> String>(mkUnnamedFn(), mkNamedFn())[0]
+    private val flipUnnamed = flipDuo<(id: Int) -> String, (Int) -> String>(mkNamedFn(), mkUnnamedFn())[0]
+    private val typedMapLam = listOf(mkNamedFn()).map { x: (Int) -> String -> x }.first()
+    private val expSecondIt = secondParamLam<(Int) -> String, _>(1, mkNamedFn()) { it }
+
+    fun onS(s: S) = if (s is J) {
+        listOf(
+            s.genSib(1), s.genSup(1), s.midSib(1), s.afterMid(1), s.redSup(1), s.unusedSib(1), s.pNamed(1),
+            s.pNestedF()(1), s.pNestedG { "x" },
+            s.idxNamed(1), s.firstNamed(1), s.underNamed(1), s.letItNamed(1),
+            s.withThisNamed(1), s.chkNamed(1), s.lazyValNamed(1),
+            s.expListFirst(1), s.expListIdx(1), s.expChk(1), s.custGet(1), s.otherIt(1),
+            s.duoGet(1), s.mapGet(1), s.passIt(1), s.passThis(1), s.mapFirst(1), s.secondIt(1), s.namedBlock(1),
+            s.infMapIdx(1), s.infMapVal(1), s.infPairFirst(1), s.infDuoIdx(1), s.infMapIdxed(1),
+            s.flipNamed(1), s.flipUnnamed(1), s.typedMapLam(1), s.expSecondIt(1)
+        ).joinToString(" ")
+    } else ""
+
+    fun onThis() = if (this is J) {
+        listOf(
+            genSib(1), genSup(1), midSib(1), afterMid(1), redSup(1), unusedSib(1), pNamed(1),
+            pNestedF()(1), pNestedG { "x" },
+            idxNamed(1), firstNamed(1), underNamed(1), letItNamed(1),
+            withThisNamed(1), chkNamed(1), lazyValNamed(1),
+            expListFirst(1), expListIdx(1), expChk(1), custGet(1), otherIt(1),
+            duoGet(1), mapGet(1), passIt(1), passThis(1), mapFirst(1), secondIt(1), namedBlock(1),
+            infMapIdx(1), infMapVal(1), infPairFirst(1), infDuoIdx(1), infMapIdxed(1),
+            flipNamed(1), flipUnnamed(1), typedMapLam(1), expSecondIt(1)
+        ).joinToString(" ")
+    } else ""
+}
+class C : S(), J {
+    override val pNamed: (id: Int) -> String get() = { "J" }
+    override val pNestedF: () -> (id: Int) -> String get() = { { "J" } }
+    override val pNestedG: ((id: Int) -> String) -> String get() = { "J" }
+}
+
+fun main() {
+    val c = C()
+    println(c.onS(c))
+    println(c.onThis())
+}
+
+// CASE: outer platform types from Java, @ParameterName import aliases, constants, and shadowed user annotation
+// FILE: shadow/Shadow.kt
+package shadow
+@Target(AnnotationTarget.TYPE)
+annotation class ParameterName(val name: String)
+
+interface SJ {
+    val sh: (Int) -> String get() = { "J" }
+}
+open class SS {
+    private val sh: (@ParameterName("id") Int) -> String = { "S" }
+    fun onS(s: SS) = if (s is SJ) s.sh(1) else ""
+    fun onThis() = if (this is SJ) sh(1) else ""
+}
+class SC : SS(), SJ
+
+// FILE: otherkeys/Keys.kt
+package otherkeys
+private const val PREFIX = "user_"
+const val USER_ID = PREFIX + "id"
+
+// FILE: Main.kt
+import java.util.ArrayList
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.ParameterName as PN
+import otherkeys.USER_ID
+import shadow.SC
+
+const val KEY = "id"
+const val PREFIX = "order_"
+const val CHAINED = PREFIX + "d"
+const val K_SHADOW = "top"
+object ShadowObj {
+    private const val P = "x"
+    const val K_SHADOW = P + "y"
+    val okObj: (@kotlin.ParameterName(K_SHADOW) Int, top: Int) -> String = { a, b -> "$a$b" }
+}
+val okCrossFile: (@kotlin.ParameterName(USER_ID) Int, order_id: Int) -> String = { a, b -> "$a$b" }
+object Keys { const val K = "id" }
+class Inv(val s: String) { operator fun invoke(x: Int) = s }
+
+interface J {
+    val f: (Int) -> String
+    val v: Inv
+    val arr: (Int) -> String
+    val pn: (Int) -> String get() = { "J" }
+    val ck: (Int) -> String get() = { "J" }
+    val ckNamed: (id: Int) -> String get() = { "J" }
+    val ckSame: Function1<@kotlin.ParameterName(KEY) Int, String> get() = { "J" }
+    val chained: (Int) -> String get() = { "J" }
+    val litNamed: (id: Int) -> String get() = { "J" }
+    val ok: (Int) -> String get() = { "J" }
+}
+open class S {
+    private val f = AtomicReference<(Int) -> String>({ "S" }).get()
+    private val v = AtomicReference(Inv("S")).get()
+    private val arr = ArrayList(listOf<(Int) -> String>({ "S" }))[0]
+    private val pn: Function1<@PN("id") Int, String> = { "S" }
+    private val ck: Function1<@kotlin.ParameterName(KEY) Int, String> = { "S" }
+    private val ckNamed: Function1<@kotlin.ParameterName(KEY) Int, String> = { "S" }
+    private val ckSame: Function1<@kotlin.ParameterName(KEY) Int, String> = { "S" }
+    private val chained: Function1<@kotlin.ParameterName(CHAINED) Int, String> = { "S" }
+    private val litNamed: Function1<@kotlin.ParameterName("id") Int, String> = { "S" }
+    private val ok: Function1<@kotlin.ParameterName(Keys.K) Int, String> = { "S" }
+    fun onThis() = if (this is J) listOf(f(1), v(1), arr(1), pn(1), ck(1), ckNamed(1), ckSame(1), chained(1), litNamed(1), ok(1)).joinToString(" ") else ""
+    fun onS(s: S) = if (s is J) listOf(s.f(1), s.v(1), s.arr(1), s.pn(1), s.ck(1), s.ckNamed(1), s.ckSame(1), s.chained(1), s.litNamed(1), s.ok(1)).joinToString(" ") else ""
+}
+class C : S(), J {
+    override val f: (Int) -> String = { "J" }
+    override val v = Inv("J")
+    override val arr: (Int) -> String = { "J" }
+}
+fun main() {
+    val c = C()
+    println(c.onThis())
+    println(c.onS(c))
+    val sc = SC()
+    println(sc.onS(sc) + " " + sc.onThis())
+    println(okCrossFile(1, 2) + " " + ShadowObj.okObj(3, 4))
+}
+
+// CASE: conflicting local function and local class constructor differing only in parameter name
+// NAMES:
+// FILE: Main.kt
+fun main() {
+    class K(val f: (x: Int) -> String)
+    fun K(f: (Int) -> String) = "fun"
+}
+
+// CASE: conflicting functions with reordered context parameters differing only in parameter name
+// NAMES:
+// FILE: Main.kt
+context(f: (x: Int) -> String, s: String) fun b(): Int = 1
+context(s: String, f: (Int) -> String) fun b(): Int = 2
+
+// CASE: conflicting local extension functions differing only in parameter name
+// NAMES:
+// FILE: Main.kt
+fun main() {
+    fun ((x: Int) -> String).e() = 1
+    fun ((Int) -> String).e() = 2
+}

@@ -38,18 +38,23 @@ pub fn CheckerPtr.call_bound(c: check.CheckerPtr, t: types.Type, x: syntax.CallP
 /// A property whose value a call may mean, seen through the bound that has it.
 @derive(Copy)
 priv struct ValueOfBound {
-    property: types.VarSymPtr
+    property: Option<types.VarSymPtr> = .None
+    getter: Option<types.FunSymPtr> = .None
     t: types.Type
     bound: types.Type
     /// Whether the type that the receiver is declared with has it, not only the one of a smart cast.
     is_declared: bool
 }
 
+priv fn ValueOfBound.is_private(v: ValueOfBound) -> bool needs { arena.Memory } { v.property is .Some(p) && is_private_property(p) }
+priv fn ValueOfBound.has_params(v: ValueOfBound) -> bool needs { arena.Memory } {
+    if v.property is .Some(p) { p.get().type.has_params() } else if v.getter is .Some(g) { g.get().ret.has_params() } else { false }
+}
+
 /// The bound of `t`, or of the type that the value is declared with, whose property `m` has the value that `x` calls, if one of them is private and no function
 /// of that name takes the arguments. As in K2, each value that takes the arguments fits. If they have one type, the first is called: those of the type that the
 /// value is declared with come before those of a smart cast, and private ones last. So `s.f()` of an `s: S` that is an `I` calls the private `f` of `S`, though
-/// `s.f` is the one of `I`. If their types differ, those of the smart cast are left.
-// shortcut: `.None` if the types of those that are left differ too, compare them as overloads when a call of such a value goes wrong
+/// `s.f` is the one of `I`. If their types differ, those of the smart cast are left; if none is a smart cast over another, the private property wins.
 priv fn CheckerPtr.bound_of_called_value(c: check.CheckerPtr, t: types.Type, x: syntax.CallPtr, m: syntax.MemberPtr) -> Option<types.Type> needs { arena.Memory } {
     let name = m.get().name
     let bounds = bounds_or_self(t)
@@ -60,90 +65,172 @@ priv fn CheckerPtr.bound_of_called_value(c: check.CheckerPtr, t: types.Type, x: 
     for bound in bounds.with_all(c.only_declared_bounds(m, t)).view() {
         let class = c.class_of_type(bound) ?? { continue }
         if c.any_may_take(c.java_methods(class, name), x) { return .None }
-        let property = c.member_prop(.Some(class), name) ?? { continue }
-        let owner = property.get().owner ?? { continue }
-        let is_own = is_private_property(property)
-        if is_own && !has_private_of(all_classes, owner) && !has_private_of(declared_classes, owner) || !c.sees_property(property, class) { continue }
-        has_own = has_own || is_own
-        if inferring(property) { continue }
-        ensure_var(property)
-        let called = types.subst_apply(c.member_subst(bound, .Some(owner)), property.get().type)
-        values.push(ValueOfBound { property, t: called, bound, is_declared: declared_classes.any_match({ known => is_or_extends(known, owner) }) })
+        if c.member_prop(.Some(class), name) is .Some(property) {
+            let owner = property.get().owner ?? { continue }
+            let is_own = is_private_property(property)
+            if is_own && !has_private_of(all_classes, owner) && !has_private_of(declared_classes, owner) || !c.sees_property(property, class) { continue }
+            has_own = has_own || is_own
+            if inferring(property) { continue }
+            ensure_var(property)
+            let called = types.subst_apply(c.member_subst(bound, .Some(owner)), property.get().type)
+            values.push(ValueOfBound { property: .Some(property), t: called, bound, is_declared: declared_classes.any_match({ known => is_or_extends(known, owner) }) })
+        } else if c.class_path_prop(class, m) is .Some(kprop) {
+            let overriding = c.kprop_override(class, name, kprop)
+            let getter = overriding.getter ?? kprop.get().getter
+            if !c.fun_visible(getter) { continue }
+            let owner = getter.get().owner ?? class
+            let called = types.subst_apply(c.member_subst(bound, .Some(owner)), getter.get().ret)
+            values.push(ValueOfBound { getter: .Some(getter), t: called, bound, is_declared: declared_classes.any_match({ known => is_or_extends(known, owner) }) })
+        } else if c.user_prop_override(class, c.declared_prop(class, name, true, false)).getter is .Some(getter) {
+            if !c.fun_visible(getter) { continue }
+            let owner = getter.get().owner ?? class
+            let called = types.subst_apply(c.member_subst(bound, .Some(owner)), getter.get().ret)
+            values.push(ValueOfBound { getter: .Some(getter), t: called, bound, is_declared: declared_classes.any_match({ known => is_or_extends(known, owner) }) })
+        }
     }
     if !has_own { return .None }
-    let taking = values.remove_matching({ value => !c.invoke_takes(value.t, x) })
-    let left = if have_one_type(taking) { taking } else { taking.remove_matching({ value => value.is_declared }) }
-    if left.len() == 0 || !have_one_type(left) { return .None }
+    let taking = values.remove_matching({ value =>
+        types.may_be_null(value.t) && !value.t.is_platform && c.ext_callees_for(arena.text("invoke"), value.t, .Some(x)).len() == 0
+            || !c.called_value_takes(value.t, x)
+    })
+    // Drop any non-private candidate strictly wider than another non-private candidate at the same level (e.g. `s is J && s is K`).
+    taking = taking.duplicate().remove_matching({ w =>
+        !w.is_private() && taking.any_match({ v =>
+            !v.is_private() && v.is_declared == w.is_declared && c.subtype(v.t, w.t) && !c.subtype(w.t, v.t)
+        })
+    })
+    let is_sub_cast = !t.is_intersection() && bounds.len() == 1 && c.class_of_type(bounds.at(0)) is .Some(sub) && declared_classes.any_match({ d => sub != d && sub.is_subclass_of(d) })
+    let has_both = taking.any_match({ v => v.is_declared }) && taking.any_match({ v => !v.is_declared })
+    let left = if c.have_one_type(taking, x, is_sub_cast) { taking } else if has_both { taking.remove_matching({ value => value.is_declared }) } else { taking }
+    if left.len() == 0 { return .None }
+    if !c.have_one_type(left, x, false) {
+        let own = left.find({ v => v.is_private() })
+        return if own is .Some(own) { .Some(own.bound) } else { .None }
+    }
     let best = left.at(0)
     for value in left.view() {
-        let is_earlier = if value.is_declared == best.is_declared { is_private_property(best.property) && !is_private_property(value.property) } else { value.is_declared }
+        let is_earlier = if value.is_declared == best.is_declared { best.is_private() && !value.is_private() } else { value.is_declared }
         if is_earlier { best = value }
     }
     .Some(best.bound)
 }
 
-/// Whether all values surely have the same type for K2. An `Int.() -> Unit` is an `(Int) -> Unit` here, but an `(x: Int) -> Unit` isn't.
-priv fn have_one_type(values: arena.Row<ValueOfBound>) -> bool needs { arena.Memory } {
-    if values.len() < 2 { return true }
-    let t = without_receivers(values.at(0).t)
-    let names = names_of_value(values.at(0)) ?? { return false }
-    !values.any_match({ value => !types.Type.same(t, without_receivers(value.t)) || !(names_of_value(value) is .Some(other) && other == names) })
+priv fn is_java_decl(cls: types.ClassSymPtr) -> bool needs { arena.Memory } { check.is_java_class(cls) || cls.get().java.is_some() }
+
+/// Removes platform nullability from the outermost type only, preserving platform types inside type arguments (e.g. Java `Function1<Integer, String>`).
+priv fn unflex_outer(t: types.Type) -> types.Type {
+    if t.is_platform { types.Type { is_nullable: false, is_platform: false, ..t } } else { t }
 }
 
-/// `t` with the same functions, but none with a receiver: it's their first parameter.
+/// Whether a private property `variable` (type `t`) and the smart-cast property of `x` (type `own`) have the exact same type for K2 when invoked.
+pub fn CheckerPtr.same_invoked_type(c: check.CheckerPtr, x: syntax.IdentPtr, _variable: types.VarSymPtr, t: types.Type, own: types.Type) -> bool needs { arena.Memory } {
+    // A pure Java synthetic property (`getF()`) that overrides no Kotlin property sits below a real member property in K2's scope tower.
+    if x.get().member is .Some(member) && member.get().prop.is_none() && member.get().getter is .Some(g) && g.get().owner is .Some(go) && is_java_decl(go) {
+        let overrides_kt = c.overrides_kotlin_prop(go, x.get().name) || (if c.narrowed_this() is .Some(nt) {
+            bounds_or_self(nt).any_match({ b => c.class_of_type(b) is .Some(cls) && cls.is_subclass_of(go) && c.overrides_kotlin_prop(cls, x.get().name) })
+        } else { false })
+        if !overrides_kt { return true }
+    }
+    if !t.flex().is_func() && !own.flex().is_func() {
+        if c.get().checking.called_call is .Some(call) { return c.same_single_invoke(t, own, call) }
+        return types.Type.same(unflex_outer(t), unflex_outer(own))
+    }
+    types.Type.same(without_receivers(unflex_outer(t)), without_receivers(unflex_outer(own)))
+}
+
+/// Whether `cls` (a Java class or interface) inherits a non-private Kotlin property named `name` from any supertype.
+priv fn CheckerPtr.overrides_kotlin_prop(c: check.CheckerPtr, cls: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let found = false
+    cls.supertypes({ above =>
+        if !is_java_decl(above) {
+            let has_kt = above.get().kprops.find(name).is_some()
+                || !above.get().external && c.declared_prop(above, name, false, false) is .Some(p) && !is_private_property(p)
+            if has_kt {
+                found = true
+                return false
+            }
+        }
+        true
+    })
+    found
+}
+
+/// Whether all values surely have the same type (or inherit the same single `invoke`) for K2. An `Int.() -> Unit` is an `(Int) -> Unit` here, but an `(x: Int) -> Unit` isn't.
+priv fn CheckerPtr.have_one_type(c: check.CheckerPtr, values: arena.Row<ValueOfBound>, x: syntax.CallPtr, is_sub_cast: bool) -> bool needs { arena.Memory } {
+    if values.len() < 2 { return true }
+    if is_sub_cast {
+        let first_generic = values.at(0).has_params()
+        if values.any_match({ v => v.has_params() != first_generic }) { return false }
+    }
+    let first = values.at(0)
+    if !values.any_match({ v => v.t.flex().is_func() }) {
+        return !values.any_match({ v => !c.same_single_invoke(first.t, v.t, x) })
+    }
+    let t = without_receivers(unflex_outer(first.t))
+    !values.any_match({ value => !types.Type.same(t, without_receivers(unflex_outer(value.t))) })
+}
+
+/// Whether a value of type `t` can be invoked with the arguments of `x`, checking argument types for both function types and `operator fun invoke`.
+fn CheckerPtr.called_value_takes(c: check.CheckerPtr, t: types.Type, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let value = t.flex()
+    if value.kind == .Invalid { return false }
+    if value.is_func() { return c.invoke_takes(value, x) }
+    let ts = c.arg_types(x)
+    let invoke = arena.text("invoke")
+    if !types.may_be_null(value) && c.member_fun(value, invoke, x) && c.members_take(value, invoke, x, ts) { return true }
+    c.ext_callees_for(invoke, t, .Some(x)).any_match({ callee => c.quietly({ => c.may_infer(callee, x, ts) }) })
+}
+
+/// Whether two non-function types are identical, or inherit the exact same `invoke` declaration without distinct substitution overrides through a generic class.
+priv fn CheckerPtr.same_single_invoke(c: check.CheckerPtr, a: types.Type, b: types.Type, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let (ua, ub) = (unflex_outer(a), unflex_outer(b))
+    if types.Type.same(ua, ub) { return true }
+    if types.may_be_null(ua) != types.may_be_null(ub) { return false }
+    let f = c.single_invoke(ua, x) ?? { return false }
+    let g = c.single_invoke(ub, x) ?? { return false }
+    if f != g { return false }
+    let ca = c.class_of_type(ua.flex().non_null()) ?? { return false }
+    let cb = c.class_of_type(ub.flex().non_null()) ?? { return false }
+    let owner = f.get().owner_class()
+    if invoke_origin(ca, owner, 0) != invoke_origin(cb, owner, 0) { return false }
+    let sa = c.as_super(ua.flex().non_null(), f.get().owner) ?? { return false }
+    let sb = c.as_super(ub.flex().non_null(), g.get().owner) ?? { return false }
+    types.Type.same(sa, sb)
+}
+
+/// The class that owns K2's substitution-override symbol for `owner`'s `invoke` as inherited by `cls`.
+/// A non-generic `owner` never creates substitution overrides; a generic `owner` creates one whenever `cls` extends a supertype whose own origin is still generic,
+/// while subclasses of a closed non-generic intermediate class inherit that intermediate class's symbol even through a further generic subclass.
+priv fn invoke_origin(cls: types.ClassSymPtr, owner: types.ClassSymPtr, depth: i64) -> types.ClassSymPtr needs { arena.Memory } {
+    if owner.get().type_params.len() == 0 { return owner }
+    if cls == owner || depth > 16 { return cls }
+    let supers: Vec<types.ClassSymPtr> = []
+    if cls.get().super is .Some(s) { supers.push(s) }
+    for iface in cls.get().interfaces.view() { supers.push(iface) }
+    let found: Option<types.ClassSymPtr> = .None
+    for s in supers {
+        if s != owner && !s.is_subclass_of(owner) { continue }
+        // Ignore redundant supertypes already inherited through another direct supertype (e.g. `G3 : GN, GI<Int>`).
+        if supers.any({ other => other != s && other.is_subclass_of(s) }) { continue }
+        let sub = invoke_origin(s, owner, depth + 1)
+        let origin = if sub.get().type_params.len() > 0 { cls } else { sub }
+        if found is .Some(prev) && prev != origin { return cls }
+        found = .Some(origin)
+    }
+    found ?? cls
+}
+
+priv fn CheckerPtr.single_invoke(c: check.CheckerPtr, t: types.Type, x: syntax.CallPtr) -> Option<types.FunSymPtr> needs { arena.Memory } {
+    let class = c.class_of_type(t.flex()) ?? { return .None }
+    let matching = c.accessible(.Some(class), c.java_methods(class, arena.text("invoke")), arena.Row<types.ClassSymPtr> {}).duplicate().remove_matching({ f => !f.get().operator || !c.may_take(f, x) })
+    if matching.len() == 1 { .Some(matching.at(0)) } else { .None }
+}
+
+/// `t` with the same functions and parameter names, but none with a receiver: it's their first parameter.
 priv fn without_receivers(t: types.Type) -> types.Type needs { arena.Memory } {
     let plain = types.Type { has_receiver: false, ..t }
     if t.is_param() || t.args.is_empty() { return plain }
     types.Type { args: types.make_args(arena.Row.of([types.Arg { t: without_receivers(a.t), ..a } for a in t.args.list().view()])), ..plain }
-}
-
-/// The names of the parameters of all functions in the type of a value, empty where there is none, or `.None` if its declaration doesn't write them all out.
-// shortcut: `.None` for a typealias, a library's property and a type that something else than a lambda gives. The value of the smart cast is called then, though
-// kotlinc knows the names. Keep them in `types.Type` when such a call goes wrong.
-priv fn names_of_value(value: ValueOfBound) -> Option<Vec<str>> needs { arena.Memory } {
-    let count = count_functions(value.t)
-    let written = WrittenFunctions { count: 0, names: [] }
-    match syntax.node(value.property.get().decl) {
-        .PropDecl(d) => {
-            if d.get().type is .Some(ref) {
-                written.add(ref)
-            } else if count == 1 && syntax.node(d.get().init) is .Lambda(_) {
-                return .Some(["" for _ in 1..value.t.args.len()])
-            }
-        }
-        .CtorParam(d) => { if d.get().param.type is .Some(ref) { written.add(ref) } }
-        _ => {}
-    }
-    if written.count == count { .Some(written.names) } else { .None }
-}
-
-priv fn count_functions(t: types.Type) -> i64 needs { arena.Memory } {
-    let count = if t.is_func() { 1i64 } else { 0 }
-    if t.is_param() { return count }
-    for a in t.args.list().view() { if a.variance != .Star { count += count_functions(a.t) } }
-    count
-}
-
-/// The functions that are written in a type, `(x: Int) -> Unit`, and the names of their parameters.
-priv struct WrittenFunctions { count: i64, names: Vec<str> }
-
-/// Adds those in `ref`. A receiver and a context parameter are parameters without a name.
-priv fn WrittenFunctions.add(mut w: WrittenFunctions, ref: syntax.TypeRefPtr) needs { arena.Memory } {
-    let unnamed = ref.get().contexts.duplicate()
-    if ref.get().recv is .Some(receiver) { unnamed.push(receiver) }
-    for part in unnamed.view() {
-        w.names.push("")
-        w.add(part)
-    }
-    for i in 0..ref.get().params.len() {
-        w.names.push(function_parameter_name(ref, i).to_str())
-        w.add(ref.get().params.at(i))
-    }
-    if ref.get().ret is .Some(result) {
-        w.count += 1
-        w.add(result)
-    }
-    for argument in ref.arguments().view() { if argument.get().type is .Some(written) { w.add(written) } }
 }
 
 /// The bounds of the type that the receiver of `m` is declared with whose classes `t`, its type after a smart cast, doesn't name.

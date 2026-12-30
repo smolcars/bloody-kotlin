@@ -193,7 +193,8 @@ unanswered question and a result with variables is solved with the call around i
 `either(id([1]), setOf(2))` makes a set.
 
 A literal in a builder's lambda takes the class from what the lambda said before: `add(setOf(1)); add([2])`
-makes two sets.
+makes two sets. One that a lambda of the same call takes waits for the calls around it too:
+`last(setOf(1), same([1]) { it })` makes a set of it.
 
 ## Builder inference
 
@@ -416,6 +417,11 @@ written against the rules.
 | `buildList { add("n"); b.lists { l -> buildList { addAll(l) } } }` for a `b: Box<out Number>` and a `lists(f: (List<T>) -> List<T>)` of `Box`, and `with(anys) { with(strings) { addAll(listOf(3)) } }` | adds to the outer list, as the inner one takes `Nothing` or Strings | refused. The first one was accepted before and added to the inner list | The step for overloads: a receiver none of whose overloads fits has to give way to the next one |
 | `buildList { addAll(listOf(2)); add(3L) }` | the 2 is a `Long` | the 2 is an `Int` | The step for overloads: `addAll` is chosen first |
 | `buildList { add(some(false) ?: run { "a" }) }` for a `fun <T> some(b: Boolean): T?` | accepts it | refused, no type for `T` | The same step |
+| For a `Set<Int>` in the list already: `buildList { add(setOf(1)); addAll([[1], [2]]) }`, `buildMap { put(1, setOf(1)); putAll(mapOf(1 to [1])) }` and `add(if (c) id(setOf(1)) else [1])`. Also `s ?: same([1]) { it }` for an `s: Set<Int>?` and `try { [1] } catch (e: Exception) { setOf(1) }` | makes sets of the literals | makes lists | The step that removes the older rules: they check these literals before the calls beside them are known |
+| `if (c) last(setOf(1), [1]) else listOf(1)`, and `buildList { add(setOf(1)); add(last(conv(listOf(1)) { it }, [1])) }` for a `conv(a: T, f: (T) -> R): R` | refuses them, the literal is ambiguous | accepted, with a list | The same step |
+| `buildList { add(Num(listOf(1))); add(["a"]) }` for a `Num<T : Number>` whose companion has an `of(vararg t: T)` for a `T : Number` | refuses it | accepted, and makes a `Num<String>` | The step that reports the inference's errors |
+| `buildList { add(E.X); println(first() == Y) }` for an enum `E` | refuses it, `Y` is unresolved | accepted, and it's safe | The step that removes the older rules |
+| `build { put(listOf(1)); map { listOf(it) } }` for a builder with a `put(t: T)` and a `map(f: (T) -> T)`, also with `[it]` | refuses it | accepted, and it's safe | The step that reports the inference's errors |
 | `buildMap { put("a", 1); entries.map { (k, v) -> k } }` | refuses it, as the type of the pair isn't known yet | accepted, with the right types | Nothing here |
 
 ## Tests

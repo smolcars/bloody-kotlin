@@ -395,6 +395,10 @@ priv fn CheckerPtr.has_library_method(c: check.CheckerPtr, class: types.ClassSym
     is_found
 }
 
+/// A property with a backing field on a class (from its body or primary constructor) and where clashes are reported.
+@derive(Copy)
+priv struct FieldProp { sym: types.VarSymPtr, name: arena.Bytes, pos: syntax.Pos }
+
 /// Reports the fields of the companion object of the class `d` that kotlinc copies into the class under a name that is taken.
 priv fn CheckerPtr.check_renamed_fields(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
     let class = d.get().symbol()
@@ -404,8 +408,7 @@ priv fn CheckerPtr.check_renamed_fields(c: check.CheckerPtr, d: syntax.ClassDecl
         if syntax.node(d.get().members.at(i)) is .ClassDecl(member) && member.get().sym == class.get().companion { companion = .Some(member) }
     }
     let companion = companion ?? { return }
-    let in_class = properties_with_fields(d)
-    let in_companion = properties_with_fields(companion)
+    let (in_class, in_companion) = (properties_with_fields(d), properties_with_fields(companion))
     for field in checks.renamed_fields([p.get().name.to_str() for p in in_class], [p.get().name.to_str() for p in in_companion]) {
         let taken = in_companion[field.taken]
         let type_of_copied = types.desc(types.field_type(in_companion[field.copied].get().symbol())) ?? { continue }
@@ -415,6 +418,115 @@ priv fn CheckerPtr.check_renamed_fields(c: check.CheckerPtr, d: syntax.ClassDecl
         c.report_clash(taken.get().p, signature)
         c.report_clash(in_class[field.in_class].get().p, signature)
     }
+}
+
+/// Reports synthetic fields (`$$delegate_N`, enum `$VALUES`/`$ENTRIES`, `$$delegatedProperties`) forced to rename to `$1`
+/// when a class, constructor, or hoisted companion property already claims that name and descriptor.
+/// Runs after `check_bodies` and `prop_refs` so delegate expression types and `kprops` are populated.
+pub fn CheckerPtr.check_synthetic_field_clashes(c: check.CheckerPtr) needs { arena.Memory } {
+    let seen = arena.Table.new<syntax.ClassDeclPtr, bool>()
+    let work: Vec<syntax.ClassDeclPtr> = []
+    for i in 0..c.get().classes.len() { work.push(c.get().classes.at(i)) }
+    for i in 0..c.get().file.get().anon.len() { work.push(c.get().file.get().anon.at(i)) }
+    let next = 0u64
+    while next < work.len() {
+        let d = work[next]
+        next += 1
+        if seen.get(d) { continue }
+        seen.set(d, true)
+        for member in d.get().members.view() { if syntax.node(member) is .ClassDecl(nested) { work.push(nested) } }
+        if d.get().sym.is_some() { c.check_class_synthetic_field_clashes(d) }
+    }
+}
+
+priv fn CheckerPtr.check_class_synthetic_field_clashes(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let has_delegate = d.get().supers.view().any({ s => s.get().delegate.is_some() && !s.get().is_prop && !s.get().field.is_empty() })
+    if !has_delegate && !d.get().modifiers.is_enum && d.get().kprops.len() == 0 { return }
+    let class = d.get().symbol()
+    let all_class = all_class_field_props(d)
+    let hoisted_companion: Vec<FieldProp> = []
+    if class.get().companion.is_some() && !class.get().interface {
+        for i in 0..d.get().members.len() {
+            if syntax.node(d.get().members.at(i)) is .ClassDecl(companion) && companion.get().sym == class.get().companion {
+                for p in properties_with_fields(companion) {
+                    let sym = p.get().symbol()
+                    if sym.static_field() || sym.get().is_const { hoisted_companion.push(FieldProp { sym, name: p.get().name, pos: p.modifiers().start(p.get().p) }) }
+                }
+            }
+        }
+    }
+    for s in d.get().supers.view() {
+        let delegate = s.get().delegate ?? { continue }
+        if s.get().is_prop || s.get().field.is_empty() { continue }
+        let dt = syntax.node(delegate).type()
+        let of_delegate: Option<arena.Bytes> = if dt.kind == .Nothing || dt.kind == .Null {
+            .Some(arena.text("Ljava/lang/Void;"))
+        } else {
+            types.desc(if dt.kind != .Invalid { dt } else { s.get().t })
+        }
+        if of_delegate is .Some(of_delegate) {
+            c.check_synthetic_suffix_clash(s.get().field, of_delegate, s.get().type.get().p, all_class, hoisted_companion)
+        }
+    }
+    if d.get().modifiers.is_enum {
+        let of_class = arena.text("L").concat(class.get().name).concat(arena.text(";"))
+        let at = name_pos(d.get().name_p, d.get().p)
+        c.check_synthetic_suffix_clash(arena.text("$$VALUES"), arena.text("[").concat(of_class), at, all_class, hoisted_companion)
+        if d.get().entries_list {
+            c.check_synthetic_suffix_clash(arena.text("$$ENTRIES"), arena.text("Lkotlin/enums/EnumEntries;"), at, all_class, hoisted_companion)
+        }
+    }
+    if d.get().kprops.len() > 0 {
+        c.check_synthetic_suffix_clash(arena.text("$$$$delegatedProperties"), arena.text("[Lkotlin/reflect/KProperty;"), name_pos(d.get().name_p, d.get().p), all_class, hoisted_companion)
+    }
+}
+
+/// Reports a clash if `base` is claimed by a visible class field or hoisted companion field (forcing the synthetic field to `base$1`)
+/// and a class, constructor, or hoisted companion property already has name `base$1` and descriptor `of_synth`.
+priv fn CheckerPtr.check_synthetic_suffix_clash(
+    c: check.CheckerPtr, base: arena.Bytes, of_synth: arena.Bytes, synth_pos: syntax.Pos, all_class: [FieldProp], hoisted_companion: [FieldProp],
+) needs { arena.Memory } {
+    let claimed = all_class.any({ p => p.name.eq(base) && is_visible_field(p.sym) }) || hoisted_companion.any({ p => p.name.eq(base) })
+    if !claimed { return }
+    let renamed = base.concat(arena.text("$$1"))
+    let signature = renamed.concat(of_synth).to_str()
+    let reported_synth = false
+    for p in all_class {
+        if !p.name.eq(renamed) { continue }
+        let of_prop = types.desc(types.field_type(p.sym)) ?? { continue }
+        if !of_synth.eq(of_prop) { continue }
+        if !reported_synth {
+            c.report_clash(synth_pos, signature)
+            reported_synth = true
+        }
+        c.report_clash(p.pos, signature)
+    }
+    for p in hoisted_companion {
+        if !p.name.eq(renamed) { continue }
+        let of_prop = types.desc(types.field_type(p.sym)) ?? { continue }
+        if !of_synth.eq(of_prop) { continue }
+        if !reported_synth {
+            c.report_clash(synth_pos, signature)
+            reported_synth = true
+        }
+        c.report_clash(p.pos, signature)
+    }
+}
+
+priv fn all_class_field_props(d: syntax.ClassDeclPtr) -> Vec<FieldProp> needs { arena.Memory } {
+    let found: Vec<FieldProp> = []
+    for i in 0..d.get().ctor_params.len() {
+        let p = d.get().ctor_params.at(i)
+        if p.get().prop_sym is .Some(sym) && sym.has_field() {
+            found.push(FieldProp { sym, name: p.get().param.name, pos: p.get().start_p })
+        }
+    }
+    for i in 0..d.get().members.len() {
+        if syntax.node(d.get().members.at(i)) is .PropDecl(p) && p.get().sym is .Some(sym) && p.get().recv.is_none() && sym.has_field() {
+            found.push(FieldProp { sym, name: p.get().name, pos: p.modifiers().start(p.get().p) })
+        }
+    }
+    found
 }
 
 priv fn properties_with_fields(d: syntax.ClassDeclPtr) -> Vec<syntax.PropDeclPtr> needs { arena.Memory } {

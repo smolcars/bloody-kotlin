@@ -45,7 +45,6 @@ pub fn checked(t: types.Type) -> bool needs { arena.Memory } {
     if types.may_be_null(held) || held.is_platform { return false }
     match held.kind {
         .Unit | .Nothing | .Null | .Invalid => false
-        .Class => held.class != .Some(types.UNIT_OBJECT) && !held.class_symbol().get().name.is("kotlin/Unit") && is_reference(desc(held).view())
         _ => is_reference(desc(held).view())
     }
 }
@@ -267,6 +266,13 @@ priv fn lambda_tests_var(l: syntax.LambdaPtr, v: types.VarSymPtr) -> bool needs 
                 }
                 true
             }
+            .As(as_x) => {
+                if is_var_or_this(as_x.get().x, v) && (as_x.get().safe || types.may_be_null(as_x.get().target)) {
+                    tested = true
+                    return false
+                }
+                true
+            }
             _ => true
         }
     })
@@ -280,7 +286,7 @@ priv fn last_may_be_null_with(b: Option<syntax.BlockPtr>, annotated: bool, extra
 
 /// Whether `l`'s body, or any `return@label` to `l`, returns a value that may be null from Java.
 priv fn lambda_body_may_give_null(l: syntax.LambdaPtr, extra: Option<types.VarSymPtr>, mut memo: NullMemo) -> bool needs { arena.Memory } {
-    let extra: Option<types.VarSymPtr> = if extra is .Some(v) && lambda_tests_var(l, v) { .None } else { extra }
+    let extra: Option<types.VarSymPtr> = if extra is .Some(v) && !v.get().type.is_primitive() && lambda_tests_var(l, v) { .None } else { extra }
     if block_value(l.get().body) is .Some(value) && maybe_null_or_boxed(value, extra, mut memo) { return true }
     let found = false
     if l.get().body is .Some(body) {
@@ -575,47 +581,32 @@ pub fn GenPtr.is_boxed_prim_expr(g: codegen.GenPtr, x: syntax.Node) -> bool need
     }
 }
 
-/// Whether `t` is `Unit` or a non-nullable / platform `kotlin/Unit` object (not explicit `Unit?`).
-pub fn is_unit_value(t: types.Type) -> bool needs { arena.Memory } {
-    t.kind == .Unit || t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && (!t.is_nullable || t.is_platform)
-}
-
-/// Whether `t` is non-platform non-nullable `kotlin/Unit` object (e.g. a local `val u: Unit = J.get()`).
-pub fn is_strict_unit_obj(t: types.Type) -> bool needs { arena.Memory } {
-    t.kind == .Class && t.class == .Some(types.UNIT_OBJECT) && !t.is_nullable && !t.is_platform
-}
-
-/// Whether `x` is a non-platform non-nullable `Unit` expression (including statements with no value such as `if` without `else`).
-priv fn is_unit_expr(x: syntax.Node) -> bool needs { arena.Memory } {
-    if syntax.node(x) is .If(i) && i.get().otherwise.is_none() { return true }
-    if syntax.node(x) is .When(w) && w.get().expr_base.t.kind == .Invalid { return true }
-    let t = type_of(x)
-    t.kind == .Unit || is_strict_unit_obj(t)
-}
-
-/// Whether a lambda `l` returns `Unit.INSTANCE` in kotlinc on every exit: either its return type is `Unit`/`Unit!`,
-/// or its return type is `Any?` and its body and every `return@label` to `l` return a non-platform non-nullable `Unit`.
-pub fn returns_unit_instance(l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
-    if is_unit_value(l.get().ret) { return true }
-    if l.get().ret.kind != .Any { return false }
-    let has_tail = block_value(l.get().body) is .Some(v) && type_of(v).kind != .Nothing
-    if has_tail {
-        let .Some(v) = block_value(l.get().body) else { return false }
-        if !is_unit_expr(v) { return false }
-    }
-    let found_any = has_tail
-    let all_unit = true
-    if l.get().body is .Some(body) {
-        syntax.inspect(.Some(body.as_node()), { n =>
-            if !all_unit { return false }
-            if syntax.node(n) is .Jump(j) && j.get().lambda == .Some(l) {
-                found_any = true
-                if j.get().x is .Some(v) && !is_unit_expr(v) { all_unit = false }
+/// Whether `l`'s body performs an `as Any?` / `as?` or `is` test on boxed primitive parameter `p`,
+/// in which case kotlinc unboxes and reboxes the returned primitive instead of passing the box through.
+priv fn lambda_unboxes_prim(l: syntax.LambdaPtr, p: types.VarSymPtr) -> bool needs { arena.Memory } {
+    let body = l.get().body ?? { return false }
+    let found = false
+    syntax.inspect(.Some(body.as_node()), { n =>
+        if found { return false }
+        match syntax.node(n) {
+            .As(as_x) => {
+                if is_var_or_this(as_x.get().x, p) && (as_x.get().safe || types.may_be_null(as_x.get().target)) {
+                    found = true
+                    return false
+                }
+                true
             }
-            true
-        })
-    }
-    found_any && all_unit
+            .Is(is_x) => {
+                if is_var_or_this(is_x.get().x, p) {
+                    found = true
+                    return false
+                }
+                true
+            }
+            _ => true
+        }
+    })
+    found
 }
 
 /// Whether `l` returns a boxed Java `@NotNull` primitive parameter or result directly and its return type is inferred or enhanced,
@@ -624,6 +615,7 @@ pub fn GenPtr.returns_boxed_prim(g: codegen.GenPtr, l: syntax.LambdaPtr) -> bool
     if !l.get().ret.is_primitive() { return false }
     let mark = if g.get().shared.get().enhanced_lambdas is .Some(t) { t.get(l) } else { 0u8 }
     if mark == 2 || mark != 1 && !l.get().inferred_ret { return false }
+    if l.param_syms().len() == 1 && g.is_boxed_prim_param(l.param_syms().at(0)) && lambda_unboxes_prim(l, l.param_syms().at(0)) { return false }
     if block_value(l.get().body) is .Some(v) && (g.is_boxed_prim_expr(v) || is_boxed_result(v)) { return true }
     let found = false
     if l.get().body is .Some(body) {

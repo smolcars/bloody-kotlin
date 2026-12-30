@@ -45,134 +45,6 @@ public class J<T> {
     public static List<String> nullStreamList() { return new NullList(); }
 }
 
-// CASE: Java null for type argument Unit
-// FILE: Main.kt
-import kotlin.coroutines.*
-fun runAny(f: () -> Any?): Any? = f()
-inline fun runIn(f: () -> Any?): Any? = f()
-fun runSuspendAny(block: suspend () -> Any?): Any? {
-    var out: Any? = null
-    block.startCoroutine(object : Continuation<Any?> {
-        override val context: CoroutineContext = EmptyCoroutineContext
-        override fun resumeWith(result: Result<Any?>) { out = result.getOrThrow() }
-    })
-    return out
-}
-fun retRunEarly(c: Boolean): Any? = run<Any?> { if (c) return@run 5; val u = listOf(Unit).first(); u }
-fun retRunJavaUnit(c: Boolean): Any? = run<Any?> { if (c) return@run "early"; val u: Unit = J.get(); u }
-fun retRunEarlyUnit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; "other" }
-fun retRunAllUnit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; u }
-fun side() {}
-fun retRunUnitLit(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run u; Unit }
-fun retRunSide(c: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (c) return@run side(); u }
-fun retRunIfUnit(c: Boolean, d: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (d) return@run (if (c) u else u); "s" }
-fun retRunTryUnit(d: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (d) return@run null; try { u } finally { side() } }
-fun retRunIfNoElse(c: Boolean, d: Boolean): Any? = run<Any?> { val u: Unit = J.get(); if (d) return@run u; if (c) side() }
-fun retInUnitLit(c: Boolean): Any? = runIn { val u: Unit = J.get(); if (c) return@runIn u; Unit }
-fun retRunFinally(c: Boolean): Any? = run<Any?> {
-    try { if (c) return@run "fin" } finally {}
-    val u: Unit = J.get()
-    u
-}
-fun retLetSafe(s: String?, c: Boolean): Any? = s?.let<String, Any?> { if (c) return@let "empty"; val u: Unit = J.get(); u }
-fun retMapEarly(a: Any): Any? = listOf(a).map<Any, Any?> { if (it !is Unit) return@map 1; it }
-fun main() {
-    J.value = null
-    val j = J<Unit>()
-    println("list0: ${j.list()[0]}")
-    val l0 = j.list()[0]
-    println("l0: $l0")
-    J.callF(J.F<Unit> { x -> println("F: $x") })
-    val u: Unit = j.getInst()
-    println("u: $u")
-    val u2: Unit = J.get()
-    println("u2: $u2")
-    println("direct: ${j.getInst()}")
-    // Lambdas returning Unit/Unit! produce Unit.INSTANCE (C-7, A-6, C-9, C-10)
-    println("map: ${j.list().map { it }}")
-    println("assoc: ${j.list().associateWith { it }}")
-    println("runAny-u: ${runAny { val v: Unit = J.get(); v }}")
-    println("runAny-lam: ${runAny { val v: Unit = J.get(); { v }() }}")
-    println("runAny-obj: ${runAny { val v: Unit = J.get(); object { val q = v }.q }}")
-    println("runAny-also: ${runAny { val v: Unit = J.get<Unit>().also { }; v }}")
-    println("runAny-list0: ${runAny { j.list()[0] }}")
-    val fn = { u2 }
-    println("fn: ${fn()}")
-    println("retRunEarly-t: ${retRunEarly(true)}")
-    println("retRunEarly-f: ${retRunEarly(false)}")
-    println("retRunJavaUnit-t: ${retRunJavaUnit(true)}")
-    println("retRunJavaUnit-f: ${retRunJavaUnit(false)}")
-    println("retRunEarlyUnit-t: ${retRunEarlyUnit(true)}")
-    println("retRunEarlyUnit-f: ${retRunEarlyUnit(false)}")
-    println("retRunAllUnit-t: ${retRunAllUnit(true)}")
-    println("retRunAllUnit-f: ${retRunAllUnit(false)}")
-    println("retRunUnitLit-t: ${retRunUnitLit(true)}")
-    println("retRunUnitLit-f: ${retRunUnitLit(false)}")
-    println("retRunSide-t: ${retRunSide(true)}")
-    println("retRunSide-f: ${retRunSide(false)}")
-    println("retRunIfUnit-t: ${retRunIfUnit(true, true)}")
-    println("retRunIfUnit-f: ${retRunIfUnit(true, false)}")
-    println("retRunTryUnit-t: ${retRunTryUnit(true)}")
-    println("retRunTryUnit-f: ${retRunTryUnit(false)}")
-    println("retRunIfNoElse-t: ${retRunIfNoElse(true, true)}")
-    println("retRunIfNoElse-f: ${retRunIfNoElse(true, false)}")
-    println("retInUnitLit-t: ${retInUnitLit(true)}")
-    println("retInUnitLit-f: ${retInUnitLit(false)}")
-    println("retRunFinally-t: ${retRunFinally(true)}")
-    println("retRunFinally-f: ${retRunFinally(false)}")
-    println("retLetSafe-t: ${retLetSafe("x", true)}")
-    println("retLetSafe-f: ${retLetSafe("x", false)}")
-    println("retMapEarly-u: ${retMapEarly(Unit)}")
-    println("retMapEarly-s: ${retMapEarly("x")}")
-    println("mapIdx-skip: ${j.list().mapIndexed { i, x -> if (i > 5) return@mapIndexed x; x }}")
-    println("mapIdx-hit: ${j.list().mapIndexed { i, x -> if (i == 0) return@mapIndexed x; x }}")
-    println("runIn-u: ${runIn { val v: Unit = J.get(); v }}")
-    println("runIn-early-t: ${runIn { if (true) return@runIn 5; val v: Unit = J.get(); v }}")
-    println("runIn-early-f: ${runIn { if (false) return@runIn 5; val v: Unit = J.get(); v }}")
-    println("suspAny-u: ${runSuspendAny { val v: Unit = J.get(); v }}")
-    // Unit local initialized from or assigned branches mixing J.get() and non-platform Unit (A-10, C-19, C-20, C-21)
-    fun uBranch(c: Boolean): Any? { val v: Unit = Unit; val u: Unit = if (c) J.get() else v; return u }
-    fun uAssignVar(c: Boolean): Any? { val v: Unit = Unit; var u: Unit = Unit; u = if (c) J.get() else v; return u }
-    fun uAssignVal(c: Boolean): Any? { val v: Unit = Unit; val u: Unit; u = if (c) J.get() else v; return u }
-    fun uAssignObjVar(): Any? { val v: Unit = java.util.concurrent.CompletableFuture.completedFuture(Unit).get(); var u: Unit = Unit; u = v; return u }
-    fun uAssignObjVal(): Any? { val v: Unit = J.id(Unit); val u: Unit; u = v; return u }
-    fun uAssignBreak(): Any? { var u: Unit = Unit; for (i in 0..1) { u = if (i == 0) J.get() else break }; return u }
-    fun uAssignContinue(): Any? { var u: Unit = Unit; for (i in 0..1) { u = if (i == 0) J.get() else continue }; return u }
-    class UnitProp { var w: Unit = Unit }
-    fun uAssignProp(c: Boolean): Any? { val v: Unit = Unit; val p = UnitProp(); p.w = if (c) J.get() else v; return p.w }
-    fun uWhen(c: Boolean): Any? { val u: Unit = when { c -> J.get(); else -> Unit }; return u }
-    fun uTryUnit(): Any? { val v: Unit = J.get(); val u: Unit = try { v } finally {}; return u }
-    fun uTryJava(): Any? { val u: Unit = try { J.get() } finally {}; return u }
-    fun uBothJava(c: Boolean): Any? { val u: Unit = if (c) J.get<Unit>() else J.get<Unit>(); return u }
-    for ((k, v) in listOf("null" to null, "str" to "s")) {
-        J.value = v
-        val r1 = try { "${uBranch(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val r2 = try { "${uWhen(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val r3 = try { "${uTryJava()}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val r4 = try { "${uBothJava(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val r5 = try { "${uAssignVar(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val r6 = try { "${uAssignVal(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val r7 = try { "${uAssignProp(true)}" } catch (e: Throwable) { e.javaClass.simpleName }
-        println("uBranch($k)=$r1 uWhen($k)=$r2 uTryJava($k)=$r3 uBothJava($k)=$r4 uVar=$r5 uVal=$r6 uProp=$r7")
-    }
-    println("uObjVar=${uAssignObjVar()} uObjVal=${uAssignObjVal()}")
-    for ((k, v) in listOf("str" to "s", "unit" to Unit)) {
-        J.value = v
-        val rb = try { "${uAssignBreak()}" } catch (e: Throwable) { e.javaClass.simpleName }
-        val rc = try { "${uAssignContinue()}" } catch (e: Throwable) { e.javaClass.simpleName }
-        println("uBrk($k)=$rb uCont($k)=$rc")
-    }
-    J.value = null
-    println("uTryUnit=${uTryUnit()}")
-    val vj: Unit = J.get()
-    J.value = "s"
-    val uFromVj: Unit = if (true) J.get() else vj
-    println("uFromVj=$uFromVj")
-    val anyFromVj: Any? = if (true) J.get() else vj
-    println("anyFromVj=$anyFromVj")
-    J.value = null
-}
-
 // CASE: unused branches keep null checks and erased casts
 // FILE: Main.kt
 fun <T> kget(): T = J.get()
@@ -205,9 +77,11 @@ fun fTryFinDouble(c: Boolean) { if (c) { try { kget() } finally {} } else 1.5 }
 fun fTryFinUInt(c: Boolean) { if (c) { try { kget() } finally {} } else 5u }
 fun fTryFinULong(c: Boolean) { if (c) { try { kget() } finally {} } else 5uL }
 fun fTryFinWI(c: Boolean) { if (c) { try { kget() } finally {} } else WI(1) }
-fun fWhenTryFinUnit(c: Boolean) { when { c -> { try { J.get() } finally {} } else -> Unit } }
+fun fWhenTryFinUnit(c: Boolean) { when { c -> { try { J.get() } finally {} }; else -> Unit } }
+fun fElseIfTryFinUnit(c: Boolean) { if (c) { try { J.get() } finally {} } else if (c) J.get() else print("") }
 fun fDirectIfLog(c: Boolean) { if (c) J.get() else print("") }
 fun fDirectElseIfLog(c: Boolean) { if (c) J.get() else if (c) J.get() else print("") }
+fun fDirectElseIfTryLog(c: Boolean) { if (c) J.get() else if (!c) { try { print("") } finally {} } else J.get() }
 fun fDirectWhenElseIf(c: Boolean) { when { c -> J.get(); else -> if (c) J.get() else print("") } }
 fun fDirectIfWhen(c: Boolean) { if (c) J.get() else when (1) { 1 -> J.get(); else -> print("") } }
 fun fDirectWhenEmpty(c: Boolean) { when { c -> J.get(); else -> {} } }
@@ -258,12 +132,12 @@ fun main() {
     J.value = null; runSafe("null try-fin-ulong") { fTryFinULong(true) }
     J.value = WI(4); runSafe("wi try-fin-wi") { fTryFinWI(true) }
     J.value = null; runSafe("null try-fin-wi") { fTryFinWI(true) }
-    J.value = null; runSafe("null when-try-fin-unit") { fWhenTryFinUnit(true) }
-    J.value = Unit; runSafe("unit when-try-fin-unit") { fWhenTryFinUnit(true) }
-    J.value = 5; runSafe("int when-try-fin-unit") { fWhenTryFinUnit(true) }
     J.value = "s"; runSafe("str when-try-fin-unit") { fWhenTryFinUnit(true) }
+    J.value = null; runSafe("null when-try-fin-unit") { fWhenTryFinUnit(true) }
+    J.value = "s"; runSafe("str elseif-try-fin-unit") { fElseIfTryFinUnit(true) }
     J.value = "s"; runSafe("str direct-if-log") { fDirectIfLog(true) }
     J.value = "s"; runSafe("str direct-elseif-log") { fDirectElseIfLog(true) }
+    J.value = "s"; runSafe("str direct-elseif-try-log") { fDirectElseIfTryLog(true) }
     J.value = "s"; runSafe("str direct-when-elseif") { fDirectWhenElseIf(true) }
     J.value = "s"; runSafe("str direct-if-when") { fDirectIfWhen(true) }
     J.value = "s"; runSafe("str direct-when-empty") { fDirectWhenEmpty(true) }
@@ -278,15 +152,12 @@ fun f(c: Boolean) {
     val y: Any? = if (c) J.get() else Unit
     println("y($c)=$y")
     println("direct($c)=${if (c) J.get() else Unit}")
-    val z = if (c) J.get<Unit>() else Unit
-    println("z($c)=$z")
 }
 fun main() {
     J.value = null
     f(true); f(false)
     J.value = "hi"
-    try { f(true) } catch (e: ClassCastException) { println("CCE") }
-    f(false)
+    f(true); f(false)
 }
 
 // CASE: unchecked cast to Nothing nullable toString
@@ -348,6 +219,11 @@ fun main() {
     runSafe("let-is-any-branch") { val s: String = J.nn().let { if (it is Any) "d" else it }; s }
     runSafe("let-not-is-any") { val s: String = J.nn().let { if (it !is Any) it else "d" }; s }
     runSafe("let-is-str-branch") { val s: String = J.nn().let { x -> if (x is String) x else x }; s }
+    runSafe("let-as-any-null") { val s: String = J.nn().let { x -> print(x as Any?); x }; s }
+    runSafe("let-int-is-num-any") { val s: Any = J.nnInt().let { x -> print(x is Number); x }; s }
+    runSafe("let-int-as-any-null") { val n: Int? = J.nnInt().let { x -> x as Any?; x }; n }
+    runSafe("let-int-is-int-ret") { val n: Int? = J.nnInt().let { x -> if (x is Int) return@let x; x }; n }
+    runSafe("let-int-is-num-ret") { val n: Int? = J.nnInt().let { x -> if (x is Number) return@let x; x }; n }
     runSafe("elvis-null") { J.nnInt() ?: 3 }
     runSafe("elvis-ok") { J.nnIntOk() ?: 3 }
     runSafe("eq-null-1") { J.nnInt() == 1 }

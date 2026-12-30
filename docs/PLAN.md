@@ -220,15 +220,7 @@ before changing the pinned behavior.
   where they choose an overload or are beside an operator, `in` or `+=`,
   branches whose last statement is never reached, Java methods that Kotlin
   hides, `vararg` arrays of the wrong class, and `reified` enum types that
-  nothing but their bound gives. Known and left: a number literal passed to a
-  builder beside a `Long`, as in `buildList { add(aLong); add(1) }`, is stored
-  as an `Int`. One in a generic call in a branch, as in
-  `f(if (c) id(1) else 2, x)`, can be an `Int` instead of a `Long`, or the
-  reverse, when a generic `f` also takes it, when that branch is on the right
-  of a `?:` that is itself a branch, or in a `listOf` beside a `Long`. One
-  passed for a `T : Comparable<Long>` is a `Long` in a few calls that Kotlin
-  refuses, as `f(least(1))` for an `f(Int)` and an `f(Long)`. Ours refuses
-  `longs += id(1)` for a `MutableList<Long>`.
+  nothing but their bound gives.
 - [x] Reject version annotations that go backwards, by the order Maven gives
   them, as JetBrains does.
 - [x] Try three projects that aren't apps, ktfmt, KotlinPoet and ktlint, and
@@ -277,8 +269,8 @@ speed and memory is in [issue 664](https://github.com/smolcars/bloody-kotlin/iss
 [issue 675](https://github.com/smolcars/bloody-kotlin/issues/675).
 
 A gap that a change finds but doesn't fix goes into the sub-issue that fits, as a
-small program with what both compilers do, before the change is merged. The change
-that fixes one ticks it there.
+small program with what both compilers do, before the change is merged. After the
+merge, tick what the change fixed.
 
 ## What counts
 

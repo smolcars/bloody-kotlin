@@ -268,7 +268,8 @@ code.
   `Y`, kotlinc forgets the check. The engine keeps it, so it also refuses the lambda if
   the body doesn't use `x` and could run.
 - `f { if (c) return@f; return@f first(empty()) }` can choose between a `() -> Int` and
-  a `() -> Unit?`. The engine refuses it, see [issue 657](https://github.com/smolcars/bloody-kotlin/issues/657).
+  a `() -> Unit?`. The engine refuses it, and the old rules then accept it. Similar calls
+  to check are in [issue 657](https://github.com/smolcars/bloody-kotlin/issues/657).
 
 ## Known bugs
 
@@ -278,6 +279,9 @@ The known bugs are in its sub-lists: [errors that aren't reported](https://githu
 [those without a step](https://github.com/smolcars/bloody-kotlin/issues/656) and [an older list](https://github.com/smolcars/bloody-kotlin/issues/657).
 
 The programs of `tests/generated/known.tsv` that still differ are in [issue 658](https://github.com/smolcars/bloody-kotlin/issues/658).
+In a few of them kotlinc's program throws a `ClassCastException`, as in
+`val x = larger(1, 1u)`. The new inference gives it the same types, so that ours throws it
+too.
 
 kotlinc keeps a smart cast that it shouldn't: after `val z = if (c) run { x = null; 1 } else 2`
 for a `var x: String?` that was compared with `null` before, `val y: String = x` compiles and `y`

@@ -8,15 +8,15 @@ the source layout, test prerequisites and verification commands.
 
 - State assumptions and the observable result that will prove the change.
   Pair each step with its check. Ask when the choice changes the goal.
-- Read the plan and current task in `docs/`. Keep changes small. Follow nearby
-  conventions, remove what the change makes unused and leave unrelated work
-  alone. Avoid speculative features and options.
+- Read the plan in `docs/` and the issue of the current task. Keep changes
+  small. Follow nearby conventions, remove what the change makes unused and
+  leave unrelated work alone. Avoid speculative features and options.
 - Mark a deliberate limit with `shortcut: <the limit>, <when to upgrade>`.
 - Read the diff before committing. Update the task list and the evidence for
   completed work in the same commit.
 - Open work is in the GitHub issues: gaps under #629, speed under #664, the
   inference in #675. Before a merge, add each gap that the change finds but doesn't
-  fix to the issue that fits, and tick what it fixes.
+  fix to the issue that fits. After it, tick what the change fixed.
 
 ## Correct first, then fast
 

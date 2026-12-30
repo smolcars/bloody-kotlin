@@ -151,6 +151,7 @@ class SubTX : TX() { override fun getOrDefault(key: Int, defaultValue: UInt): UI
 class Inferred : HashMap<UInt, UInt>() { override fun getOrDefault(key: UInt, defaultValue: UInt) = super.getOrDefault(key, defaultValue) }
 class RemoveInt : Vector<Int>() { override fun remove(element: Int) = super.remove(element) }
 class RemoveUInt : ArrayList<UInt>() { override fun remove(element: UInt) = super.remove(element) }
+class Beside : CopyOnWriteArrayList<N>() { fun contains(element: String) = false; override fun contains(element: N): Boolean { log += "c"; return super.contains(element) } }
 class FinalKeys : J<UInt, UInt>()
 open class Backed : AbstractMutableList<UInt>() { val l = mutableListOf(1u); override val size get() = l.size; override fun get(index: Int) = l[index]; override fun set(index: Int, element: UInt) = l.set(index, element)
   override fun add(index: Int, element: UInt) = l.add(index, element); override fun removeAt(index: Int) = l.removeAt(index) }
@@ -217,6 +218,7 @@ fun run4() {
   t("SubTree") { val y: MutableMap<Int, Int> = SubTree(); y[1] = 2; "${y.getOrDefault(1, 3)} ${y.getOrDefault(2, 3)}" }
   t("SubTX") { val y: MutableMap<Int, UInt> = SubTX(); y[1] = 2u; "${y.getOrDefault(1, 3u)} ${y.getOrDefault(2, 3u)}" }; t("FinalKeys") { val x = FinalKeys(); x[1u] = 2u; "${x.keys} ${(x as Map<UInt, UInt>).keys}" }
   t("Inferred") { val y: MutableMap<UInt, UInt> = Inferred(); y[1u] = 2u; @Suppress("UNCHECKED_CAST") "${y.getOrDefault(1u, 3u)} ${(y as Map<Any?, UInt>).getOrDefault(null, 3u)}" }; nulls("RemoveInt", RemoveInt(), 1); nulls("RemoveUInt", RemoveUInt(), 1u)
+  t("Beside") { val y: MutableList<N> = Beside(); y.add(N("a")); y.contains(N("a")) }
   t("SubBacked") { SubBacked().size }
   for (c in listOf(VI::class.java, VU::class.java, LI::class.java, LU::class.java, HI::class.java, HU::class.java, TI::class.java, TU::class.java, CI::class.java, CU::class.java, JI::class.java, JU::class.java, BI::class.java, BU::class.java)) lists(c)
 }

@@ -60,12 +60,12 @@ fun main() { val m = mapOf("a" to 1); m.forEach(null) }
 fun p(a: Int, b: Int) = true
 fun main() { val m = mapOf("a" to 1); mutableListOf(1).removeIf(::p) }
 // CASE: ambiguous overloads
-// REJECT: none of the 2 candidates for ::two fits
+// REJECT: ambiguous call: 2 candidates for 'two'
 fun two(a: String, b: Any) { println("SA") }
 fun two(a: Any, b: Int) { println("AI") }
 fun main() { val m = mapOf("a" to 1); m.forEach(::two) }
 // CASE: ambiguous generic overloads, on a HashMap
-// REJECT: none of the 2 candidates for ::gen fits
+// REJECT: ambiguous call: 2 candidates for 'gen'
 fun <T> gen(a: T, b: Int) { println("TI") }
 fun <T> gen(a: String, b: T) { println("ST") }
 fun main() { val m = mapOf("a" to 1); HashMap(m).forEach(::gen) }

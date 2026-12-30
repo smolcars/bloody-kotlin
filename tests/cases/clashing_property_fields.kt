@@ -64,6 +64,50 @@ class DelegByDollarProp(val `$$x`: I) : I by `$$x` {
     companion object { const val `$$x` = 1 }
 }
 
+class DelegByPrefixProp(val `$$delegate_foo`: I) : I by `$$delegate_foo` {
+    fun check() = "${`$$delegate_foo`.f()}:${f()}:${DelegByPrefixProp.`$$delegate_foo`}"
+    companion object { const val `$$delegate_foo` = 2 }
+}
+
+class DelegCompPrivate(i: I) : I by i {
+    fun check() = "${f()}:${`$$delegate_0`.f()}"
+    companion object { val `$$delegate_0`: I = object : I { override fun f() = 21 } }
+}
+
+class DelegThreeWay(i: I) : I by i {
+    val `$$delegate_0`: I = object : I { override fun f() = 31 }
+    fun check() = "${f()}:${`$$delegate_0`.f()}:${DelegThreeWay.`$$delegate_0`.f()}"
+    companion object { @JvmField val `$$delegate_0`: I = object : I { override fun f() = 32 } }
+}
+
+class DelegPropCompPrivate {
+    val p: String by D()
+    fun check() = "$p:${`$$delegatedProperties`.size}"
+    companion object { val `$$delegatedProperties`: Array<KProperty<*>> = emptyArray() }
+}
+
+class Bar
+class LBar
+class NoAmbiguousFieldSig {
+    @JvmField val xL = Bar()
+    @JvmField val x = LBar()
+    fun check() = "${xL::class.simpleName}:${x::class.simpleName}"
+}
+
+enum class EnumClashingPriv {
+    A;
+    private val `$VALUES` = "v"
+    private val `$ENTRIES` = "e"
+    fun check() = "${`$VALUES`}:${`$ENTRIES`}:$name"
+}
+
+class CompPrivateCompanion {
+    companion object {
+        private val Companion = this
+        fun check() = Companion === this
+    }
+}
+
 class DelegProp {
     val `$$delegatedProperties` = "dp"
     val p: String by D()
@@ -128,8 +172,15 @@ fun main() {
     println(DelegJvm(object : I { override fun f() = 11 }).check())
     println(DelegByProp(object : I {}).check())
     println(DelegByDollarProp(object : I { override fun f() = 13 }).check())
+    println(DelegByPrefixProp(object : I { override fun f() = 14 }).check())
+    println(DelegCompPrivate(object : I { override fun f() = 20 }).check())
+    println(DelegThreeWay(object : I { override fun f() = 30 }).check())
     println(DelegProp().check())
     println(DelegPropJvm().check())
+    println(DelegPropCompPrivate().check())
+    println(NoAmbiguousFieldSig().check())
+    println(EnumClashingPriv.A.check())
+    println(CompPrivateCompanion.check())
     println(Extd().check())
     println(Extd2().check())
     val il = InternalLateinit()
@@ -174,4 +225,17 @@ class ClashLateinitConst {
 open class ClashProtectedLateinit {
     protected lateinit var x: String
     companion object { lateinit var x: String }
+}
+
+// CASE: clash_enum_entry_jvmfield
+// REJECT: platform declaration clash
+enum class ClashEnumEntry {
+    A;
+    companion object { @JvmField val A: ClashEnumEntry? = null }
+}
+
+// CASE: clash_companion_lateinit
+// REJECT: platform declaration clash
+class ClashCompanionField {
+    companion object { lateinit var Companion: ClashCompanionField.Companion }
 }

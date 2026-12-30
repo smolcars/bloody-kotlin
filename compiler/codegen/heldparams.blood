@@ -1,5 +1,16 @@
 namespace codegen
 
+/// State carried across `lower_types` for one file with held type parameters.
+priv struct LowerState {
+    bounds: arena.Table<types.TypeParamSymPtr, types.Arg>,
+    seen: arena.Table<u32, bool>,
+    param_exprs: arena.Table<syntax.Node, bool>,
+    var_depth: arena.Table<types.VarSymPtr, i64>,
+    captured_vars: arena.Table<types.VarSymPtr, bool>,
+    var_idents: arena.Table<syntax.Node, types.VarSymPtr>,
+    depth: arena.Ref<i64>,
+}
+
 /// Replaces the type parameters that are bounded by a primitive type or a value class, such as the T of `<T : Int>`, by that
 /// type in the types of the files' expressions, before any file is generated. A value of T is then an int, as with kotlinc
 /// (see `types.held_as`), and its code is that of an Int's. Types that signatures and metadata need, and those that name T
@@ -15,24 +26,38 @@ pub fn lower_held_params(files: arena.Row<syntax.FilePtr>) -> arena.Table<syntax
         if held.len() == 0 { continue }
         let bounds = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
         for k in 0i64..held.len() { bounds.set(held.at(k), types.Arg { t: types.held_as(types.param_type(held.at(k))) }) }
-        let seen = arena.Table.new<u32, bool>()
-        syntax.file_parts(file, { part => lower_types(part, bounds, seen, param_exprs) })
+        let state = LowerState {
+            bounds,
+            seen: arena.Table.new<u32, bool>(),
+            param_exprs,
+            var_depth: arena.Table.new<types.VarSymPtr, i64>(),
+            captured_vars: arena.Table.new<types.VarSymPtr, bool>(),
+            var_idents: arena.Table.new<syntax.Node, types.VarSymPtr>(),
+            depth: arena.Ref.new(0i64),
+        }
+        syntax.file_parts(file, { part => lower_types(part, state) })
+        // A mutable local of type `T : ValueClass` referenced from a nested lambda (even an inlined one like `run`) is boxed in `Ref.ObjectRef` by kotlinc.
+        let walk = state.var_idents.walk()
+        while walk.next() is .Some((node, v)) {
+            if state.captured_vars.get(v) { param_exprs.set(node, false) }
+        }
     }
     param_exprs
 }
 
 /// `seen` has the records already visited, because a node can point back to one around it.
-priv fn lower_types(part: syntax.Part, bounds: arena.Table<types.TypeParamSymPtr, types.Arg>, seen: arena.Table<u32, bool>, param_exprs: arena.Table<syntax.Node, bool>) needs { arena.Memory } {
+priv fn lower_types(part: syntax.Part, state: LowerState) needs { arena.Memory } {
+    let enters_scope = false
     match part {
         .Type(slot) => {
-            slot.set(types.subst_apply_exact(bounds, slot.get()))
+            slot.set(types.subst_apply_exact(state.bounds, slot.get()))
             return
         }
         .Serializers(slot) => {
             let walk = slot.get().walk()
             while walk.next() is .Some((_, value)) {
                 let node = rt.Ptr.new<syntax.Node>(value)
-                lower_types(.Node(rt.Slot<Option<syntax.Node>> { address: rt.addr(node.h) }), bounds, seen, param_exprs)
+                lower_types(.Node(rt.Slot<Option<syntax.Node>> { address: rt.addr(node.h) }), state)
             }
             return
         }
@@ -41,16 +66,37 @@ priv fn lower_types(part: syntax.Part, bounds: arena.Table<types.TypeParamSymPtr
         .Node(slot) | .Loop(slot) => {
             if slot.get() is .Some(node) {
                 if syntax.node(node) is .ClassLit(x) && !x.get().bound { return }
+                match syntax.node(node) {
+                    .Lambda(_) | .ObjectExpr(_) | .LocalFun(_) => { enters_scope = true }
+                    .VarStmt(s) => {
+                        if s.get().mutable && s.get().sym is .Some(v) && v.get().type.is_param() && state.bounds.has(v.get().type.param()) {
+                            state.var_depth.set(v, state.depth.get())
+                        }
+                    }
+                    .Ident(id) => {
+                        if id.get().sym is .Some(v) && state.var_depth.find(v) is .Some(d) {
+                            if state.depth.get() > d { state.captured_vars.set(v, true) }
+                        }
+                    }
+                    _ => {}
+                }
                 if node.is_expression() {
                     let t = node.type()
-                    if t.is_param() && bounds.has(t.param()) { param_exprs.set(node, true) }
+                    if t.is_param() && state.bounds.has(t.param()) {
+                        state.param_exprs.set(node, true)
+                        if syntax.node(node) is .Ident(id) && id.get().sym is .Some(v) && v.get().mutable && v.get().kind == .Local {
+                            state.var_idents.set(node, v)
+                        }
+                    }
                 }
             }
         }
         _ => {}
     }
-    part.enter(seen, { inner => lower_types_below(inner, bounds, seen, param_exprs) })
+    if enters_scope { state.depth.update { d => d += 1 } }
+    part.enter(state.seen, { inner => lower_types_below(inner, state) })
+    if enters_scope { state.depth.update { d => d -= 1 } }
 }
 
 /// `lower_types` for its closure, which can't call it directly (see docs/RUNTIME.md).
-priv fn lower_types_below(part: syntax.Part, bounds: arena.Table<types.TypeParamSymPtr, types.Arg>, seen: arena.Table<u32, bool>, param_exprs: arena.Table<syntax.Node, bool>) needs { arena.Memory } { lower_types(part, bounds, seen, param_exprs) }
+priv fn lower_types_below(part: syntax.Part, state: LowerState) needs { arena.Memory } { lower_types(part, state) }

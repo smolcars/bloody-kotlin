@@ -30,6 +30,44 @@ fun <T : Size> tNullBang(t: T?) = "x=${t!!}"
 fun <T : Size> tJoin(vararg t: T) = t.joinToString { "i=$it" }
 fun <T : Size> tCapture(t: T): String { val fn: () -> String = { "c=$t" }; return fn() }
 fun <T : Size> tParamLambda(t: T): String { val fn: (T) -> String = { "p=$it" }; return fn(t) }
+fun <T : Name> tNameParamLambda(t: T): String { val fn: (T) -> String = { "np=$it" }; return fn(t) }
+fun <T : Name> tNameParamAs(t: T): String { val fn: (T) -> String = { "npa=${it as Any}" }; return fn(t) }
+fun <T : Name> tNameNested(t: T): String { val fn: (T) -> String = { x -> val g: () -> String = { "nn=$x" }; g() }; return fn(t) }
+fun <T : Name> tNameRecv(t: T): String { val fn: T.() -> String = { "nr=$this" }; return t.fn() }
+fun <T : Name> tNameJoin(vararg t: T) = t.joinToString { "nj=$it" }
+fun <T : Name> tNameVarCap(t: T): String { var v = t; val fn: () -> String = { v = t; "nvc=$v" }; return fn() }
+fun <T : Size> tSizeNested(t: T): String { val fn: (T) -> String = { x -> val g: () -> String = { "sn=$x" }; g() }; return fn(t) }
+fun <T : Size> tSizeRecv(t: T): String { val fn: T.() -> String = { "sr=$this" }; return t.fn() }
+fun <T : Size> tSizeAnonRecv(t: T): String {
+    val fn: T.() -> String = fun T.(): String = "sar=$this"
+    return t.fn()
+}
+fun <T : Size> tSizeObjCap(t: T): String { val fn: (T) -> String = { x -> object { fun r() = "soc=$x" }.r() }; return fn(t) }
+fun <T : Size> tSizeLocalFun(t: T): String {
+    val fn: (T) -> String = { x ->
+        fun r() = "slf=$x"
+        r()
+    }
+    return fn(t)
+}
+fun <T : Size> tSizeVarCap(t: T): String { var v = t; val fn: () -> String = { v = t; "svc=$v" }; return fn() }
+fun <T : Size> tSizeVarCapRead(t: T): String { var v = t; val fn: () -> String = { "svcr=$v" }; v = t; return fn() }
+fun <T : Size> tSizeVarCapInl(t: T): String { var v = t; return run { v = t; "svci=$v" } }
+fun <T : Size> tSizeVarInlOnly(t: T): String { return run { var v = t; v = t; "svio=$v" } }
+fun <T : Size> tSizeVarAfterInl(t: T): String { var v = t; run { v = t }; return "svai=$v" }
+fun <T : Size> tSizeVarPlain(t: T): String { var v = t; v = t; return "svp=$v" }
+fun sParamAs(s: Size): String { val fn: (Size) -> String = { "spa=${it as Any}" }; return fn(s) }
+fun sRecvAs(s: Size): String { val fn: Size.() -> String = { "sra=${this as Any}" }; return s.fn() }
+fun sNestedAs(s: Size): String { val fn: (Size) -> String = { x -> val g: () -> String = { "sna=${x as Any}" }; g() }; return fn(s) }
+fun sAnonAs(s: Size): String {
+    val fn = fun(v: Size) = "saa=${v as Any}"
+    return fn(s)
+}
+fun sSeqMap(s: Size): String = sequenceOf(s).map { "ssm=${it as Any?}" }.first()
+fun sBangAs(s: Size): String { val fn: (Size) -> String = { "sba=${(it as Any?)!!}" }; return fn(s) }
+fun sVarCapAs(s: Size): String { var v = s; val fn: () -> String = { v = s; "svca=${v as Any}" }; return fn() }
+fun nParamAs(n: Name): String { val fn: (Name) -> String = { "npa=${it as Any}" }; return fn(n) }
+fun nnParamAs(n: NName): String { val fn: (NName) -> String = { "nnpa=${it as Any}" }; return fn(n) }
 fun mkName(): Name = Name("m")
 fun mkSize(): Size = Size(2.0)
 
@@ -118,6 +156,32 @@ fun main() {
     println("tJoin: ${tJoin(size)}")
     println("tCapture: ${tCapture(size)}")
     println("tParamLambda: ${tParamLambda(size)}")
+    println("tNameParamLambda: ${tNameParamLambda(name)}")
+    println("tNameParamAs: ${tNameParamAs(name)}")
+    println("tNameNested: ${tNameNested(name)}")
+    println("tNameRecv: ${tNameRecv(name)}")
+    println("tNameJoin: ${tNameJoin(name)}")
+    println("tNameVarCap: ${tNameVarCap(name)}")
+    println("tSizeNested: ${tSizeNested(size)}")
+    println("tSizeRecv: ${tSizeRecv(size)}")
+    println("tSizeAnonRecv: ${tSizeAnonRecv(size)}")
+    println("tSizeObjCap: ${tSizeObjCap(size)}")
+    println("tSizeLocalFun: ${tSizeLocalFun(size)}")
+    println("tSizeVarCap: ${tSizeVarCap(size)}")
+    println("tSizeVarCapRead: ${tSizeVarCapRead(size)}")
+    println("tSizeVarCapInl: ${tSizeVarCapInl(size)}")
+    println("tSizeVarInlOnly: ${tSizeVarInlOnly(size)}")
+    println("tSizeVarAfterInl: ${tSizeVarAfterInl(size)}")
+    println("tSizeVarPlain: ${tSizeVarPlain(size)}")
+    println("sParamAs: ${sParamAs(size)}")
+    println("sRecvAs: ${sRecvAs(size)}")
+    println("sNestedAs: ${sNestedAs(size)}")
+    println("sAnonAs: ${sAnonAs(size)}")
+    println("sSeqMap: ${sSeqMap(size)}")
+    println("sBangAs: ${sBangAs(size)}")
+    println("sVarCapAs: ${sVarCapAs(size)}")
+    println("nParamAs: ${nParamAs(name)}")
+    println("nnParamAs: ${nnParamAs(nname)}")
     println("Bs: ${Bs(size).g()}")
     println("notNull as Any?: x=${(name as Any?)!!}")
     println("nn notNull as Any?: x=${(nn as Any?)!!}")

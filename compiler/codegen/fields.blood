@@ -9,72 +9,135 @@ pub fn GenPtr.to_field(g: codegen.GenPtr, p: types.VarSymPtr, field: types.Type)
 
 fn field_descriptor(p: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } { descriptor_of(types.field_type(p)) }
 
-/// The name of a property's field. As with kotlinc, one with the name of another field of the class gets a number, but if it's public or protected.
-/// A static one keeps it, unless the other is that.
-fn jvm_field_name(p: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } {
-    if p.get().kind != .Prop || !is_field_renamed(p) { return p.get().name }
-    let owner = p.get().owner ?? { return p.get().name }
-    let holder = if p.static_field() || p.get().is_const { p.const_owner() } else { owner }
-    free_field_name(holder, p.get().name, .Some(p))
+/// The assigned JVM field names on a holder class, accounting for priority order and avoiding collisions across all fields.
+priv struct HolderFieldNames {
+    props: arena.Table<types.VarSymPtr, arena.Bytes>,
+    delegates: arena.Table<arena.Bytes, arena.Bytes>,
+    kprops: arena.Bytes,
 }
 
-/// The JVM field name for a synthetic interface-delegation field `$$delegate_N`. If a visible property of `class` claims that name,
-/// the synthetic field gets a free numbered suffix instead.
-pub fn delegate_field_name(class: types.ClassSymPtr, name: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
-    if !class.get().external && has_visible_field(class, name) { free_field_name(class, name, .None) } else { name }
+/// Computes non-colliding JVM field names for all properties and synthetic fields held on `holder`:
+/// 1. Fixed/reserved fields (`holder.fields`, `INSTANCE`, companion reference, enum entries/`$VALUES`/`$ENTRIES`) and visible property fields keep their names.
+/// 2. Hoisted non-visible companion fields claim free names first, else get the next free `$N`.
+/// 3. Synthetic `$$delegatedProperties` and `$$delegate_N` fields claim free names, else get the next free `$N`.
+/// 4. Non-visible instance property fields claim non-clashing names first, then clashing ones get the next free `$N`.
+priv fn holder_field_names(holder: types.ClassSymPtr) -> HolderFieldNames needs { arena.Memory } {
+    let used = arena.Table.new<arena.Bytes, bool>()
+    let props = arena.Table.new<types.VarSymPtr, arena.Bytes>()
+    let delegates = arena.Table.new<arena.Bytes, arena.Bytes>()
+    let kprops = arena.text(PROPERTIES)
+
+    // 1. Reserved compiler-generated fields and visible property fields.
+    if holder.get().object && holder.get().companion_of.is_none() { used.set(arena.text("INSTANCE"), true) }
+    if holder.get().companion is .Some(comp) { used.set(comp.get().name.after_last('$'), true) }
+    if syntax.node(holder.get().decl) is .ClassDecl(d) && holder.get().is_enum {
+        for entry in d.get().entries.view() { used.set(entry.get().name, true) }
+        used.set(arena.text("$$VALUES"), true)
+        if d.get().entries_list { used.set(arena.text("$$ENTRIES"), true) }
+    }
+    let companion_hidden: Vec<types.VarSymPtr> = []
+    if holder.get().companion is .Some(comp) {
+        for q in comp.get().props.view() {
+            if !q.has_field() || !(q.get().is_const || q.static_field()) || q.const_owner() != holder { continue }
+            if is_field_visible(q) {
+                used.set(q.get().name, true)
+                props.set(q, q.get().name)
+            } else {
+                companion_hidden.push(q)
+            }
+        }
+    }
+    let own_hidden: Vec<types.VarSymPtr> = []
+    for q in holder.get().props.view() {
+        if !q.has_field() || (q.static_field() || q.get().is_const) && q.const_owner() != holder { continue }
+        if is_field_visible(q) {
+            used.set(q.get().name, true)
+            props.set(q, q.get().name)
+        } else {
+            own_hidden.push(q)
+        }
+    }
+
+    // 2. Hoisted non-visible companion fields.
+    assign_hidden_props(holder, companion_hidden, used, props)
+
+    // 3. Synthetic `$$delegatedProperties` and `$$delegate_N` fields.
+    if syntax.node(holder.get().decl) is .ClassDecl(d) {
+        if d.get().kprops.len() > 0 {
+            kprops = claim_free_name(holder, used, arena.text(PROPERTIES))
+        }
+        for s in d.get().supers.view() {
+            if has_delegate_field(s) {
+                let assigned = claim_free_name(holder, used, s.get().field)
+                delegates.set(s.get().field, assigned)
+            }
+        }
+    }
+
+    // 4. Non-visible own property fields.
+    assign_hidden_props(holder, own_hidden, used, props)
+
+    HolderFieldNames { props, delegates, kprops }
 }
 
-/// The JVM field name for `$$delegatedProperties` on `class`. If a visible property of `class` claims that name,
-/// the synthetic field gets a free numbered suffix instead.
-fn properties_field_name(class: Option<types.ClassSymPtr>) -> arena.Bytes needs { arena.Memory } {
-    let name = arena.text(PROPERTIES)
-    if class is .Some(class) && !class.get().external && has_visible_field(class, name) { free_field_name(class, name, .None) } else { name }
+priv fn is_used_name(holder: types.ClassSymPtr, used: arena.Table<arena.Bytes, bool>, name: arena.Bytes) -> bool needs { arena.Memory } {
+    used.get(name) || holder.get().fields.has(name)
 }
 
-/// First `base$1`, `base$2`, ... not already taken by another field on `holder` (or its companion's hoisted fields).
-priv fn free_field_name(holder: types.ClassSymPtr, base: arena.Bytes, own: Option<types.VarSymPtr>) -> arena.Bytes needs { arena.Memory } {
+priv fn claim_free_name(holder: types.ClassSymPtr, used: arena.Table<arena.Bytes, bool>, base: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    if !is_used_name(holder, used, base) {
+        used.set(base, true)
+        return base
+    }
     let n = 1i64
     loop {
         let candidate = lasting([base.view(), "$$${n}"])
-        if !is_field_name_taken(holder, candidate, own) { return candidate }
+        if !is_used_name(holder, used, candidate) {
+            used.set(candidate, true)
+            return candidate
+        }
         n += 1
     }
 }
 
-/// Whether `name` is already claimed by another field on `holder` (excluding `own`).
-priv fn is_field_name_taken(holder: types.ClassSymPtr, name: arena.Bytes, own: Option<types.VarSymPtr>) -> bool needs { arena.Memory } {
-    if holder.get().fields.has(name) { return true }
-    if holder.get().props.view().any({ q => own != .Some(q) && q.has_field() && q.get().name.eq(name) }) { return true }
-    if holder.get().companion is .Some(companion) && companion.get().props.view().any({ q => own != .Some(q) && q.has_field() && (q.get().is_const || q.static_field()) && q.const_owner() == holder && q.get().name.eq(name) }) { return true }
-    if syntax.node(holder.get().decl) is .ClassDecl(d) {
-        if own.is_some() && name.is(PROPERTIES) && d.get().kprops.len() > 0 { return true }
-        if d.get().supers.view().any({ s => s.get().delegate.is_some() && s.get().field.view().starts_with("$$$$delegate_") && s.get().field.eq(name) }) { return true }
+/// Assigns names to a batch of non-visible properties: non-clashing properties claim their declared names first,
+/// then clashing properties receive the first free `$N` suffix.
+priv fn assign_hidden_props(holder: types.ClassSymPtr, list: [types.VarSymPtr], used: arena.Table<arena.Bytes, bool>, props: arena.Table<types.VarSymPtr, arena.Bytes>) needs { arena.Memory } {
+    let clashing: Vec<types.VarSymPtr> = []
+    for q in list {
+        if !is_used_name(holder, used, q.get().name) {
+            used.set(q.get().name, true)
+            props.set(q, q.get().name)
+        } else {
+            clashing.push(q)
+        }
     }
-    false
+    for q in clashing {
+        let assigned = claim_free_name(holder, used, q.get().name)
+        props.set(q, assigned)
+    }
 }
 
-/// Whether `holder` (or its companion's hoisted fields) has a visible field named `name`.
-priv fn has_visible_field(holder: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
-    if holder.get().fields.has(name) { return true }
-    if holder.get().props.view().any({ q => q.has_field() && q.get().name.eq(name) && is_field_visible(q) }) { return true }
-    holder.get().companion is .Some(companion) && companion.get().props.view().any({ q => q.has_field() && (q.get().is_const || q.static_field()) && q.const_owner() == holder && q.get().name.eq(name) && is_field_visible(q) })
+/// The name of a property's field. As with kotlinc, one with the name of another field of the class gets a number, unless it's public or protected.
+fn jvm_field_name(p: types.VarSymPtr) -> arena.Bytes needs { arena.Memory } {
+    if p.get().kind != .Prop { return p.get().name }
+    let owner = p.get().owner ?? { return p.get().name }
+    if owner.get().external || is_field_visible(p) { return p.get().name }
+    let holder = if p.static_field() || p.get().is_const { p.const_owner() } else { owner }
+    if holder.get().external { return p.get().name }
+    holder_field_names(holder).props.find(p) ?? p.get().name
 }
 
-priv fn is_field_renamed(p: types.VarSymPtr) -> bool needs { arena.Memory } {
-    let (name, owner) = (p.get().name, p.get().owner ?? { return false })
-    if owner.get().external || is_field_visible(p) { return false }
-    if p.static_field() || p.get().is_const {
-        let holder = p.const_owner()
-        if holder != owner { return holder.get().fields.has(name) || holder.get().props.view().any({ other => other.has_field() && other.get().name.eq(name) && is_field_visible(other) }) }
-        if name.is("INSTANCE") && owner.get().object { return true }
-    } else if owner.get().companion is .Some(companion) && companion.get().props.view().any({ other => other.has_field() && other.get().name.eq(name) && (other.get().is_const || other.static_field()) && other.const_owner() == owner }) {
-        return true
-    }
-    if syntax.node(owner.get().decl) is .ClassDecl(d) {
-        if name.is(PROPERTIES) && d.get().kprops.len() > 0 { return true }
-        if d.get().supers.view().any({ s => s.get().delegate.is_some() && s.get().field.view().starts_with("$$$$delegate_") && s.get().field.eq(name) }) { return true }
-    }
-    false
+/// The JVM field name for a synthetic interface-delegation field `$$delegate_N`.
+pub fn delegate_field_name(class: types.ClassSymPtr, name: arena.Bytes) -> arena.Bytes needs { arena.Memory } {
+    if class.get().external { return name }
+    holder_field_names(class).delegates.find(name) ?? name
+}
+
+/// The JVM field name for `$$delegatedProperties` on `class`.
+fn properties_field_name(class: Option<types.ClassSymPtr>) -> arena.Bytes needs { arena.Memory } {
+    let name = arena.text(PROPERTIES)
+    if class is .Some(class) && !class.get().external { holder_field_names(class).kprops } else { name }
 }
 
 /// Whether the field of a property is as visible as a public or protected one of the source.
@@ -260,7 +323,7 @@ fn GenPtr.load_delegated_to(g: codegen.GenPtr, st: syntax.SuperTypePtr) needs { 
         return
     }
     g.local(jvm.ALOAD, 0)
-    let p: Option<types.VarSymPtr> = if st.get().field.view().starts_with("$$$$delegate_") { .None } else { class.prop(st.get().field) }
+    let p: Option<types.VarSymPtr> = if st.get().is_prop { class.prop(st.get().field) } else { .None }
     let t = if p is .Some(p) { p.get().type } else { st.get().t }
     let field = if p is .Some(p) { jvm_field_name(p) } else { delegate_field_name(class, st.get().field) }
     g.get_field(class.get().name.view(), field.view(), descriptor_of(t).view())

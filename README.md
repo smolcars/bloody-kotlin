@@ -187,7 +187,7 @@ not support.
 
 ## Build the compiler
 
-Put [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
+Put [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27),
 and Clang on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
 existing absolute directory on a mounted external volume. Then run this
 from the checkout.

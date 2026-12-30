@@ -25,8 +25,8 @@ concurrency:
   group: blood-${{ github.ref }}${{ github.event.pull_request.draft && github.event.action != 'converted_to_draft' && '-draft' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Free runners are few, so there are two full jobs, and neither waits for the other.
-# A pull request into a branch `proof/...` doesn't get `programs`, the long one: that branch collects several
+# 20 free runners work at a time for all pull requests together, and one takes up to eight of them.
+# A pull request into a branch `proof/...` gets only `check`: that branch collects several
 # of them, and the pull request that tests it against main runs everything.
 jobs:
   # A pull request that was up to date has been checked as main is now. Then main only refreshes
@@ -116,17 +116,159 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: proof lost-programs HEAD^1
 
+  # Everything below needs the compiler. Main always builds it, to save its objects for the others.
+  build:
+    if: ${{ !github.event.pull_request.draft && !startsWith(github.base_ref, 'proof/') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        id: setup
+      - uses: ./.github/actions/build
+        with:
+          blood: ${{ steps.setup.outputs.blood }}
+          sources: ${{ steps.setup.outputs.compiler }}
+
   # All programs that both compilers compile: tests/cases, those generated from a fixed seed and
-  # JetBrains' 19,348 cases, against the frozen reports. The job records what ours writes and
-  # compares that with main, which the job's summary shows. A difference from main isn't a failure.
+  # JetBrains' 19,348 cases, against the frozen reports. Each part records what ours writes.
+  # The parts take about as long as each other, and get ready while the compiler is built.
   programs:
     needs: tested
     if: ${{ !cancelled() && !github.event.pull_request.draft && !startsWith(github.base_ref, 'proof/') }}
+    name: programs (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: cases-1
+            record: cases
+            commands: proof record-outputs --repeat 4 --part 1/2 /work/w/record/new cases
+          - part: cases-2
+            record: cases
+            commands: proof record-outputs --repeat 4 --part 2/2 /work/w/record/new cases
+          # check-files: odd files, pipes and full disks. check-same: the classes made with more workers, in a server and in used
+          # folders. The generated programs get a fresh bloody-kotlin each, where the others keep a server.
+          - part: programs
+            record: programs generated
+            commands: |
+              proof record-outputs --repeat 4 /work/w/record/new programs
+              proof record-outputs --repeat 4 /work/w/record/new generated
+              proof check-files
+              proof check-options
+              proof check-same
+          # The programs with a mistake, and the same programs compiled many times.
+          - part: broken
+            commands: |
+              proof compare-broken
+              proof check-repeats
+          # JetBrains' suites. They don't use the results of JetBrains' compiler.
+          - part: suites
+            record: box diagnostics
+            commands: proof record-outputs --repeat 10 /work/w/record/new box diagnostics
     env:
       TESTED_IN: ${{ needs.tested.outputs.run }}
     # Paid, so only for the branch that has many reviewed pull requests together right before they are merged, and never for a fork's.
     runs-on: ${{ startsWith(github.head_ref, 'proof/bundle') && github.event.pull_request.head.repo.full_name == github.repository && 'blacksmith-16vcpu-ubuntu-2404-arm' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 60 # A third of that, unless kotlinc has to compile all programs again
+    timeout-minutes: 60 # A tenth of that, unless kotlinc has to compile all programs again
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Pull requests can only read what main or they themselves stored. So if main has nothing yet
+      # for these tools, its run compiles the programs, even if a pull request already has.
+      - uses: actions/cache/restore@v6
+        id: stored
+        if: ${{ env.TESTED_IN && matrix.part != 'suites' }}
+        with:
+          # The same as below, as a store is only found with the same paths.
+          path: /work/w/cache/cases-v3
+          key: kotlinc-${{ matrix.part }}-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-
+          lookup-only: true
+      - id: needed
+        if: ${{ !env.TESTED_IN || (matrix.part != 'suites' && !steps.stored.outputs.cache-matched-key) }}
+        run: echo "needed=true" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup
+        id: setup
+        if: steps.needed.outputs.needed
+        with:
+          comparisons: 'true'
+          sources: ${{ matrix.part == 'suites' }}
+      # What JetBrains' compiler made, by the content of everything it read. That
+      # leaves out how the tools call it, so a changed tool starts afresh. Each part keeps only its own.
+      - uses: actions/cache@v6
+        if: steps.needed.outputs.needed && matrix.part != 'suites'
+        with:
+          path: /work/w/cache/cases-v3
+          key: kotlinc-${{ matrix.part }}-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-${{ hashFiles('tests/cases/**', 'tests/fixtures/testdata/**', 'tests/fixtures/checks/**', 'tests/generated/Prelude.kt', 'tools/proof/generated.blood', 'tools/proof/programs.blood', 'tools/proof/program_shapes.blood', 'tools/proof/compare_broken.blood', 'tools/proof/mutations.blood', 'tools/inputs.tsv') }}
+          restore-keys: |
+            kotlinc-${{ matrix.part }}-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-
+      - name: Get the compiler
+        if: steps.needed.outputs.needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCES: ${{ steps.setup.outputs.compiler }}
+        run: |
+          .github/actions/tools/stored.sh wait build
+          .github/actions/tools/stored.sh get "bin-bloody-kotlin-$SOURCES" /work/w/bin
+          chmod +x /work/w/bin/bloody-kotlin
+      # record-outputs also compiles some of the programs again, alone and in a server, which has to give the same.
+      - name: Compare the programs
+        if: steps.needed.outputs.needed
+        env:
+          COMMANDS: ${{ matrix.commands }}
+        run: |
+          failed=0
+          while read -r command; do
+            [ -n "$command" ] || continue
+            echo "::group::$command"
+            start=$SECONDS
+            # The others say more about what is wrong, so they run too.
+            $command < /dev/null || { failed=1; echo "::error::$command failed"; }
+            echo "::endgroup::"
+            echo "$command: $((SECONDS - start)) s"
+          done <<< "$COMMANDS"
+          exit $failed
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() && matrix.part == 'suites' }}
+        with:
+          name: conformance
+          path: /work/w/record/new/reports/*.tsv
+          if-no-files-found: ignore
+          overwrite: true
+      # A record with a suite missing would hide differences from later runs.
+      - name: Pack this part of the record
+        id: pack
+        if: ${{ !cancelled() && steps.needed.outputs.needed && matrix.record && !env.TESTED_IN }}
+        env:
+          SUITES: ${{ matrix.record }}
+          PART: ${{ matrix.part }}
+        run: |
+          for suite in $SUITES; do [ -f "/work/w/record/new/$suite.done" ] || { echo "$suite broke"; exit 0; }; done
+          cd /work/w/record/new
+          # Two parts may have had processes with the same number.
+          for file in *.jsonl *.bin; do mv "$file" "${file%.*}-$PART.${file##*.}"; done
+          tar --zstd -cf "/work/w/record/$PART.tar.zst" .
+          echo "complete=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.complete }}
+        with:
+          name: record-${{ matrix.part }}
+          path: /work/w/record/${{ matrix.part }}.tar.zst
+          compression-level: 0
+          retention-days: 7 # As long as somebody may start only the job record again
+          overwrite: true
+
+  # What the compiler of main writes. Mostly an earlier run has recorded it. If not, as after a change to
+  # the tools, this takes four minutes, so it doesn't wait for the others.
+  main-record:
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && !startsWith(github.base_ref, 'proof/') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      record: ${{ steps.record.outputs.record }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,93 +280,70 @@ jobs:
         with:
           comparisons: 'true'
           sources: 'true'
-      - uses: ./.github/actions/build
-        id: build
-        with:
-          blood: ${{ steps.setup.outputs.blood }}
-          sources: ${{ steps.setup.outputs.compiler }}
-      - uses: ./.github/actions/tools
-        if: ${{ !env.TESTED_IN }}
-      # Pull requests can only read what main or they themselves stored. So if main has nothing yet
-      # for these tools, its run compiles the small and
-      # the generated programs, which are all that is stored, even if a pull request already has.
-      - uses: actions/cache/restore@v6
-        id: stored
-        if: ${{ env.TESTED_IN }}
-        with:
-          # The same as below, as a store is only found with the same paths.
-          path: |
-            /work/w/cache/cases-v2
-            /work/w/cache/cases-v3
-          key: cases-${{ hashFiles('tools/proof/compilers.blood', 'tools/compare_cases.py', 'tools/CaseWorker.java') }}-
-          lookup-only: true
-      # What JetBrains' compiler made, by the content of everything it read. That
-      # leaves out how the tools call it, so a changed tool starts afresh.
-      - uses: actions/cache@v6
-        if: ${{ !steps.stored.outputs.cache-matched-key }}
-        with:
-          path: |
-            /work/w/cache/cases-v2
-            /work/w/cache/cases-v3
-          key: cases-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-${{ hashFiles('tests/cases/**', 'tests/fixtures/testdata/**', 'tests/fixtures/checks/**', 'tests/generated/Prelude.kt', 'tools/proof/generated.blood', 'tools/proof/programs.blood', 'tools/proof/program_shapes.blood', 'tools/proof/compare_broken.blood', 'tools/proof/mutations.blood', 'tools/inputs.tsv') }}
-          restore-keys: |
-            cases-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-
-      # Each suite also compiles some of its programs again, alone and in a server, which has to give the same.
-      - name: Compare the small programs
-        if: ${{ !steps.stored.outputs.cache-matched-key }}
-        run: proof record-outputs --repeat 4 /work/w/record/new cases programs
-      - name: Compare odd files, pipes and full disks with the recorded results
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !env.TESTED_IN }}
-        run: proof check-files
-      - name: Check the options
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !env.TESTED_IN }}
-        run: proof check-options
-      - name: Compare the classes made with more workers, in a server and in used folders
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !env.TESTED_IN }}
-        run: proof check-same
-      - name: Compile the same programs many times
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !env.TESTED_IN }}
-        run: proof check-repeats
-      # A fresh bloody-kotlin for each program, where the others keep a server.
-      - name: Compare the generated programs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !steps.stored.outputs.cache-matched-key }}
-        run: proof record-outputs --repeat 4 /work/w/record/new generated
-      - name: Compare what is said about broken programs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !steps.stored.outputs.cache-matched-key }}
-        run: proof compare-broken
-      - name: Compare JetBrains' suites with their baseline
-        id: suites
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !env.TESTED_IN }}
-        run: proof record-outputs --repeat 10 /work/w/record/new box diagnostics
-      - uses: actions/upload-artifact@v7
-        if: ${{ failure() && steps.suites.outcome == 'failure' }}
-        with:
-          name: conformance
-          path: /work/w/record/new/reports/*.tsv
-      # A record with a suite missing would hide differences from later runs.
-      - name: Pack the record
-        id: pack
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !env.TESTED_IN }}
-        env:
-          KEY: ${{ steps.setup.outputs.compiler }}
-        run: |
-          echo "record=outputs-$(proof record-outputs --format HEAD)-$KEY" >> "$GITHUB_OUTPUT"
-          echo "base=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
-          if [ "$(ls /work/w/record/new/*.done | wc -l)" = 5 ]; then
-            tar --zstd -cf /work/w/record/record.tar.zst -C /work/w/record/new .
-            echo "complete=true" >> "$GITHUB_OUTPUT"
-          fi
+      - id: base
+        run: echo "commit=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/record-outputs
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' && github.event_name == 'pull_request' }}
+        id: record
         # Then the report says that there was nothing to compare with.
         continue-on-error: true
         with:
-          commit: ${{ steps.pack.outputs.base }}
+          commit: ${{ steps.base.outputs.commit }}
           name: old
           blood: ${{ steps.setup.outputs.blood }}
+
+  # Puts the parts of the record together and compares it with main, which the job's summary shows.
+  # A difference from main isn't a failure.
+  record:
+    needs: [tested, programs, main-record]
+    if: ${{ !cancelled() && needs.programs.result != 'skipped' && !needs.tested.outputs.run }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        id: setup
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: record-*
+          merge-multiple: true
+          path: /work/w/record/parts
+      - name: Put the parts together
+        id: pack
+        env:
+          KEY: ${{ steps.setup.outputs.compiler }}
+          PROGRAMS: ${{ needs.programs.result }}
+        run: |
+          mkdir -p /work/w/record/new /work/w/record/parts
+          cd /work/w/record/parts
+          for part in *.tar.zst; do [ ! -f "$part" ] || tar --zstd -xf "$part" -C ../new; done
+          # Half of the cases isn't the suite.
+          if [ ! -f cases-1.tar.zst ] || [ ! -f cases-2.tar.zst ]; then rm -f ../new/cases.done; fi
+          cd "$GITHUB_WORKSPACE"
+          echo "record=outputs-$(proof record-outputs --format HEAD)-$KEY" >> "$GITHUB_OUTPUT"
+          if [ "$(find /work/w/record/new -name '*.done' | wc -l)" = 5 ]; then
+            tar --zstd -cf /work/w/record/record.tar.zst -C /work/w/record/new .
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          elif [ "$PROGRAMS" = success ]; then
+            echo "::error::A part of the record is gone. Start all jobs again."
+            exit 1
+          fi
+      - name: Get the record of main
+        if: github.event_name == 'pull_request' && needs.main-record.outputs.record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECORD: ${{ needs.main-record.outputs.record }}
+        run: |
+          .github/actions/tools/stored.sh get "$RECORD" /work/w/record/old.packed || {
+            echo "::error::The record of main is gone. Start all jobs again."
+            exit 1
+          }
+          mkdir -p /work/w/record/old
+          tar --zstd -xf /work/w/record/old.packed/record.tar.zst -C /work/w/record/old
       # After main's record is there, which can have the same name.
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && steps.pack.outputs.complete == 'true' }}
+        if: steps.pack.outputs.complete
         with:
           name: ${{ steps.pack.outputs.record }}
           path: /work/w/record/record.tar.zst
@@ -232,7 +351,7 @@ jobs:
           retention-days: 14
           overwrite: true
       - uses: ./.github/actions/compare-outputs
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' && github.event_name == 'pull_request' }}
+        if: github.event_name == 'pull_request'
         with:
           old: main
           new: this pull request

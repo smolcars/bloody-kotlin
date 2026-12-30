@@ -124,17 +124,20 @@ proof check-repeats
 
 [CI](../.github/workflows/ci.yml) runs these for every pull request, except `proof check-gradle`, and fails on any difference from the
 baseline. A change that makes a report better also has to update the report.
-A pull request into a branch `proof/...` gets the job `check`, but not the long one, `programs`, so nothing builds the compiler there.
+A pull request into a branch `proof/...` gets only the job `check`, so nothing builds the compiler there.
 `proof lost-programs` finds programs that got lost, but not native tests.
 Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
 A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
 Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
 Then mark it as a draft and as ready again.
 
-CI also answers whether a change alters the output. The job `programs` records
+The programs run in the five jobs `programs (…)`, which get ready while the job `build` makes the compiler. Two of them
+share `tests/cases` with `--part 1/2` and `--part 2/2`. A new suite goes into the one that takes the least time.
+
+CI also answers whether a change alters the output. These jobs record
 the exit code, messages and class files of about 24,000 compiles in the
 program suites and compares them with those of the commit of main that the pull
-request is merged into. Its summary says `identical` or lists what differs, and
+request is merged into. The summary of the job `record` says `identical` or lists what differs, and
 the artifact `output-differences` has the messages and disassembled classes in
 full. A difference doesn't fail the check, because some changes are meant to
 make one. The same works for any two commits that are on GitHub:

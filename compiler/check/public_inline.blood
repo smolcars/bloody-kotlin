@@ -25,7 +25,7 @@ priv fn PublicInline.node(p: PublicInline, n: syntax.Node, mut seen: Vec<(syntax
             p.object(object.get().decl, mut seen)
             return false
         }
-        .Assign(assignment) => p.function(syntax.node(assignment.get().target).pos(), package_private_setter(assignment.get().target), mut seen)
+        .Assign(assignment) => if assignment.get().stmts.len() == 0 { p.write_target(syntax.node(assignment.get().target).pos(), assignment.get().target, mut seen) }
         .Destructure(entries) => p.components(entries)
         .Ident(name) => {
             // A name that is a member of an implicit receiver
@@ -44,7 +44,7 @@ priv fn PublicInline.node(p: PublicInline, n: syntax.Node, mut seen: Vec<(syntax
         .Binary(binary) => p.call(binary.get().expr_base.p, binary.get().call, mut seen)
         .Unary(unary) => {
             p.call(unary.get().expr_base.p, unary.get().call, mut seen)
-            if unary.get().op == syntax.INC || unary.get().op == syntax.DEC { p.function(unary.get().expr_base.p, package_private_setter(unary.get().x), mut seen) }
+            if unary.get().op == syntax.INC || unary.get().op == syntax.DEC { p.write_target(unary.get().expr_base.p, unary.get().x, mut seen) }
         }
         .Index(index) => p.call(syntax.start_pos(n), index.get().call, mut seen)
         .For(loop_) => {
@@ -74,9 +74,12 @@ priv fn PublicInline.object(p: PublicInline, d: syntax.ClassDeclPtr, mut seen: V
 }
 
 priv fn PublicInline.name(p: PublicInline, name: syntax.IdentPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { arena.Memory } {
-    if name.get().getter is .Some(getter) && getter.get().package_private {
-        p.function(name.get().expr_base.p, .Some(getter), mut seen)
-        return
+    if name.get().getter is .Some(getter) {
+        if getter.get().package_private {
+            p.function(name.get().expr_base.p, .Some(getter), mut seen)
+            return
+        }
+        if p.refuse_library_property(name.get().expr_base.p, name.get().name, getter) { return }
     }
     let v = name.get().sym
     if v is .Some(v) && (is_property(v) || v.get().package_private) { p.property(name.get().expr_base.p, v) }
@@ -85,15 +88,30 @@ priv fn PublicInline.name(p: PublicInline, name: syntax.IdentPtr, mut seen: Vec<
 priv fn PublicInline.member(p: PublicInline, member: syntax.MemberPtr, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { arena.Memory } {
     let v = member.get().prop
     let getter = member.get().getter
+    if getter is .Some(getter) && p.refuse_library_property(member.get().expr_base.p, member.get().name, getter) { return }
     if v is .Some(v) && is_property(v) {
         p.property(member.get().expr_base.p, v)
-    } else if member.get().field is .Some(field) && field.get().package_private {
+    } else if member.get().field is .Some(field) && (field.get().package_private || field.get().friend_internal || !is_enum_entry_field(field) && is_hidden_library_class(field.get().owner)) {
         p.property(member.get().expr_base.p, field)
     } else if v.is_none() && getter is .Some(getter) {
         if getter.get().package_private { p.function(member.get().expr_base.p, .Some(getter), mut seen) }
-        let extension = extension_property(getter, p.c.get().file.get().decls)
-        if extension is .Some(extension) && extension.get().sym is .Some(sym) { p.property(member.get().expr_base.p, sym) }
+        if getter.get().ext_prop is .Some(sym) { p.property(member.get().expr_base.p, sym) }
     }
+}
+
+/// Refuses an internal property of a friend library, or one of a non-public-API library class.
+priv fn PublicInline.refuse_library_property(p: PublicInline, at: syntax.Pos, name: arena.Bytes, getter: types.FunSymPtr) -> bool needs { arena.Memory } {
+    if syntax.node(getter.get().decl) is .FunDecl(_) { return false }
+    let is_inline = getter.get().declared.is_some() || getter.get().inline.is_some()
+    if getter.get().internal && !has_published_api(getter.get().annotations) && !has_published_api(getter.get().prop_annotations) {
+        p.refuse(at, .Property, name, is_inline)
+        return true
+    }
+    if is_hidden_library_class(getter.get().owner) {
+        p.refuse(at, .Property, name, is_inline)
+        return true
+    }
+    false
 }
 
 /// The checks of a call that the tree may have none of
@@ -121,11 +139,69 @@ priv fn PublicInline.function(p: PublicInline, at: syntax.Pos, f: Option<types.F
         if f.get().name.is("<init>") { p.refuse(at, .Constructor, f.get().owner_class().display_name(), false) } else { p.refuse(at, .Function, f.get().name, false) }
         return
     }
-    let .FunDecl(d) = syntax.node(f.get().decl) else { return }
+    let .FunDecl(d) = syntax.node(f.get().decl) else {
+        if is_member_of_local_class(f.get().owner) || seen.any({ call => call.1 == f && syntax.Pos.same(call.0, at) }) { return }
+        seen.push((at, f))
+        let is_inline = f.get().declared.is_some() || f.get().inline.is_some()
+        if f.get().internal && !has_published_api(f.get().annotations) {
+            p.refuse(at, .Function, f.get().name, is_inline)
+            return
+        }
+        if is_hidden_library_class(f.get().owner) { p.refuse(at, .Function, f.get().name, is_inline) }
+        return
+    }
     if d == p.function || is_member_of_local_class(f.get().owner) || seen.any({ call => call.1 == f && syntax.Pos.same(call.0, at) }) { return }
     seen.push((at, f))
     if p.refuse_hidden(at, .Function, f.get().name, .Some(d.modifiers()), d.get().modifiers.inline) { return }
     if is_in_hidden_class(f.get().owner) { p.refuse(at, .Function, f.get().name, d.get().modifiers.inline) }
+}
+
+/// Checks writes to a property or field: package-private Java setters and private or internal Kotlin setters.
+priv fn PublicInline.write_target(p: PublicInline, at: syntax.Pos, target: syntax.Node, mut seen: Vec<(syntax.Pos, types.FunSymPtr)>) needs { arena.Memory } {
+    if package_private_setter(target) is .Some(setter) {
+        p.function(at, .Some(setter), mut seen)
+        return
+    }
+    if check.accessed_member(.Some(target)) is .Some(m) {
+        if m.get().setter is .Some(setter) {
+            if syntax.node(setter.get().decl) is .FunDecl(sd) {
+                if !is_member_of_local_class(setter.get().owner) {
+                    if setter.get().ext_prop is .Some(sym) {
+                        p.check_setter(at, sym)
+                        return
+                    }
+                    let vis = sd.get().modifiers.visibility
+                    if vis == syntax.PRIVATE || vis == syntax.INTERNAL && sd.modifiers().published_api().is_none() {
+                        p.refuse(at, .Property, m.get().name, sd.get().modifiers.inline)
+                        return
+                    }
+                    if is_in_hidden_class(setter.get().owner) {
+                        p.refuse(at, .Property, m.get().name, sd.get().modifiers.inline)
+                        return
+                    }
+                }
+            } else if p.refuse_library_property(at, m.get().name, setter) {
+                return
+            }
+        }
+        if m.get().prop is .Some(v) { p.check_setter(at, v) }
+    } else if syntax.node(target) is .Ident(name) && name.get().sym is .Some(v) {
+        p.check_setter(at, v)
+    }
+}
+
+priv fn PublicInline.check_setter(p: PublicInline, at: syntax.Pos, v: types.VarSymPtr) needs { arena.Memory } {
+    if is_member_of_local_class(v.get().owner) { return }
+    if syntax.node(v.get().decl) is .PropDecl(d) {
+        let is_inline = d.get().modifiers.inline || d.get().inline_setter
+        let prop_published = d.modifiers().published_api().is_some()
+        let vis = check.setter_vis(v)
+        if vis == syntax.PRIVATE || vis == syntax.INTERNAL && !prop_published {
+            p.refuse(at, .Property, v.get().name, is_inline)
+        }
+        return
+    }
+    if v.get().setter_internal && !v.get().setter_published_api { p.refuse(at, .Property, v.get().name, v.get().inline_setter) }
 }
 
 /// Checks a use of the property or Java field `v` in the same way.
@@ -139,6 +215,15 @@ priv fn PublicInline.property(p: PublicInline, at: syntax.Pos, v: types.VarSymPt
         .PropDecl(d) => .Some(d.modifiers())
         .CtorParam(d) => .Some(d.modifiers())
         _ => .None
+    }
+    if m.is_none() {
+        let is_inline = v.get().inline_getter || v.get().inline_setter
+        if v.get().friend_internal && !v.get().published_api && !has_published_api(v.get().annotations) {
+            p.refuse(at, .Property, v.get().name, is_inline)
+            return
+        }
+        if !is_enum_entry_field(v) && is_hidden_library_class(v.get().owner) { p.refuse(at, .Property, v.get().name, is_inline) }
+        return
     }
     let is_inline = m is .Some(m) && m.get().inline
     let has_inline_accessor = if syntax.node(v.get().decl) is .PropDecl(d) { d.get().inline_getter || d.get().inline_setter } else { false }
@@ -154,7 +239,14 @@ priv fn PublicInline.constructor(p: PublicInline, call: syntax.CallPtr, mut seen
         return
     }
     let class = call.get().constructed()
-    let .ClassDecl(d) = syntax.node(class.get().decl) else { return }
+    let .ClassDecl(d) = syntax.node(class.get().decl) else {
+        if is_hidden_library_class(.Some(class)) {
+            p.refuse(call.get().expr_base.p, .Class, class.display_name(), false)
+        } else if f.get().internal && !has_published_api(f.get().annotations) {
+            p.refuse(call.get().expr_base.p, .Constructor, class.display_name(), false)
+        }
+        return
+    }
     if check.local_type(types.class_type(.Some(class))) { return }
     if !check.public_api_class(.Some(class)) {
         p.refuse(call.get().expr_base.p, .Class, class.display_name(), false)
@@ -172,8 +264,10 @@ priv fn PublicInline.constructor(p: PublicInline, call: syntax.CallPtr, mut seen
 /// (`Companion`, `C3`, or `C3TA` with `typealias C3TA = C3`), as kotlinc's FirInlineBodyResolvedQualifierChecker does. A type alias of the companion object itself
 /// isn't checked.
 priv fn PublicInline.companion(p: PublicInline, at: syntax.Pos, name: arena.Bytes, class: types.ClassSymPtr) needs { arena.Memory } {
-    let outer = class.get().outer ?? { return }
-    if outer.get().companion != .Some(class) || check.public_api_class(.Some(class)) || !(syntax.node(class.get().decl) is .ClassDecl(_)) { return }
+    let outer = if class.get().outer is .Some(o) { o } else { class.get().companion_of ?? { return } }
+    if outer.get().companion != .Some(class) { return }
+    let is_hidden = if syntax.node(class.get().decl) is .ClassDecl(_) { !check.public_api_class(.Some(class)) } else { is_hidden_library_class(.Some(class)) }
+    if !is_hidden { return }
     if !name.eq(check.simple_class_name(class)) && !name.eq(check.simple_class_name(outer)) && p.c.find_class(name) != .Some(outer) { return }
     p.refuse(at, .Companion, check.simple_class_name(class), false)
 }
@@ -201,25 +295,24 @@ priv fn is_member_of_local_class(owner: Option<types.ClassSymPtr>) -> bool needs
 
 priv fn is_in_hidden_class(owner: Option<types.ClassSymPtr>) -> bool needs { arena.Memory } { owner is .Some(owner) && syntax.node(owner.get().decl) is .ClassDecl(_) && !check.public_api_class(.Some(owner)) }
 
+priv fn has_published_api(annotations: arena.Row<arena.Bytes>) -> bool needs { arena.Memory } { annotations.any_match({ a => a.is("Lkotlin/PublishedApi;") }) }
+
+priv fn is_enum_entry_field(v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    v.get().kind == .Static && v.get().owner is .Some(owner) && owner.get().is_enum && owner.get().entries.any_match({ e => e.eq(v.get().name) })
+}
+
+priv fn is_hidden_library_class(owner: Option<types.ClassSymPtr>) -> bool needs { arena.Memory } {
+    let k = owner
+    while k is .Some(current) {
+        current.ensure()
+        if current.get().external && current.get().internal && !current.get().published_api { return true }
+        k = if current.get().outer is .Some(o) { .Some(o) } else if current.get().companion_of is .Some(c) { .Some(c) } else { current.get().source_outer }
+    }
+    false
+}
+
 /// The package-private setter of a Java class that a write of `target` calls, if it does.
 priv fn package_private_setter(target: syntax.Node) -> Option<types.FunSymPtr> needs { arena.Memory } {
     let m = check.accessed_member(.Some(target))
     if m is .Some(m) && !(m.get().setter.is_none()) && m.get().called_setter().get().package_private { m.get().setter } else { .None }
-}
-
-/// The extension property in `declarations` or the classes there whose getter is `getter`, or nil.
-fn extension_property(getter: types.FunSymPtr, declarations: arena.Row<syntax.Node>) -> Option<syntax.PropDeclPtr> needs { arena.Memory } {
-    let .FunDecl(accessor) = syntax.node(getter.get().decl) else { return .None }
-    if !getter.get().ext || accessor.get().property.is("") { return .None }
-    for i in 0..declarations.len() {
-        match syntax.node(declarations.at(i)) {
-            .PropDecl(d) => { if d.get().getter == .Some(accessor) { return .Some(d) } }
-            .ClassDecl(d) => {
-                let found = extension_property(getter, d.get().members)
-                if found is .Some(found) { return .Some(found) }
-            }
-            _ => {}
-        }
-    }
-    .None
 }

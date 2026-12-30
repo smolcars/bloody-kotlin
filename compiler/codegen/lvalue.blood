@@ -47,8 +47,8 @@ pub enum Place {
     /// copied, as those of inline functions. If a class declares it, the copies take the
     /// extension receiver under the object, so `prepare_lvalue` keeps both in locals.
     InlineExtension { x: syntax.MemberPtr, get: syntax.CallPtr, receiver: i64, object: i64 }
-    /// `super.p`: calls the supertype's accessors directly.
-    Super { s: syntax.SuperPtr, get: types.FunSymPtr, set: types.FunSymPtr }
+    /// `super.p`: calls or inlines the supertype's accessors directly.
+    Super { x: syntax.MemberPtr, s: syntax.SuperPtr, get: types.FunSymPtr, set: types.FunSymPtr }
     /// A static property: a class path object's `@JvmStatic` one.
     StaticAccessors(syntax.MemberPtr)
     /// A Java property: `getX()` and `setX(v)`.
@@ -127,10 +127,10 @@ priv fn GenPtr.member_lvalue(g: codegen.GenPtr, x: syntax.MemberPtr) -> codegen.
     if syntax.node(x.get().x) is .Super(s) {
         if p is .Some(p) && p.get().jvm_field { return g.prop_lvalue(p, x.get().expr_base.t, .Super(s), s.get().cls, false) }
         let place: codegen.Place = if get is .Some(get) {
-            .Super { s: s, get: g.super_function(s, get), set: g.super_function(s, x.get().called_setter()) }
+            .Super { x: x, s: s, get: g.super_function(s, get), set: g.super_function(s, x.get().called_setter()) }
         } else {
             let p = x.get().property()
-            .Super { s: s, get: g.super_getter(s, p), set: g.super_setter(s, p) }
+            .Super { x: x, s: s, get: g.super_getter(s, p), set: g.super_setter(s, p) }
         }
         return codegen.Lvalue { place: place, t: x.get().expr_base.t.flex(), recv: 1 }
     }
@@ -149,7 +149,7 @@ priv fn GenPtr.member_lvalue(g: codegen.GenPtr, x: syntax.MemberPtr) -> codegen.
     let t = syntax.node(x.get().x).type()
     let cls = receiver_class(t)
     let receiver: codegen.Receiver = .Of(x)
-    if t.non_null().is_param() && p.get().owner is .Some(owner) && cls is .Some(known) && !known.is_subclass_of(owner) {
+    if t.non_null().is_param() && p.get().owner is .Some(owner) && !g.hides(owner.get().name.view()) && !(cls is .Some(known) && known.is_subclass_of(owner)) {
         receiver = .CastOf(x)
         cls = .Some(owner)
     } else if types.unboxed(t) && p.get().owner is .Some(owner) && !owner.get().value {
@@ -235,7 +235,11 @@ pub fn GenPtr.prepare_lvalue(g: codegen.GenPtr, mut lv: codegen.Lvalue) needs { 
             let t = syntax.node(x.get().x).type().non_null()
             g.expr(x.get().receiver())
             g.check_value_receiver(x.get().receiver())
-            if !x.get().called_getter().get().is_impl { g.box_receiver(t) }
+            if !x.get().called_getter().get().is_impl {
+                g.box_receiver(t)
+                let r = g.bound_receiver(t, x.get().called_getter())
+                let _ = g.bound_receiver(r, x.get().called_setter())
+            }
         }
         .Property { receiver, p, .. } => { g.property_receiver(receiver, p) }
         .Local(_) | .DelegatedLocal(_) | .TopLevelBacking(_) | .StaticBacking(_) | .TopLevelAccessors { .. } | .TopLevelField(_) | .TopLevelSetter(_) | .StaticField(_) | .StaticAccessors(_) | .ObjectField(_) => {}
@@ -253,6 +257,9 @@ priv fn GenPtr.property_receiver(g: codegen.GenPtr, receiver: codegen.Receiver, 
         .Of(x) => {
             g.expr(x.get().receiver())
             g.check_value_receiver(x.get().receiver())
+            if p.get().owner is .Some(owner) && !g.hides(owner.get().name.view()) && g.needs_cast_to(syntax.node(x.get().x).type().non_null(), owner) {
+                g.cast(owner.get().name.view())
+            }
         }
         .CastOf(x) => {
             g.expr(x.get().receiver())
@@ -346,9 +353,19 @@ pub fn GenPtr.load_lvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.M
             g.copy_function(get, rt.known(syntax.source_inline(.Some(f)), "declaration of an inline getter"))
             g.coerce(f.get().ret, t)
         }
-        .Super { s, get, .. } => {
-            g.invoke_super_body(s, get)
-            g.coerce(types.jvm_ret(get), t)
+        .Super { x, s, get, .. } => {
+            if x.get().prop is .Some(p) && syntax.node(p.get().decl) is .PropDecl(pd) && pd.get().getter is .Some(getter) && (pd.get().modifiers.inline || pd.get().inline_getter) {
+                let sym = getter.get().symbol()
+                if sym.get().owner is .Some(owner) { g.coerce(type_of(x.get().receiver()).non_null(), owner.this()) }
+                g.copy_function(syntax.CallPtr.new_(syntax.Call { expr_base: x.get().expr_base, fun: .Some(x.as_node()), sym: .Some(sym), reified: x.get().reified }), getter)
+                g.coerce(sym.get().ret, t)
+            } else if codegen.inline_body(get, codegen.ArgMask {}).is_some() {
+                g.invoke_fun(codegen.accessor_call(x, get), get, codegen.ArgMask {})
+                g.coerce(types.jvm_ret(get), t)
+            } else {
+                g.invoke_super_body(s, get)
+                g.coerce(types.jvm_ret(get), t)
+            }
         }
         .StaticAccessors(x) => {
             let f = x.get().called_getter()
@@ -365,7 +382,7 @@ pub fn GenPtr.load_lvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.M
                 // A value class's: a static method that takes the value first.
                 g.invoke(jvm.INVOKESTATIC, f.get().facade, f.jvm(), f.get().desc)
             } else {
-                g.invoke_java(f, syntax.node(x.get().x).type().non_null())
+                g.invoke_java(f, g.java_accessor_receiver(syntax.node(x.get().x).type().non_null(), f))
             }
             g.coerce(types.jvm_ret(f), t)
         }
@@ -377,7 +394,7 @@ pub fn GenPtr.load_lvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.M
         }
         .Property { cls, p, load_field, .. } => {
             if load_field {
-                g.load_field(p)
+                g.load_field_on(cls, p)
                 g.lateinit(p)
             } else if p.get().owner is .Some(owner) && owner.get().value {
                 g.value_get(p)
@@ -447,10 +464,33 @@ pub fn GenPtr.store_lvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.
         }
         .MemberExtension(x) => { g.store_member_extension(x, t) }
         .InlineExtension { x, receiver, object, .. } => { g.store_inline_extension(x, receiver, object, t) }
-        .Super { s, set, .. } => {
-            g.coerce(t, codegen.on_stack(codegen.param_type(set, 0)))
-            g.invoke_super_body(s, set)
-            codegen.GenPtr.pop(g, types.jvm_ret(set))
+        .Super { x, s, set, .. } => {
+            if x.get().prop is .Some(p) && syntax.node(p.get().decl) is .PropDecl(pd) && pd.get().setter is .Some(setter) && (pd.get().modifiers.inline || pd.get().inline_setter) {
+                let sym = setter.get().symbol()
+                let param = sym.get().params.at(0)
+                let pt = param.get().type
+                g.coerce(t, pt)
+                let v = types.VarSymPtr.new_(types.VarSym { name: param.get().name, type: pt, kind: .Local })
+                g.set_slot(v, g.store_temp(pt))
+                if sym.get().owner is .Some(owner) { g.coerce(type_of(x.get().receiver()).non_null(), owner.this()) }
+                let arg = syntax.IdentPtr.new_(syntax.Ident { name: v.get().name, sym: .Some(v) })
+                arg.update { it => it.expr_base.p = x.get().expr_base.p }
+                arg.update { it => it.expr_base.t = pt }
+                let call = syntax.CallPtr.new_(syntax.Call { fun: .Some(x.as_node()), sym: .Some(sym), args: arena.Row.of<syntax.Node>([arg.as_node()]), reified: x.get().reified })
+                call.update { it => it.expr_base.p = x.get().expr_base.p }
+                call.update { it => it.expr_base.t = types.UNIT_TYPE }
+                g.copy_function(call, setter)
+                g.retire(g.slot(v))
+                codegen.GenPtr.pop(g, sym.get().ret)
+            } else if codegen.inline_body(set, codegen.ArgMask {}).is_some() {
+                g.coerce(t, codegen.on_stack(codegen.param_type(set, 0)))
+                g.invoke_fun(codegen.accessor_call(x, set), set, codegen.ArgMask {})
+                codegen.GenPtr.pop(g, types.jvm_ret(set))
+            } else {
+                g.coerce(t, codegen.on_stack(codegen.param_type(set, 0)))
+                g.invoke_super_body(s, set)
+                codegen.GenPtr.pop(g, types.jvm_ret(set))
+            }
         }
         .StaticAccessors(x) => {
             let s = x.get().called_setter()
@@ -468,7 +508,7 @@ pub fn GenPtr.store_lvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.
             } else if s.get().is_impl {
                 g.invoke(jvm.INVOKESTATIC, s.get().facade, s.jvm(), s.get().desc)
             } else {
-                g.invoke_java(s, syntax.node(x.get().x).type().non_null())
+                g.invoke_java(s, g.java_accessor_receiver(syntax.node(x.get().x).type().non_null(), s))
             }
             // A setter can return a value.
             codegen.GenPtr.pop(g, types.jvm_ret(s))
@@ -481,7 +521,7 @@ pub fn GenPtr.store_lvalue(g: codegen.GenPtr, lv: codegen.Lvalue) needs { arena.
         .Property { cls, p, store_field, .. } => {
             g.coerce(t, p.get().type)
             if store_field {
-                g.store_field(p)
+                g.store_field_on(cls, p)
             } else if p.get().owner is .Some(owner) && owner.get().value {
                 g.value_set(p)
             } else {
@@ -548,3 +588,11 @@ priv fn GenPtr.load_property_receivers(g: codegen.GenPtr, f: types.FunSymPtr, re
 }
 
 priv fn setter_desc(t: types.Type) -> arena.Bytes needs { arena.Memory } { lasting(["(", desc(t).view(), ")V"]) }
+
+/// The receiver type to pass to `invoke_java` for a Java getter or setter whose receiver was already cast by `bound_receiver`.
+priv fn GenPtr.java_accessor_receiver(g: codegen.GenPtr, t: types.Type, f: types.FunSymPtr) -> types.Type needs { arena.Memory } {
+    let owner = f.get().owner ?? { return t }
+    if owner.get().name.is("java/lang/Object") || g.hides(owner.get().name.view()) { return t }
+    let held = if t.is_param() { types.erase(t) } else { t }
+    if held.kind == .Class && held.class_symbol().is_subclass_of(owner) { t } else { types.class_type(.Some(owner)) }
+}

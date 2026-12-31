@@ -1,0 +1,136 @@
+// Kotlin tries the functions of a call one level of scope after the other. What the check of one that doesn't fit found out about the arguments, as that `x` isn't null after `x ?: return`, doesn't count for the next.
+
+// CASE: a member before an extension
+class Log { fun show(x: String) = println("member $x") }
+fun Log.show(x: Int) = println("ext $x")
+fun read(x: Int?) = run outer@{
+    Log().show(x ?: return@outer "ok")
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: a member of an implicit receiver before a top-level function
+class Log { fun show(x: String) = println("member $x") }
+fun show(x: Int) = println("top $x")
+fun read(x: Int?) = run outer@{
+    with(Log()) { show(x ?: return@outer "ok") }
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: a member of an implicit receiver that fits
+class Log { fun show(x: Int) = println("member $x") }
+fun show(x: Int) = println("top $x")
+fun read(x: Int?) = run outer@{
+    with(Log()) { show(x ?: return@outer "ok") }
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: a member of an implicit receiver before an extension
+class Log { fun show(x: String) = println("member $x") }
+fun Log.show(x: Int) = println("ext $x")
+fun read(x: Int?) = run outer@{
+    with(Log()) { show(x ?: return@outer "ok") }
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: a function of the program before one of the library
+fun listOf(x: String) = "top"
+fun read(x: Int?) = run outer@{
+    println(listOf(x ?: return@outer "ok"))
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: an extension that hides members
+@file:Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+class Log { fun forEach(x: Int, f: (Int) -> Unit) = f(x) }
+@kotlin.internal.HidesMembers fun Log.forEach(x: String, f: (Int) -> Unit) = println("ext")
+fun report(x: Int) = println(x)
+fun read(x: Int?) = run outer@{
+    Log().forEach(x ?: return@outer "ok", ::report)
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: a member that fits
+class Log { fun show(x: Int) = println("member ${x + 1}") }
+fun Log.show(x: String) = println("ext $x")
+fun read(x: Int?) = run outer@{
+    Log().show(x ?: return@outer "ok")
+    println(x + 1)
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: the smart cast that the call leaves
+class Log { fun show(x: String) = println("member $x") }
+fun Log.show(x: Int) = println("ext $x")
+fun read(x: Int?): String {
+    Log().show(x ?: return "none")
+    return "${x + 1}"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: arguments that jump out of a loop
+class Log { fun show(x: String) = println("member $x") }
+fun Log.show(x: Int) = println("ext $x")
+fun main() {
+    for (x in listOf(1, null, 2, 9, 4)) { Log().show(if (x == 9) break else x ?: continue) }
+    var last: Int? = 5
+    while (true) { Log().show(last ?: break); last = null }
+    println(last)
+}
+
+// CASE: other smart casts in the arguments
+class Log { fun show(x: String, y: Int) = println("member $x $y") }
+fun Log.show(x: Int, y: Int) = println("ext $x $y")
+fun cast(x: Any?) = Log().show((x as? Int) ?: -1, if (x is Int) x else 0)
+fun asserted(x: Int?) = try { Log().show(x!!, x) } catch (e: NullPointerException) { println("null") }
+fun checked(x: Any) = try { Log().show(x as Int, x) } catch (e: ClassCastException) { println("no Int") }
+fun called(x: Int?) = try { Log().show(requireNotNull(x), x) } catch (e: IllegalArgumentException) { println("refused") }
+fun main() { cast(1); cast("a"); cast(null); asserted(1); asserted(null); checked(1); checked("a"); called(1); called(null) }
+
+// CASE: arguments that assign
+class Log { fun show(x: String, y: Int?) = println("member $x $y") }
+fun Log.show(x: Int, y: Int?) = println("ext $x $y")
+fun read(start: Int?) {
+    var x = start
+    Log().show(run { val old = x ?: 7; x = null; old }, x)
+    println(x)
+    x = start
+    Log().show(x ?: 8, x?.let { x = it + 1; x })
+    println(x)
+}
+fun main() { read(null); read(3) }
+
+// CASE: calls in each other
+class Log { fun show(x: String) = "member $x" }
+fun Log.show(x: Int) = x + 1
+fun Log.show(x: Long) = x + 10
+fun read(x: Int?) = run outer@{
+    val n = Log().show(Log().show(Log().show(x ?: return@outer "ok")))
+    println(n)
+    "done $x"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: objects and lambdas in the arguments
+class Log { fun show(x: String) = println("member $x") }
+fun Log.show(x: Any) = println("ext $x")
+fun read(x: Int?) = run outer@{
+    Log().show(object { override fun toString() = "object ${x ?: "none"}" })
+    Log().show(listOf(1, 2).map { it + (x ?: return@outer "ok") })
+    "done"
+}
+fun main() { println(read(null)); println(read(3)) }
+
+// CASE: an operator
+class Log { operator fun plus(x: String) = "member $x"; operator fun get(x: String) = "member $x" }
+operator fun Log.plus(x: Int) = "ext $x"
+operator fun Log.get(x: Int) = "ext $x"
+fun plus(x: Int?) = run outer@{ println(Log() + (x ?: return@outer "ok")); "done" }
+fun get(x: Int?) = run outer@{ println(Log()[x ?: return@outer "ok"]); "done" }
+fun main() { println(plus(null)); println(plus(3)); println(get(null)); println(get(3)) }

@@ -55,6 +55,19 @@ fun read(x: Int?) = run outer@{
 }
 fun main() { println(read(null)); println(read(3)) }
 
+// CASE: an extension that hides members, with a returned call that needs the other results
+@file:Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+class Log { fun forEach(x: Int, f: (Int) -> Unit) = f(x) }
+@kotlin.internal.HidesMembers fun Log.forEach(x: String, f: (Int) -> Unit) = println("ext")
+fun report(x: Int) = println(x)
+class Cell<T>(val value: T)
+fun <T> make(f: () -> Cell<T>) = f()
+fun read(x: Int?) = make outer@{
+    Log().forEach(x ?: return@outer Cell("ok"), ::report)
+    Cell<Any>(2)
+}
+fun main() { println(read(null).value); println(read(3).value) }
+
 // CASE: a member that fits
 class Log { fun show(x: Int) = println("member ${x + 1}") }
 fun Log.show(x: String) = println("ext $x")

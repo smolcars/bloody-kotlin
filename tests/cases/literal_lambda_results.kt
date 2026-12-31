@@ -12,6 +12,7 @@ fun over(a: Int) = "Int"
 fun over(a: Long) = "Long"
 fun over(a: Any?) = "Any"
 fun show(l: List<Any?>) = println(l.map { it?.javaClass?.simpleName + " " + it })
+fun early(flag: Boolean) = call { if (flag) return@call id(1); 2L }
 
 fun main() {
     val c = true; val l = 5L; val b: Byte = 1; val nl: Long? = 4
@@ -24,6 +25,10 @@ fun main() {
     // through a call of the lambda's own
     show(two({ run { 1 } }, { l })); show(two({ id(1) }, { l })); show(two({ id(id(1)) }, { l })); show(two({ l }, { call { call { 1 } } })); show(two({ "a".let { 1 } }, { l }))
     show(one { if (c) id(1) else l }); show(one { if (c) id(1) else "a" }); show(one { call { if (c) 0 else l } })
+    for (flag in listOf(true, false)) {
+        val result = early(flag)
+        println("${over(result)} ${result::class.simpleName} $result")
+    }
     // an expected type, an overload or nothing else
     val v1: Long = run { 1 }; val v2: Long? = run { if (c) 1 else null }; val v3: Any = run { 1 }; val v4: Number = run { if (c) 1 else 2 }; val v5: Byte = run { 1 }; show(listOf(v1, v2, v3, v4, v5))
     println(over(run { 1 })); println(over(run { if (c) 1 else 2 })); println(over(run { id(1) })); val r = run { if (c) 1 else 2 }; println(r + 1)

@@ -115,8 +115,22 @@ A lambda that is an argument waits in the old checker's system until the call is
 `Solver` then says when its body is due and what its parameters are, and the old checker checks the
 body once ([inferred_lambdas.blood](../compiler/check/inferred_lambdas.blood)). The generic calls that
 the body ends in, also those in the branches of its last expression, stay open and are solved with the
-call. Those before the end that a `return@label` takes are typed alone. If the inference gives up, the old rules take the body as it was checked. Otherwise
-nested lambdas would double the work at each level. If they want another type of it, they check it again.
+call. A call that `return@label` takes stays open too, also in an inline lambda inside: the `Cell("ok")`
+beside a `Cell<Any>(2)` is a `Cell<Any>`. Each one keeps its constraints for itself until the body that it
+returns from ends, as the code around it may be checked again. Only what its last check found counts.
+These are still typed alone: calls that pass lambdas, those in builders, those beside a `return@label` without a
+value, and those in lambdas that only the old rules check, as in `make { later { return@later Cell("q") } }`,
+and all that may have to do with a `@kotlin.internal.Exact`, as `infer` only reads it on a whole parameter type. It comes in with a
+source file that names it, which counts for the whole program, or with the metadata that a library's function, constructor or alias is read from.
+
+If the inference can't solve a call with the returned ones open, it takes that back and solves the call once more
+with those typed alone. What it finds wrong then is what is reported. The faults of open calls are often of a kind that is
+left to the old rules, and these would take a `Cell(null)` beside a `Cell<String>`. Such a lambda stays like that,
+so its body isn't checked twice each time the code around it is checked again.
+
+If the inference gives up, the old rules take the body as it was checked. Otherwise
+nested lambdas would double the work at each level. They check it again if they want another type of it or if
+a returned call was still open, as they need its type before they join the results.
 A lambda that another one gives, or a branch, waits too: `later { { it + 1 } }`. It is checked with
 what was known where it is written. A call that ends a branch or a lambda has the lambdas checked at
 once whose parameters it knows, so that the code after it knows what they assign.

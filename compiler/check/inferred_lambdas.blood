@@ -19,8 +19,9 @@ struct CheckedBody {
     /// The calls that are still open at the end of the body, and the branches that they join
     tail: check.SystemPtr
     joins: arena.Row<TreeJoin>
-    /// Whether a lambda that it gives waits in `tail`
+    /// Whether a lambda that it gives waits in `tail`, or a call that it returns by label
     gives_lambda: bool
+    open_returns: bool
     /// What the check reported
     errors: arena.Row<syntax.ErrorPtr>
     warnings: arena.Row<syntax.ErrorPtr>
@@ -96,6 +97,22 @@ fn CheckerPtr.undo_bodies(c: CheckerPtr, sys: check.SystemPtr, before: BeforeBod
         c.get().checked_lambdas.remove(pending.l)
         c.call_notes().get().inferred.remove(pending.l)
     }
+}
+
+/// Drops the bodies of the lambdas in `sys` that left a call that they return by label open, as the inference didn't solve the call with it. The next check types what they return alone. Whether there are some.
+/// The faults of an open call are often of a kind that the older rules don't report: they would take a `C(null)` beside a `C<String>`. They stay closed, so that nested lambdas don't double the work at each level.
+fn CheckerPtr.close_returns(c: CheckerPtr, sys: check.SystemPtr) -> bool needs { arena.Memory } {
+    let notes = c.call_notes().get()
+    let found = false
+    for pending in sys.get().lambdas.view() {
+        if !(notes.bodies.find(pending.l) is .Some(body) && body.open_returns) { continue }
+        notes.closed_returns.set(pending.l, true)
+        notes.bodies.remove(pending.l)
+        notes.inferred.remove(pending.l)
+        c.get().checked_lambdas.remove(pending.l)
+        found = true
+    }
+    found
 }
 
 /// Forgets the bodies of the lambdas among `args` that an earlier check of the call left.
@@ -265,12 +282,17 @@ priv fn CheckerPtr.read_body(c: CheckerPtr, mut v: infer.Solver, lambda: infer.L
     if c.declared_result_of(l).is_some() { return .Some(infer.Body { returned: [], last: .Some(.Value { ty: v.output(lambda) }), returns_unit: false }) }
     let returned: Vec<infer.Operand> = []
     let returns_unit = false
+    let is_inexact = read.is_inexact
+    read.is_inexact = false
     for jump in returns_of(l) {
         if jump.get().x is .Some(x) {
             let mode = v.result_mode(lambda, false)
             returned.push(c.body_operand(mut v, x, mode, mut read))
         } else { returns_unit = true }
     }
+    // The type that it has alone is right, so `close_returns` has it typed like that.
+    if read.is_inexact && c.call_notes().get().bodies.find(l) is .Some(body) && body.open_returns { read.odd = true }
+    read.is_inexact = is_inexact
     let is_unit = wanted.kind == .Unit && !wanted.is_nullable
     let last: Option<infer.Operand> = .None
     // The Unit of an empty body is no argument, that of one that ends with a declaration is.
@@ -412,21 +434,28 @@ fn CheckerPtr.check_lambda_once(c: CheckerPtr, s: check.SystemPtr, pending: chec
     let is_open = want.ret.kind == .Invalid && c.keep_tail_open(pending.l) || leaves_call_open(pending.l, want)
     let outer = c.call_notes().get().open_tail
     c.call_notes().update({ mut notes => notes.open_tail = .Some(tail) })
+    // A `return@label` without a value makes the result a `Unit`. Otherwise what others return waits, also if the last statement can't.
+    let returned: Option<check.SystemPtr> = if want.ret.kind == .Invalid && !pending.l.get().anon && has_labeled_return(pending.l.get().body) && !check.left_bare(pending.l) && !c.call_notes().get().closed_returns.has(pending.l) {
+        .Some(check.new_system(c))
+    } else { .None }
     let value = c.in_scope_of(pending, { =>
         let first = c.start_first_check(pending.l)
         let before = c.made_before()
-        let value = if is_open { c.check_open_tail(tail, s, pending.l, want, result) } else { c.check_lambda(pending.l, want).result }
+        let asked = check.LambdaWant { ret_sys: returned, ..want }
+        let value = if is_open { c.check_open_tail(tail, s, pending.l, asked, result) } else { c.check_lambda(pending.l, asked).result }
         // What it made is in the lists of its own place.
         if first is .Some(first) { c.call_notes().get().first_checks.set(pending.l, FirstCheck { made: c.made_since(before), ..first }) }
         value
     })
     c.call_notes().update({ mut notes => notes.open_tail = outer })
+    let open_returns = returned is .Some(calls) && calls.get().fixups.len() > 0
+    if returned is .Some(calls) && open_returns { tail.merge(calls) }
     let gives_lambda = tail.get().lambdas.any_match({ inner => c.call_notes().get().waiting_at.has(inner.l) })
     if gives_lambda && pending.l.get().body is .Some(body) { tail.later(.TypeOfBlock(body, value)) }
     let kept = tail.clone_()
     let joins = arena.Row<TreeJoin> {}
     for join in c.call_notes().get().joins.view() { if join.sys == tail { joins.push(join) } }
-    let body = CheckedBody { want, bound: c.call_notes().get().result_bounds.find(pending.l.as_node()), value, tail: kept, joins, gives_lambda, errors: c.get().diagnostics.errs.from(errors).duplicate(), warnings: c.get().diagnostics.warns.from(warnings).duplicate() }
+    let body = CheckedBody { want, bound: c.call_notes().get().result_bounds.find(pending.l.as_node()), value, tail: kept, joins, gives_lambda, open_returns, errors: c.get().diagnostics.errs.from(errors).duplicate(), warnings: c.get().diagnostics.warns.from(warnings).duplicate() }
     c.call_notes().get().bodies.set(pending.l, body)
     s.merge(tail)
     value
@@ -489,8 +518,8 @@ fn CheckerPtr.never_returns(c: CheckerPtr, sys: check.SystemPtr, result: types.T
     is_over
 }
 
-/// Whether the inference has checked the body of `l` and let a lambda that it gives wait. The older rules check that with the body.
-fn CheckerPtr.gave_lambda(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } { c.call_notes().get().bodies.find(l) is .Some(body) && body.gives_lambda }
+/// Whether the inference has checked the body of `l` and let a lambda that it gives or a call that it returns by label wait. The older rules check the first with the body, and need the type of the second to join it with the other results.
+fn CheckerPtr.recheck_results(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } { c.call_notes().get().bodies.find(l) is .Some(body) && (body.gives_lambda || body.open_returns) }
 
 /// Adds the types of the lambdas and references in `read` that another one gives to `found`. False if the checker has none for one.
 fn CheckerPtr.add_given_lambdas(c: CheckerPtr, mut v: infer.Solver, read: BranchReading, sys: check.SystemPtr, mut found: Vec<(types.TypeParamSymPtr, types.Arg)>) -> bool needs { arena.Memory } {

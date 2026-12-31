@@ -81,6 +81,8 @@ struct CallNotes {
     given_up: arena.Table<syntax.CallPtr, bool>
     /// The lambdas of those calls. The older rules can check one more than once, each time from how it is written
     given_up_lambdas: arena.Table<syntax.LambdaPtr, bool>
+    /// The lambdas whose calls it solves only if what they return by label is typed alone (see `close_returns`)
+    closed_returns: arena.Table<syntax.LambdaPtr, bool>
     /// The lambdas of the calls that it solved last
     inferred: arena.Table<syntax.LambdaPtr, InferredLambda>
     jdk: Option<JdkClasses> = .None
@@ -98,7 +100,7 @@ struct Misfit { call: syntax.CallPtr, ty: types.Type }
 @derive(Copy)
 struct CallFault { found: types.Type = types.INVALID_TYPE, wanted: types.Type = types.INVALID_TYPE, reference: Option<syntax.LambdaPtr> = .None, is_among_others: bool = false, errors: arena.Row<syntax.ErrorPtr> = arena.Row {}, no_input: Option<types.TypeParamSymPtr> = .None, result_of: Option<syntax.LambdaPtr> = .None }
 
-fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), captured: arena.Table.new(), origins: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), call_faults: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), class_shapes: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new(), result_bounds: arena.Table.new() } }
+fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), captured: arena.Table.new(), origins: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), closed_returns: arena.Table.new(), call_faults: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), class_shapes: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new(), result_bounds: arena.Table.new() } }
 
 /// Whether the inference chose the function of `cd` among several for `x`. The arguments were checked before that, without the types of its parameters.
 fn CheckerPtr.is_inferred_choice(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr) -> bool needs { arena.Memory } {
@@ -437,16 +439,16 @@ fn CheckerPtr.solve_call(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePt
         // As in K2, the result is a `Unit` if what is known before the lambdas are checked lets it.
         let result = open_result(cd)
         let can_be_unit = !result.is_nullable && !sys.bound_excludes(result, types.UNIT_TYPE)
-        return c.solve_for(x, cd, sys, if can_be_unit { types.UNIT_TYPE } else { check.NO_WANT })
+        return c.solve_for(x, cd, sys, if can_be_unit { types.UNIT_TYPE } else { check.NO_WANT }, true)
     }
     if c.is_operand(x) {
         if c.is_unknown_alone(x, cd) { return .None }
         // Each operator of a number takes another type. The Int's is chosen if it fits.
         let int = types.INT_TYPE
-        if !types.Type.same(want, int) && c.solve_for(x, cd, sys, int) is .Some(found) { return .Some(found) }
-        return c.solve_for(x, cd, sys, want)
+        if !types.Type.same(want, int) && c.solve_for(x, cd, sys, int, false) is .Some(found) { return .Some(found) }
+        return c.solve_for(x, cd, sys, want, true)
     }
-    c.solve_for(x, cd, sys, if want.kind != .Invalid && c.takes_hint(x, sys, open_result(cd)) { want } else { check.NO_WANT })
+    c.solve_for(x, cd, sys, if want.kind != .Invalid && c.takes_hint(x, sys, open_result(cd)) { want } else { check.NO_WANT }, true)
 }
 
 /// Whether an overload that takes a `Long` can be chosen by a lambda of `x` that ends in branches: `f(a?.let { if (c) it else log(1) } ?: 0)`.
@@ -468,15 +470,17 @@ priv fn CheckerPtr.is_unknown_alone(c: CheckerPtr, x: syntax.CallPtr, cd: check.
     !read.odd && v.system.faults().any({ fault => fault is .Unknown { .. } })
 }
 
-/// The same in a place that expects a `want`, if that is a type.
-priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type) -> Option<types.Type> needs { arena.Memory } {
+/// The same in a place that expects a `want`, if that is a type. If `is_last`, no other is tried after it.
+priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type, is_last: bool) -> Option<types.Type> needs { arena.Memory } {
     let around = c.shared_run()
     let before = c.before_bodies(sys)
     let found = c.solve_with(x, cd, sys, want, false)
     if found.is_some() { return found }
     // The lambda of the builder around it is checked again.
     if around is .Some(run) && run.get().is_lost { return .None }
+    let is_closed = is_last && c.close_returns(sys)
     if before is .Some(before) { c.undo_bodies(sys, before) }
+    if is_closed { return c.solve_for(x, cd, sys, want, true) }
     if want.kind != .Invalid && !c.becomes_unit(x, cd) && open_result(cd).has_vars() && c.call_notes().get().call_faults.has(x) {
         // The type can be a hint of an operator: `run { "a" } in 0..2` for an `IntRange.contains(String)`. What is wrong with the call is wrong without it.
         let start = c.before_bodies(sys)
@@ -497,7 +501,9 @@ fn CheckerPtr.look_for_fault(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     let before = c.before_bodies(sys) ?? { return }
     if c.waits_for_older(sys) || c.in_older_builder() || c.call_notes().get().given_up.has(x) { return }
     let _ = c.solve_with(x, cd, sys, check.NO_WANT, true)
+    let is_closed = c.close_returns(sys)
     c.undo_bodies(sys, before)
+    if is_closed { return c.look_for_fault(x, cd, sys) }
     // They take the bodies that were checked.
     for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
 }
@@ -781,6 +787,10 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
             c.close_shared()
         }
         if found is .Some(found) { return found }
+        if before is .Some(before) && c.close_returns(sys) {
+            c.undo_bodies(sys, before)
+            return c.finish_tree(x, sys, t, errors)
+        }
         if fault.is_some() || read.errors.len() > 0 { certain = c.certain_fault(mut v, x, read) }
         if before is .Some(before) { c.undo_bodies(sys, before) }
     }
@@ -1285,6 +1295,10 @@ priv fn open_result(cd: check.CandidatePtr) -> types.Type needs { arena.Memory }
 fn CheckerPtr.open_call(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, cd: check.CandidatePtr, mode: infer.Mode, mut read: BranchReading, is_safe: bool) -> infer.Operand needs { arena.Memory } {
     if read.root.is_none() { read.root = .Some(x.as_node()) }
     let f = cd.get().callee.f
+    // shortcut: all calls count if the program names the annotation, and all functions read with it from a library, until types keep it.
+    if c.get().u.get().mentions_exact || f.get().mentions_exact || f.get().owner is .Some(class) && class.get().mentions_exact || c.get().alias_calls.constructors.find(x) is .Some(a) && a.get().mentions_exact {
+        read.is_inexact = true
+    }
     let type_params = c.variables_of(mut v.system.types, x, cd, mut read)
     let params: Vec<infer.TypeId> = []
     let operands: Vec<infer.Operand> = []

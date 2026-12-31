@@ -190,3 +190,56 @@ fun main() { val r = R(); println(r.B); with(r) { println(B) } }
 class R
 @get:Deprecated("", level = DeprecationLevel.HIDDEN) var R.B: String get() = "hidden"; set(v) { println("R $v") }
 fun main() { val r = R(); r.B = "1"; with(r) { B = "2" }; (r).B = "3" }
+// CASE: that overrides, in an enum with an entry of the name
+class R
+open class M { open val R.B: String get() = "parent" }
+class S : M() { @get:Deprecated("", level = DeprecationLevel.HIDDEN) override val R.B: String get() = "hidden" }
+enum class E { B; fun f() = with(S()) { with(R()) { B } } }
+fun main() { println(E.B.f()) }
+// CASE: that overrides, before one at top level
+class R
+open class M { open val R.B: String get() = "parent" }
+class S : M() { @get:Deprecated("", level = DeprecationLevel.HIDDEN) override val R.B: String get() = "hidden" }
+class T : M() { @Deprecated("", level = DeprecationLevel.HIDDEN) override val R.B: String get() = "hidden" }
+interface I { val R.B: String }
+class U : I { override val R.B: String @Deprecated("", level = DeprecationLevel.HIDDEN) get() = "hidden"; fun f(r: R) = r.B + with(r) { B } }
+val R.B: String get() = "visible"
+fun main() { val r = R(); with(S()) { println(r.B); with(r) { println(B) } }; with(T()) { println(r.B); with(r) { println(B) } }; println(U().f(r)) }
+// CASE: that is overridden
+class R
+open class M { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open val R.B: String get() = "hidden" }
+class S : M() { override val R.B: String get() = "own" }
+val R.B: String get() = "visible"
+fun main() { val r = R(); with(S()) { println(r.B); with(r) { println(B) } } }
+// CASE: of one of two supertypes
+class R
+interface I { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.B: String }
+interface J { val R.B: String }
+abstract class K : I, J
+abstract class L : J, I
+class S : K() { override val R.B: String get() = "own" }
+class T : L() { override val R.B: String get() = "own" }
+val R.B: String get() = "visible"
+fun k(k: K, r: R) { with(k) { println(r.B) } }
+fun l(l: L, r: R) { with(l) { println(r.B) } }
+fun main() { k(S(), R()); l(T(), R()) }
+// CASE: by an annotation class of that name
+// FILE: a/A.kt
+package a
+@Target(AnnotationTarget.PROPERTY_GETTER) annotation class Deprecated(val level: L)
+enum class L { HIDDEN }
+open class P
+class R : P()
+// FILE: b/B.kt
+package b
+import a.*
+import a.Deprecated
+@get:JvmName("pb") val P.B: String get() = "parent"
+@get:JvmName("rb") @get:Deprecated(level = L.HIDDEN) val R.B: String get() = "R"
+@get:JvmName("pc") val P.C: String get() = "parent"
+@get:JvmName("rc") @get:kotlin.Deprecated("", level = DeprecationLevel.HIDDEN) val R.C: String get() = "hidden"
+// FILE: Main.kt
+import a.R
+import b.*
+enum class E { B; fun f() = with(R()) { B + C } }
+fun main() { println(with(R()) { B + C }); println(R().C); println(E.B.f()) }

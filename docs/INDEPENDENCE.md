@@ -242,7 +242,7 @@ For another way to the use, add a line to `CAST_FLOWS`, and for another holder o
 seed 1 that found real bugs, and controls. Replace one that is gone with another of its kind.
 
 And it reads a name that two to four properties have, where the getter of at least one is hidden with `DeprecationLevel.HIDDEN`. Kotlin's read then means the
-next one that isn't. They are members of a class, its superclass or its interface, extensions of those at top level, in the class around the read, its
+next one that isn't. A reference such as `R::b` still means the hidden one, and a few programs read through one. The properties are members of a class, its superclass or its interface, extensions of those at top level, in the class around the read, its
 companion object or another receiver, and properties at top level or in the class around the read. The read has a receiver with a name, as `r.b` or `this@outer.b`, or none, as in
 `with(r) { b }`, a function of the class or an extension. Each getter says which one it is and what its receiver was, and `log` prints the type of the read.
 So a read of the wrong one shows, and so does one that compiles where Kotlin finds none. Kotlin refuses about three in ten. For a change to the lookup of properties:

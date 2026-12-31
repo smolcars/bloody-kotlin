@@ -42,7 +42,7 @@ struct CollectionMethod {
     /// The first parameters of a type-safe bridge, those whose type it checks: whether they may be null.
     checked: arena.Row<bool> = arena.Row {}
     no_match: NoMatch = .False
-    /// The member of the mutable type.
+    /// The member of the mutable type, or the one that an `Override` is of.
     f: Option<types.FunSymPtr> = .None
 }
 
@@ -89,29 +89,32 @@ fn CachePtr.collection_bridge(cache: codegen.CachePtr, class: types.ClassSymPtr,
     false
 }
 
-/// The methods with code of a class's superclasses.
+/// The methods of a class's superclasses.
 priv fn CachePtr.superclass_methods(cache: codegen.CachePtr, class: types.ClassSymPtr) -> MethodTable needs { arena.Memory } {
     let found = MethodTable.new()
     let super = class.get().super
     while super is .Some(current) {
         current.ensure()
-        for (method, is_final) in cache.methods_with_code(current).all() { if !found.has(method) { found.set(method, is_final) } }
+        for (method, form) in cache.methods_of(current).all() { found.inherit(method, form) }
         super = current.get().super
     }
     found
 }
 
-/// The methods with code of a class. Those of one of the program are known from its symbols, since its class file may not be there yet.
-priv fn CachePtr.methods_with_code(cache: codegen.CachePtr, class: types.ClassSymPtr) -> MethodTable needs { arena.Memory } {
+/// The methods of a class. The abstract ones of the program are only those for its collection types. Those of one of the program are known from its symbols, since its class file may not be there yet.
+priv fn CachePtr.methods_of(cache: codegen.CachePtr, class: types.ClassSymPtr) -> MethodTable needs { arena.Memory } {
     if cache.known_methods(class) is .Some(known) { return known }
     let found = MethodTable.new()
     if class.get().external {
         class.ensure()
-        // Not abstract ones.
-        for (method, access) in library_methods(class) { if access & jvm.ACC_ABSTRACT == 0 { found.set(method, access & jvm.ACC_FINAL != 0) } }
+        for (method, access) in library_methods(class) { found.inherit(method, if access & jvm.ACC_ABSTRACT != 0 { .Abstract } else if access & jvm.ACC_FINAL != 0 { .Final } else { .Open }) }
     } else {
-        for (method, is_final) in declared_methods(class, false).all() { found.set(method, is_final) }
-        for m in cache.collection_methods(class) { if m.role != .Abstract { found.set(m.method, m.is_final()) } }
+        for (method, form) in declared_methods(class, false).all() { found.inherit(method, form) }
+        for m in cache.collection_methods(class) {
+            // An override with code is among those that the class declares, unless it's inherited.
+            let is_abstract = m.role == .Abstract || m.role == .Override && m.f is .Some(f) && !has_body_in(f, class)
+            if is_abstract { found.inherit(m.method, .Abstract) } else { found.set(m.method, m.is_final()) }
+        }
     }
     cache.keep_methods(class, found)
     found
@@ -120,7 +123,7 @@ priv fn CachePtr.methods_with_code(cache: codegen.CachePtr, class: types.ClassSy
 /// The collection methods of a class while they are found.
 priv struct CollectionMethods {
     class: types.ClassSymPtr
-    /// The superclasses' methods, and those that the class has so far.
+    /// The superclasses' methods, and those with code that the class has so far.
     inherited: MethodTable
     own: MethodTable
     /// The collection types that a superclass implements. It has the methods for them, as the library's `AbstractList` has.
@@ -275,6 +278,8 @@ priv fn CollectionMethods.add_type_safe(mut c: CollectionMethods, t: types.Type,
         let java = lasting([member, java_descriptor])
         let params = seen_params(known, f)
         take_types_of_override(.Some(c.class), member, params, false)
+        // `remove(Int)` is only an overload of `remove(Int?)`.
+        let is_unboxed = is_remove && params.len() == 1 && (params[0].get().type.is_platform || !params[0].get().type.is_nullable)
         if is_remove { for p in params { c.box_removed(t, p, java) } }
         // An override's `remove(key, value)` takes an int.
         if is_default { take_types_of_override(.Some(c.class), member, params, true) }
@@ -296,10 +301,10 @@ priv fn CollectionMethods.add_type_safe(mut c: CollectionMethods, t: types.Type,
             role: .TypeSafe, method: java, target: kotlin, params: arena.Row.of(params), result, checked: arena.Row.of(checked), no_match: m.no_match,
         }
         // The checked parameters of the class's override may be `Object`s. It returns the bridge's result for null, and doesn't check them.
-        if c.overrides.insert(kotlin.view().to_vec()) { c.found.push(CollectionMethod { role: .Override, method: kotlin, ..bridge }) }
+        if c.overrides.insert(kotlin.view().to_vec()) { c.found.push(CollectionMethod { role: .Override, method: kotlin, f: .Some(f), ..bridge }) }
         // The `Object` parameter of a generic class is the class's, too.
         if descriptor.view() == java_descriptor && name.view() == member { continue }
-        if !c.has(kotlin) { c.add_member(kotlin, java, bridge, is_remove && params.len() == 1, is_default) }
+        if !c.has(kotlin) { c.add_member(kotlin, java, bridge, is_unboxed, is_default) }
         // The bridge with Java's descriptor and, if the result has another type, one with the class's.
         let has_other_result = jvm_result(descriptor.view()) != jvm_result(java_descriptor)
         if !c.has_final(java) { c.add(CollectionMethod { is_synthetic: has_other_result, is_erased: true, ..bridge }) }
@@ -334,9 +339,9 @@ priv fn CollectionMethods.box_removed(c: CollectionMethods, t: types.Type, p: ty
 
 /// Adds the Kotlin member itself, which neither the class nor a superclass has.
 priv fn CollectionMethods.add_member(
-    mut c: CollectionMethods, kotlin: arena.Bytes, java: arena.Bytes, bridge: CollectionMethod, removes_element: bool, is_default: bool,
+    mut c: CollectionMethods, kotlin: arena.Bytes, java: arena.Bytes, bridge: CollectionMethod, is_unboxed: bool, is_default: bool,
 ) needs { arena.Memory } {
-    if removes_element {
+    if is_unboxed {
         let held = bridge.param(0)
         let element = unboxed_element(held)
         let (name, _) = name_and_descriptor(kotlin)
@@ -348,6 +353,8 @@ priv fn CollectionMethods.add_member(
             return c.add(CollectionMethod { role: .ErasedBridge, method: kotlin, target: unboxed, params: arena.Row.of([p]) })
         }
     }
+    // The superclass's final bridge would call the member again.
+    if c.inherited.is_abstract(kotlin) { return }
     if c.inherited.has(java) || is_default {
         c.add(CollectionMethod { role: .CallsJava, method: kotlin, target: java, params: bridge.params, result: bridge.result })
     } else if c.class.get().abstract {

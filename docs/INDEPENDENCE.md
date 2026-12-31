@@ -189,10 +189,8 @@ proof compare-generated --count 0 --trees 0 --builders 1000 --seed 2 --base OLD_
 
 To run single ones again, give their names as the report has them:
 `proof compare-generated --base OLD_COMPILER 'builder: if (b) { removeAt(0) } else { 1 }'`.
-Reduce a builder that got worse to a case in `tests/cases` with its fix. If a wrong one has to
-become wrong in another way, add its row to [changed.tsv](../tests/generated/changed.tsv) with what
-both compilers do and say why in the pull request. It takes no builder that was right. For another
-form of builder, add a line to the `BUILDER_` tables in [generated](../tools/proof/generated.blood).
+Reduce a builder that got worse to a case in `tests/cases` with its fix. For another form of
+builder, add a line to the `BUILDER_` tables in [generated](../tools/proof/generated.blood).
 
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about

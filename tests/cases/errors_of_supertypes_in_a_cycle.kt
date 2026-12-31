@@ -1200,7 +1200,7 @@ open class A :
 fun main() {}
 
 // CASE: alias_of_itself_with_an_annotation_above
-// REJECT: typealias should
+// NAMES:
 // FILE: Main.kt
 @Target(AnnotationTarget.TYPE) annotation class Mark
 typealias T =
@@ -1209,7 +1209,7 @@ typealias T =
 fun main() {}
 
 // CASE: alias_with_an_annotation_in_both_kinds_of_cycles
-// REJECT: typealias should
+// NAMES:
 // FILE: Main.kt
 @Target(AnnotationTarget.TYPE) annotation class Mark
 open class A : B() {
@@ -1218,6 +1218,25 @@ open class A : B() {
     typealias U = T
 }
 open class B : A.T()
+fun main() {}
+
+// CASE: annotated_uses_of_an_alias_that_leads_to_itself
+// NAMES:
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+typealias T = @Mark U
+typealias U = T
+typealias S = @Mark T
+val x: @Mark S = TODO()
+fun main() {}
+
+// CASE: annotated_use_beside_an_alias_of_itself
+// NAMES:
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+typealias R = @Mark R
+typealias U = @Mark Int
+val x: @Mark U = TODO()
 fun main() {}
 
 // CASE: alias_of_a_function_with_an_annotation_above
@@ -1483,4 +1502,33 @@ enum class E :
 enum class F { Y }
 enum class G : I { Z }
 interface I
+fun main() {}
+
+// CASE: enum_that_calls_a_class
+// NAMES:
+// FILE: Main.kt
+open class O :
+    E()
+enum class E :
+    O()
+fun main() {}
+
+// CASE: enum_that_calls_an_inner_class
+// NAMES:
+// FILE: Main.kt
+open class O<T> :
+    E() {
+    open inner class Inner
+}
+enum class E :
+    O<Int>.Inner()
+fun main() {}
+
+// CASE: enum_that_names_a_class_without_a_call
+// NAMES:
+// FILE: Main.kt
+open class O :
+    E
+enum class E :
+    O { X }
 fun main() {}

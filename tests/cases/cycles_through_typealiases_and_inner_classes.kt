@@ -503,3 +503,74 @@ open class O<T> : A() {
 open class A :
     O<Int>.T0()
 fun main() {}
+
+// CASE: missing_name_and_a_class_between_without_arguments
+// REJECT: unresolved
+// FILE: Main.kt
+open class P<T> :
+    A() {
+    open inner class O<U> { open inner class B<V> }
+}
+open class A :
+    P<Int>.O.B<Missing>()
+fun main() {}
+
+// CASE: missing_name_and_a_class_between_without_parameters
+// NAMES:
+// FILE: Main.kt
+open class P<T> :
+    A() {
+    open inner class O { open inner class B<V> }
+}
+open class A :
+    P<Int>.O.B<Missing>()
+fun main() {}
+
+// CASE: missing_name_in_a_nested_class_of_the_outer_class
+// NAMES:
+// FILE: Main.kt
+open class O<T> :
+    C() {
+    open inner class B<V>
+    open class N :
+        B<Missing>()
+}
+open class C :
+    O.N()
+fun main() {}
+
+// CASE: missing_name_in_a_nested_class_beside_another_cycle
+// NAMES:
+// FILE: Main.kt
+open class Q<T> :
+    Q.N(),
+    Z {
+    open inner class B<V>
+    open class N :
+        B<Missing>()
+}
+interface Z :
+    Q<Int>
+fun main() {}
+
+// CASE: missing_name_in_a_nested_class_that_the_inner_class_extends
+// NAMES:
+// FILE: Main.kt
+open class O<T> {
+    open inner class B<V> :
+        N()
+    open class N :
+        B<Missing>()
+}
+fun main() {}
+
+// CASE: nested_class_that_the_inner_class_extends
+// REJECT: cycle
+// FILE: Main.kt
+open class O<T> {
+    open inner class B<V> :
+        N()
+    open class N :
+        B<Int>()
+}
+fun main() {}

@@ -119,20 +119,29 @@ priv fn CheckerPtr.inner_class_type(c: check.CheckerPtr, class: types.ClassSymPt
     // Before `::` a class can also have type arguments for the classes around it, with a warning.
     let count = ref.arguments().len()
     let is_reference = c.get().checking.ref_lhs
-    if count != own && !(is_reference && count > own && count <= class.get().type_params.len()) {
+    let is_count_right = count == own || is_reference && count > own && count <= class.get().type_params.len()
+    // An error in a type argument is no reason for kotlinc not to find the class.
+    if !is_count_right || !c.has_outer_arguments(class, ref) {
         c.record_type_link(ref, .None)
+    } else if ref.get().outer.is_some() { c.record_type_link(ref, .Some(.Class(class))) }
+    if !is_count_right {
         c.report_inner(ref.get().p, .ArgumentCount, [check.count_args(own).to_str(), class.display_name().to_str()])
         return types.INVALID_TYPE
     }
     c.update { it => it.checking.ref_lhs = false }
     defer { c.update { it => it.checking.ref_lhs = is_reference } }
-    let arguments = c.resolved_arguments(class, ref)
-    // shortcut: after an error in one of them, what is wrong with the outer class isn't reported, until #635's gap for that is closed.
-    let (owner, is_found) = if arguments.is_some() { c.type_of_outer(class, ref, is_reference) } else { (types.INVALID_TYPE, c.has_outer_arguments(class, ref)) }
-    // kotlinc still finds the class if only a type argument is an error.
-    if !is_found { c.record_type_link(ref, .None) } else if ref.get().outer.is_some() { c.record_type_link(ref, .Some(.Class(class))) }
-    let .Some(arguments) = arguments else { return types.INVALID_TYPE }
-    if owner.kind == .Invalid { return owner }
+    let .Some(arguments) = c.resolved_arguments(class, ref) else { return types.INVALID_TYPE }
+    let outer = if ref.get().outer is .Some(written_outer) {
+        c.update { it => it.checking.ref_lhs_outer = is_reference }
+        let t = c.resolve_type(written_outer)
+        c.update { it => it.checking.ref_lhs_outer = false }
+        t
+    } else { c.outer_type_around(class, ref) }
+    if outer.kind == .Invalid { return outer }
+    let .Some(owner) = c.outer_as(outer, rt.known(class.get().outer, "class around an inner class")) else {
+        c.report_inner(ref.get().p, .NotInnerOf, [ref.get().name.to_str(), c.shown(outer)])
+        return types.INVALID_TYPE
+    }
     for i in (count - own)..class.get().outer_params { arguments.push(owner.args.at(i)) }
     let t = types.generic_type(.Some(class), arguments)
     if !c.get().checking.no_bound_checks { c.check_first_bounds(t, ref, count) }
@@ -140,27 +149,30 @@ priv fn CheckerPtr.inner_class_type(c: check.CheckerPtr, class: types.ClassSymPt
     c.nullable(t, ref)
 }
 
-/// The type of the class around `class` in `ref`, and whether it leads to `class`. It does so too if only a type argument of it is an error.
-priv fn CheckerPtr.type_of_outer(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr, is_reference: bool) -> (types.Type, bool) needs { arena.Memory } {
-    let (outer, is_found) = if ref.get().outer is .Some(written_outer) {
-        c.update { it => it.checking.ref_lhs_outer = is_reference }
-        let t = c.resolve_type(written_outer)
-        c.update { it => it.checking.ref_lhs_outer = false }
-        (t, c.get().u.named_by(written_outer).is_some())
-    } else { c.outer_type_around(class, ref) }
-    if outer.kind == .Invalid { return (outer, is_found) }
-    let .Some(owner) = c.outer_as(outer, rt.known(class.get().outer, "class around an inner class")) else {
-        c.report_inner(ref.get().p, .NotInnerOf, [ref.get().name.to_str(), c.shown(outer)])
-        return (types.INVALID_TYPE, false)
-    }
-    (owner, is_found)
-}
-
-/// Whether `ref`, a type of the inner class `class`, or the code around it has as many type arguments as the classes around `class` need.
+/// Whether kotlinc finds the type arguments of the classes around the inner class `class`. For a class that `ref` names they are written
+/// there. For the others they are those of a class around the code, even if a nested class in between can't use them.
 priv fn CheckerPtr.has_outer_arguments(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr) -> bool needs { arena.Memory } {
-    let written = ref.get().outer ?? { return c.outer_class_around(class, ref).is_some() || !is_qualified(ref) && c.is_in_nested_alias() }
-    let outer = c.lookup_class(written.get().name) ?? { return false }
-    written.arguments().len() == own_count(outer) && if outer.get().inner { c.has_outer_arguments(outer, written) } else { written.get().outer.is_none() }
+    let written = ref.get().outer
+    let (dots, outer) = (ref.get().name.count(arena.text(".")), class.get().outer ?? { return true })
+    let named_without = if written is .Some(written) { dots - written.get().name.count(arena.text(".")) - 1 } else { dots }
+    for _ in 0..named_without {
+        if own_count(outer) > 0 { return false }
+        if !outer.get().inner { return written.is_none() }
+        outer = outer.get().outer ?? { return written.is_none() }
+    }
+    let written = written ?? {
+        for start in [c.get().checking.lookup_cls, c.get().state.class] {
+            let around = start
+            while around is .Some(k) {
+                if k.is_subclass_of(outer) { return true }
+                around = k.get().outer
+            }
+        }
+        return outer.get().type_params.len() == 0 || c.is_in_nested_alias()
+    }
+    let named = c.lookup_class(written.get().name) ?? { return false }
+    if named != outer && !named.is_subclass_of(outer) || written.arguments().len() != own_count(named) { return false }
+    if named.get().inner { c.has_outer_arguments(named, written) } else { written.get().outer.is_none() }
 }
 
 /// The type arguments that are written for `class` itself, or nothing after an error in one.
@@ -178,24 +190,18 @@ priv fn CheckerPtr.resolved_arguments(c: check.CheckerPtr, class: types.ClassSym
     .Some(arguments)
 }
 
-/// The class whose code has the type arguments of the class around `class`: that one or a subclass of it.
-priv fn CheckerPtr.outer_class_around(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+/// The type of the class around `class` where the code doesn't write it: `Inner<B>` in `Outer` or in a subclass of it.
+priv fn CheckerPtr.outer_type_around(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr) -> types.Type needs { arena.Memory } {
     let outer = rt.known(class.get().outer, "class around an inner class")
     let subclass = c.enclosing_subclass(outer)
     // Before `::class` the name `Outer.Inner` needs the type arguments of `Outer` in a subclass too.
-    if subclass is .Some(subclass) && subclass != outer && !(c.get().checking.class_lit_lhs && is_qualified(ref)) { return .Some(subclass) }
+    if subclass is .Some(subclass) && subclass != outer && !(c.get().checking.class_lit_lhs && is_qualified(ref)) { return subclass.this() }
     // `Outer.Inner` needs those of `Outer` even in its own code, but not those of the classes around `Outer`.
     let needed = if is_qualified(ref) { own_count(outer) } else { 0 }
     let parameters = class.get().type_params.from(ref.arguments().len())
-    for i in 0..parameters.len() { if i < needed || !c.type_param_in_scope(parameters.at(i)) { return .None } }
-    .Some(outer)
-}
-
-/// The type of the class around `class` where the code doesn't write it: `Inner<B>` in `Outer` or in a subclass of it. Also whether kotlinc
-/// has one, which it does for a typealias that can't use the type parameters around it.
-priv fn CheckerPtr.outer_type_around(c: check.CheckerPtr, class: types.ClassSymPtr, ref: syntax.TypeRefPtr) -> (types.Type, bool) needs { arena.Memory } {
-    if c.outer_class_around(class, ref) is .Some(around) { return (around.this(), true) }
-    let outer = rt.known(class.get().outer, "class around an inner class")
+    let is_missing = false
+    for i in 0..parameters.len() { if i < needed || !c.type_param_in_scope(parameters.at(i)) { is_missing = true } }
+    if !is_missing { return outer.this() }
     if c.get().checking.bare_ref == .Some(ref) && check.bare_ref(.Some(ref)) && check.in_local(.Some(class)) {
         let count = class.get().type_params.len()
         let star = types.generic_type(.Some(class), arena.Row.filled<types.Arg>(count, types.Arg { variance: .Star }))
@@ -203,13 +209,11 @@ priv fn CheckerPtr.outer_type_around(c: check.CheckerPtr, class: types.ClassSymP
     } else if is_qualified(ref) {
         c.report_inner(ref.get().p, .ArgumentCount, [check.count_args(class.get().outer_params).to_str(), outer.display_name().to_str()])
     } else {
-        let parameters = class.get().type_params.from(ref.arguments().len())
         let captured = arena.Row<types.TypeParamSymPtr> {}
         for i in 0..parameters.len() { if !c.type_param_in_scope(parameters.at(i)) { captured.push(parameters.at(i)) } }
-        if c.alias_captures(check.captured_params(captured)) { return (types.INVALID_TYPE, true) }
-        c.report_inner(ref.get().p, .MissingOuterArguments, [class.display_name().to_str(), outer.display_name().to_str(), ref.get().name.to_str()])
+        if !c.alias_captures(check.captured_params(captured)) { c.report_inner(ref.get().p, .MissingOuterArguments, [class.display_name().to_str(), outer.display_name().to_str(), ref.get().name.to_str()]) }
     }
-    (types.INVALID_TYPE, false)
+    types.INVALID_TYPE
 }
 
 /// The type of an inner class before `::` if the type arguments of its classes don't fit them, and nothing if they do.

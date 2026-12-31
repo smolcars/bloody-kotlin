@@ -72,29 +72,37 @@ pub fn CheckerPtr.for_trials(c: check.CheckerPtr, x: syntax.CallPtr) -> syntax.C
 /// variable or an extension. With an implicit receiver an extension counts too: `with("q") { repeat(2) }` calls kotlin.text's.
 pub fn CheckerPtr.try_member(c: check.CheckerPtr, receiver: types.Type, member: syntax.MemberPtr, x: syntax.CallPtr) -> check.Trial needs { arena.Memory } {
     if c.get().builders.runs.len() > 0 { return .Unknown }
-    c.try_member_with(receiver, member, x, check.copy_to_try(x, false)) ?? c.try_member_with(receiver, member, x, syntax.CallPtr.expect(check.copy_checked_expression(x.as_node()))) ?? .Unknown
+    let twin = check.copy_to_try(x, false)
+    if twin.trailing() && !c.is_unsure_of_projection(receiver, member.get().name, x) {
+        let found = c.try_copy(receiver, member, x, twin)
+        if found != .Unknown { return found }
+    }
+    // shortcut: `m.take(f) { }` is tried as `m.take(f, { })` where the check isn't sure. Keep that the lambda is for the last parameter once the inference tells what kotlinc's does (#675).
+    c.try_copy(receiver, member, x, syntax.CallPtr.expect(check.copy_checked_expression(x.as_node())))
 }
 
-/// `try_member` with the copy `twin` of `x`. None if the copy keeps that its last argument is for the last parameter, but it isn't known whether kotlinc takes the lambda (see `tries_lambdas`).
-/// shortcut: `m.take(f) { }` is tried as `m.take(f, { })` then. Keep it once the inference captures the type arguments of a receiver (#675).
-priv fn CheckerPtr.try_member_with(c: check.CheckerPtr, receiver: types.Type, member: syntax.MemberPtr, x: syntax.CallPtr, twin: syntax.CallPtr) -> Option<check.Trial> needs { arena.Memory } {
+/// `try_member` with the copy `twin` of `x`. If that keeps that the last argument is for the last parameter, it's unknown of an ambiguous call, as the check finds more of those than kotlinc.
+priv fn CheckerPtr.try_copy(c: check.CheckerPtr, receiver: types.Type, member: syntax.MemberPtr, x: syntax.CallPtr, twin: syntax.CallPtr) -> check.Trial needs { arena.Memory } {
     let before = c.start_trial()
     defer { c.end_trial(before) }
     idle_lambdas(twin)
-    if twin.get().args.any_match({ a => check.mentions(.Some(a), member.get().name, arena.Table<syntax.IdentPtr, bool> {}) }) { return .Some(.Unknown) }
+    if twin.get().args.any_match({ a => check.mentions(.Some(a), member.get().name, arena.Table<syntax.IdentPtr, bool> {}) }) { return .Unknown }
     // A variable that can't be called hides the others of the name.
     let scope = c.get().state.r#scope
     let variables = scope.vars()
     scope.set_vars(variables.clipped().with(types.VarSymPtr.new_(types.VarSym { name: member.get().name, type: types.INT_TYPE, kind: .Local, resolved: true })))
     let errors = c.get().diagnostics.errs.len()
+    let around = c.get().checking.idles_lambdas
+    c.update { it => it.checking.idles_lambdas = twin.trailing() }
     let found = c.try_expression(twin.as_node())
+    c.update { it => it.checking.idles_lambdas = around }
     // An argument can be ambiguous too.
     let is_ambiguous = c.get().diagnostics.errs.from(errors).any_match({ e => e.get().name.is(AMBIGUITY) && (x.get().args.len() == 0 || e.get().pos.before(syntax.start_pos(x.get().args.at(0)))) })
     scope.set_vars(variables)
-    if twin.trailing() && c.tries_projected(twin) == .Unknown { return .None }
+    if is_ambiguous && twin.trailing() { return .Unknown }
     let is_extension = if is_ambiguous { !c.is_ambiguous_among_members(receiver, member, x) } else { twin.get().sym is .Some(sym) && sym.get().ext }
     // The receiver's own property comes before extensions too.
-    if is_extension && (member.get().written || c.type_has_property(receiver, member.get().name)) { .Some(.Fails) } else { .Some(found) }
+    if is_extension && (member.get().written || c.type_has_property(receiver, member.get().name)) { .Fails } else { found }
 }
 
 /// Whether a value of the function type `t` takes the arguments of the call `x`, after `receiver` if there is one.
@@ -160,28 +168,24 @@ priv fn CheckerPtr.receiver_arguments(c: check.CheckerPtr, x: syntax.CallPtr, f:
 
 priv fn is_function(t: types.Type) -> bool needs { arena.Memory } { t.is_func() || t.kind == .Class && check.is_kfunction(t.class_symbol()) }
 
-/// Whether the call infers the type parameter, and it has a bound that `is_it` is true for. The bound may be that of a type parameter that bounds it.
+/// Whether the call infers the type parameter, and it has a bound that `is_it` is true for. The bound may be that of a type parameter that bounds it. What a projected receiver gives, as `M<*>`, isn't known.
 priv fn LambdaForParameter.has_bound(passed: LambdaForParameter, is_it: (types.Type) -> bool) -> bool needs { arena.Memory } {
     passed.f.get().type_params.contains(passed.p) && passed.p.get().bounds.any_match({ bound =>
         let bound = bound.flex().non_null()
         if !bound.is_param() { return is_it(bound) }
-        if passed.given.find(bound.param()) is .Some(known) { return !known.t.is_param() && is_it(known.t.flex().non_null()) }
+        if passed.given.find(bound.param()) is .Some(known) { return known.variance == .Invariant && !known.t.is_param() && is_it(known.t.flex().non_null()) }
         LambdaForParameter { p: bound.param(), ..passed }.has_bound(is_it)
     })
 }
-
-/// `tries_lambdas` for the function that the check of `x` chose
-priv fn CheckerPtr.tries_projected(c: check.CheckerPtr, x: syntax.CallPtr) -> check.Trial needs { arena.Memory } { if x.get().sym is .Some(f) { c.tries_lambdas(check.Callee { f, recv: c.receiver_arguments(x, f) }, x) } else { .Fits } }
 
 /// The errors of `x`, which is part of a trial.
 priv fn CheckerPtr.try_expression(c: check.CheckerPtr, x: syntax.Node) -> check.Trial needs { arena.Memory } {
     let before = c.get().diagnostics.errs.len()
     let _ = c.value(x, check.NO_WANT)
     let errors = c.get().diagnostics.errs.from(before)
-    if syntax.node(x) is .Call(call) && c.tries_projected(call) == .Fails { return .Fails }
     if !errors.any_match({ e => c.rules_out(e, x) }) {
         // A type argument that no value has, as the `X` of `take { a: Int, b: String -> 1 }` for a `<X> take(f: (X, X) -> Int)`, is for a function only if no other one fits.
-        if syntax.node(x) is .Call(call) && c.get().warnings.empty_intersections.has(call) { .Fails } else { .Fits }
+        if !(syntax.node(x) is .Call(call) && c.get().warnings.empty_intersections.has(call)) { .Fits } else if c.get().checking.idles_lambdas { .Unknown } else { .Fails }
     } else if errors.any_match({ e => !e.get().name.is("CANNOT_INFER_PARAMETER_TYPE") && c.rules_out(e, x) }) {
         .Fails
     } else if c.passes_lambda_for(x, { passed => passed.has_bound({ bound => !is_function(bound) && !c.takes_function(bound, 0) }) }) {

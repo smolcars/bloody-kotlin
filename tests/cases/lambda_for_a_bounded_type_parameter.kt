@@ -92,7 +92,6 @@ class M<T> {
 }
 fun go(m: M<in () -> Int>) {
     println(m.take<() -> Int> { 1 })
-    println(m.take<_> { 1 })
     println(m.only<() -> Int> { 1 })
 }
 fun main() = go(M())
@@ -125,3 +124,47 @@ fun long(m: M<in () -> Long>, f: () -> Long) = m.take(f) { 1 } > 0
 fun parameter(m: M<in (Int) -> Int>, f: (Int) -> Int) = m.take(f) { it + 1 } > 0
 fun wider(m: M<in () -> Any>, f: () -> Int) = m.take(f) { "x" } > 0
 fun main() = println(listOf(unit(M()) { }, long(M()) { 1 }, parameter(M()) { it }, wider(M()) { 1 }))
+
+// CASE: of the class of a receiver that takes other values
+fun one() = 1
+class M<T> {
+    fun <X : T> take(a: X, p: Int = 0, f: () -> Unit) = "member"
+    fun <X : T> given(a: (X) -> Unit, f: X) = "member"
+}
+fun reference(m: M<in Int>, take: M<*>.(() -> Int, () -> Unit) -> String) = m.take(::one) { }
+fun string(m: M<in Int>, take: M<*>.(String, () -> Unit) -> String) = m.take("a") { }
+fun declared(m: M<in () -> Int>, given: M<*>.((() -> Int) -> Unit, () -> Int) -> String) = m.given({ _: () -> Int -> }) { 1 }
+fun main() {
+    println(reference(M()) { _, _ -> "value" })
+    println(string(M()) { _, _ -> "value" })
+    println(declared(M()) { _, _ -> "value" })
+}
+
+// CASE: of the class of a receiver that takes functions, with a written type argument for its bound
+class M<T> {
+    fun <Y : T, X : Y> take(f: X) = "bounded"
+    fun <Y, X> take(p: Int = 0, f: X) = "other"
+}
+fun go(m: M<in () -> Int>) = m.take<() -> Int, _> { 1 }
+fun main() = println(go(M()))
+
+// CASE: of a type parameter that an argument for a list doesn't fit
+class M<T> { fun <Y : T, X : Y> take(a: List<X>, p: Int = 0, f: () -> Unit) = "member" }
+fun go(m: M<() -> Int>, take: M<*>.(Any, () -> Unit) -> String) = m.take(listOf(1)) { }
+fun main() = println(go(M()) { _, _ -> "value" })
+
+// CASE: of two members that a reference fits neither of
+fun one() = 1
+class M {
+    fun <X : Number> take(a: X, p: Int = 0, f: () -> Int) = "first"
+    fun <X : Number> take(a: X, p: Int = 0, f: Any) = "second"
+}
+fun go(m: M, take: M.(() -> Int, () -> Int) -> String) = m.take(::one) { 1 }
+fun main() = println(go(M()) { _, _ -> "value" })
+
+// CASE: that returns what isn't within the bound
+// REJECT: type mismatch
+class Sink<in X>
+class M { fun <X : List<Int>> take(a: Sink<X>, p: Int = 0, f: () -> X) = "member" }
+fun go(m: M, take: M.(Any, (Int) -> Int) -> String) = m.take(Sink<Any>()) { "x" }
+fun main() = println(go(M()) { _, _ -> "value" })

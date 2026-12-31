@@ -11,7 +11,7 @@ class A {
     expect fun member(): Int // ERROR modifier 'expect' is not applicable to 'member function'
 }
 
-actual fun withBody(): Int = 1
+actual fun withBody(): Int = 1 // ERROR 'withBody' has no corresponding 'expect' declaration
 actual val withInit: Int = 2
 actual fun noExpect(): Int = 3 // ERROR 'noExpect' has no corresponding 'expect' declaration
 actual class E {

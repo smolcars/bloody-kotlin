@@ -185,3 +185,25 @@ fun main() {
     bound(m) { _, _ -> println("value") }
     lambda(m) { println("value") }
 }
+
+// CASE: whose bounds all lead to each other
+interface Mark<A, B, C, D, E, F, G, H, I, J, K, L>
+class Item : Mark<Item, Item, Item, Item, Item, Item, Item, Item, Item, Item, Item, Item>
+class M {
+    fun <
+        A : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        B : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        C : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        D : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        E : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        F : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        G : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        H : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        I : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        J : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        K : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+        L : Mark<A, B, C, D, E, F, G, H, I, J, K, L>,
+    > take(a: A, p: Int = 0, f: () -> Unit) = "member"
+}
+fun go(take: M.(Item, () -> Unit) -> String) = M().take(Item()) { }
+fun main() = println(go { _, _ -> "value" })

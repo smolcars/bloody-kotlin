@@ -168,3 +168,20 @@ class Sink<in X>
 class M { fun <X : List<Int>> take(a: Sink<X>, p: Int = 0, f: () -> X) = "member" }
 fun go(m: M, take: M.(Any, (Int) -> Int) -> String) = m.take(Sink<Any>()) { "x" }
 fun main() = println(go(M()) { _, _ -> "value" })
+
+// CASE: of a function that takes a value of a projected receiver
+fun one() = 1
+class M<T>(val x: T, val use: (T) -> Unit) {
+    fun take(a: (T) -> Unit, p: Int = 0, f: () -> Unit) = a(x)
+    fun <X : () -> T> bounded(a: X, p: Int = 0, f: () -> Unit) = use(a())
+    fun each(p: Int = 0, f: (T) -> Unit) = f(x)
+}
+fun parameter(m: M<*>, take: M<*>.((Int) -> Unit, () -> Unit) -> Unit) = m.take({ i: Int -> println(i) }) { }
+fun bound(m: M<*>, bounded: M<*>.(() -> Int, () -> Unit) -> Unit) = m.bounded(::one) { }
+fun lambda(m: M<out String>, each: M<*>.((String) -> Unit) -> Unit) = m.each { println(it.length) }
+fun main() {
+    val m = M("str") { println(it.length) }
+    parameter(m) { _, _ -> println("value") }
+    bound(m) { _, _ -> println("value") }
+    lambda(m) { println("value") }
+}

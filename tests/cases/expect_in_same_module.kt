@@ -674,3 +674,415 @@ val inferred = x
 expect val x: Int
 actual val x: Int = 1
 fun main() = println(x)
+// CASE: an assignment after the actual file beside a classifier
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect var x: Int
+fun main() { x = 42 }
+class x
+// CASE: an assignment after the actual file with suppressed conflicts
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect var x: Int
+fun main() { x = 42 }
+// CASE: a qualified read after the actual file
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual val x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect val x: Int
+fun main() = println(p.x)
+class x
+// CASE: a qualified read beside a classifier
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect val x: Int
+actual val x: Int = 1
+class x
+fun main() = println(p.x)
+// CASE: an assignment beside a classifier
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect var x: Int
+actual var x: Int = 1
+fun main() { x = 42 }
+class x
+// CASE: an assignment with suppressed conflicts
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect var x: Int
+actual var x: Int = 1
+fun main() { x = 42 }
+// CASE: an assignment to a property pair
+// NAMES: -Xmulti-platform
+expect var x: Int
+actual var x: Int = 1
+fun main() { x = 42 }
+// CASE: a hidden actual property still conflicts with a classifier
+// NAMES: -Xmulti-platform
+expect val x: Int
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+actual val x = 1
+class x
+// CASE: a hidden expect property beside a classifier
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+expect val x: Int
+actual val x: Int = 1
+class x
+// CASE: a hidden property beside a class pair
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect class C
+actual class C
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+val C = 1
+// CASE: a hidden property beside a suppressed class pair
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "REDECLARATION")
+expect class C
+actual class C
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+val C = 1
+// CASE: a hidden actual property with only the missing expect suppressed
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val x: Int
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+actual val x = 1
+class x
+// CASE: a hidden property with both module diagnostics suppressed
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect class C
+actual class C
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+val C = 1
+// CASE: hidden ordinary and expect properties with classifiers
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect val x: Int
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+val x = 1
+fun use() = x
+expect class C
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+val C = 2
+@Deprecated("old", level=DeprecationLevel.HIDDEN)
+expect val y: Int
+class y
+// CASE: uses of ambiguous properties and extensions
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect var x: Int
+actual var x: Int = 1
+fun assign() { x = 42 }
+fun ref() = ::x
+fun update() { x++ }
+fun read() = x
+expect var Int.y: Int
+actual var Int.y: Int get() = 2
+    set(value) {}
+fun assignExt() { 1.y = 42 }
+fun refExt() = Int::y
+fun updateExt() { 1.y++ }
+fun readExt() = 1.y
+// CASE: private declarations and classifiers across files
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+// FILE: A.kt
+expect val x: Int
+expect class C
+expect val w: Int
+actual val w: Int = 1
+expect class D
+actual class D
+// FILE: B.kt
+private class x
+private val C: Int = 1
+private class w
+private val D: Int = 1
+// CASE: generic properties beside ordinary counterparts
+// NAMES: -Xmulti-platform
+expect val <T> T.x: Int
+actual val <T : Any?> T.x: Int get() = 1
+expect val <T> T?.z: Int
+actual val <T> T.z: Int get() = 2
+expect val y: Int
+actual val y: Int = 1
+class y
+expect val Int.w: Int
+val Int.w: Int get() = 1
+// CASE: paired and unmatched functions with an invalid parameter name
+// NAMES: -Xmulti-platform
+expect fun f(): Int
+actual fun f(): Int = 42
+expect fun missing(): Int
+actual fun extra(): Int = 0
+expect fun h(k: (`n>`: Int) -> Unit)
+actual fun h(k: (Int) -> Unit) {}
+// CASE: a common assignment and a platform extension getter
+// OPTIONS: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect var x: Int
+fun write() { x = 42 }
+expect val Int.foo: Int
+fun read() = 1.foo
+// FILE: Main.kt
+actual var x: Int = 0
+actual val Int.foo: Int get() = x
+fun main() { write(); println(read()) }
+// CASE: a common assignment and an extension getter in explicit fragments
+// OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+expect var x: Int
+fun write() { x = 42 }
+expect val Int.foo: Int
+fun read() = 1.foo
+// FILE: Main.kt
+actual var x: Int = 0
+actual val Int.foo: Int get() = x
+fun main() { write(); println(read()) }
+// CASE: a qualified write
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { p.x = 9 }
+// CASE: a compound assignment
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { x += 1 }
+// CASE: a qualified compound assignment
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { p.x += 2 }
+// CASE: a prefix increment
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { ++x }
+// CASE: a qualified postfix increment
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { p.x++ }
+// CASE: calling get on a property reference
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { println(::x.get()) }
+// CASE: an unqualified read after the actual file
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { println(x) }
+// CASE: an assignment with the wrong type
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { x = "bad" }
+// CASE: a local shadows the property pair
+// OPTIONS: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { var x = 1; x = 42; println(x) }
+// CASE: an unused mutable pair
+// OPTIONS: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { println("ok") }
+// CASE: an assignment to an ambiguous val
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual val x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect val x: Int
+class x
+fun main() { x = 1 }
+// CASE: ordinary ambiguous reads and writes
+// NAMES: -Xmulti-platform
+package p
+var x = 0
+var x = 1
+fun main() { x = 0; p.x = 42; x++; println(p.x) }
+// CASE: a written pair without suppression
+// NAMES: -Xmulti-platform
+package p
+actual var x = 1
+expect var x: Int
+fun main() { p.x = 0; x += 1; ++x; x++ }
+// CASE: a callable reference beside a classifier
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { val r = ::x }
+// CASE: a parenthesized property reference beside a classifier
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { println((::x).get()) }
+// CASE: an unknown call on an ambiguous reference
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { println(::x.foo()) }
+// CASE: an ill typed qualified assignment
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { p.x = "bad" }
+// CASE: a qualified prefix increment
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { ++p.x }
+// CASE: a qualified compound subtraction
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+actual var x: Int = 1
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+package p
+expect var x: Int
+class x
+fun main() { p.x -= 1 }
+// CASE: a reference to ordinary ambiguous properties
+// NAMES: -Xmulti-platform
+package p
+var x = 1
+var x = 2
+fun main(){ println(::x.get()) }
+// CASE: a reference to a missing property
+// NAMES: -Xmulti-platform
+package p
+fun main() { println(::z.get()) }
+// CASE: a qualified compound assignment to ordinary properties
+// NAMES: -Xmulti-platform
+package p
+var x = 1
+var x = 2
+fun main() { p.x += 1 }

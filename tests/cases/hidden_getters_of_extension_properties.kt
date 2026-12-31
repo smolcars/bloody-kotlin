@@ -213,16 +213,57 @@ val R.B: String get() = "visible"
 fun main() { val r = R(); with(S()) { println(r.B); with(r) { println(B) } } }
 // CASE: of one of two supertypes
 class R
-interface I { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.B: String }
+interface I { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.B: Any }
 interface J { val R.B: String }
+interface N { @Deprecated("", level = DeprecationLevel.HIDDEN) val R.B: Any }
 abstract class K : I, J
 abstract class L : J, I
-class S : K() { override val R.B: String get() = "own" }
-class T : L() { override val R.B: String get() = "own" }
+abstract class M : N, J
+class S : K() { override val R.B: String get() = "S" }
+class T : L() { override val R.B: String get() = "T" }
+class U : M() { override val R.B: String get() = "U" }
 val R.B: String get() = "visible"
-fun k(k: K, r: R) { with(k) { println(r.B) } }
-fun l(l: L, r: R) { with(l) { println(r.B) } }
-fun main() { k(S(), R()); l(T(), R()) }
+fun main() {
+    val (k: K, l: L, m: M) = Triple(S(), T(), U()); val r = R()
+    with(k) { println(r.B); with(r) { println(B) } }; with(l) { println(r.B) }; with(m) { println(r.B) }
+}
+// CASE: beside an inherited one with another context or receiver
+class R; class Q<T>
+open class Base<T> {
+    context(x: T) val R.B: String get() = "base"
+    context(x: T) val R.D: String get() = "base"
+    open val Q<T>.C: String get() = "base"
+    @get:JvmName("ge") val <U> Q<U>.E: String get() = "base"
+}
+class S : Base<String>() {
+    context(x: Int) @Deprecated("", level = DeprecationLevel.HIDDEN) val R.B: String get() = "hidden"
+    context(x: Int) @get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.D: String get() = "hidden"
+    @get:JvmName("sc") @get:Deprecated("", level = DeprecationLevel.HIDDEN) val Q<Int>.C: String get() = "hidden"
+}
+val R.B: String get() = "top"
+val R.D: String get() = "top"
+val <T> Q<T>.C: String get() = "top"
+fun main() { context("abc") { with(S()) { with(R()) { println(B + D) }; println(Q<String>().C); println(Q<Int>().C); println(Q<Int>().E) } } }
+// CASE: that overrides, in a generic class
+class R; class Q<T>
+open class Base<T> { context(x: T) open val R.B: String get() = "base"; open val Q<T>.C: String get() = "base"; open val <U : Any> Q<U>.D: String get() = "base" }
+open class Mid : Base<String>() {
+    context(x: String) @get:Deprecated("", level = DeprecationLevel.HIDDEN) override val R.B: String get() = "hidden"
+    @get:Deprecated("", level = DeprecationLevel.HIDDEN) override val Q<String>.C: String get() = "hidden"
+    @get:Deprecated("", level = DeprecationLevel.HIDDEN) override val <V : Any> Q<V>.D: String get() = "hidden"
+}
+class S : Mid()
+val R.B: String get() = "top"
+val <T> Q<T>.C: String get() = "top"
+val <T> Q<T>.D: String get() = "top"
+fun main() { context("abc") { with(S()) { with(R()) { println(B) }; println(Q<String>().C + Q<String>().D) } } }
+// CASE: with a hidden property, by its target
+open class Parent; class R : Parent()
+@get:JvmName("pb") @set:JvmName("spb") var Parent.B: String get() = "visible"; set(v) { println("parent $v") }
+@get:JvmName("rb") @set:JvmName("srb") @property:Deprecated("", level = DeprecationLevel.HIDDEN) var R.B: String get() = "hidden"; set(v) { println("R $v") }
+@property:Deprecated("", level = DeprecationLevel.HIDDEN) val R.C: String get() = "hidden"
+enum class E { B, C; fun f() = with(R()) { C } }
+fun main() { val r = R(); println(r.B); r.B = "1"; with(r) { B = "2"; println(B) }; println(E.B.f()) }
 // CASE: by an annotation class of that name
 // FILE: a/A.kt
 package a

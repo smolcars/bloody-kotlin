@@ -115,8 +115,15 @@ A lambda that is an argument waits in the old checker's system until the call is
 `Solver` then says when its body is due and what its parameters are, and the old checker checks the
 body once ([inferred_lambdas.blood](../compiler/check/inferred_lambdas.blood)). The generic calls that
 the body ends in, also those in the branches of its last expression, stay open and are solved with the
-call. Those before the end that a `return@label` takes are typed alone. If the inference gives up, the old rules take the body as it was checked. Otherwise
-nested lambdas would double the work at each level. If they want another type of it, they check it again.
+call. A call that `return@label` takes stays open too, also in an inline lambda inside: the `Cell("ok")`
+beside a `Cell<Any>(2)` is a `Cell<Any>`. Each one keeps its constraints for itself until the body that it
+returns from ends, as the code around it may be checked again. Only what its last check found counts.
+These are still typed alone: calls that pass lambdas, those in builders, those beside a `return@label` without a
+value, and those in lambdas that only the old rules check, as in `make { later { return@later Cell("q") } }`.
+
+If the inference gives up, the old rules take the body as it was checked. Otherwise
+nested lambdas would double the work at each level. They check it again if they want another type of it or if
+a returned call was still open, as they need its type before they join the results.
 A lambda that another one gives, or a branch, waits too: `later { { it + 1 } }`. It is checked with
 what was known where it is written. A call that ends a branch or a lambda has the lambdas checked at
 once whose parameters it knows, so that the code after it knows what they assign.

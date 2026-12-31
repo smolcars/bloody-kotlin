@@ -471,6 +471,22 @@ fun function(b: Boolean) = buildList { if (b) removeAt(0) else { { 1 } }; printl
 fun functions(b: Boolean) = buildList { when { b -> removeAt(0); size > 3 -> null; else -> { { 1 } } }; println() }
 fun function1(b: Boolean) = buildList { if (b) removeFirst() else { fun(x: Int) = x }; println() }
 fun listOfOther(b: Boolean) = buildList { if (b) removeAt(0) else emptyList<Int>(); println() }
+fun tryBoth(b: Boolean) = buildList { try { removeAt(0) } catch (e: Exception) { if (b) removeLast() } }
+fun tryLasts(b: Boolean) = buildList { if (b) try { removeAt(0) } catch (e: Exception) { removeLast() } }
+fun tryReturn(b: Boolean) = buildList { try { removeFirst() } catch (_: Exception) { return@buildList } }
+fun tryBothAdd(b: Boolean) = buildList { if (b) try { removeFirst() } catch (e: Exception) { removeLast() }; add(1) }
+fun whenOnly(b: Boolean) = buildList { when { b -> removeFirst(); size > 3 -> 2L }; println() }
+fun whenSize(b: Boolean) = buildList { when (size) { 7 -> removeFirst(); 8 -> "s" }; println() }
+fun whenTry(b: Boolean) = buildList { when { b -> try { removeFirst() } catch (e: Exception) { removeLast() } } }
+fun tryWhen(b: Boolean) = buildList { if (b) { try { when { b -> removeAt(0); size > 3 -> removeLast() } } catch (e: Exception) { removeFirst() } }; println() }
+fun tryBeside(b: Boolean) = buildList { if (b) { try { removeFirst() } catch (e: Exception) { removeLast() } } else "s" }
+fun tryThrow(b: Boolean) = buildList { if (b) return@buildList; try { removeFirst() } catch (e: Exception) { throw e }; println() }
+fun ifThrow(b: Boolean) = buildList { if (b) return@buildList; if (size > 1) removeAt(0) else throw Exception(); println() }
+fun valThrow(b: Boolean) = buildList { if (b) return@buildList; val x = if (size > 1) removeFirst() else throw Exception(); println() }
+fun valReturn(b: Boolean) = buildList { val x = if (b) return@buildList else removeFirst(); add(x) }
+fun valElvis(b: Boolean) = buildList { if (b) return@buildList; val x = removeFirst() ?: throw Exception(); println() }
+fun whenThrow(b: Boolean) = buildList { when { size > 1 -> removeFirst(); size > 3 -> throw Exception() }; println() }
+fun valAdd(b: Boolean) = buildList { add(1); val x = if (b) removeFirst() else return@buildList; add(x) }
 fun main() {
     show("valS", valS(false))
     show("tryInt", tryInt(false))
@@ -482,6 +498,20 @@ fun main() {
     show("functions", functions(false))
     show("function1", function1(false))
     show("listOfOther", listOfOther(false))
+    show("tryBoth", tryBoth(false))
+    show("tryLasts", tryLasts(false))
+    show("tryReturn", tryReturn(false))
+    show("tryBothAdd", tryBothAdd(false))
+    show("whenOnly", whenOnly(false))
+    show("whenSize", whenSize(false))
+    show("whenTry", whenTry(false))
+    show("tryWhen", tryWhen(false))
+    show("tryBeside", tryBeside(false))
+    show("valAdd", valAdd(false))
+    println(valAdd(true))
+    val none: List<List<Nothing>> = listOf(tryThrow(true), ifThrow(true), valThrow(true), valReturn(true), whenThrow(true))
+    val nulls: List<Nothing?> = valElvis(true)
+    println("$none $nulls")
     show("valSuse", valSuse(false))
     show("valNull", valNull(false))
     show("three", three(false))
@@ -637,4 +667,17 @@ fun main() {
         t("C alone") { of<C>(x).removeLast() }; t("C int") { if (b) of<C>(x).removeLast() else 1 }; t("C same") { if (b) of<C>(x).removeLast() else C("s") }; t("C nest") { if (b) { if (b) of<C>(x).removeLast() else C("s") } else 1 }; t("C nestU") { if (b) { if (b) of<C>(x).removeLast() else C("s") } else println() }; t("C nestI") { if (b) { if (b) of<C>(x).removeLast() else 1 } else 1 }; t("C right") { if (!b) 1 else { if (!b) C("s") else of<C>(x).removeLast() } }; t("C try") { if (b) try { of<C>(x).removeLast() } finally { } else C("s") }
         t("N alone") { of<N>(x).removeLast() }; t("N int") { if (b) of<N>(x).removeLast() else 1 }; t("N same") { if (b) of<N>(x).removeLast() else N("s") }; t("N nest") { if (b) { if (b) of<N>(x).removeLast() else N("s") } else 1 }; t("N nestU") { if (b) { if (b) of<N>(x).removeLast() else N("s") } else println() }; t("N nestI") { if (b) { if (b) of<N>(x).removeLast() else 1 } else 1 }; t("N right") { if (!b) 1 else { if (!b) N("s") else of<N>(x).removeLast() } }; t("N try") { if (b) try { of<N>(x).removeLast() } finally { } else N("s") }
     }
+}
+
+// CASE: a lambda beside the element of a list in a last try
+// REJECT: cannot infer type for type parameter 'E'
+fun f() = buildList { try { removeAt(0) } catch (e: Exception) { { 1 } } }
+
+// CASE: the element of a list with a literal in a try compares as what it is
+// REJECT: error
+// OTHER LINES: a `try` whose value is used isn't inferred with the list yet (#675)
+fun f() = buildList {
+    val x = try { removeAt(0) } catch (e: Exception) { 1 }
+    val s: String = removeAt(0)
+    if (removeAt(0) == 3) println()
 }

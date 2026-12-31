@@ -354,3 +354,44 @@ fun main() {
     with(r) { B += 1 }
     r.B += 1
 }
+// CASE: assigning to a val does not read its hidden getter
+// NAMES:
+class R
+@get:Deprecated("", level = DeprecationLevel.HIDDEN)
+val R.B: Int get() = 1
+fun f(r: R) {
+    with(r) { B = 1 }
+    r.B = 2
+}
+// CASE: a failed write to a library val still checks the property
+// NAMES:
+// FILE: lib/Lib.kt
+package lib
+class R
+@Deprecated("property", level = DeprecationLevel.ERROR)
+@get:Deprecated("getter")
+val R.B: Int get() = 1
+// FILE: Main.kt
+import lib.*
+fun f(r: R) { r.B = 1 }
+// CASE: an update of a library val checks both the getter and property
+// NAMES:
+// FILE: lib/Lib.kt
+package lib
+class R
+@Deprecated("property", level = DeprecationLevel.ERROR)
+@get:Deprecated("getter")
+val R.B: Int get() = 1
+// FILE: Main.kt
+import lib.*
+fun f(r: R) { with(r) { B += 2 } }
+// CASE: an invalid setter annotation on a val still hides writes
+// NAMES:
+class R
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+val R.B: Int get() = 1
+fun f(r: R) {
+    with(r) { B = 1 }
+    r.B = 2
+    r.B += 3
+}

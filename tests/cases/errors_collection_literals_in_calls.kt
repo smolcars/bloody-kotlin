@@ -2,11 +2,9 @@
 // NAMES: -XXLanguage:+CollectionLiterals -XXLanguage:+ContextSensitiveResolutionUsingExpectedType
 // ONLY JETBRAINS: Main.kt:10:37: ARGUMENT_TYPE_MISMATCH
 // ONLY JETBRAINS: Main.kt:28:31: CANNOT_INFER_PARAMETER_TYPE
-// ONLY JETBRAINS: Main.kt:31:39: EXPECTED_PARAMETER_TYPE_MISMATCH
 // ONLY OURS: Main.kt:10:33: INITIALIZER_TYPE_MISMATCH
 // ONLY OURS: Main.kt:11:39: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:17:32: ARGUMENT_TYPE_MISMATCH
-// ONLY OURS: Main.kt:31:37: RETURN_TYPE_MISMATCH
 fun <K> sel(vararg k: K): K = k[0]
 fun <T> id(t: T): T = t
 fun <T> two(a: T, b: T): T = a

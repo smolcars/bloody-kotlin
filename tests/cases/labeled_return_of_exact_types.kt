@@ -14,6 +14,16 @@ fun read(flag: Boolean) = makeCell { if (flag) return@makeCell first(listOf("s")
 fun <T> first(xs: List<@Exact T>) = Cell(xs[0])
 fun read(flag: Boolean) = makeCell { if (flag) return@makeCell first(listOf("s")); Cell<Any>(1) }
 
+// CASE: escaped names
+// REJECT: type mismatch
+fun <T> first(xs: List<@kotlin.`internal`.`Exact` T>) = Cell(xs[0])
+fun read(flag: Boolean) = makeCell { if (flag) return@makeCell first(listOf("s")); Cell<Any>(1) }
+
+// CASE: spaces and comments between names
+// REJECT: type mismatch
+fun <T> first(xs: List<@kotlin . internal /* here */ . Exact T>) = Cell(xs[0])
+fun read(flag: Boolean) = makeCell { if (flag) return@makeCell first(listOf("s")); Cell<Any>(1) }
+
 // CASE: function type
 // REJECT: type mismatch
 fun <T> first(f: () -> @Exact T) = Cell(f())

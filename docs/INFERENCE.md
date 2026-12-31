@@ -120,8 +120,8 @@ beside a `Cell<Any>(2)` is a `Cell<Any>`. Each one keeps its constraints for its
 returns from ends, as the code around it may be checked again. Only what its last check found counts.
 These are still typed alone: calls that pass lambdas, those in builders, those beside a `return@label` without a
 value, and those in lambdas that only the old rules check, as in `make { later { return@later Cell("q") } }`,
-and all in a program that mentions `kotlin.internal.Exact` or that call a library's function with it, as `infer` only reads it on a whole
-parameter type.
+and all that may have to do with a `@kotlin.internal.Exact`, as `infer` only reads it on a whole parameter type. It comes in with a
+source file that names it, which counts for the whole program, or with the metadata that a library's function, constructor or alias is read from.
 
 If the inference can't solve a call with the returned ones open, it takes that back and solves the call once more
 with those typed alone. What it finds wrong then is what is reported. The faults of open calls are often of a kind that is

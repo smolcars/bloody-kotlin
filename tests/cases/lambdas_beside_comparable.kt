@@ -52,3 +52,27 @@ fun main() {
     println(J.both(1, 2)); println(J.run { "supplied" })
     println(listOf(2, 1).sortedWith { a, b -> a - b }); AutoCloseable { println("closed") }.use { println("used") }
 }
+
+// CASE: interfaces made by Java's names
+fun main() {
+    println(java.lang.Comparable<Long> { it.toInt() + 1 }.compareTo(2))
+    val f: (Long) -> Int = { 3 }
+    println(java.lang.Comparable<Long>(f).compareTo(2)); println(java.lang.Comparable<Long>(Long::toInt).compareTo(4))
+    val x = java.lang.Comparable { a: Long -> 5 }; println(x.compareTo(1))
+    println(java.lang.annotation.Annotation { Deprecated::class.java }.annotationType().simpleName)
+    val y: java.lang.Comparable<Long> = java.lang.Comparable<Long> { 6 }; println(y.compareTo(1))
+}
+
+// CASE: Java's interface imported
+import java.lang.Comparable
+fun take(x: Comparable<Long>) = x.compareTo(2)
+fun main() { println(Comparable<Long> { it.toInt() + 1 }.compareTo(2)); println(take { 3 }); println(take(Comparable { 4 })) }
+
+// CASE: Java's interfaces imported by other names
+import java.lang.Comparable as C
+import java.lang.annotation.Annotation as A
+fun take(x: C<Long>) = x.compareTo(2)
+fun main() { println(C<Long> { it.toInt() + 1 }.compareTo(2)); println(take { 3 }); println(A { Deprecated::class.java }.annotationType().simpleName) }
+
+// CASE: Java's Iterable
+fun main() { for (i in java.lang.Iterable<Int> { listOf(1, 2).iterator() }) println(i) }

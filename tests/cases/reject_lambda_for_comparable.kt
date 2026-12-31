@@ -73,3 +73,34 @@ fun main() = println(take(run { { Deprecated::class.java } }))
 interface Plain { fun rank(x: Long): Int }
 fun take(x: Plain) = "$x"
 fun main() = println(take { 1 })
+
+// CASE: name of the interface before a lambda
+// REJECT: Comparable
+fun main() = println(Comparable<Long> { 1 }.compareTo(2))
+
+// CASE: name of the annotation before a lambda
+// REJECT: Annotation
+fun main() = println(Annotation { Deprecated::class.java })
+
+// CASE: reference to the interface
+// REJECT: Comparable
+fun main() { val make: ((Long) -> Int) -> Comparable<Long> = ::Comparable; println(make { 1 }) }
+
+// CASE: lambda that a lambda gives another one
+// REJECT: type mismatch
+fun <T> same(use: (T) -> Unit, make: () -> T) { use(make()) }
+fun main() { same({ x: Comparable<Long> -> println(x) }, { { 1 } }) }
+
+// CASE: lambda that a lambda gives another one, for an annotation
+// REJECT: type mismatch
+fun <T> same(use: (T) -> Unit, make: () -> T) { use(make()) }
+fun main() { same({ x: Annotation -> println(x) }, { { 1 } }) }
+
+// CASE: Java's Comparable for Kotlin's
+// REJECT: type mismatch
+val made: Comparable<Long> = java.lang.Comparable<Long> { 1 }
+
+// CASE: lambda that a lambda gives another one, for a text
+// REJECT: type mismatch
+fun <T> same(use: (T) -> Unit, make: () -> T) { use(make()) }
+fun main() { same({ x: String -> println(x) }, { { 1 } }) }

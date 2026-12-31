@@ -62,7 +62,15 @@ fn CheckerPtr.check_reference_object(c: CheckerPtr, x: syntax.LambdaPtr, t: type
 pub fn CheckerPtr.kfun_ref(c: CheckerPtr, x: syntax.LambdaPtr, want: types.Type, function: types.Type) -> types.Type needs { arena.Memory } {
     let before = c.get().diagnostics.errs.len()
     let typ = c.lambda(x, function)
-    if typ.kind == .Invalid || c.get().diagnostics.errs.len() > before { return types.INVALID_TYPE }
+    if typ.kind == .Invalid || c.get().diagnostics.errs.len() > before {
+        // As in K2, that it would have to be adapted comes before a parameter that doesn't fit.
+        let errors = c.get().diagnostics.errs.from(before)
+        if errors.len() == 1 && errors.at(0).get().name.is("INAPPLICABLE_CANDIDATE") && c.would_adapt(x, function, { given, _ => is_any_array(given) }) {
+            c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, before) }
+            c.report_adapted(x)
+        }
+        return types.INVALID_TYPE
+    }
     // A KComposableFunctionN doesn't fit `want`.
     if c.get().compose_notes.plain_references.get(x) == 2 { return typ }
     let call = kfun_call(x)
@@ -79,12 +87,72 @@ pub fn CheckerPtr.kfun_ref(c: CheckerPtr, x: syntax.LambdaPtr, want: types.Type,
         if c.init_result(x.as_node()) {
             c.report(x.get().expr_base.p, "INITIALIZER_TYPE_MISMATCH", "adapted callable reference cannot be used against a reflection type")
         } else {
-            c.report(x.get().expr_base.p, "ADAPTED_CALLABLE_REFERENCE_AGAINST_REFLECTION_TYPE", "adapted callable reference cannot be resolved against reflective types")
+            c.report_adapted(x)
         }
         return types.INVALID_TYPE
     }
     c.set_kfun(x, call)
     types.generic_type(want.flex().non_null().class, typ.args.list())
+}
+
+fn CheckerPtr.report_adapted(c: CheckerPtr, x: syntax.LambdaPtr) needs { arena.Memory } {
+    c.report(x.get().expr_base.p, "ADAPTED_CALLABLE_REFERENCE_AGAINST_REFLECTION_TYPE", "adapted callable reference cannot be resolved against reflective types")
+}
+
+fn is_any_array(t: types.Type) -> bool needs { arena.Memory } { t.is_array() || t.kind == .Class && types.is_unsigned_array(t.class_symbol()) }
+
+/// Whether the function that `x` names can take the arguments of the function type `function`, but only adapted: with default values, with elements of its `vararg`,
+/// as a suspend function or without its result. Their types aren't compared: `::f` of an `f(x: Int, y: Int = 1)` for a `(String) -> Unit`. `takes_array` tells whether an
+/// argument of the first type is the whole array of the second one, a `vararg`. It's the rule of `System.adapt` in compiler/infer/references.blood.
+fn CheckerPtr.would_adapt(c: CheckerPtr, x: syntax.LambdaPtr, function: types.Type, takes_array: (types.Type, types.Type) -> bool) -> bool needs { arena.Memory } {
+    let own = c.quietly({ => c.lambda(x, NO_WANT) })
+    let call = kfun_call(x) ?? { return false }
+    let (inputs, result) = func_parts(function) ?? { return false }
+    if own.kind == .Invalid { return false }
+    let f = call.get().function()
+    let params = f.get().params
+    // The receiver of `C::f` comes first.
+    let hidden = own.args.len() - 1 - params.len()
+    if inputs.len() < hidden { return false }
+    let given = inputs.from(hidden)
+    let places = places_of_inputs(params, given) ?? { return false }
+    let is_adapted = is_suspend_func(function) && !f.get().suspend || result.kind == .Unit && f.get().ret.kind != .Unit
+    for i in 0..params.len() {
+        let count = places.count { place => place == i }
+        if count == 0 {
+            is_adapted = true
+        } else if params.at(i).get().vararg {
+            // Nothing comes after the whole array.
+            let is_whole = takes_array(given.at(i), params.at(i).get().type)
+            if is_whole && count > 1 { return false }
+            if !is_whole { is_adapted = true }
+        }
+    }
+    is_adapted
+}
+
+/// The parameter that each argument of the types `given` goes to, or none if one is left over or a parameter gets nothing.
+priv fn places_of_inputs(params: arena.Row<types.VarSymPtr>, given: arena.Row<types.Type>) -> Option<Vec<i64>> needs { arena.Memory } {
+    let places: Vec<i64> = []
+    let next: i64 = 0
+    let vararg: Option<i64> = .None
+    let is_behind = false
+    for i in 0..given.len() {
+        // An argument of another type than the first one of the `vararg` goes to the parameter in its place, if that has a default value, as if it was named.
+        if vararg is .Some(at) && !types.Type.same(given.at(i), given.at(at)) { is_behind = true }
+        if is_behind && i < params.len() && params.at(i).get().default {
+            if places.contains(i) { return .None }
+            places.push(i)
+            next = params.len()
+        } else if next < params.len() {
+            places.push(next)
+            if params.at(next).get().vararg { vararg = .Some(next) } else { next += 1 }
+        } else {
+            return .None
+        }
+    }
+    for i in 0..params.len() { if !places.contains(i) && !params.at(i).get().vararg && !params.at(i).get().default { return .None } }
+    .Some(places)
 }
 
 /// The type of a property reference whose lambda takes `params` and returns `result`.

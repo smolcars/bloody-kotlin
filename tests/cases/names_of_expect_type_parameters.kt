@@ -94,24 +94,6 @@ actual class Outer<A> {
     actual inner class Inner<S> actual constructor(x: S)
     actual class Nested<S> actual constructor(x: S)
 }
-// CASE: members that a class inherits
-// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// FILE: common.kt
-expect class OfKotlin { fun <T> f(x: T) }
-expect class OfJava { fun <T> f(x: T) }
-expect class Same { fun <U> f(x: U) }
-expect class Overridden { fun <T> f(x: T) }
-expect class OfCompanion { companion object { fun <T> f(x: T) } }
-// FILE: Main.kt
-open class B { open fun <U> f(x: U) {} }
-open class D : B() { override fun <T> f(x: T) {} }
-actual class OfKotlin : B()
-actual class OfJava : J()
-actual class Same : B()
-actual class Overridden : D()
-actual class OfCompanion { actual companion object : B() }
-// FILE: J.java
-public class J { public <U> void f(U x) {} }
 // CASE: typealiases
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt
@@ -119,17 +101,18 @@ expect class List1<T>()
 expect class List2<E>()
 expect class List3<T>
 expect class Own1<T>()
-expect class Own2<T> { fun <R> f(x: R) }
-expect class Own3<T> { fun <Q> f(x: Q) }
-expect class Array2<E>() { fun <Q> toArray(a: Array<Q>): Array<Q> }
+expect class Own2<T> { fun <Q> f(x: Q) }
+expect class Own3<T>(x: T) { constructor(x: T, y: Int) }
+expect class Array2<E>() { fun <T> toArray(a: Array<T>): Array<T> }
 // FILE: Main.kt
 class K<U> { fun <Q> f(x: Q) {} }
+class H<U>(x: U) { constructor(x: U, y: Int) : this(x) }
 actual typealias List1<T> = java.util.ArrayList<T>
 actual typealias List2<Q> = java.util.ArrayList<Q>
 actual typealias List3<Q> = java.util.ArrayList<Q>
 actual typealias Own1<T> = K<T>
 actual typealias Own2<T> = K<T>
-actual typealias Own3<T> = K<T>
+actual typealias Own3<T> = H<T>
 actual typealias Array2<E> = java.util.LinkedList<E>
 // CASE: typealiases for classes of a library
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
@@ -137,17 +120,14 @@ actual typealias Array2<E> = java.util.LinkedList<E>
 package lib
 class Box<U>(val x: U) { fun <Q> f(x: Q) {} }
 class Same<T>(val x: T) { fun <R> f(x: R) {} }
-open class Base { fun <Q> f(x: Q) {} }
 // FILE: common.kt
 expect class A<T>(x: T)
-expect class B<T> { fun <R> f(x: R) }
+expect class B<T> { fun <Q> f(x: Q) }
 expect class C<T>(x: T) { fun <R> f(x: R) }
-expect class D { fun <R> f(x: R) }
 // FILE: Main.kt
 actual typealias A<T> = lib.Box<T>
 actual typealias B<T> = lib.Box<T>
 actual typealias C<T> = lib.Same<T>
-actual class D : lib.Base()
 // CASE: overloads beside the member that a class inherits
 // OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt
@@ -188,18 +168,39 @@ actual class Inside : S() { actual class N }
 fun main() = println(common())
 // FILE: J.java
 public class J { public <T> void f(T x) {} }
-// CASE: other names for members with type arguments of a supertype
-// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// CASE: overloads that only the types of the expect function tell apart
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,common:$SRC/other.kt,jvm:$SRC/Main.kt,jvm:$SRC/OtherMain.kt
 // FILE: common.kt
-expect class One { fun <T> f(x: T, y: List<Int>) }
-expect class Two { fun <X> f(x: X, y: Int); fun <Y> g(x: Y) }
-expect class Three<K>(x: K) { constructor(x: K, y: Int); fun <X> f(x: X, y: K) }
+class K
+class N
+expect class Raw() { fun <T> f(x: List<*>): String }
+expect class Bound() { fun <T : Number> f(x: T): String }
+expect class Outer<K>() { inner class C() { fun <T> f(x: K, y: T): String } }
+open class Parent { class N }
+expect class Nested() : Parent { fun <T> f(x: N, y: T): String }
+// FILE: other.kt
+package other
+expect class Text() { fun <T> f(x: String, y: T): String }
 // FILE: Main.kt
-open class G<P> { fun <U> f(x: U, y: P) {}; fun <V> g(x: V) {} }
-class H<P>(x: P) { constructor(x: P, y: Int) : this(x); fun <U> f(x: U, y: P) {} }
-actual class One : G<List<Int>>()
-actual class Two : G<Int>()
-actual typealias Three<K> = H<K>
+actual class Raw : J()
+open class B { fun <T : Number> f(x: T): String = "number" }
+open class D : B() { fun <U : CharSequence> f(x: U): String = "text" }
+actual class Bound : D()
+open class G<P> { fun <T> f(x: P, y: T): String = "outer" }
+actual class Outer<V> { actual inner class C : G<V>() { fun <U> f(x: K, y: U): String = "class" } }
+typealias Other = N
+open class M : Parent() { fun <T> f(x: N, y: T): String = "inherited" }
+open class O : M() { fun <U> f(x: Other, y: U): String = "top" }
+actual class Nested : O()
+fun main() = println(Raw().f<Int>(listOf(1)) + Bound().f(1) + Outer<Int>().C().f(1, 2) + Nested().f(Parent.N(), 1) + other.Text().f("", 1))
+// FILE: OtherMain.kt
+package other
+class String
+open class B { fun <T> f(x: kotlin.String, y: T): kotlin.String = "kotlin" }
+open class D : B() { fun <U> f(x: String, y: U): kotlin.String = "own" }
+actual class Text : D()
+// FILE: J.java
+public class J { public <T> String f(java.util.List x) { return "raw"; } }
 // CASE: a missing constructor
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

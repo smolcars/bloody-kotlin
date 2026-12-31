@@ -32,6 +32,9 @@ class Fixed(val n: Int) : Shown { @NonRestartableComposable @Composable override
 class Reading(val n: Int) : Valued { @ReadOnlyComposable @Composable override fun Get(k: Int): Int = k + inner.value }
 class Getter(val n: Int) : Gets { override val got: Int @Composable get() = remember { 3 } + inner.value }
 class Explicit(val n: Int) : Shown { @ExplicitGroupsComposable @Composable override fun Show(k: Int) { currentComposer.startReplaceGroup(5); println("explicit $k ${inner.value}"); currentComposer.endReplaceGroup() } }
+class ReadingUnit(val n: Int) : Shown { @ReadOnlyComposable @Composable override fun Show(k: Int) { println("reading unit $k") } }
+class ReadingDefault(val n: Int) : WithDefault { @ReadOnlyComposable @Composable override fun Show(k: Int) { println("reading default $k") } }
+class OwnReading(val n: Int) { @ReadOnlyComposable @Composable fun Show(k: Int) { println("own reading $k") } }
 class OwnValue(val n: Int) { @Composable fun Get(k: Int): Int = remember { k } + inner.value }
 class Context(val n: Int) : WithContext { context(c: String) @Composable override fun Show(k: Int) { println("context $c $k ${inner.value}") } }
 class Extension(val n: Int) : WithExtension { @Composable override fun String.Show(k: Int) { println("extension $this $k ${inner.value}") } }
@@ -100,6 +103,12 @@ val parts: List<Pair<String, @Composable (Int) -> Unit>> = listOf(
     "Boxed" to { n -> Boxed(n).Show(1) }, "BoxedDefault" to { n -> BoxedDefault(n).Show(1) }, "BoxedGetter" to { n -> println(BoxedGetter(n).got) },
     "ByExt" to { n -> with(ByExt(n, ExtGetter(n))) { println("four".size) } },
     "Choose" to { n -> println(choose(n, AsText(n), AsList(n)).Get(1)) },
+    "ReadingUnit" to { n -> ReadingUnit(n).Show(1) }, "ReadingDefault" to { n -> ReadingDefault(n).Show(1) }, "OwnReading" to { n -> OwnReading(n).Show(1) },
+    "Renamed" to { n -> other.Renamed(n).Show(1) }, "Unrelated" to { n -> other.Unrelated(n).Show(1) }, "UnrelatedOverride" to { n -> other.UnrelatedOverride(n).Show(1) },
+    // Overrides at one place in two files with one name aren't one function.
+    "same places" to { n -> (if (n == 0) one.Remembering() else two.Remembering()).Show() },
+    "same places, values" to { n -> println((if (n == 0) one.Valuing() else two.Valuing()).Get(1)) },
+    "same places, restarting" to { n -> (if (n == 0) one.Restarting() else two.Restarting()).Show(1) },
     "LibraryMade" to { n -> made(n).Show() }, "LibraryFinal" to { n -> LibraryFinal(n).Show(1) }, "LibraryOwn" to { n -> LibraryOwn(n).Show(1) },
 )
 
@@ -151,6 +160,34 @@ interface WithExtension { @Composable fun String.Show(k: Int = 1) }
 abstract class Open { @Composable open fun Show(k: Int) { println("open") } }
 open class OpenDefault { @Composable open fun Show(k: Int = 1) { println("open default") } }
 abstract class Middle : WithDefault
+// FILE: one/Widget.kt
+package one
+import androidx.compose.runtime.*
+import Shown
+import Valued
+import WithDefault
+class Remembering : WithDefault { @Composable override fun Show(k: Int) { println(remember { "text" }.length) } }
+class Valuing : Valued { @Composable override fun Get(k: Int): Int = remember { "text" }.length }
+class Restarting : Shown { @Composable override fun Show(k: Int) { println(remember { "text" }.length) } }
+// FILE: two/Widget.kt
+package two
+import androidx.compose.runtime.*
+import Shown
+import Valued
+import WithDefault
+class Remembering : WithDefault { @Composable override fun Show(k: Int) { println(remember { listOf(1) }.size) } }
+class Valuing : Valued { @Composable override fun Get(k: Int): Int = remember { listOf(1) }.size }
+class Restarting : Shown { @Composable override fun Show(k: Int) { println(remember { listOf(1) }.size) } }
+// FILE: Other.kt
+package other
+import androidx.compose.runtime.*
+import androidx.compose.runtime.ExplicitGroupsComposable as Manual
+import Shown
+// Not Compose's, although its simple name is that of one.
+annotation class ExplicitGroupsComposable
+class Unrelated(val n: Int) { @ExplicitGroupsComposable @Composable fun Show(k: Int) { println("unrelated $k") } }
+class Renamed(val n: Int) { @Manual @Composable fun Show(k: Int) { println("renamed $k") } }
+class UnrelatedOverride(val n: Int) : Shown { @ExplicitGroupsComposable @Composable override fun Show(k: Int) { println("unrelated override $k") } }
 // FILE: lib/Lib.kt
 package l
 import androidx.compose.runtime.*

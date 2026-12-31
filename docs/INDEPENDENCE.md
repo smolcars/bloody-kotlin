@@ -192,6 +192,20 @@ To run single ones again, give their names as the report has them:
 Reduce a builder that got worse to a case in `tests/cases` with its fix. For another form of
 builder, add a line to the `BUILDER_` tables in [generated](../tools/proof/generated.blood).
 
+The same run in CI has calls of a name that two or three functions have: members, extensions, function
+values, functions around the call and sometimes one of the library. They differ in the types and the
+order of their parameters and in the default values. The arguments may leave, throw, assign or tell more of a variable, as
+`intN ?: return "none"` does, and a lambda may come after the parentheses. Each function prints which one it
+is and what it got. So this finds a call of the wrong function, and what a function that didn't fit left
+behind for the next one. Kotlin refuses about a third of the calls, so invalid ones that compile show
+too. For a change to calls, take other seeds as well, and run one of the report again by its name:
+
+```sh
+proof compare-generated --count 0 --trees 0 --calls 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --calls 2000 --seed 2 --base OLD_COMPILER
+proof compare-generated --base OLD_COMPILER 'call: class M { fun go(x: String) = "member" }; fun M.go(x: Int) = "extension"; ; return M().go(intN ?: return "none")'
+```
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

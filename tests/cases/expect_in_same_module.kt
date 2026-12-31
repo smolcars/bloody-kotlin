@@ -469,3 +469,97 @@ fun g() = f()
 actual fun f(x:Int) = x
 // FILE: Main.kt
 fun main() = println(g())
+// CASE: duplicate common expects for a platform actual
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f()
+expect fun f()
+// FILE: Main.kt
+actual fun f() {}
+// CASE: duplicate expects in an explicit common fragment
+// NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+expect fun f()
+expect fun f()
+// FILE: Main.kt
+actual fun f() {}
+// CASE: ambiguous expects even without a reported conflict
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+@file:Suppress("CONFLICTING_OVERLOADS")
+expect fun f()
+expect fun f()
+// FILE: Main.kt
+actual fun f() {}
+// CASE: duplicate expects for a platform actual beside a main
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f()
+expect fun f()
+// FILE: Main.kt
+actual fun f() {}
+fun main() = println("ok")
+// CASE: duplicate common declarations with a different result
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f(): String
+expect fun f(): Int
+// FILE: Main.kt
+actual fun f(): Int = 1
+// CASE: a duplicate beside a distinct overload
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f(a: Int)
+expect fun f(a: Int)
+expect fun f(a: String)
+// FILE: Main.kt
+actual fun f(a: String) {}
+public actual fun f(a: Int) {}
+// CASE: duplicate expects in two common files
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt,$SRC/B.kt
+// FILE: A.kt
+expect fun f()
+// FILE: B.kt
+expect fun f()
+// FILE: Main.kt
+actual fun f() {}
+// CASE: distinct common overloads both implemented
+// OPTIONS: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f(x: Int): Int
+expect fun f(x: String): Int
+// FILE: Main.kt
+actual fun f(x: Int) = x
+actual fun f(x: String) = x.length
+fun main() = println(f(1) + f("ab"))
+// CASE: two expects and an actual in one module with the missing expect suppressed
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect fun f()
+expect fun f()
+actual fun f() {}
+// CASE: two common expects and a non-matching actual
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f()
+expect fun f()
+// FILE: Main.kt
+actual fun f(x: Int) {}
+// CASE: two generic expects for one platform actual
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun <T> f(x: T): Int
+expect fun <U> f(x: U): Int
+// FILE: Main.kt
+actual fun <V> f(x: V): Int = 1
+// CASE: a type error independent of matching the qualified overloads
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+class A { class X }
+class B { class X }
+expect fun f(x: A.X): Int
+expect fun f(x: B.X): Int
+// FILE: Main.kt
+actual fun f(x: A.X) = 1
+actual fun f(x: B.X) = 2
+val bad: String = 1

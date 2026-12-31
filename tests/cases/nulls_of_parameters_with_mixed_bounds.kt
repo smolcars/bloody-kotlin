@@ -614,3 +614,135 @@ fun main() {
     t("run2") { J.str().run { times(b) } }
     t("with") { with(J.str()) { p } }
 }
+
+// CASE: a null of Java as the receiver of a property, and in a `vararg`
+// FILE: J.java
+public class J { public static String str() { return null; } }
+// FILE: L.kt
+class Box<A>
+class Out<out A>
+val <T> T.b: Box<T> where T : Any?, T : CharSequence get() = Box()
+val <T> T.o: Out<T> where T : Any?, T : CharSequence get() = Out()
+val <T> T.lb: List<Box<T>> where T : Any?, T : CharSequence get() = listOf()
+val <T> T.s: T where T : Any?, T : CharSequence get() = this
+var <T> T.w: Box<T> where T : Any?, T : CharSequence
+    get() = Box()
+    set(v) { println("w$this") }
+context(c: Box<T>) val <T> T.c: String where T : Any?, T : CharSequence get() = "c$this"
+fun <T> T.v(vararg x: T) where T : Any?, T : CharSequence = "v$this"
+fun <T> va(vararg x: T) where T : Any?, T : CharSequence = "va${x[0]}"
+fun <T> va2(vararg x: T) where T : Any?, T : CharSequence? = "va${x[0]}"
+// FILE: Main.kt
+inline fun t(n: String, f: () -> Any?) { println(n + " " + try { f() } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun box(b: Box<String>) = "ok"
+fun <X> id(x: X) = x
+fun <T> gen(x: T?, y: T?): Any? where T : Any?, T : CharSequence = if (x is T && y is T) va<T>(x, y) + x.v(y) else "no"
+class M<T>(val x: T) where T : Any?, T : CharSequence { fun m() = va(x) + x.v(x) + va<T>(*arrayOf<Any?>(x) as Array<T>) }
+class H<X>(val v: X) { fun take(x: X) = "ok" }
+fun returned(): Box<String> = J.str().b
+fun inferred() = J.str().b
+fun main() {
+    val b = Box<String>()
+    t("b1") { val r: Box<String> = J.str().b; "ok" }
+    t("b2") { val r = J.str().b; "ok" }
+    t("b3") { box(J.str().b) }
+    t("b6") { val r: Box<out String> = J.str().b; "ok" }
+    t("b7") { val r: Any? = J.str().b; "ok" }
+    t("b8") { val r: Box<String>? = J.str().b; "ok" }
+    t("b11") { val r: Box<String> = if (b == b) J.str().b else b; "ok" }
+    t("b13") { returned(); "ok" }
+    t("b14") { listOf<Box<String>>(J.str().b); "ok" }
+    t("b15") { val r: Iterable<Box<String>> = J.str().lb; "ok" }
+    t("b16") { var r = b; r = J.str().b; "ok" }
+    t("b17") { inferred(); "ok" }
+    t("a1") { id<Box<String>>(J.str().b); "ok" }
+    t("a3") { val r: Box<String> = id(J.str().b); "ok" }
+    t("a8") { id<Any>(J.str().b); "ok" }
+    t("a9") { id<Box<out String>>(J.str().b); "ok" }
+    t("h1") { H(b).take(J.str().b) }
+    t("h2") { H<Any>(1).take(J.str().b) }
+    t("h3") { H<Box<String>>(J.str().b); "ok" }
+    t("h4") { val h: H<Box<String>> = H(J.str().b); "ok" }
+    t("l1") { mutableListOf(b).add(J.str().b); "ok" }
+    t("e1") { val r: Box<String> = J.str().b ?: b; "ok" }
+    t("w3") { val r: Box<String> = J.str().w; "ok" }
+    t("o1") { val r: Out<String> = J.str().o; "ok" }
+    t("o2") { J.str().o; "ok" }
+    t("lb1") { val r: List<Box<String>> = J.str().lb; "ok" }
+    t("s1") { J.str().s; "ok" }
+    t("s2") { val r: String = J.str().s; "ok" }
+    t("c1") { with(b) { J.str().c } }
+    t("v1") { J.str().v(J.str()) }
+    t("v2") { "a".v(J.str()) }
+    t("v3") { va(J.str()) }
+    t("v4") { va("a", J.str()) }
+    t("v5") { va<String>(J.str()) }
+    t("v6") { va2(J.str()) }
+    t("v7") { va(*arrayOf(J.str())) }
+    t("g1") { gen<String>(null, null) }
+    t("g2") { gen("a", null) }
+    t("m1") { M<String>("a").m() }
+}
+
+// CASE: the same with a library, whose declarations take the null where the type argument does
+// FILE: J.java
+public class J { public static String str() { return null; } }
+// FILE: lib/L.kt
+class Box<A>
+class Out<out A>
+val <T> T.b: Box<T> where T : Any?, T : CharSequence get() = Box()
+val <T> T.o: Out<T> where T : Any?, T : CharSequence get() = Out()
+val <T> T.lb: List<Box<T>> where T : Any?, T : CharSequence get() = listOf()
+val <T> T.s: T where T : Any?, T : CharSequence get() = this
+var <T> T.w: Box<T> where T : Any?, T : CharSequence
+    get() = Box()
+    set(v) { println("w$this") }
+context(c: Box<T>) val <T> T.c: String where T : Any?, T : CharSequence get() = "c$this"
+fun <T> T.v(vararg x: T) where T : Any?, T : CharSequence = "v$this"
+fun <T> va(vararg x: T) where T : Any?, T : CharSequence = "va${x[0]}"
+fun <T> va2(vararg x: T) where T : Any?, T : CharSequence? = "va${x[0]}"
+// FILE: Main.kt
+inline fun t(n: String, f: () -> Any?) { println(n + " " + try { f() } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun box(b: Box<String>) = "ok"
+fun <X> id(x: X) = x
+fun returned(): Box<String> = J.str().b
+fun <T> gen(x: T?, y: T?): Any? where T : Any?, T : CharSequence = if (x is T && y is T) va<T>(x, y) + x.v(y) else "no"
+class M<T>(val x: T) where T : Any?, T : CharSequence { fun m() = va(x) + x.v(x) + va<T>(*arrayOf<Any?>(x) as Array<T>) }
+fun main() {
+    val b = Box<String>()
+    t("b1") { val r: Box<String> = J.str().b; "ok" }
+    t("b2") { val r = J.str().b; "ok" }
+    t("b3") { box(J.str().b) }
+    t("b4") { id(J.str().b); "ok" }
+    t("b5") { J.str().b; "ok" }
+    t("b6") { val r: Box<out String> = J.str().b; "ok" }
+    t("b7") { val r: Any? = J.str().b; "ok" }
+    t("b8") { val r: Box<String>? = J.str().b; "ok" }
+    t("b10") { if (b == b) J.str().b else b; "ok" }
+    t("b12") { val r: Box<String> = J.str().b.also { }; "ok" }
+    t("b13") { returned(); "ok" }
+    t("b14") { listOf<Box<String>>(J.str().b); "ok" }
+    t("b15") { val r: Iterable<Box<String>> = J.str().lb; "ok" }
+    t("b16") { var r = b; r = J.str().b; "ok" }
+    t("o1") { val r: Out<String> = J.str().o; "ok" }
+    t("o2") { J.str().o; "ok" }
+    t("lb1") { val r: List<Box<String>> = J.str().lb; "ok" }
+    t("lb2") { J.str().lb; "ok" }
+    t("s1") { J.str().s; "ok" }
+    t("s2") { val r: String = J.str().s; "ok" }
+    t("w1") { J.str().w = b; "ok" }
+    t("w2") { J.str().w = Box(); "ok" }
+    t("w3") { val r: Box<String> = J.str().w; "ok" }
+    t("w4") { J.str().w; "ok" }
+    t("c1") { with(b) { J.str().c } }
+    t("v1") { J.str().v(J.str()) }
+    t("v2") { "a".v(J.str()) }
+    t("v3") { va(J.str()) }
+    t("v4") { va("a", J.str()) }
+    t("v5") { va<String>(J.str()) }
+    t("v6") { va2(J.str()) }
+    t("v7") { va(*arrayOf(J.str())) }
+    t("g1") { gen<String>(null, null) }
+    t("g2") { gen("a", null) }
+    t("m1") { M<String>("a").m() }
+}

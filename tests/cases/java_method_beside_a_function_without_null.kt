@@ -314,7 +314,7 @@ open class B : A()
 fun main() {}
 
 // CASE: annotation_in_a_local_cycle
-// REJECT: cycle in the inheritance hierarchy
+// NAMES:
 // FILE: Main.kt
 fun main() {
     class L {

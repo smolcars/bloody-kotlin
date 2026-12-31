@@ -1,0 +1,211 @@
+// `x is T` takes a null `x: T?` if one bound of `T` is nullable. What then has the type `T` can be null too: tests, casts, parameters and generated members take it, as with Kotlin.
+
+// CASE: a second test in the branch agrees with the first
+// FILE: Main.kt
+fun <T> twice(x: T?) where T : CharSequence?, T : Comparable<*> = x is T && x !is T
+fun <T> whens(x: T?) where T : CharSequence?, T : Comparable<*> = when (x) { is T -> when (x) { is T -> "ok"; else -> "bad" }; else -> "ok" }
+fun <T> local(x: T?): String where T : CharSequence?, T : Comparable<*> { if (x is T) { val y = x; if (y !is T) return "bad"; val z: T = x; if (z !is T) return "bad" }; return "ok" }
+fun <T> g(x: T) where T : CharSequence?, T : Comparable<*> = x !is T
+fun <T> passed(x: T?) where T : CharSequence?, T : Comparable<*> = x is T && g<T>(x)
+class B<T>(val v: T) where T : CharSequence?, T : Comparable<*> { fun bad() = v !is T }
+fun <T> stored(x: T?) where T : CharSequence?, T : Comparable<*> = x is T && B<T>(x).bad()
+fun <T> lam(x: T?) where T : CharSequence?, T : Comparable<*> = x is T && { x !is T }()
+fun <T> list(x: T?) where T : CharSequence?, T : Comparable<*> = x is T && listOf<T>(x)[0] !is T
+fun main() { println(twice<String>(null)); println(whens<String>(null)); println(local<String>(null)); println(passed<String>(null)); println(stored<String>(null)); println(lam<String>(null)); println(list<String>(null)) }
+
+// CASE: every use of the value
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+interface P
+data class D<T>(val v: T) where T : CharSequence?, T : Comparable<*>
+class B<T>(var v: T) where T : CharSequence?, T : Comparable<*> { lateinit var s: String; constructor(v: T, i: Int) : this(v); fun set(x: T) { v = x }; 
+ fun T.e() = 1
+ val T.q get() = 2
+ fun u(x: T) = x.e() + x.q
+ infix fun T.i(o: T) = 3
+ operator fun T.plus(o: T) = 4
+ fun w(x: T) = (x i x) + (x + x)
+ fun d(x: T, y: T = x) = y == null }
+open class O<T> where T : CharSequence?, T : Comparable<*> { open fun f(x: T): Any? = "O$x" }
+class OO<T> : O<T>() where T : CharSequence?, T : Comparable<*> { override fun f(x: T): Any? = "OO" + super.f(x) }
+fun <T> a(x: T) where T : CharSequence?, T : Comparable<*> = "a$x"
+fun <T> T.b() where T : CharSequence?, T : Comparable<*> = "b$this"
+fun <T> dflt(x: T, y: T = x) where T : CharSequence?, T : Comparable<*> = "$y"
+inline fun <T> inl(x: T, f: (T) -> Any?) where T : CharSequence?, T : Comparable<*> = f(x)
+fun <T> hof(x: T, f: (T) -> Any?) where T : CharSequence?, T : Comparable<*> = f(x)
+fun <T> va(vararg x: T) where T : CharSequence?, T : Comparable<*> = x.size
+suspend fun <T> sus(x: T): Any? where T : CharSequence?, T : Comparable<*> = "s$x"
+fun <A> any(x: A): Any? = x
+fun <T> ret(x: T?): T? where T : CharSequence?, T : Comparable<*> { if (x is T) { val r: T = x; return r }; throw IllegalStateException() }
+fun <T> uses(x: T?) where T : CharSequence?, T : Comparable<*> {
+    if (x is T) {
+        t("a") { a<T>(x) }; t("b") { x.b() }; t("default") { dflt<T>(x) }; t("inl") { inl<T>(x) { "$it" } }; t("hof") { hof<T>(x) { "$it" } }; t("hof is") { hof<T>(x) { it is T } }
+        t("vararg") { va<T>(x) }; t("any") { any<T>(x) }; t("data") { D<T>(x) }; t("data hash") { D<T>(x).hashCode() }; t("data eq") { D<T>(x) == D<T>(x) }; t("copy") { D<T>(x).copy() }; t("component") { val (q) = D<T>(x); q }
+        t("class") { val b = B<T>(x); b.v = x; b.set(x); listOf(b.v, b.u(x), b.w(x), b.d(x), B<T>(x, 1).v) }; t("override") { OO<T>().f(x) }
+        t("null") { listOf(x == null, x != null, null == x) }; t("equals") { val y: T = x; listOf(x == y, y == x, x != y, x === y, x == "s") }; t("elvis") { x ?: "e" }; t("safe") { x?.length }; t("string") { "$x" + x }; t("toString") { x.toString() }; t("hashCode") { x.hashCode() }
+        t("when null") { when (x) { null -> "null"; else -> "else" } }; t("when is") { when (x) { is T -> "T"; else -> "else" } }; t("list") { listOf<T>(x) }; t("pair") { x to x }; t("ref") { val f: (T) -> Any? = ::a; f(x) }; t("anon") { (fun(q: T): Any? { return q })(x) }
+        t("local fun") { fun l(q: T): String { return "$q" }; l(x) }; t("object") { object { var p: T = x; fun l(q: T): String { return "$q" } }.let { it.p = x; it.l(x) } }; t("as T") { (x as T) is T }; t("as? T") { (x as? T) is T }; t("nullable is") { x is CharSequence? }; t("is") { x is CharSequence }
+        t("if") { (if (x == null) x else x) is T }; t("T?") { val y: T? = x; y is T }; t("var") { var y = x; y = x; y is T }; t("P?") { if (x is P?) x is T else "no" }; t("not") { x !is T }; t("run") { x.run { this is T } }; t("sam") { Comparator<T> { p, q -> 0 }.compare(x, x) }
+    } else println("else")
+}
+fun main() { uses<String>(null); uses("s"); t("ret") { ret<String>(null) } }
+
+// CASE: generated members and delegates
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+data class D<T>(val v: T, val w: List<T>, var z: T) where T : CharSequence?, T : Comparable<*>
+data class D1<T>(val v: T) where T : Any?, T : CharSequence
+@JvmInline value class W<T>(val v: T) where T : CharSequence?, T : Comparable<*> { fun f() = v is T; init { println("init $v") } }
+class ML<T>(val a: ArrayList<T>) : AbstractMutableList<T>() where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun get(index: Int) = a[index]; override fun add(index: Int, element: T) = a.add(index, element); override fun set(index: Int, element: T): T = a.set(index, element); override fun removeAt(index: Int): T = a.removeAt(index); override fun remove(element: T) = a.remove(element) }
+class C<T>(val a: List<T>) : Collection<T> where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun isEmpty() = a.isEmpty(); override fun iterator() = a.iterator(); override fun containsAll(elements: Collection<T>) = a.containsAll(elements); override fun contains(element: T) = a.contains(element) }
+interface I<T> where T : CharSequence?, T : Comparable<*> { fun f(x: T): String = "I$x"; var p: T; fun T.e() = "e$this" }
+class II<T>(override var p: T) : I<T> where T : CharSequence?, T : Comparable<*> { fun q(x: T) = x.e() + f(x) }
+fun <T> ID(i: I<T>): I<T> where T : CharSequence?, T : Comparable<*> = object : I<T> by i { }
+fun interface S<T> { fun s(x: T): Any? }
+class Del<T>(var v: T) where T : CharSequence?, T : Comparable<*> { operator fun getValue(o: Any?, p: Any?): T = v; operator fun setValue(o: Any?, p: Any?, x: T) { v = x } }
+class P<T>(x: T) where T : CharSequence?, T : Comparable<*> { var d: T by Del<T>(x); val z by lazy { x }; var g: T = x }
+open class Sup<T>(val s: T) where T : CharSequence?, T : Comparable<*>
+class Sub<T>(x: T) : Sup<T>(x) where T : CharSequence?, T : Comparable<*>
+class Arr<T>(val x: T) where T : CharSequence?, T : Comparable<*> { operator fun get(i: T) = i; operator fun set(i: T, v: T) { println("set $i $v") }; operator fun contains(i: T) = i == null; operator fun invoke(i: T) = "inv$i" }
+inline fun <T> cross(x: T, crossinline f: (T) -> Any?) where T : CharSequence?, T : Comparable<*> = object { fun g(y: T) = f(y) }.g(x)
+class Cx<T>(val v: T) where T : CharSequence?, T : Comparable<*> { companion object { @JvmStatic fun <T> make(x: T) where T : CharSequence?, T : Comparable<*> = Cx<T>(x) }; @JvmOverloads fun o(x: T, y: T = v, z: Int = 1) = "$x$y$z"; @Synchronized fun sy(x: T) = "$x"; protected fun pr(x: T) = "$x"; fun ca() = { pr(v) }(); override fun toString() = "Cx$v"; override fun hashCode() = v.hashCode(); override fun equals(other: Any?) = other is Cx<*> && other.v == v }
+tailrec fun <T> tr(x: T, n: Int): T where T : CharSequence?, T : Comparable<*> = if (n == 0) x else tr<T>(x, n - 1)
+fun <T> uses(x: T?) where T : CharSequence?, T : Comparable<*> { if (x is T) {
+    t("D") { val d = D<T>(x, listOf<T>(x), x); listOf(d.hashCode(), d, d == d.copy(), d.copy(v = x) == d, d.component3()) }; t("W") { val w = W<T>(x); listOf(w.hashCode(), w, w == W<T>(x), w.f(), w.v) }
+    val a = arrayListOf<T>(x); t("ML") { val l = ML<T>(ArrayList<T>()); l.add(x); l.add(0, x); l[0] = x; l.remove(x); listOf(l, l.size, x in l) }; t("C") { val c = C<T>(a); listOf(x in c, (c as Collection<Any?>).contains(null), c.contains(x)) }
+    t("I") { val i = II<T>(x); i.p = x; listOf(i.q(x), i.f(x), i.p, ID<T>(i).f(x), ID<T>(i).p) }; t("S") { S<T> { it is T }.s(x) }; t("P") { val p = P<T>(x); p.d = x; p.g = x; listOf(p.d, p.z, p.g) }; t("Sub") { Sub<T>(x).s }
+    t("Arr") { val r = Arr<T>(x); r[x] = x; listOf(r[x], x in r, r(x)) }; t("cross") { cross<T>(x) { it is T } }; t("Cx") { val c = Cx.make<T>(x); listOf(c.o(x), c.o(x, x), c.sy(x), c.ca(), c) }; t("Cx hash") { Cx<T>(x).hashCode() }; t("Cx eq") { Cx<T>(x) == Cx<T>(x) }; t("tailrec") { tr<T>(x, 2) }
+    t("map") { val m = hashMapOf<T, T>(x to x); listOf(m[x], m.containsKey(x), m.containsValue(x), m.getValue(x)) }; t("set") { setOf<T>(x).contains(x) }; t("sequence") { sequence<T> { yield(x) }.toList() }; t("array") { val q = arrayOf<Any?>(x); q[0] == x }; t("ctor ref") { val f: (T) -> Cx<T> = ::Cx; f(x) }; t("bound ref") { val f: (T) -> Any? = Cx<T>(x)::sy; f(x) }
+    t("return is") { fun r(): T { return x }; r() is T }; t("try") { val y: T = try { x } finally { }; y is T }; t("when value") { val y: T = when { x is T -> x; else -> throw Exception() }; y is T }; t("destructured") { val (p, q) = x to x; listOf(p is T, q is T) }; t("for") { var c = 0; for (y in listOf<T>(x)) if (y is T) c++; c }; t("forEach") { listOf<T>(x).map { y -> y is T } }; t("captured var") { var y: T = x; val f = { y = x; y is T }; f() }
+    } else println("else") }
+fun <T> usesAny(x: T?) where T : Any?, T : CharSequence { if (x is T) { t("D1") { val d = D1<T>(x); listOf(d.hashCode(), d, d == d.copy()) } } else println("else") }
+fun main() { uses<String>(null); usesAny<String>(null) }
+
+// CASE: a null of a declared `T & Any` is none of `T` until a variable, a parameter or a branch gives it
+// FILE: J.java
+import java.util.*; public class J<T> { public List<T> list() { return Collections.singletonList(null); } }
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun <A> nn(l: List<A & Any>): A & Any = l[0]
+fun <A> nl(l: List<A & Any>): List<A & Any> = l
+fun <A> nll(l: List<A & Any>): List<List<A & Any>> = listOf(l)
+fun <A> List<A & Any>.ex(): A & Any = this[0]
+val <A> List<A & Any>.ep: A & Any get() = this[0]
+fun <X> id(x: X): X = x
+class N<A>(val l: List<A & Any>) { val v: A & Any get() = l[0]; fun f(): A & Any = l[0]; operator fun get(i: Int): A & Any = l[0]; operator fun invoke(): A & Any = l[0]; operator fun plus(i: Int): A & Any = l[0]; fun g() = l }
+class G<A>(val v: A)
+class H<T>(val l: List<T>) where T : CharSequence?, T : Comparable<*> { val n = N<T>(l); fun f() = listOf(n.v is T, n.f() is T, n[0] is T, n.l[0] is T); val z get() = nn<T>(l); val w = nn<T>(l); fun g() = listOf(z is T, w is T, this.z is T, h() is T, i() is T); fun h() = nn<T>(l); fun i(): T = nn<T>(l) }
+fun <T> d(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> {
+    val n = N<T>(l)
+    t("nested list") { nll<T>(l)[0][0] is T }; t("ex") { l.ex<T>() is T }; t("ep") { l.ep is T }; t("id") { id(nn<T>(l)) is T }; t("id T") { id<T>(nn<T>(l)) is T }; t("index") { n[0] is T }; t("invoke") { n() is T }; t("plus") { (n + 1) is T }
+    t("prop list") { n.l[0] is T }; t("method list") { n.g()[0] is T }; t("first") { nl<T>(l).first() is T }; t("iterator") { nl<T>(l).iterator().next() is T }; t("G") { G(nn<T>(l)).v is T }; t("G T") { G<T>(nn<T>(l)).v is T }
+    t("if") { (if (l.size == 1) nn<T>(l) else nn<T>(l)) is T }; t("when") { (when (l.size) { 1 -> nn<T>(l); else -> nn<T>(l) }) is T }; t("elvis") { (null ?: nn<T>(l)) is T }; t("run") { run { nn<T>(l) } is T }; t("run T") { run<T> { nn<T>(l) } is T }; t("try") { (try { nn<T>(l) } finally { }) is T }
+    t("when subject") { when (nn<T>(l)) { is T -> "y"; else -> "n" } }; t("when list") { when (nl<T>(l)[0]) { is T -> "y"; else -> "n" } }; t("when variable") { when (val z = nn<T>(l)) { is T -> "y"; else -> "n" } }; t("when if") { when (if (l.size == 1) nn<T>(l) else nn<T>(l)) { is T -> "y"; else -> "n" } }; t("when plain") { when (l[0]) { is T -> "y"; else -> "n" } }
+    t("when not") { when (nn<T>(l)) { !is T -> "y"; else -> "n" } }; t("cast") { (nn<T>(l) as T) is T }; t("safe") { n?.f() is T }; t("also") { nn<T>(l).also { } is T }; t("not") { nn<T>(l) !is T }; t("if cond") { if (nn<T>(l) is T) "y" else "n" }; t("bang") { l[0]!! is T }
+    t("map") { mapOf(1 to nn<T>(l))[1] is T }; t("getOrNull") { nl<T>(l).getOrNull(0) is T }; t("listOf") { listOf(nn<T>(l))[0] is T }; t("arrayList") { ArrayList<T>(l)[0] is T }; t("Nothing") { l.map { nn<T>(l) }[0] is T }
+    return H<T>(l).let { h -> t("H.f") { h.f() }; t("H.g") { h.g() } }
+}
+fun main() { d<String>(J<String>().list() as List<String>) }
+
+// CASE: parameters, fields and locals
+// FILE: J.java
+import java.util.*; public class J<T> { public List<T> list() { return Collections.singletonList(null); } }
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun <A> nn(l: List<A & Any>): A & Any = l[0]
+fun <A> nl(l: List<A & Any>): List<A & Any> = l
+class N<A>(val l: List<A & Any>) { val v: A & Any get() = l[0]; fun f(): A & Any = l[0] }
+fun <A, R> app(a: A & Any, f: (A & Any) -> R): R = f(a)
+fun <T> direct(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> = listOf(nn<T>(l) is T, nl<T>(l)[0] is T, N<T>(l).v is T, N<T>(l).f() is T, N<T>(l).l[0] is T, nn(l) is T)
+fun <T> locals(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> { val a = nn<T>(l); val b = nl<T>(l)[0]; val c: T = nn<T>(l); val d = nl<T>(l); return listOf(a is T, b is T, c is T, d[0] is T) }
+fun <T> whens(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> { val a = nn<T>(l); val c: T = nn<T>(l); return listOf(when (a) { is T -> "y"; else -> "n" }, when (c) { is T -> "y"; else -> "n" }, when (val z = nn<T>(l)) { is T -> "y"; else -> "n" }) }
+fun <T> lambdas(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> = listOf(nn<T>(l).let { it is T }, nn<T>(l).run { this is T }, nl<T>(l).map { it is T }, l.map { it is T }, l[0].let { it is T })
+fun <T> loops(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> { val r = ArrayList<Any?>(); for (a in nl<T>(l)) r += a is T; for (a in l) r += a is T; return r }
+fun <T> std(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> = listOf(l.first() is T, l.single() is T, l.toList()[0] is T, l.filter { true }[0] is T, l.asSequence().first() is T, l.requireNoNulls().size)
+fun <T> branches(l: List<T>, x: T?): Any? where T : CharSequence?, T : Comparable<*> = listOf((x ?: nn<T>(l)) is T, (if (l.size == 1) nn<T>(l) else l[0]) is T, (x ?: l[0]) is T)
+fun <T> par(x: T): Any? where T : CharSequence?, T : Comparable<*> = listOf(x is T, x !is T, when (x) { is T -> "y"; else -> "n" })
+fun <T> T.ext(): Any? where T : CharSequence?, T : Comparable<*> = this is T
+class M<T>(val v: T, var w: T) where T : CharSequence?, T : Comparable<*> {
+    fun f() = listOf(v is T, w is T)
+    fun set(x: T) { w = x }
+    fun T.m() = this is T
+    fun g() = v.m()
+    val T.p get() = this is T
+    fun h() = v.p
+    fun ret(): T = v
+    fun i() = ret() is T
+    inner class I(val q: T) { fun f() = q is T }
+    fun j() = I(v).f()
+}
+fun <T> defs(x: T, y: T = x): Any? where T : CharSequence?, T : Comparable<*> = y is T
+fun <T> lam(x: T): Any? where T : CharSequence?, T : Comparable<*> { val f: (T) -> Any? = { it is T }; val g = fun(a: T): Any? { return a is T }; val o = object { fun f(a: T) = a is T }; fun loc(a: T): Any? { return a is T }; return listOf(f(x), g(x), o.f(x), loc(x)) }
+fun <T> cast(x: Any?): Any? where T : CharSequence?, T : Comparable<*> = (x as T) is T
+fun main() {
+    val l = J<String>().list() as List<String>; val u = (l as List<Any?>)
+    t("direct") { direct<String>(l) }; t("locals") { locals<String>(l) }; t("whens") { whens<String>(l) }; t("lambdas") { lambdas<String>(l) }; t("loops") { loops<String>(l) }; t("std") { std<String>(l) }; t("branches") { branches<String>(l, null) }
+    t("par") { par<String>(l[0]) }; t("ext") { l[0].ext() }; val m = M<String>(l[0], l[0])
+    t("class") { listOf(m.f(), m.i(), m.j()) }; t("ext member") { m.g() }; t("ext property") { m.h() }; t("set") { m.set(l[0]) }; t("defs") { defs<String>(l[0]) }; t("lam") { lam<String>(l[0]) }; t("cast") { cast<String>(null) }
+}
+
+// CASE: a null from Java is refused where Kotlin does, as the parameters don't check it
+// FILE: J.java
+import java.util.*; public class J<T> { public T f; public ArrayList<T> list() { return new ArrayList<T>(Collections.singletonList(null)); } }
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+class ML<T>(val a: ArrayList<T>) : AbstractMutableList<T>() where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun get(index: Int): T = a.get(index); override fun add(index: Int, element: T) = a.add(index, element); override fun set(index: Int, element: T): T = a.set(index, element); override fun removeAt(index: Int): T = a.removeAt(index) }
+class L<T>(val a: List<T>) : AbstractList<T>() where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun get(index: Int): T = a.get(index) ; override fun contains(element: T) = a.contains(element) }
+class B<T>(var v: T) where T : CharSequence?, T : Comparable<*> { fun m(x: T) = "$x"; operator fun plus(x: T) = "+$x"; operator fun get(x: T) = "[$x]"; fun two(x: T, y: T) = "$x$y"; fun va(vararg x: T) = x.size; fun d(x: T = v) = "$x"; private fun p(x: T) = "p$x"; fun q(j: J<T>) = p(j.f) }
+class A<T : Any>(var v: T) { fun m(x: T) = "$x" }
+fun <T> plain(l: List<T>, x: T?) where T : CharSequence?, T : Comparable<*> { if (x is T) { val a = L<T>(listOf<T>(x)); t("contains") { a.contains(x) }; t("containsAll") { a.containsAll(listOf<T>(x)) }; t("L of L") { L<T>(a).containsAll(a) }; t("indexOf") { a.indexOf(x) }; t("minus") { a - x }; t("plus") { a + x }; t("toSet") { a.toSet() } } else println("else") }
+fun <T> f(j: J<T>, l: ArrayList<T>, w: T) where T : CharSequence?, T : Comparable<*> {
+    val n = ML<T>(ArrayList<T>()); t("add") { n.add(j.f) }; t("add list") { n.add(l[0]) }; t("add at") { n.add(0, j.f) }; t("+=") { n += j.f; n.size }; t("set") { n.add(w); n[0] = j.f; n.size }
+    val b = B<T>(w); t("m") { b.m(j.f) }; t("m list") { b.m(l[0]) }; t("plus") { b + j.f }; t("get") { b[j.f] }; t("two") { b.two(w, j.f) }; t("va") { b.va(j.f) }; t("d") { b.d(j.f) }; t("v") { b.v = j.f; b.v }; t("private") { b.q(j) }; t("safe") { (b as B<T>?)?.m(j.f) }; t("run") { b.run { m(j.f) } }
+}
+fun <T : Any> g(j: J<T>, w: T) { val b = A<T>(w); t("A") { b.m(j.f) } }
+fun main() { plain<String>(listOf(), null); f<String>(J<String>(), J<String>().list(), "w"); g<String>(J<String>(), "w") }
+
+// CASE: `add` of an `AbstractMutableList` refuses it, and other members of Java don't
+// FILE: J.java
+import java.util.*; public class J<T> { public T f; public T got; public void put(T x) { got = x; } public static class K<T> extends J<T> {} }
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+class ML<T>(val a: ArrayList<T>) : AbstractMutableList<T>() where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun get(index: Int): T = a.get(index); override fun add(index: Int, element: T) = a.add(index, element); override fun set(index: Int, element: T): T = a.set(index, element); override fun removeAt(index: Int): T = a.removeAt(index) }
+class MS<T>(val a: HashSet<T>) : AbstractMutableSet<T>() where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun iterator() = a.iterator(); override fun add(element: T) = a.add(element) }
+class MC<T>(val a: ArrayList<T>) : AbstractMutableCollection<T>() where T : CharSequence?, T : Comparable<*> { override val size get() = a.size; override fun iterator() = a.iterator(); override fun add(element: T) = a.add(element) }
+class MM<T>(val a: HashMap<T, T>) : AbstractMutableMap<T, T>() where T : CharSequence?, T : Comparable<*> { override val entries get() = a.entries; override fun put(key: T, value: T): T? = a.put(key, value) }
+class AL<T> : ArrayList<T>() where T : CharSequence?, T : Comparable<*>
+class AO<T> : ArrayList<T>() where T : CharSequence?, T : Comparable<*> { override fun add(element: T) = super.add(element); override fun set(index: Int, element: T): T = super.set(index, element) }
+class JK<T> : J<T>() where T : CharSequence?, T : Comparable<*> { override fun put(x: T) { super.put(x) } }
+class DQ<T> : java.util.AbstractQueue<T>() where T : CharSequence?, T : Comparable<*> { val a = ArrayList<T>(); override val size get() = a.size; override fun iterator() = a.iterator(); override fun offer(e: T) = a.add(e); override fun poll(): T? = null; override fun peek(): T? = null }
+fun <T> f(j: J<T>) where T : CharSequence?, T : Comparable<*> {
+    val n = ML<T>(ArrayList<T>()); t("ML.add") { n.add(j.f) }; t("ML +=") { n += j.f }; t("ML.addAt") { n.add(0, j.f) }; t("ML as list") { (n as MutableList<T>).add(j.f) }; t("ML.addFirst") { n.addFirst(j.f) }; t("ML run") { n.run { add(j.f) } }; t("ML apply") { n.apply { add(j.f) }.size }; t("ML safe") { (n as ML<T>?)?.add(j.f) }
+    t("MS.add") { MS<T>(HashSet<T>()).add(j.f) }; t("MC.add") { MC<T>(ArrayList<T>()).add(j.f) }; t("MM.put") { MM<T>(HashMap<T, T>()).put(j.f, j.f) }; t("MM.set") { val m = MM<T>(HashMap<T, T>()); m[j.f] = j.f; m.size }; t("AL.add") { AL<T>().add(j.f) }; t("AO.add") { AO<T>().add(j.f) }; t("AO.addAt") { AO<T>().add(0, j.f) }
+    t("ArrayList.add") { ArrayList<T>().add(j.f) }; t("HashSet.add") { HashSet<T>().add(j.f) }; t("HashMap.put") { HashMap<T, T>().put(j.f, j.f) }; t("J.put") { J<T>().put(j.f) }; t("JK.put") { JK<T>().put(j.f) }; t("JK as J") { (JK<T>() as J<T>).put(j.f) }; t("DQ.offer") { DQ<T>().offer(j.f) }; t("DQ.add") { DQ<T>().add(j.f) }; t("Queue.add") { (DQ<T>() as java.util.Queue<T>).add(j.f) }
+    t("ArrayDeque") { kotlin.collections.ArrayDeque<T>().add(j.f) }; t("mutableListOf") { mutableListOf<T>().add(j.f) }; t("addAll") { n.addAll(listOf<T>(j.f)) }
+}
+fun main() { f<String>(J<String>()) }
+
+// CASE: casts and values from Java
+// FILE: J.java
+import java.util.*; public class J<T> { public T f; public T get() { return null; } public List<T> list() { return Collections.singletonList(null); } public static <T> T id(T x) { return x; } }
+// FILE: Main.kt
+fun t(n: String, f: () -> Any?) { println("$n " + try { "${f()}" } catch (e: Throwable) { e.javaClass.simpleName }) }
+class B<T>(var v: T) where T : CharSequence?, T : Comparable<*>
+fun <T> p(x: T) where T : CharSequence?, T : Comparable<*> = "p$x"
+fun <T> ret(j: J<T>): T where T : CharSequence?, T : Comparable<*> = j.get()
+fun <T> ret2(j: J<T>): T where T : CharSequence?, T : Comparable<*> { return j.f }
+fun <T> d(j: J<T>, n: T?) where T : CharSequence?, T : Comparable<*> {
+    t("val") { val y: T = j.f; y }; t("call") { p<T>(j.f) }; t("call get") { p<T>(j.get()) }; t("ret") { ret<T>(j) }; t("ret2") { ret2<T>(j) }; t("ctor") { B<T>(j.f).v }; t("set") { val b = B<T>(j.f); b.v = j.get(); b.v }
+    t("lambda") { val f: () -> T = { j.f }; f() }; t("assign") { var y: T = j.f; y = j.get(); y }; t("elvis") { val y: T = n ?: j.f; y }; t("if") { val y: T = if (n == null) j.f else n; y }; t("arg id") { J.id<T>(j.f) }; t("as T") { j.f as T }; t("null as T") { n as T }; t("as? T") { n as? T }; t("cast then is") { (n as T) is T }
+    t("Any") { val a: Any = j.f; a }; t("bang") { j.f!! }; t("length") { j.f.length }; t("inferred") { val y = j.f; y is T }; t("vararg") { listOf<T>(j.f) }; t("object") { object { val q: T = j.f }.q }; t("let") { j.f.let { it is T } }; t("fun") { val f = fun(): T { return j.f }; f() }
+}
+fun main() { d<String>(J<String>(), null) }
+
+// CASE: numbers with a nullable bound
+// FILE: Main.kt
+fun <T> plus(x: T?) where T : Int, T : Comparable<Int>? = if (x is T) x?.inc() ?: 0 else 0
+fun <T> last(x: T?) where T : Int?, T : Comparable<Int> = if (x is T) x?.inc() ?: 0 else 0
+fun <T> elvis(x: T?): Int where T : Int, T : Comparable<Int>? = if (x is T) x ?: 0 else 0
+fun <T> branches(x: T?) where T : Long, T : Comparable<Long>? = when (x) { is T -> x?.toString() ?: "empty"; else -> "empty" }
+fun <T> impossible(x: T?) where T : Int, T : Comparable<Int>? = x is T && x !is T
+fun main() { println(listOf(plus<Int>(12), plus<Int>(null), last<Int>(12), last<Int>(null), elvis<Int>(12), elvis<Int>(null), branches<Long>(12L), branches<Long>(null), impossible<Int>(null))) }

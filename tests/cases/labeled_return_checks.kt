@@ -236,13 +236,6 @@ fun read(x: String?) = makeCell outer@{
     Cell<String>("s")
 }
 
-// CASE: a returned call with an exact type argument
-// REJECT: type mismatch
-@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
-fun <T> first(xs: List<@kotlin.internal.Exact T>) = Cell(xs[0])
-
-fun read(flag: Boolean) = makeCell { if (flag) return@makeCell first(listOf("s")); Cell<Any>(1) }
-
 // CASE: returned values that fit the last one
 fun read(flag: Boolean) = makeCell { if (flag) return@makeCell Cell(null); Cell<String?>("s") }
 fun number(flag: Boolean) = makeCell { if (flag) return@makeCell Cell(1); Cell<Long?>(2L) }

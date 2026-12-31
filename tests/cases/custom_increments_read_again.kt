@@ -272,3 +272,52 @@ class Child : Base() {
 }
 
 fun main() { Child().run() }
+
+// CASE: receivers that change
+class Counter(val n: Int) {
+    operator fun inc(): Counter { println("inc $n"); return Counter(n + 1) }
+    operator fun plus(more: Int) = Counter(n + more)
+}
+
+class Holder(val name: String) {
+    var onSet: () -> Unit = {}
+    var x = Counter(1)
+        get() { println("get $name"); return field }
+        set(value) { println("set $name ${value.n}"); field = value; onSet() }
+}
+
+class Delegate(var holder: Holder) {
+    operator fun getValue(owner: Any?, property: Any?): Holder { println("getValue"); return holder }
+    operator fun setValue(owner: Any?, property: Any?, new: Holder) { holder = new }
+}
+
+var top = Holder("top")
+
+fun parameter(holder: Holder) { ++holder.x }
+
+fun main() {
+    var a = Holder("a")
+    a.onSet = { a = Holder("b") }
+    ++a.x
+    println(a.name)
+    var c = Holder("c")
+    c.onSet = { c = Holder("d") }
+    println((++c.x).n)
+    var e = Holder("e")
+    e.x += run { e = Holder("f"); 5 }
+    println(e.name)
+    val once by Delegate(Holder("once"))
+    ++once.x
+    once.x++
+    once.x += 2
+    var changing by Delegate(Holder("changing"))
+    println((++changing.x).n)
+    val late by lazy { println("lazy"); Holder("late") }
+    ++late.x
+    var maybe: Holder? = Holder("maybe")
+    if (maybe != null) { ++maybe.x; maybe.x++ }
+    top.onSet = { top = Holder("other") }
+    ++top.x
+    for (each in listOf(Holder("each"))) ++each.x
+    parameter(Holder("parameter"))
+}

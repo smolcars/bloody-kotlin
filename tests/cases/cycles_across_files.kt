@@ -436,3 +436,291 @@ open class A : B()
 // FILE: Main.kt
 open class B : A()
 fun main() {}
+
+// CASE: typealias_nested_in_the_cycle
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: recursive type alias
+// FILE: A.kt
+open class A : B.T()
+// FILE: Main.kt
+open class S
+open class B : A() {
+    typealias T = S
+}
+fun main() {}
+
+// CASE: typealias_known_before_the_cycle
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+open class A : C()
+typealias T = A
+// FILE: Main.kt
+open class C : T()
+fun main() {}
+
+// CASE: chain_of_typealiases
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: recursive type alias
+// FILE: A.kt
+open class A : T()
+typealias T = U
+// FILE: Main.kt
+typealias U = B
+open class B : A()
+fun main() {}
+
+// CASE: self_cycle_before_another
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface I : I, K { class N }
+// FILE: B.kt
+interface K : L
+// FILE: Main.kt
+interface L : K
+fun main() {}
+
+// CASE: two_classes_before_another_cycle
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface J : I
+// FILE: B.kt
+interface I : J, K { class N }
+// FILE: C.kt
+interface K : L
+// FILE: Main.kt
+interface L : K
+fun main() {}
+
+// CASE: supertype_nested_in_the_cycle_with_its_own
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+open class A : B.N() { class X }
+// FILE: Main.kt
+open class B : A() {
+    open class N : S()
+}
+open class S
+fun main() {}
+
+// CASE: self_cycle_through_an_earlier_typealias
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+typealias T = A
+// FILE: B.kt
+open class A : T()
+fun main() {}
+
+// CASE: typealias_in_an_argument_of_the_class_around
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+open class A : B()
+class Outer<T> { inner class Inner }
+typealias U = Outer<B.T>.Inner
+// FILE: Main.kt
+open class B : A() { typealias T = Int }
+fun main() {}
+
+// CASE: typealias_of_a_missing_name_in_the_cycle
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: unresolved
+// FILE: A.kt
+open class A : B()
+typealias U = B.T
+// FILE: Main.kt
+open class B : A() { typealias T = Missing }
+fun main() {}
+
+// CASE: supertype_by_a_typealias_of_a_missing_name
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: unresolved
+// FILE: A.kt
+open class A : B()
+open class X : B.T()
+// FILE: Main.kt
+open class B : A() { typealias T = Missing }
+fun main() {}
+
+// CASE: java_class_nested_in_the_cycle
+// REJECT: cycle in the inheritance hierarchy
+// FILE: J.java
+public class J extends L {
+    public static class Nested {}
+}
+// FILE: A.kt
+open class K : J.Nested() { class N }
+// FILE: Main.kt
+open class L : K()
+fun main() {}
+
+// CASE: second_superclass_below_the_cycle
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: only one class
+// FILE: A.kt
+open class Other
+open class X : Other(), A() { class N }
+// FILE: B.kt
+open class A : B()
+// FILE: Main.kt
+open class B : A()
+fun main() {}
+
+// CASE: chain_of_typealiases_in_two_files
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: recursive type alias
+// FILE: A.kt
+open class A : T1() { class N }
+// FILE: B.kt
+typealias T1 = T2
+// FILE: C.kt
+typealias T2 = C
+// FILE: Main.kt
+open class C : A()
+fun main() {}
+
+// CASE: nested_interface_that_is_being_resolved
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface O : P {
+    interface I : K
+}
+interface P : O.I
+// FILE: B.kt
+interface X : O.I { interface N }
+// FILE: C.kt
+interface K : L
+// FILE: Main.kt
+interface L : K
+fun main() {}
+
+// CASE: delegation_to_a_class_in_the_cycle
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: delegation is supported only for interfaces
+// FILE: A.kt
+open class A(b: B) : B by b
+// FILE: Main.kt
+open class B : A(B())
+fun main() {}
+
+// CASE: java_cycle_with_a_supertype_after
+// REJECT: cycle in the inheritance hierarchy
+// FILE: J.java
+public interface J extends A {}
+// FILE: Main.kt
+interface A :
+    J,
+    AutoCloseable
+fun main() {}
+
+// CASE: java_class_in_a_cycle_below_another
+// REJECT: cycle in the inheritance hierarchy
+// FILE: J.java
+public interface J extends I, K {}
+// FILE: A.kt
+interface I : J
+// FILE: B.kt
+interface X : J { interface N }
+// FILE: C.kt
+interface K : L
+// FILE: Main.kt
+interface L : K
+fun main() {}
+
+// CASE: cycle_in_a_cycle_across_files
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface A : B
+// FILE: B.kt
+interface B : A, C
+// FILE: Main.kt
+interface C : B
+fun main() {}
+
+// CASE: alias_loop_beside_a_cycle
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: recursive
+// FILE: A.kt
+open class A : B()
+typealias T = U
+// FILE: Main.kt
+open class B : A()
+typealias U = T
+fun main() {}
+
+// CASE: companion_after_a_nested_interface
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface O : P {
+    interface I : K
+    companion object
+}
+interface P : O.I
+// FILE: C.kt
+interface K : L
+// FILE: Main.kt
+interface L : K
+fun main() {}
+
+// CASE: companion_before_a_nested_interface
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface O : P {
+    companion object
+    interface I : K
+}
+interface P : O.I
+// FILE: C.kt
+interface K : L
+// FILE: Main.kt
+interface L : K
+fun main() {}
+
+// CASE: final_classes_in_two_files
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: final
+// FILE: A.kt
+class A : B()
+// FILE: Main.kt
+class B : A()
+fun main() {}
+
+// CASE: final_classes_in_three_files
+// REJECT: cycle in the inheritance hierarchy
+// REJECT: final
+// FILE: A.kt
+class A : B()
+// FILE: B.kt
+class B : C() { class N }
+// FILE: Main.kt
+class C : A()
+fun main() {}
+
+// CASE: two_cycles_share_a_class
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface A : B, C
+// FILE: B.kt
+interface B : A
+// FILE: Main.kt
+interface C : A
+fun main() {}
+
+// CASE: two_cycles_share_a_class_nested
+// REJECT: cycle in the inheritance hierarchy
+// FILE: A.kt
+interface A : B, C { interface N }
+// FILE: B.kt
+interface B : A
+// FILE: Main.kt
+interface C : A
+fun main() {}
+
+// CASE: local_cycle
+// REJECT: cycle in the inheritance hierarchy
+// FILE: Main.kt
+fun f() {
+    open class X {
+        open inner class A : C() { inner class Inner }
+        open inner class C : A()
+    }
+}
+fun main() {}

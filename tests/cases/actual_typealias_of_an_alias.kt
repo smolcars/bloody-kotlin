@@ -43,6 +43,33 @@ actual typealias List1<T> = ArrayList<*>
 actual typealias List2<T> = ArrayList<ArrayList<T>>
 actual typealias Map1<K, V> = HashMap<V, K>
 actual typealias Missing = StringBuilder
+// CASE: type arguments that aren't just its type parameters
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class A<X, Y>
+expect class B<X, Y>
+expect class C<X, Y>
+expect class D<X, Y>
+expect class E<X, Y>
+// FILE: Main.kt
+class Outer<T> { inner class Inner; class Nested }
+actual typealias A<X, Y> = HashMap<X?, Y?>
+actual typealias B<X, Y> = HashMap<Y?, X?>
+actual typealias C<X, Y> = HashMap<Y & Any, X & Any>
+actual typealias D<X, Y> = HashMap<Outer<X>.Inner, Y>
+actual typealias E<X, Y> = HashMap<Outer.Nested, Y>
+// CASE: such type arguments where the other error is suppressed
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class A<X, Y>
+expect class B<X, Y>
+expect class C<X, Y>
+// FILE: Main.kt
+@file:Suppress("ACTUAL_TYPE_ALIAS_NOT_TO_CLASS")
+class Outer<T> { inner class Inner }
+actual typealias A<X, Y> = HashMap<Y?, X?>
+actual typealias B<X, Y> = HashMap<Outer<X>.Inner, Y>
+actual typealias C<X, Y> = HashMap<Y & Any, X & Any>
 // CASE: where the error is
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt
@@ -219,6 +246,78 @@ import lib.C as Direct
 import lib.C as D1
 actual typealias D = Direct
 actual typealias E = D1
+// CASE: a library's typealiases with the names of built-in classes
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt,jvm:$SRC/Star.kt
+// FILE: lib/Lib.kt
+package lib
+class C
+typealias Any = C
+typealias String = C
+typealias Unit = C
+typealias List = C
+typealias Throwable = kotlin.Throwable
+typealias Error = C
+// FILE: common.kt
+package lib
+expect class A
+expect class B
+expect class C1
+expect class D
+expect open class E
+expect class F
+// FILE: Main.kt
+package lib
+actual typealias A = Any
+actual typealias B = String
+actual typealias C1 = Unit
+actual typealias D = List
+actual typealias E = Throwable
+actual typealias F = kotlin.String
+// FILE: Star.kt
+package lib
+import lib.C as Any
+class Used(val x: Any)
+// CASE: a star import's typealias of a built-in class leaves the class
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: lib/Lib.kt
+package lib
+typealias Throwable = kotlin.Throwable
+typealias Any = kotlin.Any
+// FILE: common.kt
+expect open class A()
+expect open class B() { open val message: String? }
+fun common() = B().message
+// FILE: Main.kt
+import lib.*
+actual typealias A = Any
+actual typealias B = Throwable
+fun main() = println("${common()} ${A() is Throwable}")
+// CASE: a library's typealiases in the root package
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt,jvm:$SRC/Renamed.kt,jvm:$SRC/Class.kt
+// FILE: lib/Lib.kt
+class C
+typealias Direct = C
+typealias String = C
+// FILE: common.kt
+package p
+expect class A
+expect class B
+expect class D
+expect class E
+// FILE: Main.kt
+package p
+import Direct
+actual typealias A = Direct
+// FILE: Renamed.kt
+package p
+import Direct as D1
+import String as D2
+actual typealias B = D1
+actual typealias D = D2
+// FILE: Class.kt
+package p
+import C as Direct
+actual typealias E = Direct
 // CASE: with -Xcommon-sources
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xcommon-sources=$SRC/common.kt
 // FILE: common.kt

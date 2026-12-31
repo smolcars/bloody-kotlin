@@ -107,6 +107,30 @@ fun main() {
     println(E.A.f()); println(E.N().f()); println(E.N.f())
     context(C1()) { println(E.N().one()); println(E.N.one()); context(C2()) { println(E.N().two()); println(E.N.two()) } }
 }
+// CASE: beside extension properties whose type arguments don't fit
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+interface Duo<T, U>
+val <T> Duo<T, Int>.A get() = "extension"
+val <T> Duo<T, String>.B get() = "extension"
+val <T> Duo<T, String>.C get() = E.A.c()
+val E.Companion.C get() = E.A.c()
+enum class E : Duo<String, Int> { A, B, C; fun f() = t(A) + t(B); fun c() = C
+    class N : Duo<String, Int> { fun f() = t(B); companion object { val B = "n" } }
+    class M : Duo<String, Int> { fun f() = t(B); companion object : Duo<String, Int> { fun f() = t(A) + t(B) } }
+    class O : Duo<String, String> { fun f() = t(B); companion object { val B: Any = 1 } }
+    companion object
+}
+fun main() { println(E.A.f()); println(E.A.c()); println(E.N().f()); println(E.M().f()); println(E.M.f()); println(E.O().f()) }
+// CASE: beside properties with context parameters in several scopes
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+class C
+open class Base<T> { context(c: T) val B: String get() = "inherited" }
+enum class E { A, B;
+    class N : Base<C>() { context(c: C) fun one() = t(B); fun none() = t(B) }
+    class M { context(c: C) val B: Any get() = 1; context(c: C) fun one() = t(B); fun none() = t(B); companion object { val B = "m" } }
+    class O { companion object { val B = "o" }; class P { companion object { context(c: C) val B: Any get() = 1 }; fun none() = t(B) } }
+}
+fun main() { context(C()) { println(E.N().one()); println(E.M().one()) }; println(E.N().none()); println(E.M().none()); println(E.O.P().none()) }
 // CASE: a lambda with an entry captures no instance
 import java.io.*
 interface Marker
@@ -128,6 +152,18 @@ class Out { companion { val B = "out"; val C = "outc" }
 class Z { enum class E { D; fun f() = t(D) } }
 companion val Z.D = "extension"
 fun main() { println(Out.E.A.f()); println(Out.E.N().f()); println(Z.E.D.f()) }
+// CASE: beside companion blocks and extensions with context parameters
+// OPTIONS: -Xcompanion-blocks-and-extensions
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+class C
+enum class E { A, B, D;
+    class N {
+        companion { context(c: C) val B: String get() = "block" }
+        fun none() = t(B) + t(D); context(c: C) fun one() = t(B) + t(D) + N.B + N.D
+    }
+}
+context(c: C) companion val E.N.D: String get() = "extension"
+fun main() { println(E.N().none()); context(C()) { println(E.N().one()) } }
 // CASE: errors in what comes before an entry
 // NAMES:
 enum class E { A, B;

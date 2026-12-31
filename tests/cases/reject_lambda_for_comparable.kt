@@ -104,3 +104,9 @@ val made: Comparable<Long> = java.lang.Comparable<Long> { 1 }
 // REJECT: type mismatch
 fun <T> same(use: (T) -> Unit, make: () -> T) { use(make()) }
 fun main() { same({ x: String -> println(x) }, { { 1 } }) }
+
+// CASE: type beside a star import of Java's
+// REJECT: type mismatch
+import java.lang.*
+fun take(x: Comparable<Long>) = "$x"
+fun main() = println(take { 3 })

@@ -76,3 +76,8 @@ fun main() { println(C<Long> { it.toInt() + 1 }.compareTo(2)); println(take { 3 
 
 // CASE: Java's Iterable
 fun main() { for (i in java.lang.Iterable<Int> { listOf(1, 2).iterator() }) println(i) }
+
+// CASE: Java's interfaces imported with a star
+import java.lang.*
+import java.lang.annotation.*
+fun main() { println(Comparable<Long> { 3 }.compareTo(2L)); println(Annotation { Deprecated::class.java }.annotationType().simpleName); for (i in Iterable<Int> { mutableListOf(1).iterator() }) println(i) }

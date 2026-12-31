@@ -121,6 +121,11 @@ returns from ends, as the code around it may be checked again. Only what its las
 These are still typed alone: calls that pass lambdas, those in builders, those beside a `return@label` without a
 value, and those in lambdas that only the old rules check, as in `make { later { return@later Cell("q") } }`.
 
+If the inference can't solve a call with the returned ones open, it takes that back and solves the call once more
+with those typed alone. What it finds wrong then is what is reported. The faults of open calls are often of a kind that is
+left to the old rules, and these would take a `Cell(null)` beside a `Cell<String>`. Such a lambda stays like that,
+so its body isn't checked twice each time the code around it is checked again.
+
 If the inference gives up, the old rules take the body as it was checked. Otherwise
 nested lambdas would double the work at each level. They check it again if they want another type of it or if
 a returned call was still open, as they need its type before they join the results.

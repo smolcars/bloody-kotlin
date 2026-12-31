@@ -191,3 +191,58 @@ fun main() {
 fun <T> later(f: () -> T): T = f()
 
 fun main() { println(makeCell { return@makeCell id(later { Cell("ok") }) }.value.length) }
+
+// CASE: a returned null beside a String
+// REJECT: type mismatch
+fun read(flag: Boolean) = makeCell { if (flag) return@makeCell Cell(null); Cell<String>("s") }
+
+// CASE: a returned null beside a String through an inline lambda
+// REJECT: type mismatch
+inline fun <R> inner(f: () -> R): R = f()
+
+fun read(flag: Boolean) = makeCell outer@{
+    inner { if (flag) return@outer Cell(null); 1 }
+    Cell<String>("s")
+}
+
+// CASE: a returned null beside a String in a nested lambda
+// REJECT: type mismatch
+fun <T> later(f: () -> T): T = f()
+
+fun read(flag: Boolean) = later { makeCell { if (flag) return@makeCell Cell(null); Cell<String>("s") } }
+
+// CASE: a returned null beside a String in a branch
+// REJECT: type mismatch
+fun read(flag: Boolean) = if (flag) makeCell { if (flag) return@makeCell Cell(null); Cell<String>("s") } else null
+
+// CASE: a returned Int beside a nullable Long
+// REJECT: type mismatch
+fun read(flag: Boolean, i: Int, l: Long?) = makeCell { if (flag) return@makeCell Cell(i); Cell<Long?>(l) }
+
+// CASE: a returned function beside a String
+// REJECT: type mismatch
+fun read(flag: Boolean, f: () -> Unit) = makeCell { if (flag) return@makeCell Cell(f); Cell<String>("s") }
+
+// CASE: a returned smart cast to null beside a String
+// REJECT: type mismatch
+fun read(x: String?) = makeCell { if (x == null) return@makeCell Cell(x); Cell<String>(x) }
+
+// CASE: a returned smart cast to null beside a String through an inline lambda
+// REJECT: type mismatch
+inline fun <R> inner(f: () -> R): R = f()
+
+fun read(x: String?) = makeCell outer@{
+    inner { if (x == null) return@outer Cell(x); 1 }
+    Cell<String>("s")
+}
+
+// CASE: returned values that fit the last one
+fun read(flag: Boolean) = makeCell { if (flag) return@makeCell Cell(null); Cell<String?>("s") }
+fun number(flag: Boolean) = makeCell { if (flag) return@makeCell Cell(1); Cell<Long?>(2L) }
+
+fun main() {
+    println(read(true).value)
+    println(read(false).value)
+    val n: Long? = number(true).value
+    println(n)
+}

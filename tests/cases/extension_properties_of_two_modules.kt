@@ -1,0 +1,91 @@
+// CASE: the source copy of a property in the same package
+// FILE: lib/Lib.kt
+package api
+class R
+var R.x: Int get() = 2; set(v) { println("library") }
+val <T> List<T>.sizeCopy: Int get() = 2
+// FILE: Main.kt
+package api
+var R.x: Int get() = 3; set(v) { println("source $v") }
+val <U> List<U>.sizeCopy: Int get() = 3
+fun main() {
+    val r = R()
+    r.x = r.x
+    with(r) { x = x }
+    println(R::x.get(r))
+    println(listOf(1).sizeCopy)
+}
+// CASE: copies from a star import and an alias
+// FILE: lib/Lib.kt
+package api
+class R
+var R.x: Int get() = 2; set(v) { println("library") }
+val R.y: Int get() = 2
+// FILE: More.kt
+package api
+var R.x: Int get() = 3; set(v) { println("source $v") }
+val R.y: Int get() = 3
+// FILE: Main.kt
+import api.*
+import api.x as z
+fun main() {
+    val r = R()
+    r.z = r.y
+    with(r) { z = y }
+    println(R::z.get(r))
+}
+// CASE: same receiver in two packages
+// NAMES:
+// FILE: lib/Lib.kt
+package api
+class R
+var R.x: Int get() = 2; set(v) {}
+// FILE: More.kt
+package other
+import api.R
+var R.x: Int get() = 3; set(v) {}
+// FILE: Main.kt
+import api.*
+import other.*
+fun main() { R().x = 4; println(R().x) }
+// CASE: callable values
+// FILE: lib/Lib.kt
+package api
+open class P
+class R : P()
+val P.x: () -> Int get() = { 2 }
+val P.y: (Int) -> Int get() = { it }
+// FILE: Main.kt
+package api
+val R.x: () -> Int get() = { 3 }
+val R.y: (Int) -> Int get() = { it + 1 }
+fun main() {
+    val r = R()
+    println(r.x())
+    println(r.y(4))
+    println(r.y.invoke(4))
+    with(r) { println(x()) }
+}
+// CASE: two declarations with a common alias
+// NAMES:
+// FILE: lib/Lib.kt
+package api
+class R
+var R.x: Int get() = 2; set(v) {}
+// FILE: More.kt
+package api
+var R.y: Int get() = 3; set(v) {}
+// FILE: Main.kt
+import api.R
+import api.y as z
+import api.x as z
+fun main() { R().z = 4; with(R()) { z = 5 } }
+// CASE: same property with a renamed library getter
+// FILE: lib/Lib.kt
+package api
+class R
+@get:JvmName("readX") var R.x: Int get() = 2; set(v) {}
+// FILE: Main.kt
+package api
+var R.x: Int get() = 3; set(v) { println(v) }
+fun main() { R().x = 4; with(R()) { x = 5 }; println(R().x) }

@@ -80,3 +80,14 @@ interface Container<T> { var String.p: T }
 fun Container<out Int>.f() {
     if (this is Hidden && this is Visible) "".p = 1
 }
+// CASE: a subclass test proves the receiver non-null for a private extension
+open class Scope {
+    private var String.p: Int get() = 1; set(v) { println("member $v") }
+    companion object {
+        fun Scope?.test() { if (this is Child) { "".p = 1; println("".p) } }
+        fun run() { Child().test() }
+    }
+}
+class Child : Scope()
+var String.p: Int get() = 3; set(v) { println("top") }
+fun main() { Scope.run() }

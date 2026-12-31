@@ -331,3 +331,26 @@ fun f(n: R?) {
     n.y = 3
     n?.y = 4
 }
+// CASE: an update needs the getter even when the setter is hidden
+// NAMES:
+class R
+@get:Deprecated("", level = DeprecationLevel.HIDDEN)
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var R.B: Int get() = 1; set(v) { println(v) }
+fun main() {
+    val r = R()
+    with(r) { B += 1 }
+    with(r) { ++B }
+    with(r) { B = 1 }
+}
+// CASE: a hidden getter with a visible setter
+// NAMES:
+class R
+@get:Deprecated("", level = DeprecationLevel.HIDDEN)
+var R.B: Int get() = 1; set(v) { println(v) }
+fun main() {
+    val r = R()
+    with(r) { B = 1 }
+    with(r) { B += 1 }
+    r.B += 1
+}

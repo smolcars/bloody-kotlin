@@ -236,6 +236,40 @@ expect class C {
 // FILE: Main.kt
 open class B { fun <U : CharSequence> f(x: U) {} }
 actual class C : B() { actual fun <V : Number> f(x: V) {} }
+// CASE: an overload whose parameter has the name of another class in the file
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+package p
+class N
+class M
+expect class C() {
+    fun <T> f(x: N, y: T): String
+    fun <U> f(x: M, y: U): String
+}
+fun common() = C().f(N(), 1) + C().f(M(), 1)
+// FILE: Main.kt
+package p
+import p.N as M
+open class B { fun <U> f(x: p.M, y: U): String = "inherited" }
+actual class C : B() { actual fun <T> f(x: M, y: T): String = "own" }
+fun main() = println(common())
+// CASE: one error for a function that two overloads can be for
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C {
+    fun <T : Number> f(x: T): String
+    fun <U : CharSequence> f(x: U): String
+}
+// FILE: Main.kt
+open class B { fun <U : CharSequence> f(x: U): String = "" }
+actual class C : B() { actual fun <T : Number> f(x: T): Int = 1 }
+// CASE: a typealias for a class without the constructor and a function
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C<T> { constructor(x: Long); fun f() }
+// FILE: Main.kt
+class B<U>(val y: String)
+actual typealias C<T> = B<T>
 // CASE: a missing constructor
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt
@@ -290,11 +324,13 @@ actual class S<T> {
 // FILE: common.kt
 expect class Box<T>(x: T) { fun get(): T }
 expect class Ref<T>(x: T) { fun get(): T }
+expect class After<T>(x: T)
 expect class Free<T> { fun <R> with(x: T, y: R): Pair<T, R> }
 fun common() = "${Box(1).get()} ${Ref("r").get()}"
 // FILE: Main.kt
 actual class Box<U> @Suppress("EXPECT_ACTUAL_INCOMPATIBLE_TYPE_PARAMETER_NAMES") actual constructor(private val x: U) { actual fun get(): U = x }
 @Suppress("EXPECT_ACTUAL_INCOMPATIBLE_CLASS_SCOPE") actual typealias Ref<T> = java.util.concurrent.atomic.AtomicReference<T>
+actual class After<U> actual @Suppress("EXPECT_ACTUAL_INCOMPATIBLE_TYPE_PARAMETER_NAMES") constructor(x: U)
 actual class Free<U> { actual fun <R> with(x: U, y: R): Pair<U, R> = x to y }
 fun main() = println("${common()} ${Free<Int>().with(1, "b")}")
 // CASE: a function with the error suppressed

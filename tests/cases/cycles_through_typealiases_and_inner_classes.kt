@@ -574,3 +574,127 @@ open class O<T> {
         B<Int>()
 }
 fun main() {}
+
+// CASE: missing_name_in_an_alias_of_another_class
+// REJECT: unresolved
+// FILE: Main.kt
+package p
+import p.O.B
+open class O<T> : X.Y() {
+    open inner class B<V>
+}
+class X { typealias Y = B<Missing> }
+fun main() {}
+
+// CASE: missing_name_in_an_alias_of_another_class_from_java
+// REJECT: unresolved
+// FILE: J.java
+package p;
+public class J<T> extends A { public class B<V> {} }
+// FILE: Main.kt
+package p
+import p.J.B
+open class A : X.Y()
+class X { typealias Y = B<Missing> }
+fun main() {}
+
+// CASE: missing_name_in_an_alias_of_a_subclass
+// NAMES:
+// FILE: Main.kt
+package p
+import p.O.B
+open class O<T> : X.Y() {
+    open inner class B<V>
+}
+class X : O<Int>() { typealias Y = B<Missing> }
+fun main() {}
+
+// CASE: missing_name_in_an_alias_of_the_outer_class
+// NAMES:
+// FILE: Main.kt
+package p
+import p.O.B
+open class O<T> : O.Y() {
+    open inner class B<V>
+    typealias Y = B<Missing>
+}
+fun main() {}
+
+// CASE: inner_alias_and_a_class_around_without_arguments
+// REJECT: 'inner' is not applicable
+// FILE: Main.kt
+open class O<T> : O.M.B() { inner class M { inner typealias B = Any } }
+fun main() {}
+
+// CASE: inner_alias_and_a_class_between_without_arguments
+// REJECT: 'inner' is not applicable
+// FILE: Main.kt
+open class O<T> : O<Int>.M.B() { inner class M<U> { inner typealias B = Any } }
+fun main() {}
+
+// CASE: imported_inner_alias_without_outer_arguments
+// REJECT: 'inner' is not applicable
+// FILE: Main.kt
+package p
+import p.O.B
+open class O<T> : B() { inner typealias B = Any }
+fun main() {}
+
+// CASE: inner_alias_and_a_class_around_with_arguments
+// NAMES:
+// FILE: Main.kt
+open class O<T> : O<Int>.M.B() { inner class M { inner typealias B = Any } }
+fun main() {}
+
+// CASE: inner_alias_and_classes_with_arguments
+// NAMES:
+// FILE: Main.kt
+open class O<T> : O<Int>.M<Int>.B() { inner class M<U> { inner typealias B = Any } }
+fun main() {}
+
+// CASE: inner_alias_in_an_inner_class_without_outer_arguments
+// NAMES:
+// FILE: Main.kt
+open class O<T> :
+    A() {
+    inner typealias B = Any
+    open inner class N :
+        O.B()
+}
+open class A :
+    O<Int>.N()
+fun main() {}
+
+// CASE: inner_alias_in_a_subclass
+// NAMES:
+// FILE: Main.kt
+open class O<T> :
+    A() {
+    inner typealias B = Any
+}
+open class S : O<Int>() {
+    open inner class N :
+        B()
+}
+open class A :
+    S.N()
+fun main() {}
+
+// CASE: inner_alias_in_a_nested_class
+// NAMES:
+// FILE: Main.kt
+open class O<T> :
+    A() {
+    inner typealias B = Any
+    open class N :
+        B()
+}
+open class A :
+    O.N()
+fun main() {}
+
+// CASE: missing_name_in_the_outer_arguments_of_an_inner_alias
+// NAMES:
+// FILE: Main.kt
+open class O<T> : O<Missing>.B() { inner typealias B = Any }
+fun main() {}

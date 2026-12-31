@@ -178,3 +178,63 @@ val I.B get() = "visible"
 fun <T> f(t: T) where T : I, T : J = t.B
 fun <T> g(t: T) where T : J, T : I = t.B
 fun main() { println(f(X())); println(g(X())) }
+// CASE: java overrides the getter of a var
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String = "hidden"; set(v) { println("R $v") } }
+val R.b get() = "visible"
+fun main() { println(with(J()) { b }); println(J().b) }
+// CASE: java overrides both accessors
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } public void setB(String s) { System.out.println("java " + s); } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String = "hidden"; set(v) { println("R $v") } }
+var R.b get() = "visible"; set(v) { println("ext $v") }
+fun main() { println(J().b); J().b = "1"; J().b += "z"; with(J()) { b += "z" } }
+// CASE: java overrides the getter of a var that it can't name
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var B: String = "hidden"; set(v) { println("R $v") } }
+val R.B get() = "visible"
+fun main() { println(with(J()) { B }); println(J().B) }
+// CASE: below the java getter
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: K.java
+public class K extends J { }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String = "hidden"; set(v) { println("R $v") } }
+val R.b get() = "visible"
+fun main() { val r: R = K(); println(r.b); println(K().b); with(K()) { println(b); b = "w" } }
+// CASE: java overrides getters of a library
+// FILE: lib/Lib.kt
+package lib
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open val b: String get() = "hidden"; @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var c: String = "hidden" }
+// FILE: J.java
+public class J extends lib.R { public String getB() { return "java"; } public String getC() { return "java"; } }
+// FILE: Main.kt
+import lib.*
+val R.b get() = "visible"
+val R.c get() = "visible"
+fun main() { println(J().b + J().c); with(J()) { println(b + c) } }
+// CASE: java overrides with another type
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: CharSequence = "hidden"; set(v) { println("R $v") } }
+fun main() { println(J().b.length); val s: String = J().b; println(s); with(J()) { println(b.substring(1)) } }
+// CASE: a read whose value is called
+class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val f: () -> String get() = { "hidden" } ; fun g() = f.invoke() + (f)() }
+val R.f: () -> String get() = { "visible" }
+fun main() { val r = R(); println(r.f.invoke()); println(with(r) { f.invoke() }); println((r.f)()); println(r.g()) }
+// CASE: a value in parentheses is called
+class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val f: () -> String get() = { "hidden" }; fun g() = (f)() + (this.f)() }
+val R.f: () -> String get() = { "visible" }
+fun main() { val r = R(); println((r.f)()); println(((r.f))()); println(with(r) { (f)() }); println(r.g()); val n: R? = r; println((n?.f)?.invoke()) }
+// CASE: a value in parentheses beside a function
+class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val f: () -> String get() = { "hidden" }; val g: () -> String get() = { "g" }; fun g() = "fun" }
+fun R.f() = "function"
+val R.f: () -> String get() = { "visible" }
+fun main() { val r = R(); println((r.f)() + (r.g)() + r.g()); with(r) { println((f)() + (g)() + g()) } }

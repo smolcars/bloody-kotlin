@@ -241,6 +241,22 @@ proof compare-generated --base OLD_COMPILER 'cast: val first: String? = if (d) "
 For another way to the use, add a line to `CAST_FLOWS`, and for another holder one to `CAST_SUBJECTS`. The native test names programs of
 seed 1 that found real bugs, and controls. Replace one that is gone with another of its kind.
 
+And it reads a name that two to four properties have, where the getter of at least one is hidden with `DeprecationLevel.HIDDEN`. Kotlin's read then means the
+next one that isn't. They are members of a class, its superclass or its interface, extensions of those at top level, in the class around the read, its
+companion object or another receiver, and properties at top level or in the class around the read. The read has a receiver with a name, as `r.b` or `this@outer.b`, or none, as in
+`with(r) { b }`, a function of the class or an extension. Each getter says which one it is and what its receiver was, and `log` prints the type of the read.
+So a read of the wrong one shows, and so does one that compiles where Kotlin finds none. Kotlin refuses about three in ten. For a change to the lookup of properties:
+
+```sh
+proof compare-generated --count 0 --trees 0 --reads 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --reads 2000 --seed 2 --base OLD_COMPILER
+proof compare-generated --base OLD_COMPILER 'read: open class P#; class R# : P#() { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val b# get() = "member" }; val P#.b# get() = "extension"; class C# { fun read(r: R#, n: R#?, x: P#) = with(r) { b# } }'
+```
+
+The declarations are at top level, so each name ends in a `#`, for which the program has its number. For another place of a property add a line to
+`READ_PLACES`, and for another read one to `READS`. The native test names programs of seed 1 for the bugs that #718 and #723 fixed, and controls.
+Replace one that is gone with another of its kind. No program assigns a property or calls its value.
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

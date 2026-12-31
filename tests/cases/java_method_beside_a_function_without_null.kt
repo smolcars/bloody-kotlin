@@ -268,6 +268,36 @@ interface U { val a: Unit get() = Unit }
 @JvmInline value class V(val i: Int) : U
 fun main() { println((V(1) as U).a) }
 
+// CASE: a_mode_on_a_value_class_with_a_suppressed_error
+// FILE: Main.kt
+@file:Suppress("VALUE_CLASS_WITHOUT_JVM_INLINE_ANNOTATION")
+typealias JvmInline = kotlin.jvm.JvmDefaultWithoutCompatibility
+interface U { val a: Unit get() = Unit }
+@JvmInline value class V(val i: Int) : U
+fun main() { println((V(1) as U).a) }
+
+// CASE: copies_in_a_class_with_another_annotation
+// REJECT: the same JVM signature
+// FILE: Main.kt
+interface B<T> { fun p(x: T): String = "B" }
+@Deprecated("") class A : B<String?> { fun p(x: String) = "A" }
+fun main() { }
+
+// CASE: copies_in_a_local_class_with_another_annotation
+// REJECT: the same JVM signature
+// FILE: Main.kt
+annotation class X
+interface B<T> { fun p(x: T): String = "B" }
+fun main() { @X class A : B<String?> { fun p(x: String) = "A" } }
+
+// CASE: bodies_of_an_interface_with_another_annotation
+// REJECT: the same JVM signature
+// FILE: Main.kt
+annotation class X
+interface B<T> { fun p(x: T): String = "B" }
+@X interface I : B<String?> { fun p(x: String) = "I" }
+fun main() { }
+
 // CASE: annotation_in_a_cycle
 // REJECT: cycle in the inheritance hierarchy
 // FILE: Main.kt

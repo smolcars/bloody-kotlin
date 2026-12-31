@@ -98,7 +98,7 @@ class H<T>(val l: List<T>) where T : CharSequence?, T : Comparable<*> { val n = 
 fun <T> d(l: List<T>): Any? where T : CharSequence?, T : Comparable<*> {
     val n = N<T>(l)
     t("nested list") { nll<T>(l)[0][0] is T }; t("ex") { l.ex<T>() is T }; t("ep") { l.ep is T }; t("id T") { id<T>(nn<T>(l)) is T }; t("index") { n[0] is T }; t("invoke") { n() is T }; t("plus") { (n + 1) is T }
-    t("prop list") { n.l[0] is T }; t("method list") { n.g()[0] is T }; t("iterator") { nl<T>(l).iterator().next() is T }; t("G T") { G<T>(nn<T>(l)).v is T }
+    t("prop list") { n.l[0] is T }; t("method list") { n.g()[0] is T }; t("iterator") { nl<T>(l).iterator().next() is T }; t("G T") { val g = G<T>(nn<T>(l)); g.v is T }
     t("if") { (if (l.size == 1) nn<T>(l) else nn<T>(l)) is T }; t("when") { (when (l.size) { 1 -> nn<T>(l); else -> nn<T>(l) }) is T }; t("elvis") { (null ?: nn<T>(l)) is T }; t("run T") { run<T> { nn<T>(l) } is T }; t("try") { (try { nn<T>(l) } finally { }) is T }
     t("when subject") { when (nn<T>(l)) { is T -> "y"; else -> "n" } }; t("when list") { when (nl<T>(l)[0]) { is T -> "y"; else -> "n" } }; t("when variable") { when (val z = nn<T>(l)) { is T -> "y"; else -> "n" } }; t("when if") { when (if (l.size == 1) nn<T>(l) else nn<T>(l)) { is T -> "y"; else -> "n" } }; t("when plain") { when (l[0]) { is T -> "y"; else -> "n" } }
     t("when not") { when (nn<T>(l)) { !is T -> "y"; else -> "n" } }; t("cast") { (nn<T>(l) as T) is T }; t("safe") { n?.f() is T }; t("not") { nn<T>(l) !is T }; t("if cond") { if (nn<T>(l) is T) "y" else "n" }; t("bang") { l[0]!! is T }
@@ -359,10 +359,11 @@ fun <X> id(x: X): X = x
 fun <T> f(n: N<T>, p: P<T>, l: List<T>, c: C<T>): Any? where T : CharSequence?, T : Comparable<T> {
     val self = n.self
     val lambda = { n.v }
+    val made = P<T>()
     fun local() = p
     return listOf(
         listOf(p.v is T, p[0] is T, p.self.self.v is T, (-p) is T, p.ext() is T, id(p.v) is T),
-        listOf(self.v is T, lambda() is T, local().v is T, (n.self as P<T>).v is T, P<T>().v is T),
+        listOf(self.v is T, lambda() is T, local().v is T, (n.self as P<T>).v is T, made.v is T),
         listOf(l[0] is T, l.first() is T, listOf<T>(n.v)[0] is T, c.p.v is T, c.inferred[0] is T),
         c.test(),
     )
@@ -398,4 +399,218 @@ fun main() {
     t("not null ") { val s: String = J.str().same(++calls); s }
     t("property ") { J.str().p }
     t("set ") { J.str().p = ++calls }
+}
+
+// CASE: a null of a declared `T & Any` through an alias's constructor and through bounds of bounds
+// FILE: Main.kt
+@Suppress("UNCHECKED_CAST")
+open class P<B> {
+    val v: B get() = null as B
+    val self: P<B> get() = this
+}
+typealias DP<A> = P<A & Any>
+class N<A> : P<A & Any>()
+class Box<X>(val x: X)
+fun <B> read(p: P<B>): B = p.v
+fun <B> readBox(b: Box<out P<B>>): B = b.x.v
+
+fun <T> made(): Any? where T : CharSequence?, T : Comparable<T> = listOf(DP<T>().v is T, DP<T>().self.v is T, read(DP<T>()) is T)
+fun <T, U : N<T>, V : U> bounds(x: V, b: Box<V>): Any? where T : CharSequence?, T : Comparable<T> = listOf(read(x) is T, readBox(b) is T, x.v is T)
+
+fun main() {
+    println(made<String>())
+    println(bounds<String, N<String>, N<String>>(N(), Box(N())))
+}
+
+// CASE: a receiver from Java that is unboxed, or refused after default values
+// FILE: J.java
+public class J {
+    public static Long number() { return 5L; }
+    public static String str() { return null; }
+}
+// FILE: Main.kt
+class Box<A>
+fun <T> T.e(x: T) where T : Number?, T : Comparable<T> = this
+fun <T> T.d(x: T, i: Int = throw IllegalStateException()) where T : Any?, T : CharSequence = "d$this"
+fun <T> T.b(i: Int = throw IllegalStateException()): Box<T> where T : Any?, T : CharSequence = Box()
+
+inline fun t(f: () -> Any?) = println(try { f() } catch (e: Exception) { e.javaClass.simpleName })
+
+fun main() {
+    t { J.number().e(2L) }
+    t { J.str().d("") }
+    t { J.str().b() }
+    t { val b: Box<String> = J.str().b(); "ok" }
+}
+
+// CASE: a null of Java as a receiver is refused where the call fixes the type argument to one without null
+// FILE: lib/L.kt
+class Box<A>
+class In<in A>
+class Inv<A : CharSequence?>
+fun <X> mk(b: Box<X>): Box<X> = b
+fun <X> mkx(x: X): Box<X> = Box()
+fun <X> none(): Box<X> = Box()
+fun <T> T.e(x: T) where T : Any?, T : CharSequence = "e$this"
+fun <T> T.v(vararg x: T) where T : Any?, T : CharSequence = "v$this"
+fun <T> T.l(x: List<T>) where T : Any?, T : CharSequence = "l$this"
+fun <T> T.lb(x: List<Box<T>>) where T : Any?, T : CharSequence = "lb$this"
+fun <T> T.bl(x: Box<List<T>>) where T : Any?, T : CharSequence = "bl$this"
+fun <T> T.bx(x: Box<T>) where T : Any?, T : CharSequence = "bx$this"
+fun <T> T.bo(x: Box<out T>) where T : Any?, T : CharSequence = "bo$this"
+fun <T> T.i(x: In<T>) where T : Any?, T : CharSequence = "i$this"
+fun <T> T.f(x: (T) -> Unit) where T : Any?, T : CharSequence = "f$this"
+fun <T> T.fr(x: () -> T) where T : Any?, T : CharSequence = "fr$this"
+fun <T> T.fb(x: () -> Box<T>) where T : Any?, T : CharSequence = "fb$this"
+fun <T> T.a(x: Array<T>) where T : Any?, T : CharSequence = "a$this"
+fun <T> T.r(): Box<T> where T : Any?, T : CharSequence = Box()
+fun <T, U : T> T.u(x: U) where T : Any?, T : CharSequence = "u$this"
+fun <T, U : Box<T>> T.ub(x: U) where T : Any?, T : CharSequence = "ub$this"
+context(c: Box<T>) fun <T> T.c() where T : Any?, T : CharSequence = "c$this"
+class M<T> where T : Any?, T : CharSequence { fun T.m() = "m$this" }
+infix fun <T> T.inf(x: T) where T : Any?, T : CharSequence = "inf$this"
+operator fun <T> T.get(x: T) where T : Any?, T : CharSequence = "get$this"
+operator fun <T> T.contains(x: Box<T>): Boolean where T : Any?, T : CharSequence = this == null
+val <T> T.p: String where T : Any?, T : CharSequence get() = "p$this"
+inline fun <T> T.inl(x: Box<T>) where T : Any?, T : CharSequence = "inl$this"
+fun <T> T.same(): T where T : Any?, T : CharSequence = this
+fun <T> T.d(x: Box<T>, i: Int = throw IllegalStateException()) where T : Any?, T : CharSequence = "d$this"
+// FILE: J.java
+public class J {
+    public static String str() { return null; }
+    public static Box<String> box() { return new Box<>(); }
+}
+// FILE: Main.kt
+inline fun t(n: String, f: () -> Any?) { println(n + " " + try { f() } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun box(b: Box<String>) = b
+fun main() {
+    val s: String = "s"; val sn: String? = "s"; val b = Box<String>()
+    t("e1") { J.str().e("") }
+    t("e2") { J.str().e(s) }
+    t("e3") { J.str().e(J.str()) }
+    t("v") { J.str().v(s, "") }
+    t("v0") { J.str().v() }
+    t("l1") { J.str().l(listOf(s)) }
+    t("l2") { val l: List<String> = listOf(s); J.str().l(l) }
+    t("lb1") { J.str().lb(listOf(b)) }
+    t("lb2") { J.str().lb(listOf(Box())) }
+    t("lb3") { J.str().lb(listOf()) }
+    t("bl1") { J.str().bl(Box<List<String>>()) }
+    t("bl2") { J.str().bl(Box()) }
+    t("bx1") { J.str().bx(b) }
+    t("bx2") { J.str().bx(Box()) }
+    t("bx3") { J.str().bx(Box<String>()) }
+    t("bx4") { J.str().bx(mk(b)) }
+    t("bx5") { J.str().bx(mkx("")) }
+    t("bx6") { J.str().bx(none()) }
+    t("bx7") { J.str().bx(J.box()) }
+    t("bx8") { J.str().bx(if (s == "") b else Box()) }
+    t("bo1") { J.str().bo(b) }
+    t("bo2") { J.str().bo(Box()) }
+    t("i1") { J.str().i(In<String>()) }
+    t("i2") { J.str().i(In<Any?>()) }
+    t("i3") { J.str().i(In()) }
+    t("f1") { J.str().f { } }
+    t("f2") { J.str().f { x: String -> } }
+    t("fr1") { J.str().fr { "" } }
+    t("fb1") { J.str().fb { b } }
+    t("fb2") { J.str().fb { Box() } }
+    t("a1") { J.str().a(arrayOf("")) }
+    t("a2") { val a: Array<String> = arrayOf(""); J.str().a(a) }
+    t("r1") { J.str().r(); 1 }
+    t("r2") { val r: Box<String> = J.str().r(); 1 }
+    t("r3") { box(J.str().r()); 1 }
+    t("r4") { val r = J.str().r(); 1 }
+    t("r5") { mk(J.str().r()); 1 }
+    t("u1") { J.str().u("") }
+    t("ub1") { J.str().ub(b) }
+    t("ub2") { J.str().ub(Box<String>()) }
+    t("c1") { with(b) { J.str().c() } }
+    t("m1") { with(M<String>()) { J.str().m() } }
+    t("inf1") { J.str() inf "" }
+    t("get1") { J.str()[""] }
+    t("in1") { b in J.str() }
+    t("p1") { J.str().p }
+    t("inl1") { J.str().inl(b) }
+    t("inl2") { J.str().inl(Box()) }
+    t("same1") { val x: String = J.str().same(); x }
+    t("same2") { J.str().same<String>() }
+    t("same3") { J.str().same().length }
+    t("d1") { J.str().d(b) }
+    t("d2") { J.str().d(Box()) }
+    t("d3") { J.str().d(throw IllegalArgumentException()) }
+    t("w1") { J.str().bx<String>(Box()) }
+    t("w2") { J.str().bx<_>(Box()) }
+    t("w3") { J.str().bx<_>(b) }
+}
+
+// CASE: a null of Java as the operand of an operator
+// FILE: lib/L.kt
+class Box<A>
+operator fun <T> T.not() where T : Any?, T : CharSequence = "not$this"
+operator fun <T> T.unaryMinus() where T : Any?, T : CharSequence = "neg$this"
+operator fun <T> T.inc(): T where T : Any?, T : CharSequence { println("inc$this"); return this }
+operator fun <T> T.minus(x: T) where T : Any?, T : CharSequence = "minus$this"
+operator fun <T> T.times(x: Box<T>) where T : Any?, T : CharSequence = "times$this"
+operator fun <T> T.rangeTo(x: T) where T : Any?, T : CharSequence = "to$this"
+operator fun <T> T.compareTo(x: Box<T>): Int where T : Any?, T : CharSequence { println("cmp$this"); return 0 }
+operator fun <T> T.compareTo(x: Int): Int where T : Any?, T : CharSequence { println("cmp$this"); return 0 }
+operator fun <T> T.get(x: Int) where T : Any?, T : CharSequence = "get$this"
+operator fun <T> T.get(x: Box<T>) where T : Any?, T : CharSequence = "getb$this"
+operator fun <T> T.set(x: Int, y: T) where T : Any?, T : CharSequence { println("set$this") }
+operator fun <T> T.set(x: Int, y: Box<T>) where T : Any?, T : CharSequence { println("setb$this") }
+operator fun <T> T.contains(x: Int): Boolean where T : Any?, T : CharSequence { println("in$this"); return true }
+operator fun <T> T.contains(x: Box<T>): Boolean where T : Any?, T : CharSequence { println("inb$this"); return true }
+operator fun <T> T.component1() where T : Any?, T : CharSequence = "c1$this"
+operator fun <T> T.iterator(): Iterator<T> where T : Any?, T : CharSequence { println("it$this"); return listOf<T>().iterator() }
+operator fun <T> T.invoke() where T : Any?, T : CharSequence = "invoke$this"
+operator fun <T> T.invoke(x: Box<T>) where T : Any?, T : CharSequence = "invokeb$this"
+operator fun <T> T.plusAssign(x: Int) where T : Any?, T : CharSequence { println("pa$this") }
+operator fun <T> T.divAssign(x: Box<T>) where T : Any?, T : CharSequence { println("da$this") }
+operator fun <T> T.getValue(a: Any?, b: Any?): String where T : Any?, T : CharSequence = "gv$this"
+var <T> T.p: String where T : Any?, T : CharSequence
+    get() = "p$this"
+    set(v) { println("ps$this") }
+// FILE: J.java
+public class J { public static String str() { return null; } }
+// FILE: Main.kt
+inline fun t(n: String, f: () -> Any?) { println(n + " " + try { f() } catch (e: Throwable) { e.javaClass.simpleName }) }
+class H { val j = J.str() }
+fun main() {
+    val b = Box<String>(); val s = "s"
+    t("not") { !J.str() }
+    t("neg") { -J.str() }
+    t("inc") { var x = J.str(); x++; 1 }
+    t("inc2") { var x = J.str(); ++x; 1 }
+    t("minus") { J.str() - "" }
+    t("minus2") { J.str() - s }
+    t("times") { J.str() * b }
+    t("times2") { J.str() * Box() }
+    t("to") { J.str()..s }
+    t("cmp") { J.str() < 1 }
+    t("cmp2") { J.str() < b }
+    t("get") { J.str()[1] }
+    t("getb") { J.str()[b] }
+    t("set") { J.str()[1] = "" }
+    t("setb") { J.str()[1] = b }
+    t("in") { 1 in J.str() }
+    t("notin") { 1 !in J.str() }
+    t("inb") { b in J.str() }
+    t("c1") { val (a) = J.str(); a }
+    t("for") { for (x in J.str()) { }; 1 }
+    t("inv") { J.str()() }
+    t("inv2") { val x = J.str(); x() }
+    t("invb") { J.str()(b) }
+    t("pa") { val x = J.str(); x += 1; 1 }
+    t("da") { val x = J.str(); x /= b; 1 }
+    t("da2") { H().j /= b; 1 }
+    t("gv") { val x by J.str(); x }
+    t("p") { J.str().p }
+    t("p2") { J.str().p = ""; 1 }
+    t("p3") { J.str().p += ""; 1 }
+    t("dot not") { J.str().not() }
+    t("dot minus") { J.str().minus("") }
+    t("run") { J.str().run { not() } }
+    t("run2") { J.str().run { times(b) } }
+    t("with") { with(J.str()) { p } }
 }

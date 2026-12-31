@@ -1,0 +1,134 @@
+/// Which values of a type parameter `T` are no `T & Any` for kotlinc, where `T` has a nullable bound among others: our types don't tell the two apart.
+namespace codegen
+
+/// What an expression reads: the declared type of the member `f` or a property of `owner`, of `receiver` if it isn't an implicit one. `call` has the arguments.
+@derive(Copy)
+struct Read {
+    declared: types.Type,
+    receiver: Option<syntax.Node> = .None,
+    owner: Option<types.ClassSymPtr> = .None,
+    f: Option<types.FunSymPtr> = .None,
+    call: Option<syntax.CallPtr> = .None,
+}
+
+/// Whether nothing that `x` gets its type from is known to be a `T & Any`, so that null is a `T` there.
+/// shortcut: what isn't followed counts as one, as a lambda's parameter without a written type, until our types keep the `& Any` (#632).
+fn GenPtr.is_plain(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    if converted_from(x) is .Some(value) { return g.is_plain(value) }
+    if type_of(x).is_platform { return true }
+    match syntax.node(x) {
+        .As(_) => return true
+        .This(this) => return this.get().recv is .None || this.get().recv is .Some(receiver) && is_plain_variable(receiver)
+        .Ident(name) => if name.get().member.is_none() && name.get().getter.is_none() && name.get().sym is .Some(variable) && variable.get().owner.is_none() { return is_plain_variable(variable) }
+        // Kotlin joins the types of the branches to a `T`.
+        .If(_) | .When(_) | .Try(_) => return type_of(x).is_param()
+        .Binary(elvis) => if elvis.get().op == syntax.ELVIS { return type_of(x).is_param() }
+        _ => {}
+    }
+    let read = read_of(x) ?? { return false }
+    let declared = read.declared
+    // Neither an inner class's outer type arguments, nor what contexts or an extension's class tell are followed.
+    if names_definite(declared) || declared.has({ part => part.class is .Some(class) && class.get().inner }) { return false }
+    if read.f is .Some(f) && (f.get().contexts.len() > 0 || f.get().ext && f.get().owner.is_some()) { return false }
+    if !declared.has_params() { return true }
+    let own = if read.call is .Some(call) && call.get().ctor is .Some(class) { class.get().type_params } else if read.f is .Some(f) { f.get().type_params } else { arena.Row<types.TypeParamSymPtr> {} }
+    if declared.has({ part => part.is_param() && !own.any_match({ p => p == part.param() }) }) && !g.is_member_of_plain(read) { return false }
+    !declared.has({ part => part.is_param() && own.any_match({ p => p == part.param() }) }) || g.has_plain_arguments(read)
+}
+
+/// Whether kotlinc drops the `& Any` of the variable's type. It doesn't for a lambda's parameter that gets its type from a function type, nor for a part of a
+/// destructured value, whose declaration has no `=`.
+priv fn is_plain_variable(v: types.VarSymPtr) -> bool needs { arena.Memory } {
+    if v.get().outer_of is .Some(source) { return is_plain_variable(source) }
+    let declaration = v.get().decl ?? { return v.get().kind != .Param }
+    match syntax.node(declaration) {
+        .VarStmt(s) => s.get().init.is_none() || s.get().eq_p.line != 0
+        _ => if syntax.LambdaParamPtr.of(.Some(declaration)) is .Some(p) { p.get().type.is_some() } else { true }
+    }
+}
+
+priv fn read_of(x: syntax.Node) -> Option<Read> needs { arena.Memory } {
+    match syntax.node(x) {
+        .Call(x) => {
+            let receiver: Option<syntax.Node> = if x.get().invoke { x.get().fun } else if syntax.node(x.get().fun) is .Member(m) { m.get().x } else { .None }
+            if x.get().ctor is .Some(class) {
+                return .Some(Read { declared: class.this(), receiver, owner: class.get().outer, f: if x.get().sym.is_some() { x.get().sym } else { class.get().ctor }, call: .Some(x) })
+            }
+            read_by(x.get().sym, receiver, .Some(x))
+        }
+        .Binary(x) => read_by(called_by(x.get().call), .Some(x.get().x), x.get().call)
+        .Unary(x) => read_by(called_by(x.get().call), .Some(x.get().x), x.get().call)
+        .Index(x) => read_by(called_by(x.get().call), .Some(x.get().x), x.get().call)
+        .Member(x) => {
+            if x.get().getter.is_some() { return read_by(x.get().getter, x.get().x, .None) }
+            let property = (if x.get().prop.is_some() { x.get().prop } else { x.get().field }) ?? { return .None }
+            .Some(Read { declared: property.get().type, receiver: x.get().x, owner: property.get().owner })
+        }
+        .Ident(x) => {
+            if x.get().member is .Some(member) { return read_of(member.as_node()) }
+            if x.get().getter.is_some() { return read_by(x.get().getter, .None, .None) }
+            let property = x.get().sym ?? { return .None }
+            .Some(Read { declared: property.get().type, owner: property.get().owner })
+        }
+        _ => .None
+    }
+}
+
+priv fn called_by(call: Option<syntax.CallPtr>) -> Option<types.FunSymPtr> needs { arena.Memory } { if call is .Some(call) { call.get().sym } else { .None } }
+
+priv fn read_by(f: Option<types.FunSymPtr>, receiver: Option<syntax.Node>, call: Option<syntax.CallPtr>) -> Option<Read> needs { arena.Memory } {
+    let f = f ?? { return .None }
+    .Some(Read { declared: f.get().ret, receiver, owner: f.get().owner, f: .Some(f), call })
+}
+
+/// Whether the object that has the member is plain, and its class inherits the member without a `T & Any`.
+priv fn GenPtr.is_member_of_plain(g: codegen.GenPtr, read: Read) -> bool needs { arena.Memory } {
+    // A local function gives what is declared around it.
+    let owner = read.owner ?? { return local_of(read.f).is_some() }
+    if read.receiver is .Some(receiver) {
+        return g.is_plain(receiver) && as_instance_of(type_of(receiver), owner).class is .Some(class) && !inherits_definite(class, .Some(owner))
+    }
+    let class = g.this_class()
+    while class is .Some(this) {
+        if this.is_subclass_of(owner) { return !inherits_definite(this, .Some(owner)) }
+        class = this.get().outer
+    }
+    false
+}
+
+/// Whether the type arguments of the called function are written, or what tells them is plain.
+priv fn GenPtr.has_plain_arguments(g: codegen.GenPtr, read: Read) -> bool needs { arena.Memory } {
+    let f = read.f ?? { return false }
+    if read.call is .Some(call) {
+        if has_written_arguments(call) { return true }
+    }
+    if names_definite(f.get().recv) || f.get().params.any_match({ p => names_definite(p.get().type) }) { return false }
+    if f.get().type_params.any_match({ p => p.get().bounds.any_match({ bound => names_definite(bound) || is_below_definite(bound) }) }) { return false }
+    if f.get().ext && !(read.receiver is .Some(receiver) && g.is_plain_argument(receiver)) { return false }
+    if read.call is .Some(call) { for a in call.get().args.view() { if !g.is_plain_argument(a) { return false } } }
+    true
+}
+
+priv fn GenPtr.is_plain_argument(g: codegen.GenPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    let t = type_of(x).flex()
+    if is_below_definite(t) || t.is_param() && t.param().get().bounds.any_match({ bound => is_below_definite(bound) }) { return false }
+    !t.has_params() && t.kind == .Class && !t.is_nullable && t.args.list().len() == 0 || t.is_primitive() || g.is_plain(x)
+}
+
+/// Whether the class of a type or of its type arguments inherits a `T & Any`.
+priv fn is_below_definite(t: types.Type) -> bool needs { arena.Memory } { t.has({ part => part.class is .Some(class) && inherits_definite(class, .None) }) }
+
+priv fn names_definite(t: types.Type) -> bool needs { arena.Memory } { t.has({ part => part.is_param() && part.is_not_null }) }
+
+/// Whether a supertype of `class` has a type argument `T & Any`, of those that inherit from `of` if given.
+priv fn inherits_definite(class: types.ClassSymPtr, of: Option<types.ClassSymPtr>) -> bool needs { arena.Memory } {
+    let found = false
+    class.supertypes({ super =>
+        super.ensure()
+        for written in super.get().supers.view() {
+            if names_definite(written) && !(of is .Some(of) && written.class is .Some(above) && !above.is_subclass_of(of)) { found = true }
+        }
+        !found
+    })
+    found
+}

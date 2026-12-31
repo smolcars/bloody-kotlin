@@ -5,6 +5,10 @@ interface Maker {
     fun ifaceMethod(): Any
 }
 
+fun interface SuspSam {
+    suspend fun run(): Any
+}
+
 @JvmInline value class Other(val s: String)
 @JvmInline value class Inner(val n: Int)
 
@@ -12,6 +16,18 @@ class Ordinary(val x: Int) {
     fun make(): Any = object {}
     fun make(n: Int): Any = object {}
     fun make(o: Other): Any = object {}
+    fun suspLambdaObj(): suspend () -> Any = { object {} }
+    fun suspLambdaLocal(): suspend () -> Any = {
+        class Local
+        Local()
+    }
+    fun serialLambdaObj(): () -> Any = @JvmSerializableLambda { object {} }
+    fun serialLambdaLocal(): () -> Any = @JvmSerializableLambda {
+        class Local
+        Local()
+    }
+    fun suspNestedIndy(): suspend () -> Any = { ({ object {} })() }
+    fun suspSam(): SuspSam = SuspSam { object {} }
 }
 
 @JvmInline value class RefBox(val s: String) {
@@ -70,6 +86,29 @@ class Ordinary(val x: Int) {
     fun callExt(): Any = 1.ext()
     internal fun internalMethod(): Any = object {}
     fun inLambda(): () -> Any = { object {} }
+    fun suspLambdaObj(): suspend () -> Any = { object {} }
+    fun suspLambdaLocal(): suspend () -> Any = {
+        class Local
+        Local()
+    }
+    fun serialLambdaObj(): () -> Any = @JvmSerializableLambda { object {} }
+    fun serialLambdaLocal(): () -> Any = @JvmSerializableLambda {
+        class Local
+        Local()
+    }
+    fun serialLambdaTyped(): (Int) -> String = @JvmSerializableLambda { n ->
+        serialTypedObj = object {}
+        "$x:$n"
+    }
+    fun suspNestedIndy(): suspend () -> Any = { ({ object {} })() }
+    fun suspSam(): SuspSam = SuspSam { object {} }
+    fun suspNestedObj(): suspend () -> Any = {
+        object {
+            fun inner(): Any = object {}
+        }.inner()
+    }
+    inline fun inl(f: () -> Any): Any = f()
+    fun inlDirect(): Any = inl { object {} }
     fun nested(): Any = object {
         fun inner(): Any = object {}
     }.inner()
@@ -77,20 +116,31 @@ class Ordinary(val x: Int) {
     constructor(a: Int, b: Int) : this(a + b) {
         secObj = object {}
     }
+    constructor(vararg items: Int) : this(items.size) {
+        varargCtorObj = object {}
+    }
     init {
         initObj = object {}
     }
     companion object {
         var initObj: Any? = null
         var secObj: Any? = null
+        var varargCtorObj: Any? = null
         var retValObj: Any? = null
         var setterObj: Any? = null
         var toStringObj: Any? = null
+        var serialTypedObj: Any? = null
         fun compMake(): Any = object {}
     }
 }
 
 fun Box.topExt(): Any = object {}
+
+fun runSusp(block: suspend () -> Any): Any {
+    var res: Any? = null
+    block.startCoroutine(Continuation(EmptyCoroutineContext) { res = it.getOrThrow() })
+    return res!!
+}
 
 fun describe(label: String, obj: Any?) {
     val c = obj!!.javaClass
@@ -102,6 +152,12 @@ fun main() {
     describe("ord.make()", o.make())
     describe("ord.make(Int)", o.make(2))
     describe("ord.make(Other)", o.make(Other("a")))
+    describe("ord.suspLambdaObj", runSusp(o.suspLambdaObj()))
+    describe("ord.suspLambdaLocal", runSusp(o.suspLambdaLocal()))
+    describe("ord.serialLambdaObj", o.serialLambdaObj()())
+    describe("ord.serialLambdaLocal", o.serialLambdaLocal()())
+    describe("ord.suspNestedIndy", runSusp(o.suspNestedIndy()))
+    describe("ord.suspSam", runSusp { o.suspSam().run() })
 
     val rb = RefBox("hi")
     describe("refBox.make()", rb.make())
@@ -124,6 +180,8 @@ fun main() {
     describe("box.init", Box.initObj)
     Box(1, 2)
     describe("box.secCtor", Box.secObj)
+    Box(1, 2, 3)
+    describe("box.varargCtor", Box.varargCtorObj)
     describe("box.make()", b.make())
     describe("box.make(Int)", b.make(2))
     describe("box.make(Other)", b.make(Other("a")))
@@ -139,10 +197,18 @@ fun main() {
     describe("box.callExt", b.callExt())
     describe("box.internalMethod", b.internalMethod())
     describe("box.inLambda", b.inLambda()())
+    describe("box.suspLambdaObj", runSusp(b.suspLambdaObj()))
+    describe("box.suspLambdaLocal", runSusp(b.suspLambdaLocal()))
+    describe("box.serialLambdaObj", b.serialLambdaObj()())
+    describe("box.serialLambdaLocal", b.serialLambdaLocal()())
+    b.serialLambdaTyped()(2).length
+    describe("box.serialLambdaTyped", Box.serialTypedObj)
+    describe("box.suspNestedIndy", runSusp(b.suspNestedIndy()))
+    describe("box.suspSam", runSusp { b.suspSam().run() })
+    describe("box.suspNestedObj", runSusp(b.suspNestedObj()))
+    describe("box.inlDirect", b.inlDirect())
     describe("box.nested", b.nested())
-    var suspRes: Any? = null
-    suspend { b.susp() }.startCoroutine(Continuation(EmptyCoroutineContext) { suspRes = it.getOrThrow() })
-    describe("box.susp", suspRes)
+    describe("box.susp", runSusp { b.susp() })
     describe("box.compMake", Box.compMake())
     describe("box.topExt", b.topExt())
 }

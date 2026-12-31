@@ -91,12 +91,17 @@ class D {
 // FILE: Main.kt
 actual class C { private actual class N { private actual fun f(): Int = 1 } }
 // CASE: members of enum entries
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// ONLY JETBRAINS: common.kt:1:23: EXPECTED_ENUM_ENTRY_WITH_BODY
+// ONLY JETBRAINS: common.kt:2:5: EXPECTED_ENUM_ENTRY_WITH_BODY
+// ONLY JETBRAINS: common.kt:3:47: EXPECTED_ENUM_ENTRY_WITH_BODY
 // FILE: common.kt
-expect enum class E { A { private fun f(): Int; private inner class N } }
+expect enum class E {
+    A { private fun f(): Int; private inner class N { private val x: Int } },
+    @Suppress("EXPECTED_PRIVATE_DECLARATION") B { private fun f(): Int }
+}
 // FILE: Main.kt
-actual enum class E { A }
+actual enum class E { A, B }
 // CASE: members in a companion block
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
 // FILE: common.kt
@@ -174,6 +179,7 @@ actual clas X
 expect class D {
     @Suppress("EXPECTED_" + "PRIVATE_DECLARATION") private fun g(): Int
 }
+@property:Suppress("EXPECTED_PRIVATE_DECLARATION") private expect val x: Int
 // FILE: Main.kt
 private actual fun f(): Int = 1
 actual class C {
@@ -181,6 +187,7 @@ actual class C {
     private actual class N { private actual val x: Int = 1 }
 }
 actual class D { private actual fun g(): Int = 1 }
+private actual val x: Int = 1
 // CASE: suppressed with all errors
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // ONLY JETBRAINS: common.kt:1:11: warning: ERROR_SUPPRESSION
@@ -206,6 +213,102 @@ private actual fun f(): Int = 1
 private actual fun h(): Int = 1
 private actual fun i(): Int = 1
 actual class C { private actual fun a(): Int = 1; private actual fun b(): Int = 1 }
+// CASE: suppressed by another name of the annotation
+// ONLY JETBRAINS: common.kt:5:8: warning: ERROR_SUPPRESSION
+// ONLY JETBRAINS: common.kt:6:9: warning: ERROR_SUPPRESSION
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+import kotlin.Suppress as Hide
+typealias Quiet = kotlin.Suppress
+typealias Silent = Quiet
+@Hide("EXPECTED_PRIVATE_DECLARATION") private expect fun a(): Int
+@Quiet("EXPECTED_PRIVATE_DECLARATION") private expect fun b(): Int
+@Silent("EXPECTED_PRIVATE_DECLARATION") expect class C { private fun f(): Int }
+@kotlin.Suppress("EXPECTED_PRIVATE_DECLARATION") private expect val d: Int
+// FILE: Main.kt
+private actual fun a(): Int = 1
+private actual fun b(): Int = 1
+actual class C { private actual fun f(): Int = 1 }
+private actual val d: Int = 1
+// CASE: suppressed by a constant
+// ONLY JETBRAINS: common.kt:5:12: warning: ERROR_SUPPRESSION
+// ONLY JETBRAINS: common.kt:7:11: warning: ERROR_SUPPRESSION
+// ONLY JETBRAINS: common.kt:8:11: warning: ERROR_SUPPRESSION
+// ONLY JETBRAINS: common.kt:10:20: warning: ERROR_SUPPRESSION
+// ONLY JETBRAINS: common.kt:11:35: warning: ERROR_SUPPRESSION
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+import Codes.IMPORTED
+const val K = "EXPECTED_PRIVATE_DECLARATION"
+object Codes { const val M = "expected_private_declaration"; const val IMPORTED = "errors" }
+@Suppress(K) private expect fun a(): Int
+@Suppress((K)) private expect fun b(): Int
+@Suppress(Codes.M) private expect fun c(): Int
+@Suppress(IMPORTED) private expect fun d(): Int
+@Suppress("$K") private expect fun e(): Int
+@Suppress("EXPECTED_" + "PRIVATE_DECLARATION") private expect fun f(): Int
+@Suppress(names = [K]) private expect fun g(): Int
+@Suppress(*arrayOf("DEPRECATION", K)) expect class C { private fun h(): Int }
+// FILE: Main.kt
+private actual fun a(): Int = 1
+private actual fun b(): Int = 1
+private actual fun c(): Int = 1
+private actual fun d(): Int = 1
+private actual fun e(): Int = 1
+private actual fun f(): Int = 1
+private actual fun g(): Int = 1
+actual class C { private actual fun h(): Int = 1 }
+// CASE: suppressed in the file
+// ONLY JETBRAINS: common.kt:1:13: warning: ERROR_SUPPRESSION
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@file:Hide((K))
+import kotlin.Suppress as Hide
+const val K = "EXPECTED_PRIVATE_DECLARATION"
+private expect fun a(): Int
+expect class C { private fun f(): Int }
+// FILE: Main.kt
+private actual fun a(): Int = 1
+actual class C { private actual fun f(): Int = 1 }
+// CASE: beside a suppressed one on the same line
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect class C; private expect fun f(): Int
+expect class D @Suppress("EXPECTED_PRIVATE_DECLARATION") constructor() { private val x: Int }
+expect class E { @Suppress("EXPECTED_PRIVATE_DECLARATION") private val a: Int; private val b: Int }
+// FILE: Main.kt
+private actual class C
+private actual fun f(): Int = 1
+actual class D actual constructor() { private actual val x: Int = 1 }
+actual class E { private actual val a: Int = 1; private actual val b: Int = 1 }
+// CASE: suppressed for the accessors only
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@get:Suppress("EXPECTED_PRIVATE_DECLARATION") private expect val a: Int
+@set:Suppress("EXPECTED_PRIVATE_DECLARATION") private expect var b: Int
+// FILE: Main.kt
+private actual val a: Int = 1
+private actual var b: Int = 1
+// CASE: suppressed beside a wrong argument
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
+// FILE: common.kt
+@Suppress(NOPE, "EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+@param:Suppress("EXPECTED_PRIVATE_DECLARATION") private expect val x: Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+private actual val x: Int = 1
+// CASE: an annotation that is only called Suppress
+// ONLY OURS: common.kt:2:11: warning: ERROR_SUPPRESSION
+// ONLY OURS: Main.kt:2:11: warning: ERROR_SUPPRESSION
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+annotation class Suppress(vararg val names: String)
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+// FILE: Main.kt
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private actual fun f(): Int = 1
 // CASE: private and allowed
 // OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

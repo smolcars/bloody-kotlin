@@ -404,3 +404,204 @@ fun main() {
     t("arr") { intArrayOf(nulls<Int>().removeFirst()).size }; t("vararg") { listOf(nulls<Int>().removeFirst(), 1) }; t("index") { intArrayOf(1)[nulls<Int>().removeFirst()] }; t("tryI") { val x = try { nulls<Int>().removeFirst() } catch (e: IllegalStateException) { 1 }; x }; t("ifI") { val x = if (n == null) nulls<Int>().removeFirst() else 1; x }
     t("asLong") { nulls<Int>().removeFirst() as Any }; t("is") { nulls<Int>().removeFirst() is Int }; t("asN") { nulls<Int>().removeFirst() as? Int }
 }
+// CASE: branches whose value nothing takes tell the element of a list
+inline fun <reified T> show(name: String, list: List<T>) = println("$name ${T::class.simpleName} ${null is T} $list")
+fun valS(b: Boolean) = buildList { val x = if (b) removeFirst() else "s"; println() }
+fun valSuse(b: Boolean) = buildList { val x = if (b) removeFirst() else "s"; println(x) }
+fun valNull(b: Boolean) = buildList { val x = if (b) removeFirst() else null; println(x) }
+fun three(b: Boolean) = buildList { when { b -> removeFirst(); size > 3 -> 1; else -> "s" }; println() }
+fun nullS(b: Boolean) = buildList { when { b -> removeFirst(); size > 3 -> null; else -> "s" }; println() }
+fun nested(b: Boolean) = buildList { if (b) { if (size > 1) removeFirst() else 1 } else "s"; println() }
+fun twice(b: Boolean) = buildList { if (b) removeFirst() else "s"; if (b) removeAt(0) else 1; println() }
+fun twiceN(b: Boolean) = buildList { if (b) removeFirst() else null; if (b) removeAt(0) else 1; println() }
+fun elvisR(b: Boolean) = buildList { if (b) { removeFirst() ?: "s" }; println() }
+fun trys(b: Boolean) = buildList { try { removeFirst() } catch (e: Exception) { "s" }; println() }
+fun call(b: Boolean) = buildList { if (b) removeFirst() else listOf(1); println() }
+fun any(b: Boolean) = buildList { val x: Any? = if (b) removeFirst() else "s"; println() }
+fun random(b: Boolean) = buildList { if (b) random() else "s"; println() }
+fun memberAny(b: Boolean) = buildList { if (b) removeFirst() else "s"; if (b) println(get(0) == "s") }
+fun member(b: Boolean) = buildList { if (b) removeFirst() else "s"; if (b) { val q: String = get(0) } }
+fun later(b: Boolean) = buildList { if (b) removeFirst() else "s"; if (b) { val q: Int = get(0) } }
+fun laterAny(b: Boolean) = buildList { if (b) removeFirst() else "s"; if (b) { val q: CharSequence = get(0) } }
+fun addAny(b: Boolean) = buildList { if (b) removeFirst() else "s"; addAll(listOf(1)) }
+fun addStr(b: Boolean) = buildList { if (b) removeFirst() else 1L; add(1) }
+fun inNested(b: Boolean) = buildList { run { if (b) removeFirst() else "s"; println() } }
+fun inLet(b: Boolean) = buildList { listOf(1).forEach { if (b) removeFirst() else "s"; println() } }
+fun lastLet(b: Boolean) = buildList { listOf(1).forEach { if (b) removeFirst() else "s" } }
+fun whenN(b: Boolean) = buildList { when (1) { 2 -> removeLast(); else -> "s" }; println() }
+fun lit(b: Boolean) = buildList { if (b) removeFirst() else 1; add(2L) }
+fun cmpNull(b: Boolean) = buildList { add(null); val x = removeAt(0); if (x == null) 3 else x }
+fun cmpNull2(b: Boolean) = buildList { add(null); if (removeAt(0) == null) add(3) }
+fun smart(b: Boolean) = buildList { val x = if (b) removeAt(0) else null; if (x != null) x else add(42) }
+fun whenNull(b: Boolean) = buildList { val x = when { b -> removeFirst(); else -> null }; println(x) }
+fun whenNull2(b: Boolean) = buildList { val x = when { b -> removeFirst(); size > 1 -> null; else -> 3 }; println(x) }
+fun tryNull(b: Boolean) = buildList { val x = if (b) removeFirst() else null; add(x) }
+fun elvisIf(b: Boolean) = buildList { val x = (if (b) removeFirst() else null) ?: 3; add(x) }
+fun argNull(b: Boolean) = buildList { add(if (b) removeFirst() else null) }
+fun argNull2(b: Boolean) = buildList { add(if (b) removeFirst() else null); add(2) }
+fun firstThen(b: Boolean) = buildList { val x = firstOrNull(); add(x); add("a") }
+fun listOfE(b: Boolean) = buildList { if (b) subList(0, 1) else listOf("s"); println() }
+fun lambda(b: Boolean) = buildList { if (b) removeFirst() else { { 1 } }; println() }
+fun gen(b: Boolean) = buildList { if (b) removeFirst() else emptyList<Int>(); println() }
+fun elseif(b: Boolean) = buildList { if (b) removeFirst() else if (size > 2) 1 else "s"; println() }
+fun elseifN(b: Boolean) = buildList { if (b) removeFirst() else if (size > 2) 1; println() }
+fun blk(b: Boolean) = buildList { if (b) removeFirst() else { println(); 3L }; println() }
+fun asg(b: Boolean) = buildList { var q = 1; if (b) removeFirst() else { q = 2 }; println() }
+fun long(b: Boolean) = buildList { if (b) removeFirst() else 1; addAll(listOf("s")) }
+fun elvN(b: Boolean) = buildList { if (b) { val x = removeLast() ?: null; add(x) } }
+fun elvN2(b: Boolean) = buildList { if (b) { val x = removeLast() ?: null }; add(1) }
+fun elvN3(b: Boolean) = buildList { if (b) { removeLast() ?: null; println() } }
+fun elseif3(b: Boolean) = buildList { if (b) 1 else if (size > 2) removeFirst() else "s"; println() }
+fun elseif4(b: Boolean) = buildList { if (b) null else if (size > 2) removeFirst() else 3; println() }
+fun whenIf(b: Boolean) = buildList { when { b -> if (size > 1) removeFirst() else 1; else -> println() }; println() }
+fun elseifV(b: Boolean) = buildList { val x = if (b) removeFirst() else if (size > 2) null else 3; add(x) }
+fun atThree(b: Boolean) = buildList { when { b -> removeAt(0); size > 3 -> 1; else -> "s" }; println() }
+fun atNullS(b: Boolean) = buildList { when { b -> removeAt(0); size > 3 -> null; else -> "s" }; println() }
+fun atTwiceN(b: Boolean) = buildList { if (b) removeAt(0) else null; if (b) removeAt(0) else 1; println() }
+fun atTrys(b: Boolean) = buildList { try { removeAt(0) } catch (e: Exception) { "s" }; println() }
+fun atAddStr(b: Boolean) = buildList { if (b) removeAt(0) else 1L; add(1) }
+fun atWhenNull(b: Boolean) = buildList { val x = when { b -> removeAt(0); else -> null }; println(x) }
+fun atElseif(b: Boolean) = buildList { if (b) removeAt(0) else if (size > 2) 1 else "s"; println() }
+fun main() {
+    show("valS", valS(false))
+    show("valSuse", valSuse(false))
+    show("valNull", valNull(false))
+    show("three", three(false))
+    show("nullS", nullS(false))
+    show("nested", nested(false))
+    show("twice", twice(false))
+    show("twiceN", twiceN(false))
+    show("elvisR", elvisR(false))
+    show("trys", trys(false))
+    show("call", call(false))
+    show("any", any(false))
+    show("random", random(false))
+    show("memberAny", memberAny(false))
+    show("member", member(false))
+    show("later", later(false))
+    show("laterAny", laterAny(false))
+    show("addAny", addAny(false))
+    show("addStr", addStr(false))
+    show("inNested", inNested(false))
+    show("inLet", inLet(false))
+    show("lastLet", lastLet(false))
+    show("whenN", whenN(false))
+    show("lit", lit(false))
+    show("cmpNull", cmpNull(false))
+    show("cmpNull2", cmpNull2(false))
+    show("smart", smart(false))
+    show("whenNull", whenNull(false))
+    show("whenNull2", whenNull2(false))
+    show("tryNull", tryNull(false))
+    show("elvisIf", elvisIf(false))
+    show("argNull", argNull(false))
+    show("argNull2", argNull2(false))
+    show("firstThen", firstThen(false))
+    show("listOfE", listOfE(false))
+    show("lambda", lambda(false))
+    show("gen", gen(false))
+    show("elseif", elseif(false))
+    show("elseifN", elseifN(false))
+    show("blk", blk(false))
+    show("asg", asg(false))
+    show("long", long(false))
+    show("elvN", elvN(false))
+    show("elvN2", elvN2(false))
+    show("elvN3", elvN3(false))
+    show("elseif3", elseif3(false))
+    show("elseif4", elseif4(false))
+    show("whenIf", whenIf(false))
+    show("elseifV", elseifV(false))
+    show("atThree", atThree(false))
+    show("atNullS", atNullS(false))
+    show("atTwiceN", atTwiceN(false))
+    show("atTrys", atTrys(false))
+    show("atAddStr", atAddStr(false))
+    show("atWhenNull", atWhenNull(false))
+    show("atElseif", atElseif(false))
+}
+// CASE: an elvis around a box in every type
+fun a(l: MutableList<Int>): Int? = l.removeLast() ?: null
+fun b(l: MutableList<Long>): Long? = l.removeLast() ?: null
+fun c(l: MutableList<Int>): Number = l.removeLast() ?: 5L
+fun d(l: MutableList<Int>): Number? = l.removeLast() ?: 5.0
+fun e(l: MutableList<Int>, n: Int?): Int? = l.removeLast() ?: n
+fun f(l: MutableList<Char>): Any = l.removeLast() ?: "s"
+fun g(l: MutableList<Int>): Comparable<*> = l.removeLast() ?: 'c'
+fun h(l: MutableList<Int>): Long = l.removeLast()?.toLong() ?: 5L
+fun i(l: MutableList<Boolean>): Boolean? = l.removeLast() ?: null
+fun j(l: MutableList<UInt>): UInt? = l.removeLast() ?: null
+fun k(l: MutableList<Int>): Any? = l.removeLast()?.let { it + 1 }
+fun m(l: MutableList<Int>): Int = l.removeLast() ?: throw IllegalStateException()
+fun n(l: MutableList<Int>): Int { return l.removeLast() ?: return 3 }
+inline fun <T> id(f: () -> T): T = f()
+fun o(l: MutableList<Int>): Int? = id { l.removeLast() } ?: null
+fun p(l: MutableList<Int>): Int? = id { l.removeLast() ?: 3 }
+@Suppress("UNCHECKED_CAST") fun <T> nl() = arrayListOf<Any?>(null) as MutableList<T>
+fun t(n: String, f: () -> Any?) = println("$n " + try { f() } catch (e: Throwable) { e.javaClass.simpleName })
+fun main() {
+    t("a") { a(mutableListOf(123)) }; t("b") { b(mutableListOf(123)) }; t("c") { c(mutableListOf(123)) }; t("d") { d(mutableListOf(123)) }; t("e") { e(mutableListOf(123), 1) }
+    t("f") { f(mutableListOf('a')) }; t("g") { g(mutableListOf(1)) }; t("h") { h(mutableListOf(1)) }; t("i") { i(mutableListOf(true)) }; t("j") { j(mutableListOf(1u)) }; t("k") { k(mutableListOf(1)) }
+    t("m") { m(mutableListOf(1)) }; t("n") { n(mutableListOf(1)) }; t("o") { o(mutableListOf(1)) }; t("p") { p(mutableListOf(1)) }
+    t("aN") { a(nl()) }; t("bN") { b(nl()) }; t("cN") { c(nl()) }; t("dN") { d(nl()) }; t("eN") { e(nl(), 1) }; t("fN") { f(nl()) }; t("gN") { g(nl()) }; t("hN") { h(nl()) }; t("iN") { i(nl()) }; t("jN") { j(nl()) }
+    t("kN") { k(nl()) }; t("mN") { m(nl()) }; t("nN") { n(nl()) }; t("pN") { p(nl()) }
+}
+// CASE: a box is compared as it is
+@Suppress("UNCHECKED_CAST") fun <T> of(x: Any?) = arrayListOf<Any?>(x, x) as MutableList<T>
+fun t(n: String, f: () -> Any?) = println("$n " + try { f() } catch (e: Throwable) { e.javaClass.simpleName })
+fun main() {
+    val n: Int? = null; val i: Int? = 1; val ln: Long? = null; val cn: Char? = null; val a: Any? = null; val d: Double? = null; val u: UInt? = null
+    for (x in listOf(null, "wrong", 1)) {
+        println(x)
+        t("eq1") { of<Int>(x).removeFirst() == 1 }; t("1eq") { 1 == of<Int>(x).removeFirst() }; t("both") { of<Int>(x).removeFirst() == of<Int>(x).removeLast() }
+        t("eqN") { of<Int>(x).removeFirst() == n }; t("Neq") { n == of<Int>(x).removeFirst() }; t("eqI") { of<Int>(x).removeFirst() == i }; t("Ieq") { i == of<Int>(x).removeFirst() }
+        t("neN") { of<Int>(x).removeFirst() != n }; t("Nne") { n != of<Int>(x).removeFirst() }
+        t("Leq") { ln == of<Long>(x).removeFirst() }; t("eqL") { of<Long>(x).removeFirst() == ln }; t("Ceq") { cn == of<Char>(x).removeFirst() }; t("eqC") { of<Char>(x).removeFirst() == cn }
+        t("Deq") { d == of<Double>(x).removeFirst() }; t("eqD") { of<Double>(x).removeFirst() == d }; t("eqD1") { of<Double>(x).removeFirst() == 1.0 }; t("D1eq") { 1.0 == of<Double>(x).removeFirst() }
+        t("Aeq") { a == of<Int>(x).removeFirst() }; t("eqA") { of<Int>(x).removeFirst() == a }; t("eqNull") { of<Int>(x).removeFirst() == null }; t("Nulleq") { null == of<Int>(x).removeFirst() }
+        t("Ueq") { u == of<UInt>(x).removeFirst() }; t("eqU") { of<UInt>(x).removeFirst() == u }; t("eqU1") { of<UInt>(x).removeFirst() == 1u }
+        t("idN") { of<Int>(x).removeFirst() === n }; t("Nid") { n === of<Int>(x).removeFirst() }
+        t("eqS") { of<Short>(x).removeFirst() == 1.toShort() }; t("Seq") { 1.toShort() == of<Short>(x).removeFirst() }
+        t("if") { if (of<Int>(x).removeFirst() == 1) "y" else "n" }; t("bang") { of<Int>(x).removeFirst()!! == 1 }; t("bool") { of<Boolean>(x).removeFirst() == true }
+        t("str") { of<String>(x).removeFirst() == "wrong" }; t("strR") { "wrong" == of<String>(x).removeFirst() }; t("safe") { of<Int>(x).removeFirst()?.plus(1) }; t("safeEq") { of<Int>(x).removeFirst()?.plus(1) == 2 }
+        t("elvis") { of<Int>(x).removeFirst() ?: 5 }; t("elvisA") { of<Int>(x).removeFirst() ?: "s" }; t("elvisS") { of<String>(x).removeFirst() ?: "s" }
+    }
+}
+// CASE: a box at the end of a branch
+@Suppress("UNCHECKED_CAST") fun <T> of(x: Any?) = arrayListOf<Any?>(x, x) as MutableList<T>
+fun t(n: String, f: () -> Any?) = println("$n " + try { f() } catch (e: Throwable) { e.javaClass.simpleName })
+fun take(x: Any?) = x
+fun takeA(x: Any) = x
+fun takeN(x: Int?) = x
+fun main() {
+    val b = true
+    for (x in listOf(null, "wrong", 1)) {
+        println(x)
+        t("any?") { val y: Any? = if (b) of<Int>(x).removeFirst() else 1; y }; t("any") { val y: Any = if (b) of<Int>(x).removeFirst() else 1; y }; t("int?") { val y: Int? = if (b) of<Int>(x).removeFirst() else 1; y }
+        t("num") { val y: Number? = if (b) of<Int>(x).removeFirst() else 1; y }; t("cmp") { val y: Comparable<Int>? = if (b) of<Int>(x).removeFirst() else 1; y }
+        t("when") { val y: Any? = when { b -> of<Int>(x).removeFirst(); else -> 1 }; y }; t("try") { val y: Any? = try { of<Int>(x).removeFirst() } catch (e: IllegalStateException) { 1 }; y }
+        t("take") { take(if (b) of<Int>(x).removeFirst() else 1) }; t("takeA") { takeA(if (b) of<Int>(x).removeFirst() else 1) }; t("takeN") { takeN(if (b) of<Int>(x).removeFirst() else 1) }
+        t("uint") { val y: Any? = if (b) of<UInt>(x).removeFirst() else 1u; y }; t("uint?") { val y: UInt? = if (b) of<UInt>(x).removeFirst() else 1u; y }
+        t("lam") { if (b) of<Int>(x).removeFirst() else 1 }; t("nest") { val y: Any? = if (b) { if (b) of<Int>(x).removeFirst() else 2 } else 1; y }; t("mixed") { val y: Any? = if (b) of<Int>(x).removeFirst() else "z"; y }
+        t("long") { val y: Any? = if (b) of<Long>(x).removeFirst() else 1L; y }; t("bool") { val y: Any? = if (b) of<Boolean>(x).removeFirst() else false; y }; t("str") { "${if (b) of<Int>(x).removeFirst() else 1}" }
+        t("one") { val y: Any? = of<Int>(x).removeFirst(); y }; t("oneA") { val y: Any = of<Int>(x).removeFirst(); y }; t("oneT") { take(of<Int>(x).removeFirst()) }; t("list") { listOf(if (b) of<Int>(x).removeFirst() else 1) }
+        t("elvis") { val y: Any? = null as Int? ?: of<Int>(x).removeFirst(); y }; t("thr") { val y: Any? = if (b) of<Int>(x).removeFirst() else throw Error(); y }
+    }
+}
+// CASE: a box that nothing takes is checked where kotlinc checks it
+@Suppress("UNCHECKED_CAST") fun <T> of(x: Any?) = arrayListOf<Any?>(x, x) as MutableList<T>
+fun t(n: String, f: () -> Unit) = println("$n " + try { f(); "ok" } catch (e: Throwable) { e.javaClass.simpleName })
+fun main() {
+    val b = true
+    for (x in listOf(null, listOf(1), 7)) {
+        println(x)
+        t("Int alone") { of<Int>(x).removeLast() }; t("Int if") { if (b) of<Int>(x).removeLast() else println() }; t("Int same") { if (b) of<Int>(x).removeLast() else 7 }; t("Int long") { if (b) of<Int>(x).removeLast() else 5L }
+        t("Int nestU") { if (b) { if (b) of<Int>(x).removeLast() else println() } else println() }; t("Int nest") { if (b) { if (b) of<Int>(x).removeLast() else 7 } else 7 }; t("Int mix") { if (b) { if (b) of<Int>(x).removeLast() else 7 } else listOf(1) }; t("Int try") { if (b) try { of<Int>(x).removeLast() } finally { } else 7 }
+        t("UInt alone") { of<UInt>(x).removeLast() }; t("UInt if") { if (b) of<UInt>(x).removeLast() else println() }; t("UInt same") { if (b) of<UInt>(x).removeLast() else 7u }; t("UInt long") { if (b) of<UInt>(x).removeLast() else 5L }
+        t("UInt nestU") { if (b) { if (b) of<UInt>(x).removeLast() else println() } else println() }; t("UInt nest") { if (b) { if (b) of<UInt>(x).removeLast() else 7u } else 7u }; t("UInt mix") { if (b) { if (b) of<UInt>(x).removeLast() else 7u } else listOf(1) }; t("UInt try") { if (b) try { of<UInt>(x).removeLast() } finally { } else 7u }; t("UInt nestL") { if (b) { if (b) of<UInt>(x).removeLast() else 5L } else 5L }; t("UInt right") { if (!b) 5L else of<UInt>(x).removeLast() }
+        t("Double alone") { of<Double>(x).removeLast() }; t("Double if") { if (b) of<Double>(x).removeLast() else println() }; t("Double same") { if (b) of<Double>(x).removeLast() else 7.0 }; t("Double long") { if (b) of<Double>(x).removeLast() else 5L }
+        t("Double nestU") { if (b) { if (b) of<Double>(x).removeLast() else println() } else println() }; t("Double nest") { if (b) { if (b) of<Double>(x).removeLast() else 7.0 } else 7.0 }; t("Double mix") { if (b) { if (b) of<Double>(x).removeLast() else 7.0 } else listOf(1) }; t("Double try") { if (b) try { of<Double>(x).removeLast() } finally { } else 7.0 }
+        t("Boolean alone") { of<Boolean>(x).removeLast() }; t("Boolean if") { if (b) of<Boolean>(x).removeLast() else println() }; t("Boolean same") { if (b) of<Boolean>(x).removeLast() else true }; t("Boolean long") { if (b) of<Boolean>(x).removeLast() else 5L }
+        t("Boolean nestU") { if (b) { if (b) of<Boolean>(x).removeLast() else println() } else println() }; t("Boolean nest") { if (b) { if (b) of<Boolean>(x).removeLast() else true } else true }; t("Boolean mix") { if (b) { if (b) of<Boolean>(x).removeLast() else true } else listOf(1) }; t("Boolean try") { if (b) try { of<Boolean>(x).removeLast() } finally { } else true }
+    }
+}

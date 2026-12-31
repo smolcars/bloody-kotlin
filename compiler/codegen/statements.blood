@@ -34,7 +34,7 @@ pub fn GenPtr.block(g: codegen.GenPtr, b: syntax.BlockPtr, want: types.Type, val
                 is_pushed = true
                 break
             }
-            if !value && g.drop_checked_call(last.get().x, b.get().t, want.kind != .Invalid) { break }
+            if !value && g.drop_checked_call(last.get().x, b.get().t, want) { break }
         }
         g.stmt(s)
     }
@@ -52,17 +52,21 @@ priv fn has_no_value(x: syntax.Node) -> bool needs { arena.Memory } {
     }
 }
 
-/// Writes the call or nested branches `x` at the end of a block of type `of_block` whose value isn't used, if kotlinc checks or casts its value all the same, as one that Java gives for a type that isn't nullable, or a generic call whose type another branch gave (see complete_branches). `is_named` is whether the check names the expression. Returns whether it wrote the expression.
-priv fn GenPtr.drop_checked_call(g: codegen.GenPtr, x: syntax.Node, of_block: types.Type, is_named: bool) -> bool needs { arena.Memory } {
+/// Writes the call or nested branches `x` at the end of a block of type `of_block` whose value isn't used, if kotlinc checks or casts its value all the same, as one that Java gives for a type that isn't nullable, or a generic call whose type another branch gave (see complete_branches). `joined` is the type of all branches if `x` ends one, or none if the check doesn't name the expression. Returns whether it wrote the expression.
+priv fn GenPtr.drop_checked_call(g: codegen.GenPtr, x: syntax.Node, of_block: types.Type, joined: types.Type) -> bool needs { arena.Memory } {
     if has_branches(x) {
         if of_block.kind is .Invalid | .Unit | .Nothing { return false }
         if of_block.is_platform && of_block.kind != .Null || of_block.kind == .Null && !of_block.is_platform { return false }
         let own = type_of(x)
         let target = if of_block.kind == .Null {
             types.NULL_TYPE
-        } else if ends_in_box(x) {
-            // Nothing reads the number, so its box isn't checked. Beside values of other types it isn't cast either.
-            if of_block.kind == .Any { return false }
+        } else if !types.unboxed(own) && ends_in_box(x) {
+            // Nothing reads the number, so its box isn't checked. Beside values of other types each branch is one that isn't used.
+            if !own.non_null().is_primitive() {
+                if own.kind != .Class { return false }
+                g.drop_expression(x, own)
+                return true
+            }
             of_block.nullable()
         } else if (own.is_primitive() || types.unboxed(own)) && !own.is_platform && of_block.is_nullable && types.Type.same(of_block.non_null(), own) {
             own
@@ -85,20 +89,23 @@ priv fn GenPtr.drop_checked_call(g: codegen.GenPtr, x: syntax.Node, of_block: ty
         g.pop(t)
         return true
     }
-    let is_box = is_boxed_result(x)
+    // kotlinc opens the box of a value class, unless values of other types are beside it.
+    let is_box = is_boxed_result(x) && (t.is_primitive() || !types.Type.same(of_block.non_null(), t))
     let is_primitive = of_block.kind == .Any && !of_block.is_nullable && t.is_primitive() && !is_box
     let is_from_java = t.is_platform && !of_block.is_platform && of_block.kind != .Unit && of_block.kind != .Invalid && !types.may_be_null(of_block)
     let is_erased_cast = !(of_block.kind is .Invalid | .Unit | .Nothing | .Null) && !of_block.is_platform && types.may_be_null(of_block) && !(t.is_platform && of_block.kind == .Class && of_block.class == .Some(types.UNIT_OBJECT))
-    if !is_primitive && !is_from_java && !is_erased_cast { return false }
+    // Beside those it casts the box to the type of all, as `Comparable`.
+    let is_joined = is_boxed_result(x) && types.unboxed(t) && joined.kind == .Class
+    if !is_primitive && !is_from_java && !is_erased_cast && !is_joined { return false }
     g.expr(x)
     let uncast = g.uncast_erased()
     let left = t
     if g.is_reachable() {
-        if is_from_java || is_primitive && uncast is .Some(_) { g.check_null(x, is_named) }
+        if is_from_java || is_primitive && uncast is .Some(_) { g.check_null(x, joined.kind != .Invalid) }
         if t.kind == .Null {
             g.cast("java/lang/Void")
         } else if uncast is .Some(erased) {
-            left = if is_erased_cast && !t.is_primitive() || is_box { t.nullable() } else { t.non_null() }
+            left = if is_joined { joined.nullable() } else if is_erased_cast && !t.is_primitive() || is_box { t.nullable() } else { t.non_null() }
             g.cast_erased(erased, left)
             g.keep_cast()
         }
@@ -118,7 +125,7 @@ pub fn GenPtr.stmt(g: codegen.GenPtr, s: syntax.Node) needs { arena.Memory } {
 
 priv fn GenPtr.write_statement(g: codegen.GenPtr, s: syntax.Node) needs { arena.Memory } {
     match syntax.node(s) {
-        .ExprStmt(s) => g.drop_expression(s.get().x)
+        .ExprStmt(s) => g.drop_expression(s.get().x, types.UNIT_TYPE)
         .VarStmt(s) => g.local_variable(s)
         .Destructure(s) => { for each in s.get().stmts.view() { g.stmt(each.as_node()) } }
         .Assign(s) => g.assign(s)
@@ -150,11 +157,11 @@ priv fn GenPtr.retire_temporaries(g: codegen.GenPtr, s: syntax.Node, first: i64)
 }
 
 /// Writes an expression and drops its value.
-priv fn GenPtr.drop_expression(g: codegen.GenPtr, x: syntax.Node) needs { arena.Memory } {
+priv fn GenPtr.drop_expression(g: codegen.GenPtr, x: syntax.Node, joined: types.Type) needs { arena.Memory } {
     match syntax.node(x) {
-        .If(x) => { return g.if_statement(x) }
-        .When(x) => { return g.when(x, types.UNIT_TYPE, false) }
-        .Try(x) => { return g.r#try(x, types.UNIT_TYPE, false) }
+        .If(x) => { return g.if_statement(x, joined) }
+        .When(x) => { return g.when(x, joined, false) }
+        .Try(x) => { return g.r#try(x, joined, false) }
         .Unary(x) => {
             if x.get().op == syntax.INC || x.get().op == syntax.DEC {
                 // The checker makes `x++` with an operator function `x = x.inc()`.
@@ -188,14 +195,14 @@ priv fn GenPtr.drop_suspend_call(g: codegen.GenPtr, call: syntax.CallPtr) needs 
 }
 
 /// Writes an `if` whose value isn't used. Its branches are replace groups of Compose if the checker says so, and a missing `else` an empty one.
-priv fn GenPtr.if_statement(g: codegen.GenPtr, x: syntax.IfPtr) needs { arena.Memory } {
+priv fn GenPtr.if_statement(g: codegen.GenPtr, x: syntax.IfPtr, joined: types.Type) needs { arena.Memory } {
     let (otherwise, end) = (classfile.Label.new(), classfile.Label.new())
     g.cond(x.get().cond, otherwise, false)
-    g.grouped(x.get().groups, g.site_key(x.get().expr_base.p, arena.text("if"), 0), { => g.block(x.get().then, types.UNIT_TYPE, false) })
+    g.grouped(x.get().groups, g.site_key(x.get().expr_base.p, arena.text("if"), 0), { => g.block(x.get().then, joined, false) })
     if x.get().otherwise.is_none() && !x.get().groups { return g.place(otherwise) }
     g.branch(jvm.GOTO, end)
     g.place(otherwise)
-    g.grouped(x.get().groups, g.site_key(x.get().expr_base.p, arena.text("if"), 1), { => if x.get().otherwise is .Some(other) { g.block(other, types.UNIT_TYPE, false) } })
+    g.grouped(x.get().groups, g.site_key(x.get().expr_base.p, arena.text("if"), 1), { => if x.get().otherwise is .Some(other) { g.block(other, joined, false) } })
     g.place(end)
 }
 

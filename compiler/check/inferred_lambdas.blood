@@ -101,6 +101,7 @@ fn CheckerPtr.undo_bodies(c: CheckerPtr, sys: check.SystemPtr, before: BeforeBod
 
 /// Drops the bodies of the lambdas in `sys` that left a call that they return by label open, as the inference didn't solve the call with it. The next check types what they return alone. Whether there are some.
 /// The faults of an open call are often of a kind that the older rules don't report: they would take a `C(null)` beside a `C<String>`. They stay closed, so that nested lambdas don't double the work at each level.
+/// `close_branched_returns` comes before it.
 fn CheckerPtr.close_returns(c: CheckerPtr, sys: check.SystemPtr) -> bool needs { arena.Memory } {
     // The calls around these are solved once more with their own returns open.
     if c.close_waiting_returns(sys) { return true }
@@ -115,6 +116,45 @@ fn CheckerPtr.close_returns(c: CheckerPtr, sys: check.SystemPtr) -> bool needs {
         found = true
     }
     found
+}
+
+/// Whether a lambda in `read` returned a branch or a call that passes a lambda and left that open.
+fn CheckerPtr.left_branched_open(c: CheckerPtr, read: BranchReading) -> bool needs { arena.Memory } { read.lambdas.any({ open => c.has_open_branched(open.l) }) }
+
+/// Whether the inference checked the body of `l`, and left such a value open or a call that waits beside one.
+priv fn CheckerPtr.has_open_branched(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    let notes = c.call_notes().get()
+    if notes.beside_branched.find(l) is .Some(around) && !notes.closed_branched.has(around) { return true }
+    notes.bodies.find(l) is .Some(body) && body.open_returns && c.returns_branched(l)
+}
+
+/// Has the lambdas in `sys`, and those in them, type the branches and the calls that pass lambdas alone that they return by label, if one of `sys` left such a value open or waited beside one. The next check of the bodies is as if these never had waited. Whether there are some.
+fn CheckerPtr.close_branched_returns(c: CheckerPtr, sys: check.SystemPtr) -> bool needs { arena.Memory } {
+    let notes = c.call_notes().get()
+    if !sys.get().lambdas.any_match({ pending => c.has_open_branched(pending.l) }) { return false }
+    let found: Vec<syntax.LambdaPtr> = []
+    let closed: Vec<syntax.LambdaPtr> = []
+    for pending in sys.get().lambdas.view() {
+        let count = closed.len()
+        if notes.beside_branched.find(pending.l) is .Some(around) { closed.push(around) }
+        syntax.inspect(.Some(pending.l.as_node()), { part =>
+            if syntax.node(part) is .Lambda(l) && c.returns_branched(l) { closed.push(l) }
+            true
+        })
+        if closed.len() > count { found.push(pending.l) }
+    }
+    for l in closed { notes.closed_branched.set(l, true) }
+    for l in found {
+        // What was kept open there is so once more if the next check says it.
+        syntax.inspect(syntax.BlockPtr.node_of(l.get().body), { part =>
+            if notes.kept.get(part) { notes.kept.remove(part) }
+            true
+        })
+        notes.bodies.remove(l)
+        notes.inferred.remove(l)
+        c.get().checked_lambdas.remove(l)
+    }
+    true
 }
 
 /// Has the calls at the end of the lambdas in `sys` no longer wait for what their own lambdas return by label (see `waits_for_return`). The next check of the bodies leaves those to the older rules. Whether there are some.
@@ -268,7 +308,14 @@ fn CheckerPtr.answer_bodies(c: CheckerPtr, mut v: infer.Solver, call: infer.Call
         let first = v.system.faults().len()
         v.answer(call, move body)
         let end = v.system.faults().len()
-        if end > first && read.lambdas.find({ open => open.lambda == lambda }) is .Some(open) { read.results.push((first, end, open.l)) }
+        if end > first && read.lambdas.find({ open => open.lambda == lambda }) is .Some(open) {
+            let x = check.last_expr(open.l.get().body)
+            if v.wrong_return(lambda) is .Some(i) {
+                let returned = [jump for jump in returns_of(open.l) if jump.get().x.is_some()]
+                if i < returned.len() { x = returned[i].get().x }
+            }
+            read.results.push(WrongResult { first, end, l: open.l, at: if x is .Some(x) { syntax.start_pos(x) } else { check.result_pos(open.l) } })
+        }
     }
 }
 
@@ -514,7 +561,66 @@ fn CheckerPtr.waits_with_tail(c: CheckerPtr, x: syntax.CallPtr, sink: check.Syst
 
 /// Whether the call that takes `l` waits with the lambda around it for what `l` returns by label: the `Cell("q")` of `make { later { return@later Cell("q") } }`.
 fn CheckerPtr.waits_for_return(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
-    !c.in_builder() && c.shared_run().is_none() && !c.call_notes().get().closed_tails.has(l) && check.returns_open_call(l)
+    !c.in_builder() && c.shared_run().is_none() && !c.call_notes().get().closed_tails.has(l) && c.returns_open_call(l)
+}
+
+/// Whether `l`, or a lambda that the call at its end takes, returns a call by its label that is inferred with the results of that lambda: `{ later { return@later Cell("q") } }`
+priv fn CheckerPtr.returns_open_call(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    if !l.get().anon && (check.has_return(l, { value => value is .Some(value) && syntax.node(value) is .Call(_) && !passes_lambdas(value) }) || c.returns_branched(l)) && !check.left_bare(l) { return true }
+    syntax.node(check.last_expr(l.get().body)) is .Call(call) && call.get().args.any_match({ a => syntax.node(a) is .Lambda(inner) && c.returns_open_call(inner) })
+}
+
+/// Whether `l` returns calls by its label that branches end in or that pass lambdas, and these can wait with the call around it.
+priv fn CheckerPtr.returns_branched(c: CheckerPtr, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    !c.call_notes().get().closed_branched.has(l) && check.has_return(l, { value => value is .Some(value) && is_branched(value) && calls_to_open(value).is_some() })
+}
+
+/// Whether the call at the end of the innermost lambda waits, so that all of the results are open, as that lambda or one that ends with the call of it returns branches or calls that pass lambdas by label:
+/// the `inner` of `make outer@{ if (b) return@outer (a ?: C(1)); inner { x ?: C("s") } }`.
+fn CheckerPtr.waits_beside_branched(c: CheckerPtr) -> bool needs { arena.Memory } {
+    if c.in_builder() || c.shared_run().is_some() { return false }
+    let lambdas = c.get().state.lambdas
+    let i = lambdas.len() - 1
+    while i >= c.get().state.first_lambda {
+        let l = lambdas.at(i)
+        if c.returns_branched(l) && !check.left_bare(l) {
+            c.call_notes().get().beside_branched.set(lambdas.at(lambdas.len() - 1), l)
+            return true
+        }
+        if i == c.get().state.first_lambda { return false }
+        let is_end = values_of(lambdas.at(i - 1)).any({ end => syntax.node(end) is .Call(call) && call.get().args.any_match({ argument => check.uncheck(argument) == l.as_node() }) })
+        if !is_end { return false }
+        i -= 1
+    }
+    false
+}
+
+/// Whether branches or lambdas are in `x`, which decide its type.
+fn is_branched(x: syntax.Node) -> bool needs { arena.Memory } { check.own_branches(.Some(x)) || syntax.node(x) is .Call(_) && passes_lambdas(x) }
+
+/// The calls that are typed with `x`, if those that it ends in can wait.
+// shortcut: a `when` without an `else` is typed alone, also at the end of a lambda, until it's known to be exhaustive before its branches are checked. And only the older rules check the lambda of `later` in an `id(later { … })` that waits, so that is solved alone, until the inference takes that lambda too.
+priv fn calls_to_open(x: syntax.Node) -> Option<Vec<syntax.CallPtr>> needs { arena.Memory } {
+    let found: Vec<syntax.CallPtr> = []
+    if !calls_in(x, mut found, true) || found.is_empty() && operators_in(x).is_empty() { return .None }
+    let ends: Vec<syntax.Node> = []
+    collect_ends(x, mut ends)
+    let is_nested = ends.any({ end => syntax.node(end) is .Call(call) && call.get().args.any_match({ argument => !(syntax.node(check.uncheck(argument)) is .Lambda(_)) && passes_lambdas(argument) }) })
+    if is_nested { .None } else { .Some(found) }
+}
+
+/// Whether what `l` returns with `x` can wait for the other results. The calls that end its branches stay open then.
+fn CheckerPtr.keep_return_open(c: CheckerPtr, l: syntax.LambdaPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    if !is_branched(x) { return syntax.node(x) is .Call(_) }
+    let found = calls_to_open(x) ?? { return false }
+    if c.call_notes().get().closed_branched.has(l) || c.ends_in_member(x) || c.chooses_overload(found) { return false }
+    if syntax.node(x) is .Call(call) {
+        c.keep_open([call], true)
+    } else {
+        c.keep_open(found, true)
+        c.keep_operators_open(operators_in(x), true)
+    }
+    true
 }
 
 /// Whether the call of `sys` passes a lambda that says what a type variable inside its parameters is.

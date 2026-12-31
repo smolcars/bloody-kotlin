@@ -118,13 +118,18 @@ the body ends in, also those in the branches of its last expression, stay open a
 call. A call that `return@label` takes stays open too, also in an inline lambda inside: the `Cell("ok")`
 beside a `Cell<Any>(2)` is a `Cell<Any>`. Each one keeps its constraints for itself until the body that it
 returns from ends, as the code around it may be checked again. Only what its last check found counts.
-These are still typed alone: calls that pass lambdas, those in builders, those beside a `return@label` without a
-value, those in lambdas that only the old rules check, as in `make { id(later { return@later Cell("q") }) }`,
+A returned call that passes lambdas stays open as well, and so do the calls that end the branches of a returned `if`, `when`, `try` or `?:`.
+The last call of a lambda waits beside such a value, also that of a lambda whose call ends the one that returns it.
+These are still typed alone: those in builders, those beside a `return@label` without a
+value, those in lambdas that only the old rules check, as in `make { id(later { return@later Cell("q") }) }`, a returned `id(later { … })`, a `when` without an `else`,
+those in a delegate as `by lazy { … }`,
 and all that may have to do with a `@kotlin.internal.Exact`, as `infer` only reads it on a whole parameter type. It comes in with a
 source file that names it, which counts for the whole program, or with the metadata that a library's function, constructor or alias is read from.
 
 If the inference can't solve a call with the returned ones open, it takes that back and solves the call once more
-with those typed alone. What it finds wrong then is what is reported. The faults of open calls are often of a kind that is
+with those typed alone, first only the branches and the calls that pass lambdas. A `given(1) { if (c) return@given Cell<Int>(1); Cell("s") }`
+has a type alone, a `Cell<out …>`, which isn't what K2 has there. So what was wrong for sure with these open is reported if
+the old rules find nothing. Without such values it's what is wrong with all of them typed alone. The faults of open calls are often of a kind that is
 left to the old rules, and these would take a `Cell(null)` beside a `Cell<String>`. Such a lambda stays like that,
 so its body isn't checked twice each time the code around it is checked again.
 

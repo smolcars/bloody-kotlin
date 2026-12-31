@@ -85,6 +85,10 @@ struct CallNotes {
     closed_returns: arena.Table<syntax.LambdaPtr, bool>
     /// Those that it solves only if the calls at their ends don't wait for what is returned by label (see `close_waiting_returns`), and the lambdas of these calls
     closed_tails: arena.Table<syntax.LambdaPtr, bool>
+    /// Those that return branches and calls that pass lambdas typed alone, as the inference didn't solve the call around them with these open (see `close_branched_returns`)
+    closed_branched: arena.Table<syntax.LambdaPtr, bool>
+    /// The lambdas whose last call waits because the one that this gives, which is around it, returns such a value
+    beside_branched: arena.Table<syntax.LambdaPtr, syntax.LambdaPtr>
     /// The lambdas of the calls that it solved last
     inferred: arena.Table<syntax.LambdaPtr, InferredLambda>
     jdk: Option<JdkClasses> = .None
@@ -98,11 +102,12 @@ struct CallNotes {
 struct Misfit { call: syntax.CallPtr, ty: types.Type }
 
 /// What is wrong in a call: a `found` is no `wanted`, or a lambda has other parameters if there are none. For a `reference`, `is_among_others` says that it names several things.
-/// Or `no_input`, a type parameter annotated `@OnlyInputTypes`, is something else than what is given. `result_of` is the lambda that gives the `found`.
+/// `is_early` says that a call in it was typed before the inference knew what is around it.
+/// Or `no_input`, a type parameter annotated `@OnlyInputTypes`, is something else than what is given. `result_at` is where a lambda gives the `found`.
 @derive(Copy)
-struct CallFault { found: types.Type = types.INVALID_TYPE, wanted: types.Type = types.INVALID_TYPE, reference: Option<syntax.LambdaPtr> = .None, is_among_others: bool = false, errors: arena.Row<syntax.ErrorPtr> = arena.Row {}, no_input: Option<types.TypeParamSymPtr> = .None, result_of: Option<syntax.LambdaPtr> = .None }
+struct CallFault { found: types.Type = types.INVALID_TYPE, wanted: types.Type = types.INVALID_TYPE, reference: Option<syntax.LambdaPtr> = .None, is_among_others: bool = false, errors: arena.Row<syntax.ErrorPtr> = arena.Row {}, no_input: Option<types.TypeParamSymPtr> = .None, result_at: Option<syntax.Pos> = .None, is_early: bool = false }
 
-fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), captured: arena.Table.new(), origins: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), closed_returns: arena.Table.new(), closed_tails: arena.Table.new(), call_faults: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), class_shapes: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new(), result_bounds: arena.Table.new() } }
+fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), captured: arena.Table.new(), origins: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), closed_returns: arena.Table.new(), closed_tails: arena.Table.new(), closed_branched: arena.Table.new(), beside_branched: arena.Table.new(), call_faults: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), class_shapes: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new(), result_bounds: arena.Table.new() } }
 
 /// Whether the inference chose the function of `cd` among several for `x`. The arguments were checked before that, without the types of its parameters.
 fn CheckerPtr.is_inferred_choice(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr) -> bool needs { arena.Memory } {
@@ -258,7 +263,7 @@ fn CheckerPtr.enter_tree(c: CheckerPtr, sys: Option<check.SystemPtr>) -> Option<
 
 /// Whether the right side of an elvis that `x` is or has to its left is a name that only the
 /// type of the left side explains, as the enum entry in `color() ?: RED`.
-priv fn CheckerPtr.ends_in_member(c: CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+fn CheckerPtr.ends_in_member(c: CheckerPtr, x: syntax.Node) -> bool needs { arena.Memory } {
     let .Binary(b) = syntax.node(x) else { return false }
     if b.get().op != syntax.ELVIS { return false }
     c.csr_atom_arg(b.get().y) || c.ends_in_member(b.get().x)
@@ -480,9 +485,20 @@ priv fn CheckerPtr.solve_for(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     if found.is_some() { return found }
     // The lambda of the builder around it is checked again.
     if around is .Some(run) && run.get().is_lost { return .None }
-    let is_closed = is_last && c.close_returns(sys)
+    let was_open = is_last && c.close_branched_returns(sys)
+    let is_closed = was_open || is_last && c.close_returns(sys)
     if before is .Some(before) { c.undo_bodies(sys, before) }
-    if is_closed { return c.solve_for(x, cd, sys, want, true) }
+    if is_closed {
+        // What an operator expects can be a mere hint.
+        let fault: Option<CallFault> = if was_open && !c.is_operand(x) && !c.hinted(x.as_node()) { c.call_notes().get().call_faults.find(x) } else { .None }
+        let errors = c.get().diagnostics.errs.len()
+        let closed = c.solve_for(x, cd, sys, want, true)
+        if fault is .Some(fault) && !fault.is_early {
+            // A `given(1) { if (b) return@given C<Int>(1); C("s") }` has a type alone, but it isn't what the call around it needs. This one is of the types as they are, not of those alone.
+            if closed.is_none() { c.call_notes().get().call_faults.set(x, fault) } else if c.get().diagnostics.errs.len() == errors { c.report_certain(x.as_node(), fault) }
+        }
+        return closed
+    }
     if want.kind != .Invalid && !c.becomes_unit(x, cd) && open_result(cd).has_vars() && c.call_notes().get().call_faults.has(x) {
         // The type can be a hint of an operator: `run { "a" } in 0..2` for an `IntRange.contains(String)`. What is wrong with the call is wrong without it.
         let start = c.before_bodies(sys)
@@ -503,9 +519,15 @@ fn CheckerPtr.look_for_fault(c: CheckerPtr, x: syntax.CallPtr, cd: check.Candida
     let before = c.before_bodies(sys) ?? { return }
     if c.waits_for_older(sys) || c.in_older_builder() || c.call_notes().get().given_up.has(x) { return }
     let _ = c.solve_with(x, cd, sys, check.NO_WANT, true)
-    let is_closed = c.close_returns(sys)
+    let fault = c.call_notes().get().call_faults.find(x)
+    let was_open = c.close_branched_returns(sys)
+    let is_closed = was_open || c.close_returns(sys)
     c.undo_bodies(sys, before)
-    if is_closed { return c.look_for_fault(x, cd, sys) }
+    if is_closed {
+        c.look_for_fault(x, cd, sys)
+        if was_open && fault is .Some(fault) && !fault.is_early { c.call_notes().get().call_faults.set(x, fault) }
+        return
+    }
     // They take the bodies that were checked.
     for pending in sys.get().lambdas.view() { c.call_notes().get().given_up_lambdas.set(pending.l, true) }
 }
@@ -789,11 +811,16 @@ fn CheckerPtr.finish_tree(c: CheckerPtr, x: syntax.Node, sys: check.SystemPtr, t
             c.close_shared()
         }
         if found is .Some(found) { return found }
-        if before is .Some(before) && c.close_returns(sys) {
-            c.undo_bodies(sys, before)
-            return c.finish_tree(x, sys, t, errors)
-        }
         if fault.is_some() || read.errors.len() > 0 { certain = c.certain_fault(mut v, x, read) }
+        if before is .Some(before) {
+            let was_open = c.close_branched_returns(sys)
+            if was_open || c.close_returns(sys) {
+                c.undo_bodies(sys, before)
+                let closed = c.finish_tree(x, sys, t, errors)
+                if was_open && !read.has_early_types && certain is .Some(fault) && c.get().diagnostics.errs.len() == errors { c.report_certain(x, fault) }
+                return closed
+            }
+        }
         if before is .Some(before) { c.undo_bodies(sys, before) }
     }
     if c.call_notes().get().first_trees.find(x) is .Some(first) {
@@ -898,7 +925,7 @@ fn CheckerPtr.with_misfit(c: CheckerPtr, x: syntax.CallPtr, t: types.Type, error
 priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, read: BranchReading) needs { arena.Memory } {
     // The type parameters of a generated class have no bounds, so what it calls can look wrong. kotlinc doesn't check it either.
     if c.get().state.class is .Some(class) && syntax.node(class.get().decl) is .ClassDecl(d) && d.get().synthetic { return }
-    if c.certain_fault(mut v, x.as_node(), read) is .Some(fault) { c.call_notes().get().call_faults.set(x, fault) }
+    if c.certain_fault(mut v, x.as_node(), read) is .Some(fault) { c.call_notes().get().call_faults.set(x, CallFault { is_early: read.has_early_types, ..fault }) }
 }
 
 /// The first fault that `v` found in `x` that is one for sure.
@@ -907,14 +934,18 @@ priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.N
     let faults = v.system.faults().to_vec()
     if faults.is_empty() { return .None }
     // K2 lets more nulls through for Java than the inference does.
-    let sure = SureOf { nulls: !v.system.types.knows_flexible() && !has_other_null(x), numbers: !passes_lambdas(x), params: !v.system.types.knows_captured() }
+    let sure = SureOf { nulls: !v.system.types.knows_flexible() && !has_other_null(x), numbers: !passes_lambdas(x), final: !read.has_early_types && c.left_branched_open(read), params: !v.system.types.knows_captured() }
     for i in 0..faults.len() {
         let fault = faults[i]
         let (found, wanted) = (types.INVALID_TYPE, types.INVALID_TYPE)
-        let result_of: Option<syntax.LambdaPtr> = if read.results.find({ result => result.0 <= i && i < result.1 }) is .Some(result) { .Some(result.2) } else { .None }
+        let (lambda, result_at) = (Option<syntax.LambdaPtr>.None, Option<syntax.Pos>.None)
+        if read.results.find({ result => result.first <= i && i < result.end }) is .Some(result) {
+            lambda = .Some(result.l)
+            result_at = .Some(result.at)
+        }
         match fault {
             .Mismatch { lower, upper, .. } => {
-                if c.no_captured(mut v, lower, upper, SureOf { numbers: if result_of is .Some(l) { !c.gives_literal(l) } else { sure.numbers }, ..sure }, read) is .Some(misfit) {
+                if c.no_captured(mut v, lower, upper, SureOf { numbers: if lambda is .Some(l) { !c.gives_literal(l) } else { sure.numbers }, ..sure }, read) is .Some(misfit) {
                     found = misfit.found
                     wanted = misfit.wanted
                 } else {
@@ -936,7 +967,7 @@ priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.N
         }
         // The older rules say that they can't infer the type parameter of a typealias.
         if wanted.has({ part => part.is_param() && part.param().get().owner == .AliasHole }) { continue }
-        return .Some(CallFault { found, wanted, result_of })
+        return .Some(CallFault { found, wanted, result_at })
     }
     for open in read.references {
         let first: Option<CallFault> = .None
@@ -1059,13 +1090,13 @@ priv fn CheckerPtr.certain_mismatch(c: CheckerPtr, mut arena: infer.Types, lower
     } }
     let wanted = from_infer(c, mut arena, upper) ?? { return .None }
     let is_number = !is_literal && sure.numbers && types.Type.same(found, types.INT_TYPE) && wanted.is_nullable && [types.LONG_TYPE, types.SHORT_TYPE, types.BYTE_TYPE].any({ number => types.Type.same(wanted.non_null(), number) })
-    if is_number || c.never_fits(found, wanted, SureOf { numbers: sure.numbers || is_literal, ..sure }) { .Some((found, wanted)) } else { .None }
+    if is_number || c.never_fits(found, wanted, SureOf { numbers: sure.numbers || is_literal, final: sure.final && !is_literal, ..sure }) { .Some((found, wanted)) } else { .None }
 }
 
 /// What can be told of the types in a call: whether a null is one, whether an `Int` that isn't a literal is no `Long?`, as a call at the end of a lambda can
-/// give a literal, whether the type of the value is final, so that a number isn't one of another type, and whether its type parameters and `Nothing`s are what a value was compared with and not the bounds of a captured type
+/// give a literal, whether the type of the value is final, so that a number isn't one of another type, whether only an open literal has a type that isn't, and whether its type parameters and `Nothing`s are what a value was compared with and not the bounds of a captured type
 @derive(Copy)
-priv struct SureOf { nulls: bool, numbers: bool, exact: bool = false, params: bool }
+priv struct SureOf { nulls: bool, numbers: bool, exact: bool = false, final: bool = false, params: bool }
 
 fn passes_lambdas(x: syntax.Node) -> bool needs { arena.Memory } {
     let found = false
@@ -1104,7 +1135,7 @@ priv fn CheckerPtr.never_fits(c: CheckerPtr, found: types.Type, wanted: types.Ty
     let is_found_certain = is_certain_class(found) || found.is_func() && !found.is_platform && (sure.exact || check.is_builtin(wanted) || wanted.kind == .Class && check.is_kotlin_interface(wanted.class_symbol()))
     if !is_found_certain || !is_wanted_certain || c.subtype(found, wanted) || check.sam_interface(wanted) && c.func_view(found, -1).is_some() { return false }
     let number = wanted.non_null()
-    if !sure.exact && found.is_numeric() && (number.is_numeric() || check.is_unsigned_type(number) && !sure.numbers) || !sure.exact && check.is_unsigned_type(found) && check.is_unsigned_type(number) { return false }
+    if !sure.exact && !sure.final && found.is_numeric() && (number.is_numeric() || check.is_unsigned_type(number) && !sure.numbers) || !sure.exact && check.is_unsigned_type(found) && check.is_unsigned_type(number) { return false }
     if wanted.args.is_empty() { return true }
     let .Some(own) = c.as_super(found, wanted.class) else { return true }
     if own.args.len() != wanted.args.len() { return false }
@@ -1146,8 +1177,7 @@ priv fn CheckerPtr.report_certain(c: CheckerPtr, x: syntax.Node, fault: CallFaul
         let name = if fault.is_among_others { "NONE_APPLICABLE" } else { "INAPPLICABLE_CANDIDATE" }
         return c.report(r.get().name_p, name, "inapplicable candidate: ${check.ref_string(r).to_str()}, because ${why}")
     }
-    if fault.result_of is .Some(l) {
-        let at = if check.last_expr(l.get().body) is .Some(last) { syntax.start_pos(last) } else { check.result_pos(l) }
+    if fault.result_at is .Some(at) {
         return c.report(at, "RETURN_TYPE_MISMATCH", "type mismatch: inferred type is ${c.shown(fault.found)} but ${c.shown(fault.wanted)} was expected")
     }
     if fault.found.kind != .Invalid && fault.wanted.kind != .Invalid { return c.branch_mismatch(x, fault.found, fault.wanted) }

@@ -209,3 +209,105 @@ fun <T> elvis(x: T?): Int where T : Int, T : Comparable<Int>? = if (x is T) x ?:
 fun <T> branches(x: T?) where T : Long, T : Comparable<Long>? = when (x) { is T -> x?.toString() ?: "empty"; else -> "empty" }
 fun <T> impossible(x: T?) where T : Int, T : Comparable<Int>? = x is T && x !is T
 fun main() { println(listOf(plus<Int>(12), plus<Int>(null), last<Int>(12), last<Int>(null), elvis<Int>(12), elvis<Int>(null), branches<Long>(12L), branches<Long>(null), impossible<Int>(null))) }
+
+// CASE: a null of Java as a receiver, where something else tells the type argument
+// FILE: J.java
+public class J<E> { public E f; public static String str() { return null; } }
+// FILE: Main.kt
+class Box<T>
+fun <T> T.e(): Any? where T : CharSequence?, T : Comparable<T> = "e$this"
+fun <T> T.l(y: List<T>): Any? where T : CharSequence?, T : Comparable<T> = "$this$y"
+fun <T> T.box(): Box<T> where T : CharSequence?, T : Comparable<T> = Box()
+context(b: Box<T>) fun <T> T.c(): Any? where T : CharSequence?, T : Comparable<T> = "c$this"
+context(b: Box<T>) val <T> T.p: Any? where T : CharSequence?, T : Comparable<T> get() = "p$this"
+operator fun <T> T.plus(y: T): Any? where T : CharSequence?, T : Comparable<T> = "$this$y"
+
+inline fun <T> T.i(): Any? where T : CharSequence?, T : Comparable<T> = "i$this"
+private fun <T> T.y(y: T?): Any? where T : CharSequence?, T : Comparable<T> = "$this$y"
+private fun <T, U> T.w(y: U): Any? where T : CharSequence?, T : Comparable<T> = "$this$y"
+private operator fun <T> T.not(): Any? where T : CharSequence?, T : Comparable<T> = "!$this"
+
+class C<T>(val c: T) where T : CharSequence?, T : Comparable<T> {
+    fun T.e() = "e$this"
+    val T.p get() = "p$this"
+}
+
+inline fun t(n: String, f: () -> Any?) = println(n + try { f() } catch (e: NullPointerException) { "NPE" })
+
+fun main() {
+    t("written ") { J.str().e<String>() }
+    t("list ") { J.str().l(listOf("a")) }
+    t("result ") { val b: Box<String> = J.str().box(); b === b }
+    t("context ") { with(Box<String>()) { J.str().c() } }
+    t("property with a context ") { with(Box<String>()) { J.str().p } }
+    t("operator ") { J.str() + "a" }
+    t("inline ") { J.str().i() }
+    t("written inline ") { J<String>().f.i<String>() }
+    t("private ") { J.str().y("a") }
+    t("private and null ") { J.str().y(null) }
+    t("other argument ") { J.str().w("a") }
+    t("private operator ") { !J.str() }
+    t("member ") { C("c").run { J.str().e() } }
+    t("member property ") { C("c").run { J.str().p } }
+}
+
+// CASE: a null of a declared `T & Any` through classes, functions and arguments
+// FILE: Main.kt
+@Suppress("UNCHECKED_CAST")
+open class P<B> {
+    val v: B get() = null as B
+    val l: List<B> get() = listOf(v)
+    val f: () -> B get() = { v }
+    fun m(): B = v
+    inner class In { val v: B = this@P.v }
+}
+open class N<A> : P<A & Any>() { val ps: List<P<A & Any>> get() = listOf(this) }
+class C<T> : N<T>() where T : CharSequence?, T : Comparable<T> {
+    fun test() = listOf(v is T, l[0] is T, m() is T, f() is T, this.v is T, super.v is T)
+}
+class W<B>(p: P<B>) { val v: B = p.v }
+fun <B> P<B>.x(): B = v
+fun <B> P<B>.first(p: P<B>): B = v
+fun <B> of(p: P<B>): B = p.v
+fun <B> ofFirst(p: P<B>, q: P<B>): B = p.v
+fun <B> ofAll(vararg p: P<B>): B = p[0].v
+fun <B> ofNested(l: List<P<B>>): B = l[0].v
+fun <B, Q : P<B>> ofBound(q: Q): B = q.v
+fun <X> id(x: X): X = x
+fun <X, B> second(p: P<B>, x: X): X = x
+
+fun <T> f(n: N<T>, c: C<T>, p: P<T>, a: Array<N<T>>): Any? where T : CharSequence?, T : Comparable<T> {
+    val w = W(n)
+    val v = n.v
+    return listOf(
+        listOf(n.v is T, n.v !is T, when (n.v) { is T -> "y"; else -> "n" }),
+        listOf(n.f() is T, n.m() is T, n.l[0] is T, n.In().v is T, N<T>().v is T, c.v is T),
+        listOf(n.x() is T, of(n) is T, W(n).v is T, id(n).v is T, a[0].v is T, listOf(n)[0].v is T, Pair(n, 1).first.v is T),
+        listOf(ofFirst(n, p) is T, ofFirst(q = p, p = n) is T, n.first(p) is T, ofAll(n) is T, ofNested(n.ps) is T, ofBound(n) is T),
+        listOf(p.v is T, w.v is T, v is T, second(n, v) is T, run { n.v } is T),
+    )
+}
+
+fun main() = println(listOf(f<String>(N(), C(), P(), arrayOf(N())), C<String>().test()))
+
+// CASE: `add` through a class of Java that extends `AbstractMutableList`
+// FILE: J.java
+public class J<E> extends kotlin.collections.AbstractMutableList<E> {
+    public static String str() { return null; }
+    public E get(int i) { return null; }
+    public E set(int i, E x) { return null; }
+    public void add(int i, E x) { System.out.println("added " + x); }
+    public E removeAt(int i) { return null; }
+    public int getSize() { return 0; }
+}
+// FILE: Main.kt
+class K<T> : J<T>()
+
+inline fun t(n: String, f: () -> Any?) = println(n + try { f() } catch (e: NullPointerException) { "NPE" })
+
+fun main() {
+    val a: AbstractMutableList<String> = K<String>()
+    t("Java ") { J<String>().add(J.str()) }
+    t("Kotlin below Java ") { K<String>().add(J.str()) }
+    t("AbstractMutableList ") { a.add(J.str()) }
+}

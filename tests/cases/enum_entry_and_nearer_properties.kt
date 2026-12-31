@@ -237,15 +237,21 @@ enum class E : Box<Int> { A, B;
     class N : Box<Int> { companion object { val B = "n" }; context(x: C<String>, y: C<Int>) fun f() = B + D }
 }
 fun main() { context(C("s"), C(2)) { println(E.A.f()); println(E.N().f()); println(E.N().D) } }
+// CASE: context parameters with type parameters of the class
+interface C<T>; class X<T> : C<T>; class Y<T> : C<T>
+enum class E { A, B; class N<T> { context(c: C<T>) val B: String get() = "n"; context(x: X<T>, y: Y<T>) fun two() = B; context(x: X<T>) fun one() = B } }
+fun main() { context(X<String>()) { println(E.N<String>().one()); context(Y<String>()) { println(E.N<String>().two()) } } }
 // CASE: private properties beside others of one name in a companion block
 // OPTIONS: -Xcompanion-blocks-and-extensions
 class C
 open class M { companion { val B: String get() = "public"; context(c: C) private val B: String get() = "private" } }
 class O { companion { context(c: C) val B: String get() = "public"; private val B: String get() = "private" } }
+open class P { companion { context(c: C) private val B: String get() = "private"; val B: String get() = "public" } }
 companion val O.B: String get() = "extension"
-enum class E { A, B; class N : M() { context(c: C) fun f() = B } }
+@get:JvmName("ofP") companion val P.B: String get() = "extension"
+enum class E { A, B; class N : M() { context(c: C) fun f() = B }; class Q : P() { fun f() = B } }
 context(c: C) fun g() = M.B
-fun main() { context(C()) { println(E.N().f()); println(g()) }; println(O.B) }
+fun main() { context(C()) { println(E.N().f()); println(g()) }; println(O.B); println(E.Q().f()); println(P.B) }
 // CASE: a companion extension of the enum with the name of an entry
 // OPTIONS: -Xcompanion-blocks-and-extensions
 fun t(x: String) = "String"; fun t(x: Any) = "Any"

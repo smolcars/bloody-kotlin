@@ -91,7 +91,7 @@ fn direct_lambda(x: syntax.CallPtr) -> Option<syntax.LambdaPtr> needs { arena.Me
 /// Copies the body of a lambda literal invoked directly in place, as `{ ... }()`.
 fn GenPtr.call_direct_lambda(g: codegen.GenPtr, x: syntax.CallPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
     let start = g.start_scope()
-    g.store_arguments(x, l)
+    g.store_arguments(x, l, true)
     for p in l.param_syms().first(x.get().args.len()).view() { g.named(p) }
     let spilled = g.spill_stack()
     g.decided(l, true, { => g.copy_lambda_body(l, arena.Row<i64> {}, .None) })
@@ -113,7 +113,7 @@ fn GenPtr.call_inlined(g: codegen.GenPtr, x: syntax.CallPtr, called: PassedLambd
     let l = called.lambda
     let start = g.start_scope()
     let flags = g.parameter_flags(x, l)
-    g.store_arguments(x, l)
+    g.store_arguments(x, l, false)
     // A lambda that was passed on is code of the caller of another copy.
     let copy = called.copy.get().owners.find(l) ?? called.copy
     let flag_scope: Option<codegen.FlagScopePtr> = if g.is_in_copy(copy) { copy.get().r#scope } else { .None }
@@ -156,41 +156,74 @@ fn GenPtr.store_flags(g: codegen.GenPtr, count: i64) -> arena.Row<i64> needs { a
     flags
 }
 
-/// Evaluates the arguments of the call `x` into the locals of the lambda's parameters. What an unchecked cast made a `Unit` or `Nothing` fails once all are
-/// there, as with kotlinc, also if nothing reads it.
-priv fn GenPtr.store_arguments(g: codegen.GenPtr, x: syntax.CallPtr, l: syntax.LambdaPtr) needs { arena.Memory } {
+/// An argument that waits on the stack as an object of type `erased`. Its own type is `own`. The parameter has type `t` and the local `slot`.
+@derive(Copy)
+priv struct WaitingArgument {
+    erased: types.Type,
+    own: types.Type,
+    t: types.Type,
+    slot: i64,
+}
+
+/// Evaluates the arguments of the call `x` into the locals of the lambda's parameters. As with kotlinc, those from generic code are cast and unboxed once all are
+/// there, from the last one on, but for a lambda that is called in place each is before the next one. So is what an unchecked cast made a `Unit` or `Nothing`,
+/// also if nothing reads it.
+priv fn GenPtr.store_arguments(g: codegen.GenPtr, x: syntax.CallPtr, l: syntax.LambdaPtr, in_place: bool) needs { arena.Memory } {
     let (params, arguments) = (l.param_syms().view(), x.get().args.view())
+    let any = types.Type.nullable(types.ANY_TYPE)
     let slots = Vec<i64>.new()
-    let units: Vec<i64> = []
-    let nothings: Vec<(i64, i64)> = []
+    let waiting: Vec<WaitingArgument> = []
     for i in 0..arguments.len() {
         let (t, own) = (params[i].get().type, type_of(arguments[i]))
         let slot = g.new_local(desc(t).view())
         slots.push(slot)
-        if t.kind == .Unit && size(own) > 0 {
-            // A `T` of the copied function, or a number or value class after a smart cast of one.
-            g.own_expr_as(arguments[i], types.Type.nullable(types.ANY_TYPE))
-            units.push(g.keep("Ljava/lang/Object;"))
+        // A `T` of the copied function, or a number or value class after a smart cast of one.
+        let is_unit = t.kind == .Unit && size(own) > 0
+        let is_null = (t.kind == .Null || own.kind == .Null) && !(syntax.node(arguments[i]) is .NullLit(_))
+        let erased = any
+        if is_unit || is_null || t.kind == .Nothing {
+            g.own_expr_as(arguments[i], any)
+            if !is_unit { g.check_platform_as(arguments[i], t, any) }
+        } else {
+            g.own_expr_as(arguments[i], t)
+            let held: Option<types.Type> = if in_place { .None } else { g.uncast_erased() }
+            let .Some(object) = held else {
+                if size(t) > 0 { g.store_cast(own, t, slot) }
+                continue
+            }
+            erased = object
+        }
+        let argument = WaitingArgument { erased, own, t, slot }
+        if !in_place {
+            waiting.push(argument)
             continue
         }
-        if t.kind == .Nothing || t.kind == .Null && !(syntax.node(arguments[i]) is .NullLit(_)) {
-            let object = types.Type.nullable(types.ANY_TYPE)
-            g.own_expr_as(arguments[i], object)
-            g.check_platform_as(arguments[i], t, object)
-            nothings.push((g.keep("Ljava/lang/Object;"), slot))
-            continue
-        }
-        g.own_expr_as(arguments[i], t)
-        if size(t) > 0 { g.store_cast(own, t, slot) }
+        if own.kind == .Null { g.cast("java/lang/Void") }
+        g.store_waiting(argument)
     }
-    for unit in units { g.check_unit(unit) }
-    for (object, slot) in nothings {
-        g.local(jvm.ALOAD, object)
-        g.cast("java/lang/Void")
-        g.local(jvm.ASTORE, slot)
-    }
+    // The last one is on top.
+    for i in 1..=waiting.len() { g.store_waiting(waiting[waiting.len() - i]) }
     // Only now: another argument can call the same lambda, as in `f(1, f(2, 3))`.
     for i in 0..slots.len() { g.set_slot(params[i], slots[i]) }
+}
+
+/// Converts the argument on top of the stack and stores it for its parameter.
+priv fn GenPtr.store_waiting(g: codegen.GenPtr, argument: WaitingArgument) needs { arena.Memory } {
+    let t = argument.t
+    g.take_object(argument.erased, t)
+    if size(t) > 0 || t.kind == .Nothing { g.store_cast(argument.own, t, argument.slot) }
+}
+
+/// Converts the object on the stack, which generic code passed to an inlined lambda, to the type `t` of the parameter. Nothing is left of a `Unit`, which has no
+/// value, but one from an unchecked cast has to be one or null.
+fn GenPtr.take_object(g: codegen.GenPtr, erased: types.Type, t: types.Type) needs { arena.Memory } {
+    if t.kind == .Unit && size(t) == 0 {
+        // There is no such class without Kotlin's library.
+        if g.get().shared.get().opts.stdlib { g.cast("kotlin/Unit") }
+        g.op(jvm.POP)
+    } else if t.kind is .Null | .Nothing {
+        g.cast("java/lang/Void")
+    } else { g.cast_erased(erased, t) }
 }
 
 /// Writes the body of a lambda, which leaves its result. `flags` are the locals with the change flags of its parameters, and `flag_scope` has those of the code around it.

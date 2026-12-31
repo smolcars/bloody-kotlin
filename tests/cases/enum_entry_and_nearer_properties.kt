@@ -311,6 +311,21 @@ enum class E { A, B;
 fun main() {
     E.A.one(R()); E.A.two(S(), R()); E.A.three(S(), X()); E.Member().f(); E.InCompanion().f(); E.InBlock().f(); E.ByExtension().f(); E.ByStatic().f(); E.Cast().f()
 }
+// CASE: entries in the receiver of an assignment to a property of their name
+class Box { var B = ""; var n = 0 }
+fun pick(e: E): Box { println(e); return e.box }
+fun branch(f: () -> E): Box = pick(f())
+enum class E { A, B, n;
+    companion object {
+        @get:Deprecated("", level = DeprecationLevel.HIDDEN) private val B: E get() = A
+        @get:Deprecated("", level = DeprecationLevel.HIDDEN) private val n: E get() = A
+        fun f() { B.box.B = "1"; println(E.B.box.B); pick(B).B = "2"; branch { B }.B = "3"; println(E.B.box.B); B.B = "4" }
+        fun g() { n.box.n = 1; n.box.n += 1; n.box.n++; println(E.n.box.n) }
+    }
+    val box = Box()
+}
+var E.B: String get() = ""; set(v) { println("$this $v") }
+fun main() { E.f(); E.g() }
 // CASE: context parameters with type parameters of the class
 interface C<T>; class X<T> : C<T>; class Y<T> : C<T>
 enum class E { A, B; class N<T> { context(c: C<T>) val B: String get() = "n"; context(x: X<T>, y: Y<T>) fun two() = B; context(x: X<T>) fun one() = B } }

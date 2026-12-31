@@ -54,3 +54,9 @@ fun main() {
     println(read(true).value.length)
     println(read(false).value)
 }
+
+// CASE: last call of a lambda
+// REJECT: type mismatch
+fun <T> first(xs: List<@Exact T>) = Cell(xs[0])
+fun <T> later(f: () -> T): T = f()
+fun read(flag: Boolean) = makeCell { later { if (flag) return@later first(listOf("s")); Cell<Any>(1) } }

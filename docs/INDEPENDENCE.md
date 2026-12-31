@@ -206,8 +206,8 @@ proof compare-generated --count 0 --trees 0 --calls 2000 --seed 2 --base OLD_COM
 proof compare-generated --base OLD_COMPILER 'call: class M { fun go(x: String) = "member" }; fun M.go(x: Int) = "extension"; ; return M().go(intN ?: return "none")'
 ```
 
-It also has type tests with `is`, `!is` and `when` of values that may be null. Each program runs twice, once with a null and
-once with a value, or with an object of another class. The null comes from Java or an unchecked cast, so the type of the
+It also has type tests with `is`, `!is` and `when` of values that may be null. Most programs run once with a null and
+once with a value, or with an object of another class. A few have a value both times. The null comes from Java or an unchecked cast, so the type of the
 value often says that there is none. Then `x is String?` is false in Kotlin, and an exhaustive `when` throws. Others have a nullable or
 platform type, for which the same test is true. The value may be in a variable, a parameter, a lambda, a property or a type
 parameter, and the test may be for a reified `T`. Kotlin refuses about a fifth, such as a `when` that isn't exhaustive or a test for an
@@ -220,7 +220,8 @@ proof compare-generated --base OLD_COMPILER 'val l = listOf<Any?>(if (yes) null 
 ```
 
 For another list, place, test or class add a line to the `NULL_` tables or to `tested_types` in [generated](../tools/proof/generated.blood).
-That gives other programs for the same seed, which is fine, as no list has them. Print only what the test decides, and don't give
+That gives other programs for the same seed. No list has them, but the native test names six, for each kind of bug and for the controls.
+Replace one that is gone with another of its kind. Print only what the test decides, and don't give
 the value to a function of the prelude that could check it.
 
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get

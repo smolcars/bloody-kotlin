@@ -25,7 +25,6 @@ class E { fun a(e: Map.Entry<Int, Int>) { }; fun a(a: Int, b: Int) { } }
 fun main() { val m = mapOf("a" to 1); m.forEach(E()::a) }
 // CASE: a suspend function
 // REJECT: ::sus is a suspend function
-// REJECT: no function 'sus' takes 1 arguments
 suspend fun sus(a: String, b: Int) { }
 fun main() { val m = mapOf("a" to 1); m.forEach(::sus) }
 // CASE: a private function

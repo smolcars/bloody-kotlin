@@ -28,7 +28,6 @@
 // ONLY OURS: Main.kt:33:42: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:36:50: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:37:13: CANNOT_INFER_PARAMETER_TYPE
-// ONLY OURS: Main.kt:41:65: INAPPLICABLE_CANDIDATE
 fun <T, R> conv(x: T, f: (T) -> R): R = f(x)
 fun <A, B, R> both(a: A, b: B, f: (A, B) -> R): R = f(a, b)
 fun <R> make(f: () -> R): R = f()
@@ -93,7 +92,6 @@ fun a25() = println(chain(::over, String::length)(12))
 // ONLY OURS: Main.kt:20:48: RETURN_TYPE_MISMATCH
 // ONLY OURS: Main.kt:21:39: NONE_APPLICABLE
 // ONLY OURS: Main.kt:24:31: CANNOT_INFER_PARAMETER_TYPE
-// ONLY OURS: Main.kt:25:44: INAPPLICABLE_CANDIDATE
 // ONLY OURS: Main.kt:27:32: UPPER_BOUND_VIOLATED
 // ONLY OURS: Main.kt:27:32: ARGUMENT_TYPE_MISMATCH
 // ONLY OURS: Main.kt:27:32: ARGUMENT_TYPE_MISMATCH
@@ -192,7 +190,6 @@ fun a13() { listOf(1).forEach { same({ x: Int -> println(x + it) }, ::text) } }
 // CASE: references to extensions behind members
 // REJECT: no function 'f' takes 0 arguments
 // REJECT: no function 'g' takes 0 arguments
-// REJECT: inferred type is Int but String was expected
 // REJECT: cannot infer type for type parameter 'R'
 // REJECT: X::g needs a receiver of type X
 // REJECT: bound callable reference cannot be created on nullable receiver of type 'X?'

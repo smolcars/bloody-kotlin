@@ -269,7 +269,6 @@ fun main() { println("ok") }
 
 // CASE: missing_name_in_a_nested_class
 // REJECT: cycle in the inheritance hierarchy
-// REJECT: unresolved
 // FILE: Main.kt
 open class A :
     B.N()

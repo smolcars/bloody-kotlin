@@ -130,6 +130,8 @@ fun main() {
     // Every cast comes first, then the checks in order.
     t("two nulls", { a: Any, b: Any -> ran() }, null, null)
     t("null before a wrong class", { a: Any, b: String -> ran() }, null, 1)
+    t("null before a wrong unit", { a: String, b: Unit -> ran() }, null, 1)
+    t("wrong unit", { x: Unit -> ran() }, 1)
     t("null before a null number", { a: Any, b: Int -> ran() }, null, null)
     t("second", { a: Any, b: String -> ran() }, 1, null)
     val nothing: (Nothing, String) -> Any? = { a, b -> ran() }

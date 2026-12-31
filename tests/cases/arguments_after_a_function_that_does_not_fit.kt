@@ -183,3 +183,40 @@ fun g(b: Boolean?): Int = Log().show(Log().other(if (b ?: return -1) v() else Lo
 fun v() = Log().show((object { fun go() = w }).go())
 val w = Log().other({ listOf(1).map { object { val a = it }.a }.first() }())
 fun main() { println(g(null)); println(g(true)); println(g(false)) }
+
+// CASE: a field whose type its property doesn't have
+class Log { fun show(s: String) = "member $s" }
+fun Log.show(n: Int) = "ext $n"
+fun before() = Log().show(object {
+    fun x(): Int = value.toInt()
+    val value: Number
+        field = 3
+}.x())
+fun after() = Log().show(object {
+    val value: Number
+        field = 4
+    fun x(): Int = value
+}.x())
+fun written() = Log().show(object {
+    fun x(): Int = value
+    val value: Number
+        field: Int = 5
+}.x())
+class C {
+    fun x(): Int = value
+    val value: Number
+        field = 6
+}
+fun main() { println(before()); println(after()); println(written()); println(C().x()) }
+
+// CASE: a class of a function that a trial needs the type of
+class M { fun take(x: String, p: String = "", f: () -> Unit) = "member" }
+fun go(take: M.(Any, () -> Unit) -> String) = M().take(object { fun read() = value(); fun more() = read() }.read()) { }
+fun value() = (object { fun go() = 3 }).go()
+fun main() { println(go { x, _ -> "value $x" }); println(value()) }
+
+// CASE: the same with a function that a trial takes
+class M { fun take(x: Int, p: String = "", f: () -> Unit) = "member $x" }
+fun go(take: M.(Any, () -> Unit) -> String) = M().take(object { fun read() = value() }.read()) { }
+fun value() = run { class A { fun go() = listOf(3).map { object { val v = it }.v }.first() }; A().go() }
+fun main() { println(go { x, _ -> "value $x" }); println(value()) }

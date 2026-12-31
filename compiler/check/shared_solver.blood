@@ -167,7 +167,7 @@ priv fn CheckerPtr.shown_or_unknown(c: check.CheckerPtr, mut v: infer.Solver, ty
 
 /// Requires `t <: u`, and returns whether that can be. In a trial, which can take it back, the solver gets it later.
 fn StubRunPtr.add_shared(r: check.StubRunPtr, t: types.Type, u: types.Type) -> bool needs { arena.Memory } {
-    if r.get().is_lost { return true }
+    if r.get().is_lost || r.get().is_comparing { return true }
     let .Some(v) = r.get().solver.take() else {
         // It is solving a call.
         r.update { it => it.cons = r.get().cons.with([t, u]) }
@@ -381,7 +381,141 @@ priv fn CheckerPtr.solve_branches(c: check.CheckerPtr, mut v: infer.Solver, x: s
     }
     v.system.types.is_shared = true
     if !c.take_types(mut v, read.parts) { return .None }
+    if c.get().builders.shared is .Some(run) { run.note_call(x, made) }
     .Some(c.tree_type(mut v, x, made))
+}
+
+/// What `join` makes of the types of branches whose value isn't used, without telling the run what it finds of its variables: K2 compares the branches in the builder's inference (see `share_discarded`).
+fn CheckerPtr.only_comparing<T>(c: check.CheckerPtr, join: () -> T) -> T needs { arena.Memory } {
+    let run = c.shared_run() ?? { return join() }
+    let around = run.get().is_comparing
+    run.update { it => it.is_comparing = true }
+    defer { run.update { it => it.is_comparing = around } }
+    join()
+}
+
+/// `only_comparing` for the branches of `x`, if it ends a lambda that returns `Unit`
+fn CheckerPtr.comparing_unit_ends<T>(c: check.CheckerPtr, x: syntax.Node, join: () -> T) -> T needs { arena.Memory } {
+    if c.get().checking.unit_branches == .Some(x) { c.only_comparing(join) } else { join() }
+}
+
+/// Gives the run's solver the `if` or `when` `value`, whose value isn't used and which branches as `found`: K2 infers its type with the builder. `x` is the whole expression. Returns its type if a variable stands for that so far.
+/// shortcut: refuses a signed and an unsigned literal at the ends of nested branches if nothing else is known, `if (b) { if (c) removeLast() else 3 } else 1u`, for which K2 finds an `Int & UInt`, until code needs that.
+fn CheckerPtr.share_discarded(c: check.CheckerPtr, run: check.StubRunPtr, x: syntax.Node, value: BranchValue, found: Branching) -> Option<types.Type> needs { arena.Memory } {
+    let has_joined = run.get().has_joined
+    run.update { it => it.has_discarded = true }
+    let t = run.solve_with_it(run.get().s, "branches without a use", { mut v =>
+        let is_last = value.beside_unit && run.get().end.is_last
+        let read = BranchReading { is_discarded: true, is_last }
+        let made = c.branch_call(mut v, value, found, .Independent, mut read)
+        // Without an `else`, it has no value.
+        if value.beside_unit && c.branching(x) is .Some(_) { expect_unit(mut v, made) }
+        if is_last && made is .Call { call } { run.put_end_first(mut v, call) }
+        run.note_call(x, made)
+        if read.odd || !read.references.is_empty() || !v.system.faults().is_empty() { return .None }
+        v.system.types.is_shared = true
+        if has_joined && !c.take_types(mut v, read.parts) { return .None }
+        .Some(if has_joined { c.tree_type(mut v, x, made) } else { types.UNIT_TYPE })
+    })
+    if has_joined { t } else { .None }
+}
+
+/// Has `work` check the body of `l`, and notes for the run around it whether that ends where the builder's lambda does: each lambda is passed to a call that the one around it ends with.
+fn CheckerPtr.check_ends_in_run(c: check.CheckerPtr, l: syntax.LambdaPtr, work: () -> types.Type) -> types.Type needs { arena.Memory } {
+    let run = c.shared_run() ?? { return work() }
+    let around = run.get().end
+    let is_last = if around.lambda is .Some(outer) { around.is_last && ends_with_lambda(check.uncheck(check.last_expr(.Some(outer.get().code()))), l) } else { true }
+    run.update { it => it.end = check.LambdaEnd { lambda: .Some(l), is_last: is_last && !l.get().anon, before: it.ends.len() } }
+    let value = work()
+    run.update { it => it.end = around }
+    value
+}
+
+/// Whether `x`, with which a lambda ends, passes `l` to a call that K2 completes with that end: it, a call in its arguments, or one that ends a branch or a side of it. A safe call is no such end, but a branch can end with one.
+priv fn ends_with_lambda(x: Option<syntax.Node>, l: syntax.LambdaPtr) -> bool needs { arena.Memory } { !(x is .Some(end) && check.safe_call_of(end)) && passes_lambda_on(x, l) }
+
+priv fn passes_lambda_on(x: Option<syntax.Node>, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    let x = check.uncheck(x) ?? { return false }
+    match syntax.node(x) {
+        .Lambda(own) => own == l
+        .Call(call) => call.get().args.any_match({ argument => passes_lambda_on(.Some(argument), l) })
+        .NotNull(asserted) => passes_lambda_on(.Some(asserted.get().x), l)
+        .Binary(b) => b.get().op == syntax.ELVIS && (passes_lambda_on(.Some(b.get().x), l) || passes_lambda_on(.Some(b.get().y), l))
+        .Try(_) => check.value_bodies(.Some(x)).any_match({ body => passes_lambda_on(check.last_expr(.Some(body)), l) })
+        _ => check.branch_bodies(.Some(x)).any_match({ body => passes_lambda_on(check.last_expr(.Some(body)), l) })
+    }
+}
+
+/// Has `call`, with which the lambda that is checked for the run ends, come before the calls above it and in the lambda.
+fn StubRunPtr.put_end_first(r: check.StubRunPtr, mut v: infer.Solver, call: infer.CallId) needs { arena.Memory } {
+    v.put_first(call, [other for other in r.get().ends.first(r.get().end.before).view()])
+    r.update { it => it.ends = r.get().ends.with(call) }
+}
+
+/// The call or the branches `x` for the run's solver
+fn CheckerPtr.solver_call(c: check.CheckerPtr, x: syntax.Node) -> Option<infer.CallId> needs { arena.Memory } {
+    let run = c.shared_run() ?? { return .None }
+    run.get().calls.find(if call_behind(x) is .Some(call) { call.as_node() } else { x })
+}
+
+/// Notes that `made` stands for `x`, for `solver_call`.
+fn StubRunPtr.note_call(r: check.StubRunPtr, x: syntax.Node, made: infer.Operand) needs { arena.Memory } {
+    if made is .Call { call } { r.update { it => it.calls.put(x, call) } }
+}
+
+/// Has the solver's call for `x`, with which a lambda ends that returns a `Unit`, come first if K2 solves it before the calls above it.
+fn CheckerPtr.put_end_first(c: check.CheckerPtr, x: syntax.Node) needs { arena.Memory } {
+    let run = c.shared_run() ?? { return }
+    // A safe call is no end for K2.
+    if !run.get().end.is_last || check.safe_call_of(x) { return }
+    let call = c.solver_call(x) ?? { return }
+    let _ = run.read_solver<()>({ mut v =>
+        run.put_end_first(mut v, call)
+        .Some(())
+    })
+}
+
+/// Whether one of the branches `values` ends with a value whose type mentions a stub, and not with a call that K2 solves before the branches (see `joins_branches`).
+fn CheckerPtr.ends_with_stub(c: check.CheckerPtr, run: check.StubRunPtr, values: [BranchValue], is_last: bool) -> bool needs { arena.Memory } {
+    branch_ends(arena.Row.of<syntax.BlockPtr>([body for value in values if value.block is .Some(body)])).any_match({ end =>
+        let t = end_type(end)
+        if check.uncheck(check.last_expr(.Some(end))) is .Some(x) && c.solver_call(x) is .Some(call) && t.has_vars() && !c.is_stub(t) {
+            return is_last || run.read_solver<bool>({ mut v => .Some(!v.is_settled(call)) }) == .Some(true)
+        }
+        c.has_stub(t)
+    })
+}
+
+/// The call that `open` ends with, as one of a function that takes what is known of each variable: its own arguments have their types by now, and so have those of the calls in them.
+/// shortcut: loses the run if a variable is known from another one or from above, until code needs that.
+fn CheckerPtr.discarded_call(c: check.CheckerPtr, mut v: infer.Solver, open: check.PendingBranch, mode: infer.Mode, mut read: BranchReading) -> infer.Operand needs { arena.Memory } {
+    let system = open.sys ?? { return .Value { ty: v.system.types.error() } }
+    let type_params: Vec<infer.ParamId> = []
+    let reified: Vec<infer.ParamId> = []
+    let params: Vec<infer.TypeId> = []
+    let operands: Vec<infer.Operand> = []
+    for own in system.get().vars.view() {
+        if own.get().fixed { continue }
+        let id = infer.ParamId { raw: own.get().v.id() }
+        let _ = v.system.types.variables.insert(id)
+        let ty = to_infer(mut v.system.types, types.var_type(own.get().v), mut read.odd)
+        type_params.push(id)
+        if own.reified() { reified.push(id) }
+        for literal in own.get().lits.view() {
+            params.push(ty)
+            operands.push(.Value { ty: branch_leaf(mut v.system.types, literal.as_node(), mut read.odd) })
+        }
+        for lower in system.applied(own.get().lower) {
+            if lower.has_vars() { read.odd = true }
+            params.push(ty)
+            operands.push(.Value { ty: to_infer(mut v.system.types, lower, mut read.odd) })
+        }
+        if own.get().upper.any_match({ upper => !is_bound(own.get().decl_up, upper) }) { read.odd = true }
+    }
+    let result = to_infer(mut v.system.types, open.t, mut read.odd)
+    c.declare_missing(mut v.system.types, mut read.odd)
+    if read.odd { return .Value { ty: v.system.types.error() } }
+    .Call { call: v.invoke(infer.Function { type_params, params, result, reified }, [], operands, mode) }
 }
 
 // The end of the run

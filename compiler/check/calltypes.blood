@@ -96,7 +96,7 @@ struct Misfit { call: syntax.CallPtr, ty: types.Type }
 /// What is wrong in a call: a `found` is no `wanted`, or a lambda has other parameters if there are none. For a `reference`, `is_among_others` says that it names several things.
 /// Or `no_input`, a type parameter annotated `@OnlyInputTypes`, is something else than what is given. `result_of` is the lambda that gives the `found`.
 @derive(Copy)
-struct CallFault { found: types.Type = types.INVALID_TYPE, wanted: types.Type = types.INVALID_TYPE, reference: Option<syntax.LambdaPtr> = .None, is_among_others: bool = false, errors: arena.Row<syntax.ErrorPtr> = arena.Row {}, no_input: Option<types.TypeParamSymPtr> = .None, result_of: Option<syntax.LambdaPtr> = .None }
+struct CallFault { found: types.Type = types.INVALID_TYPE, wanted: types.Type = types.INVALID_TYPE, reference: Option<syntax.LambdaPtr> = .None, is_among_others: bool = false, errors: arena.Row<syntax.ErrorPtr> = arena.Row {}, no_input: Option<types.TypeParamSymPtr> = .None, unknown: Option<types.TypeParamSymPtr> = .None, result_of: Option<syntax.LambdaPtr> = .None }
 
 fn CallNotes.new() -> CallNotes needs { arena.Memory } { CallNotes { bodies: arena.Table.new(), captured: arena.Table.new(), origins: arena.Table.new(), waiting_at: arena.Table.new(), first_trees: arena.Table.new(), closed: arena.Table.new(), closed_operands: arena.Table.new(), given_up: arena.Table.new(), given_up_lambdas: arena.Table.new(), call_faults: arena.Table.new(), first_checks: arena.Table.new(), written: WrittenTrees { bytes: arena.Table.new() }, inferred: arena.Table.new(), class_shapes: arena.Table.new(), functions: arena.Table.new(), kept: arena.Table.new(), solved: arena.Table.new(), chosen: arena.Table.new(), settled: arena.Table.new(), undecided: arena.Table.new(), rewritten: arena.Table.new(), result_bounds: arena.Table.new() } }
 
@@ -568,7 +568,7 @@ priv fn CheckerPtr.solve_in(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPt
     }
     if read.odd {
         c.log_unsolved(mut v, x, "something odd")
-        if read.is_faulty || read.errors.len() > 0 { c.note_call_fault(mut v, x, read) }
+        if read.is_faulty || read.errors.len() > 0 { c.note_call_fault(mut v, x, read, around) }
         return .None
     }
     let ty = v.known_type_of(made)
@@ -576,11 +576,13 @@ priv fn CheckerPtr.solve_in(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPt
     let is_other = c.is_operand(x) && v.system.types.node(ty) is .Meet { .. }
     if !v.system.faults().is_empty() || is_other {
         c.log_unsolved(mut v, x, "it is wrong")
-        c.note_call_fault(mut v, x, read)
+        c.note_call_fault(mut v, x, read, around)
         if passed { c.note_null_argument(x, cd, want) }
         return .None
     }
+    if c.has_discarded(around) { read.unsure_call = .Some(x) }
     if is_trial || around.is_none() && read.can_build && !c.finish_shared(mut v, sys) { return .None }
+    if around is .Some(run) { run.note_call(x.as_node(), made) }
     let is_open = v.system.types.has_var(ty) || v.system.types.has_var(wanted)
     let fits = expects && if is_open { v.system.allow(ty, wanted, .ExpectedType) } else { v.system.is_subtype(.Strict, ty, wanted) }
     // An unused value can be anything.
@@ -883,11 +885,14 @@ fn CheckerPtr.with_misfit(c: CheckerPtr, x: syntax.CallPtr, t: types.Type, error
 /// `f(aLong, id(0))` for a `fun <T : Comparable<T>> f(a: T, b: T?)` is an `Int`, that the `"a"` of `pass({ x: Int -> }, { "a" })` isn't one, or that an
 /// anonymous function has no receiver.
 // shortcut: other faults are left to the older rules, until the inference finds none in valid calls of Java or with bounds that name themselves.
-priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, read: BranchReading) needs { arena.Memory } {
+priv fn CheckerPtr.note_call_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.CallPtr, read: BranchReading, around: Option<check.StubRunPtr>) needs { arena.Memory } {
     // The type parameters of a generated class have no bounds, so what it calls can look wrong. kotlinc doesn't check it either.
     if c.get().state.class is .Some(class) && syntax.node(class.get().decl) is .ClassDecl(d) && d.get().synthetic { return }
-    if c.certain_fault(mut v, x.as_node(), read) is .Some(fault) { c.call_notes().get().call_faults.set(x, fault) }
+    if c.certain_fault(mut v, x.as_node(), read) is .Some(fault) { c.call_notes().get().call_faults.set(x, fault) } else if c.has_discarded(around) && c.call_notes().get().functions.find(x) is .Some(cd) && cd.get().callee.tparams.len() > 0 { c.call_notes().get().call_faults.set(x, CallFault { unknown: .Some(cd.get().callee.tparams.at(0)) }) }
 }
+
+/// Whether the solver of a builder's call in the lambda of `around`, or in none, got branches without a use. The older rules don't know what these say, so that they can miss what is wrong.
+priv fn CheckerPtr.has_discarded(c: CheckerPtr, around: Option<check.StubRunPtr>) -> bool needs { arena.Memory } { c.shared_run() is .Some(run) && around != .Some(run) && run.get().has_discarded }
 
 /// The first fault that `v` found in `x` that is one for sure.
 priv fn CheckerPtr.certain_fault(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node, read: BranchReading) -> Option<CallFault> needs { arena.Memory } {
@@ -1123,6 +1128,8 @@ priv fn CheckerPtr.report_certain(c: CheckerPtr, x: syntax.Node, fault: CallFaul
         return
     }
     if fault.no_input is .Some(p) { return c.report(syntax.node(x).pos(), "TYPE_INFERENCE_ONLY_INPUT_TYPES_ERROR", not_in_inputs(p.get().name)) }
+    if fault.unknown is .Some(p) && c.reified_intersection(syntax.start_pos(x), p.get().name, fault.found) { return }
+    if fault.unknown is .Some(p) { return c.report(syntax.start_pos(x), "CANNOT_INFER_PARAMETER_TYPE", "cannot infer type for type parameter '${p.get().name.to_str()}'. Specify it explicitly.") }
     if fault.reference is .Some(l) {
         let r = l.get().reference()
         let why = if fault.found.kind == .Invalid { "it has another number of parameters than expected" } else { "a ${c.shown(fault.found)} is no ${c.shown(fault.wanted)}" }
@@ -1169,6 +1176,7 @@ priv fn CheckerPtr.solve_tree(c: CheckerPtr, mut v: infer.Solver, x: syntax.Node
     let _ = c.take_types(mut v, read.parts)
     if around.is_some() { sys.keep_types_of(read.parts) }
     c.note_tree_joins(read.parts)
+    if around is .Some(run) { run.note_call(x, made) }
     .Some(c.tree_type(mut v, x, made))
 }
 
@@ -1514,7 +1522,10 @@ priv fn CheckerPtr.solutions_of(c: CheckerPtr, mut v: infer.Solver, read: Branch
             next += 1
             // The older rules know which intersection is an error for a reified parameter, and that a T! of a Java function is of the class that bounds the T.
             let is_bounded = open.cd.get().callee.f.get().ret.is_platform && open.cd.get().params.len() > 0 && declared.at(i).get().bounds.any_match({ bound => bound.kind == .Class })
-            if ty.is_intersection() && (is_bounded || open.cd.get().sys.var_of(given) is .Some(v) && v.reified()) { return .None }
+            if ty.is_intersection() && (is_bounded || open.cd.get().sys.var_of(given) is .Some(v) && v.reified()) {
+                if read.unsure_call is .Some(x) { c.call_notes().get().call_faults.set(x, CallFault { found: ty, unknown: .Some(declared.at(i)) }) }
+                return .None
+            }
             if inferred_projection(c, mut v.system.types, declared.at(i), argument, ty) is .Some(projection) {
                 found.push((given.param(), projection))
                 continue

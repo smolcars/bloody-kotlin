@@ -295,7 +295,18 @@ class ProtectedFirst(x: Marked) : ProtectedClass(), Marked by x
 class InternalFirst(x: Marked) : InternalClass(), Marked by x
 class DelegatingFirst(x: Marked) : OpenByPlain(PlainObject()), Marked by x
 class LibraryPlainFirst(x: Marked) : LibraryPlain, Marked by x
+// A supertype whose members have types that are inferred from such classes.
+open class Inferring {
+    @Composable open fun Show(k: Int) { println("${wrap(MarkedObject()) is Inferring} $k") }
+    fun wrap(x: Marked) = (object : Inferring(), Marked by x {} as Marked)
+    fun Show(x: Marked) = (object : Inferring(), Marked by x {} as Marked)
+    val got2 get() = (object : Inferring(), Marked by MarkedObject() {} as Marked)
+    fun local(x: Marked) = run { class Local : Inferring(), Marked by x; Local() as Marked }
+}
+class InferringFirst(x: Marked) : Inferring(), Marked by x
 val ordered: List<Pair<String, Marked>> = listOf(
+    "Inferring.wrap" to Inferring().wrap(MarkedObject()), "Inferring.Show" to Inferring().Show(MarkedObject()), "Inferring.got2" to Inferring().got2,
+    "Inferring.local" to Inferring().local(MarkedObject()), "InferringFirst" to InferringFirst(MarkedObject()),
     "PlainFirst" to PlainFirst(MarkedObject()), "PlainLast" to PlainLast(MarkedObject()), "MarkedFirst" to MarkedFirst(PlainObject()), "MarkedLast" to MarkedLast(PlainObject()),
     "PlainBelowFirst" to PlainBelowFirst(MarkedObject()), "PlainClassFirst" to PlainClassFirst(MarkedObject()), "PlainClassLast" to PlainClassLast(MarkedObject()),
     "MarkedClassFirst" to MarkedClassFirst(PlainObject()), "BelowPlainFirst" to BelowPlainFirst(MarkedObject()), "ProtectedFirst" to ProtectedFirst(MarkedObject()),

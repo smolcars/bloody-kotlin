@@ -257,6 +257,22 @@ The declarations are at top level, so each name ends in a `#`, for which the pro
 `READ_PLACES`, and for another read one to `READS`. The native test names programs of seed 1 for the bugs that #718 and #723 fixed, and controls.
 Replace one that is gone with another of its kind. No program assigns a property or calls its value.
 
+CI also samples 400 of 640 calls of `remove` below abstract Kotlin collections. Each program calls it on a fresh collection twice,
+first with an element it holds and then with one it lacks, null or a value of another type. The override prints its argument and either
+keeps the elements or removes one. The caller prints the result and the backing list. Before #709 a call through
+`MutableCollection<UInt>` skipped the override and removed an element that a direct call kept. Before #702 a missing bridge
+could throw `AbstractMethodError`. Kotlin 2.5.0 must run both calls to completion for the comparison to count.
+Some calls with null still skip an override or throw (#631). A change to what either call prints in such a program still shows up.
+
+```sh
+proof compare-generated --count 0 --trees 0 --removes 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --removes 640 --seed 2 --base OLD_COMPILER
+proof compare-generated --base OLD_COMPILER 'remove: UInt collection keep pair interface' 'remove: UInt collection keep pair direct'
+```
+
+Give a single name from the report to replay just that input. It names the element type, hierarchy, override, initial list and call.
+[`removals`](../tools/proof/generated.blood) lists the choices. The native test keeps examples of both bugs and their controls in seed 1.
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

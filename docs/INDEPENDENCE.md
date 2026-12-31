@@ -97,9 +97,10 @@ proof check
 
 It needs only Blood, a built [`proof`](#tools-in-blood), a JDK 21 and `BLOODY_KOTLIN_WORK`. It fetches the
 inputs, builds the compiler, runs the checks below one at
-a time and keeps their output in `results`. `--apps=all` also builds the nine
-[pinned apps](APPS.md), and `--apps=noah,tasks` only those, which have to be set up
-with their reference reports first. A single check runs from the repository root like this, with the
+a time and keeps their output in `results`. It builds no apps unless asked, and a pull
+request doesn't need them. `--apps=all` adds the nine [pinned apps](APPS.md) for the
+[final app sweep](PLAN.md#final-app-sweep), and `--apps=noah,tasks` only those, for example
+to reproduce a bug. They have to be set up with their reference reports first. A single check runs from the repository root like this, with the
 variables above set:
 
 ```sh

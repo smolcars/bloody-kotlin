@@ -20,3 +20,9 @@ sources are under `compiler/psi/parser/src`, `compiler/psi/psi-api/src` and
 | `recovery.blood` | `org.jetbrains.kotlin.parsing.AbstractKotlinParsing` |
 | `files.blood`, `declarations.blood`, `modifiers.blood`, `parameters.blood`, `properties.blood`, `type_refs.blood` | `org.jetbrains.kotlin.parsing.KotlinParsing` |
 | `expressions.blood`, `statements.blood`, `control_flow.blood` | `org.jetbrains.kotlin.parsing.KotlinExpressionParsing`, `org.jetbrains.kotlin.lang.BinaryOperationPrecedence`, `org.jetbrains.kotlin.psi.stubs.elements.KtTokenSets` |
+
+`compiler/check/supertype_order.blood` follows
+`compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/transformers/FirSupertypesResolution.kt`
+of the same Kotlin compiler (`FirSupertypeResolverVisitor`,
+`SupertypeComputationSession`), under the same terms, so that it reports
+cycles of supertypes in the same places. It was written in Blood.

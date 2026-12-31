@@ -293,3 +293,120 @@ fun main() {
     go("when of a value in a suspend lambda") { h(when (it) { 3 -> "three"; null -> "null"; else -> "else" }) }
     go("when of a variable in a suspend lambda") { when (val z = it) { null -> h("null"); else -> h(z) } }
 }
+// CASE: the parameter as the result of a lambda
+// FILE: Main.kt
+fun h(x: Any?) { println("h $x") }
+inline fun <T, R> use(xs: List<T>, f: (T) -> R) { for (x in xs) f(x) }
+inline fun <T, R> cat(xs: List<T>, f: (T) -> R): String = "a" + f(xs[0])
+inline fun <T, R> keep(xs: List<T>, f: (T) -> R): Any? { val r = f(xs[0]); h(r); return r }
+inline fun <T, R> list(xs: List<T>, f: (T) -> R): List<R> { val o = ArrayList<R>(); for (x in xs) o.add(f(x)); return o }
+inline fun <T, R> twice(xs: List<T>, f: (T) -> R): List<R> = listOf(f(xs[0]), f(xs[0]))
+fun ran(name: String, run: () -> Unit) = try { run(); println("$name ended") } catch (e: Throwable) { println("$name ${e.javaClass.name}") }
+fun main() {
+    val l = listOf<Any?>(null) as List<Nothing>
+    val b = System.nanoTime() > 0
+    ran("empty") { use(emptyList<Nothing>()) { if (it == null) return@use it; it } }
+    ran("use") { use(l) { if (it == null) return@use it; it } }
+    ran("use only return") { use(l) { return@use it } }
+    ran("use value") { use(l) { it } }
+    ran("cond") { use(l) { if (b) return@use it; it } }
+    ran("finally") { use(l) { try { return@use it } finally { println("f") } } }
+    ran("finally if") { use(l) { try { if (b) return@use it; it } finally { println("f") } } }
+    ran("cat") { println(cat(l) { it }) }
+    ran("cat return") { println(cat(l) { if (b) return@cat it; it }) }
+    ran("cat finally") { println(cat(l) { try { if (b) return@cat it; it } finally { println("f") } }) }
+    ran("keep") { h(keep(l) { if (b) return@keep it; it }) }
+    ran("keep2") { h(keep(l) { it }) }
+    ran("list") { println(list(l) { if (b) return@list it; it }) }
+    ran("list only") { println(list(l) { return@list it }) }
+    ran("twice") { println(twice(l) { if (b) return@twice it; it }) }
+    ran("map") { println(l.map { return@map it }) }
+    ran("map if") { println(l.map { if (b) return@map it; it }) }
+    ran("map finally") { println(l.map { try { return@map it } finally { println("f") } }) }
+    ran("map throws") { println(l.map { if (b) return@map it; throw it }) }
+    ran("nested") { println(l.map { a -> l.map { c -> return@map a } }) }
+    ran("anonymous") { println(l.map(fun(x: Nothing): Nothing { return x })) }
+    ran("anonymous any") { println(l.map(fun(x: Nothing): Any? { return x })) }
+    ran("throws in branch") { use(l) { if (b) return@use it else throw IllegalStateException() } }
+}
+// CASE: what Java returns
+// FILE: J.java
+public class J { public static Object v; public static <T> T get() { return (T) v; } }
+// FILE: Main.kt
+fun h(x: Any?) { println("h $x") }
+inline fun use(f: (Nothing) -> Unit) { f(J.get()) }
+inline fun useN(f: (Nothing?) -> Unit) { f(J.get()) }
+inline fun use2(f: (Nothing, Int) -> Unit) { f(J.get(), 2.also { println("second") }) }
+inline fun <T> gen(f: (T) -> Unit) { f(J.get()) }
+inline fun <T> genB(b: Boolean, f: (T) -> Unit) { f(if (b) J.get() else throw Exception()) }
+fun ran(name: String, run: () -> Unit) = try { run(); println("$name ended") } catch (e: Throwable) { println("$name ${e.javaClass.name}") }
+fun main() {
+    val l = listOf<Any?>(null) as List<Nothing>
+    for (v in listOf(null, 3)) {
+        J.v = v
+        println("-- $v")
+        ran("use") { use { println("body") } }
+        ran("use read") { use { h(it) } }
+        ran("useN") { useN { println("body") } }
+        ran("use2") { use2 { a, b -> println("body") } }
+        ran("gen") { gen<Nothing> { println("body") } }
+        ran("genB") { genB<Nothing>(true) { h(it) } }
+        ran("literal") { { x: Nothing -> println("body") }(J.get()) }
+        ran("elvis h") { l.forEach { h(it ?: J.get()) } }
+        ran("elvis any") { l.forEach { h(it ?: J.get<Any?>()) } }
+        ran("elvis string") { l.forEach { h(it ?: J.get<String>()) } }
+        ran("elvis typed") { l.forEach { val s: String = it ?: J.get(); h(s) } }
+        ran("elvis itself") { l.forEach { h(it ?: it) } }
+        ran("elvis twice") { l.forEach { h(it ?: it ?: "e") } }
+        ran("if") { l.forEach { h(if (it == null) J.get() else it) } }
+        ran("nothing? elvis") { (l as List<Nothing?>).forEach { h(it ?: J.get()) } }
+    }
+}
+// CASE: casts, and results of other types
+// FILE: Main.kt
+fun h(x: Any?) { println("h $x") }
+@JvmInline value class V(val n: Int)
+@JvmInline value class S(val n: String?)
+inline fun <T> own(xs: List<T>, f: (T) -> Unit) { for (x in xs) f(x) }
+fun ran(name: String, run: () -> Unit) = try { run(); println("$name ended") } catch (e: Throwable) { println("$name ${e.javaClass.name}") }
+fun main() {
+    val l = listOf<Any?>(null) as List<Nothing>
+    ran("uint") { l.forEach { h(it as UInt) } }
+    ran("uint own") { own(l) { h(it as UInt) } }
+    ran("v") { l.forEach { h(it as V) } }
+    ran("v own") { own(l) { h(it as V) } }
+    ran("s") { l.forEach { h(it as S) } }
+    ran("v?") { l.forEach { h(it as V?) } }
+    ran("as? v") { l.forEach { h(it as? V) } }
+    ran("int") { l.forEach { h(it as Int) } }
+    ran("unit") { l.forEach { h(it as Unit) } }
+    ran("string") { l.forEach { h(it as String) } }
+    ran("nothing") { l.forEach { h(it as Nothing) } }
+    ran("result") { l.forEach { h(it as Result<Int>) } }
+    ran("elvis v") { l.forEach { h(it ?: V(3)) } }
+    ran("elvis v typed") { l.forEach { val v: V = it ?: V(3); h(v) } }
+    ran("elvis int") { l.forEach { h(it ?: 3) } }
+    ran("elvis long") { l.forEach { val v: Long = it ?: 3; h(v) } }
+    ran("elvis unit") { l.forEach { h(it ?: Unit) } }
+    ran("elvis unit statement") { l.forEach { it ?: h("s") } }
+    ran("safe unit") { l.forEach { h(it?.let { }) } }
+    ran("safe v") { l.forEach { h(it?.let { V(2) }) } }
+}
+// CASE: the order of arguments
+// FILE: Main.kt
+inline fun pass(xs: List<Nothing?>, f: (Nothing?, Int) -> Unit) = f(xs[0], 2.also { println("second") })
+inline fun passN(xs: List<Nothing>, f: (Nothing, Int) -> Unit) = f(xs[0], 2.also { println("second") })
+inline fun passV(xs: List<Nothing?>, f: (Nothing?, Int) -> Unit) { val v = xs[0]; f(v, 2.also { println("second") }) }
+inline fun passE(xs: List<Nothing?>, f: (Nothing?, Int) -> Unit) = f(xs[0], error("stop"))
+inline fun lit(f: (Nothing?, Int) -> Unit) = f(null, 3)
+fun ran(name: String, run: () -> Unit) = try { run(); println("$name ended") } catch (e: Throwable) { println("$name ${e.javaClass.name}") }
+fun main() {
+    for (x in listOf(3, null)) {
+        val l = listOf(x) as List<Nothing?>
+        ran("pass") { pass(l) { _, _ -> println("body") } }
+        ran("passV") { passV(l) { _, _ -> println("body") } }
+        ran("passE") { passE(l) { _, _ -> println("body") } }
+        ran("passN") { passN(l as List<Nothing>) { _, _ -> println("body") } }
+        ran("lit") { lit { a, _ -> println("body $a") } }
+    }
+}

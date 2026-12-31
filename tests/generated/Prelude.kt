@@ -53,3 +53,10 @@ val javaTexts = java.util.Collections.singletonList("j")
 fun any(x: Any?): Any? = x
 fun comparable(x: Comparable<*>?): Any? = x
 fun unit(f: () -> Unit) = f()
+
+// For the builders: what one makes, and the type that the element got, which no value shows if the list is empty.
+fun <T> made(build: () -> List<T>) = p(try { build() } catch (x: Throwable) { x.javaClass.simpleName })
+inline fun <reified T> element(noinline build: () -> List<T>) {
+    print("<${kotlin.reflect.typeOf<T>().toString().substringBefore(" (")}>")
+    made(build)
+}

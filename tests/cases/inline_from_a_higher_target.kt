@@ -76,3 +76,18 @@ fun main() {
     val n = count
     println(x + n + C().name)
 }
+// CASE: a noinline parameter of an inline setter
+// REJECT: cannot inline bytecode built with JVM target 11 into bytecode that is being built with JVM target 1.8
+// OPTIONS: -jvm-target 1.8
+// FILE: lib/lib.kt
+package a
+
+inline var kept: () -> Unit
+    get() = {}
+    set(noinline f) { f() }
+// FILE: Main.kt
+import a.kept
+
+fun main() {
+    kept = { println("OK") }
+}

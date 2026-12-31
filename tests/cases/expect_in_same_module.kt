@@ -278,3 +278,80 @@ expect fun f(): Int
 @file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
 private actual fun f(): Int = 1
 fun main() = println("ok")
+// CASE: when cannot invoke an expect contains without a JVM target
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: no JVM implementation
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect operator fun C.contains(i: Int): Boolean
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+class C
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual operator fun C.contains(i: Int): Boolean = true
+fun main() = println(when (1) { in C() -> 1; else -> 0 })
+// CASE: an explicit in test cannot invoke the discarded expect
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: no JVM implementation
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect operator fun C.contains(i: Int): Boolean
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+class C
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual operator fun C.contains(i: Int): Boolean = true
+fun main() = println(1 in C())
+// CASE: a hidden contains without a use
+// OPTIONS: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect operator fun C.contains(i: Int): Boolean
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+class C
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual operator fun C.contains(i: Int): Boolean = true
+fun main() = println(1)
+// CASE: an expect class conflicts on both sides even if private
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+// FILE: A.kt
+private expect class X
+// FILE: Main.kt
+actual class X
+// CASE: suppressing the private class leaves the public conflict
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+// FILE: A.kt
+@file:Suppress("EXPECTED_PRIVATE_DECLARATION", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+private expect class X
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+actual class X
+// CASE: equivalent receiver bounds
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val <T : Number> T.x: Int
+actual val <T : kotlin.Number> T.x: Int get() = 1
+// CASE: equivalent receiver bounds with an alias
+// NAMES: -Xmulti-platform
+typealias Numeric = Number
+expect val <T : Number> T.x: Int
+actual val <T : Numeric> T.x: Int get() = 1
+// CASE: a third private property cannot hide the public conflict
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+expect val x: Int
+// FILE: B.kt
+actual val x: Int = 1
+// FILE: Main.kt
+private val x: Int = 2
+// CASE: conflicts precede an inferred type mismatch
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+actual fun f() = "str"
+// CASE: conflicts precede type parameter compatibility
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect fun <T> f(v:T): T
+actual fun <U> f(v:U): U = v

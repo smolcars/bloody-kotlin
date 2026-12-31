@@ -813,7 +813,6 @@ fun <T> f() = T::class
 private val <T> List<T>.p get() = T::class
 // CASE: actual typealias right sides
 // NAMES: -Xmulti-platform
-// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place
 class A<T : A<T>>
 class B<T>
 typealias MyNothing = Nothing

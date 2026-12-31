@@ -44,7 +44,12 @@ pub fn CheckerPtr.inferred_actual_types(c: check.CheckerPtr) needs { arena.Memor
         }
         let expected = pair.ec.resolve_type_ref(pair.et ?? { continue })
         if expected.kind == .Invalid || actual.kind == .Invalid || expected.has_params() || actual.has_params() || c.same_type(expected, actual) { continue }
-        c.report_described(check.decl_name_pos(.Some(pair.a)), checks.different_result(kind, name.to_str()))
+        let at = check.decl_name_pos(.Some(pair.a))
+        let problem = checks.different_result(kind, name.to_str())
+        if c.is_same_module_pair(pair.ec) {
+            let u = c.get().u
+            u.update { it => it.missing_actuals = u.get().missing_actuals.with(late_error(c, at, problem)) }
+        } else { c.report_described(at, problem) }
     }
 }
 
@@ -233,7 +238,15 @@ pub fn match_expects(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row
     if checkers.at(0).get().u.get().options.only.is_none() { m.non_function_conflicts(expected, actual, others) }
     let late: Vec<check.LateError> = []
     let fallback: Vec<check.LateError> = []
-    let unmatched = m.known.match_declarations(expected, actual, { e, a => m.can_match(e, a) }, { question => m.answer(question, mut late) }, { result => m.record(result, mut fallback) })
+    // Compatibility errors on a suppressed same-module pair belong to the backend, after
+    // conflicts and other source errors. The matcher reports the problems before the pair.
+    let results: Vec<checks.MatchResult> = []
+    let suppressed = Set.new<u64>()
+    let unmatched = m.known.match_declarations(expected, actual, { e, a => m.can_match(e, a) }, { question => m.answer(question, mut late) }, { result =>
+        if result is .Pair(p) && m.checker_of(p.actual).is_same_module_pair(m.checker_of(p.expected)) { let _ = suppressed.insert(p.actual) }
+        results.push(result.clone())
+    })
+    for result in results { m.record(result, suppressed, mut fallback) }
     for id in unmatched {
         let d = m.nodes.at(id).node
         let c = m.checker_of(id)
@@ -242,6 +255,10 @@ pub fn match_expects(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row
     }
     // Keep refusing an unresolved actual if it is the only problem left.
     arena.Row.of<check.LateError>(if late.is_empty() { fallback } else { late })
+}
+
+priv fn CheckerPtr.is_same_module_pair(c: check.CheckerPtr, expected: check.CheckerPtr) -> bool needs { arena.Memory } {
+    c.get().fragment == expected.get().fragment && c.get().u.get().options.only.is_none()
 }
 
 /// Matching is independent of conflicts. Even a hidden declaration that doesn't conflict has to
@@ -268,7 +285,7 @@ priv fn Matching.non_function_conflicts(m: Matching, expected: [checks.MatchedDe
         let mods = check.decl_modifiers(m.nodes.at(d.id).node)
         overloads.push(checks.Overload {
             name: d.name.clone(), file: d.file, fragment: m.checker_of(d.id).get().fragment, is_expect: check.is_expect(.Some(m.nodes.at(d.id).node)),
-            is_private: mods is .Some(p) && p.get().visibility == syntax.PRIVATE,
+            is_private: d.kind == .Property && mods is .Some(p) && p.get().visibility == syntax.PRIVATE,
             is_hidden: d.kind == .Property && mods is .Some(p) && p.hidden(),
         })
     }
@@ -277,11 +294,11 @@ priv fn Matching.non_function_conflicts(m: Matching, expected: [checks.MatchedDe
         let a = declarations[i]
         let b = declarations[k]
         if a.kind != b.kind || m.known.files[a.file].package != m.known.files[b.file].package || overloads[i].fragment != overloads[k].fragment { return false }
-        if a.kind == .Property && (!m.known.is_same_callable(a, [], b, []) || !check.props_conflict(m.nodes.at(a.id).node, m.nodes.at(b.id).node)) { return false }
+        if a.kind == .Property && (!m.known.is_same_callable(a, [], b, []) || m.property_bounds(a) != m.property_bounds(b)) { return false }
         // The regular redeclaration check already reports conflicts among the non-expect declarations.
         if !overloads[i].is_expect && !overloads[k].is_expect {
-            let _ = ordinary.insert(i)
-            let _ = ordinary.insert(k)
+            if overloads[i].is_reported_beside(overloads[k]) { let _ = ordinary.insert(i) }
+            if overloads[k].is_reported_beside(overloads[i]) { let _ = ordinary.insert(k) }
         }
         true
     })
@@ -294,6 +311,18 @@ priv fn Matching.non_function_conflicts(m: Matching, expected: [checks.MatchedDe
             else { ("REDECLARATION", "conflicting declarations: ${d.name}") }
         m.checker_of(d.id).report_described(at, error)
     }
+}
+
+/// Compare the bounds in their declaring files just like receiver types. An expect property
+/// with a counterpart does not have a resolved getter in the package.
+priv fn Matching.property_bounds(m: Matching, d: checks.MatchedDeclaration) -> Vec<str> needs { arena.Memory } {
+    let property = syntax.PropDeclPtr.expect(m.nodes.at(d.id).node)
+    let bounds: Vec<str> = []
+    for p in property.get().type_params.view() {
+        let types = [m.known.text_of(described_type(.Some(b)), d.type_parameters, .Some(d.file)) for b in p.get().bounds.view()]
+        bounds.push(std.text.join(types, ";"))
+    }
+    bounds
 }
 
 priv fn late_error(c: check.CheckerPtr, at: syntax.Pos, report: (str, str)) -> check.LateError needs { arena.Memory } {
@@ -346,12 +375,11 @@ priv fn Matching.classes_at(m: Matching, ids: [u64]) -> arena.Row<syntax.ClassDe
 }
 
 /// Reports a problem, and keeps the pairs for the checks of annotations, default values and unused results.
-priv fn Matching.record(m: Matching, result: checks.MatchResult, mut fallback: Vec<check.LateError>) needs { arena.Memory } {
+priv fn Matching.record(m: Matching, result: checks.MatchResult, suppressed: Set<u64>, mut fallback: Vec<check.LateError>) needs { arena.Memory } {
     match result {
         .Problem { at, error, message } => {
             let d = m.nodes.at(at).node
-            if error == "EXPECT_ACTUAL_INCOMPATIBLE_RETURN_TYPE" && m.checker_of(at).get().u.get().options.fragments.len() == 0 {
-                // Only a suppressed pair reaches compatibility checking in a single module.
+            if suppressed.contains(at) {
                 fallback.push(late_error(m.checker_of(at), problem_position(d), (error.clone(), message.clone())))
                 return
             }
@@ -376,7 +404,7 @@ priv fn Matching.record(m: Matching, result: checks.MatchResult, mut fallback: V
             let a = m.nodes.at(p.actual).node
             let e = m.nodes.at(p.expected).node
             let ec = m.checker_of(p.expected)
-            if p.class.is_none() && c.get().fragment == ec.get().fragment && c.get().u.get().options.only.is_none() &&
+            if p.class.is_none() && suppressed.contains(p.actual) &&
                 syntax.node(a) is .FunDecl(af) && af.get().modifiers.visibility == syntax.PRIVATE &&
                 syntax.node(e) is .FunDecl(ef) && ef.get().modifiers.visibility != syntax.PRIVATE {
                 fallback.push(late_error(ec, expect_position(e), ("EXPECT_ACTUAL_IR_INCOMPATIBILITY", "the visibilities of the expect and actual functions are different")))

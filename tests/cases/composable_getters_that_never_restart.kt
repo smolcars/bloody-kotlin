@@ -49,6 +49,12 @@ val nonSkippableBefore: Unit @NonSkippableComposable @Composable get() { show("n
 @get:NonRestartableComposable @get:Composable val loop: Unit get() { Leaf(0); for (i in 1..2) Leaf(i) }
 @get:NonRestartableComposable @get:Composable val branch: Unit get() { if (hidden == 0) Leaf(1) else println(remember { hidden }) }
 @get:ExplicitGroupsComposable @get:Composable val explicitLoop: Unit get() { for (i in 1..2) println(i); if (hidden == 5) return; show("explicit loop") }
+// Fewer calls in the loop the next time don't change what the caller remembers after it, also if the code can return before.
+@Composable fun Remembering(n: Int) { println("$n remembers ${remember { n }}") }
+@get:ExplicitGroupsComposable @get:Composable val explicitShrinking: Unit get() { if (hidden == 5) return; for (i in hidden..1) Remembering(i) }
+@get:ExplicitGroupsComposable @get:Composable val explicitRepeating: Unit get() { if (hidden == 5) return; repeat(2 - hidden) { Remembering(it) } }
+@get:NonRestartableComposable @get:Composable val shrinking: Unit get() { if (hidden == 5) return; for (i in hidden..1) Remembering(i) }
+@ExplicitGroupsComposable @Composable fun ExplicitShrinking() { if (hidden == 5) return; for (i in hidden..1) Remembering(i) }
 val plainLoop: Unit @Composable get() { Leaf(0); for (i in 1..2) Leaf(i) }
 
 class Member(val n: Int) {
@@ -106,6 +112,8 @@ val parts: List<Pair<String, @Composable (Int) -> Unit>> = listOf(
     "nonSkippable" to { n -> println(n); nonSkippable }, "nonSkippableBefore" to { n -> println(n); nonSkippableBefore }, "readOnly" to { n -> println(n); readOnly },
     "early" to { n -> println(n); early }, "loop" to { n -> println(n); loop }, "branch" to { n -> println(n); branch },
     "explicitLoop" to { n -> println(n); explicitLoop }, "plainLoop" to { n -> println(n); plainLoop },
+    "explicitShrinking" to { n -> explicitShrinking; Remembering(90 + n) }, "explicitRepeating" to { n -> explicitRepeating; Remembering(90 + n) },
+    "shrinking" to { n -> shrinking; Remembering(90 + n) }, "ExplicitShrinking" to { n -> ExplicitShrinking(); Remembering(90 + n) },
     "Member.at" to { n -> Member(n).at }, "Member.before" to { n -> Member(n).before }, "Member.plain" to { n -> Member(n).plain },
     "Member.ext" to { n -> with(Member(n)) { "s".ext } }, "Member.extPlain" to { n -> with(Member(n)) { "s".extPlain } },
     "Generic" to { n -> Generic(n).at }, "Outer.at" to { n -> println(n); Outer.at }, "Outer.plain" to { n -> println(n); Outer.plain }, "Single" to { n -> println(n); Single.at },

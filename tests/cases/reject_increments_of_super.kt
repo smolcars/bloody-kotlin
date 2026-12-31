@@ -136,6 +136,18 @@ abstract class Bare : java.util.AbstractMap<Int, Int>() {
     fun run() = super.size + super.keys.size + super.entries.size
 }
 
+class Redeclared : Again {
+    override fun getX() = Counter()
+    fun run() {
+        ++super.x
+        super.getX()
+    }
+}
+
+class Inherited : AgainBase() {
+    fun run() = ++super.x
+}
+
 class Text : Written() {
     fun run() = super.length
 }
@@ -153,6 +165,19 @@ public class Written implements CharSequence {
     public char charAt(int index) { return 'a'; }
     public CharSequence subSequence(int start, int end) { return this; }
 }
+// FILE: Default.java
+public interface Default {
+    default Counter getX() { return new Counter(); }
+    default void setX(Counter value) {}
+}
+// FILE: Again.java
+public interface Again extends Default {
+    Counter getX();
+}
+// FILE: AgainBase.java
+public class AgainBase implements Again {
+    public Counter getX() { return new Counter(); }
+}
 // FILE: Sized.java
 public interface Sized {
     int getSize();
@@ -165,10 +190,17 @@ class Counter {
     operator fun plus(more: Int) = Counter()
 }
 
-open class Base {
+class Changing {
+    operator fun plusAssign(more: Int) {}
+}
+
+open class Base : Fields() {
     open var x = Counter()
     open var number = 1
     open val all = arrayListOf(Counter())
+    open var changing = Changing()
+    open val fixed = Changing()
+    @JvmField var exposed = 1
 }
 
 class Child : Base() {
@@ -180,4 +212,12 @@ class Child : Base() {
     inline fun read(run: () -> Unit) { println(super.x); run() }
     inline fun numbers(run: () -> Unit) { ++super.number; super.number += 1; println(super.number++); run() }
     inline fun elements(run: () -> Unit) { ++super.all[0]; super.all[0] += 1; super.all[0] = Counter(); run() }
+    inline fun changes(run: () -> Unit) { super.fixed += 1; run() }
+    inline fun javaFields(run: () -> Unit) { super.number1 = 1; ++super.number1; super.number1 += 1; super.counter++; super.counter += 1; run() }
+    inline fun jvmField(run: () -> Unit) { super.exposed = 1; ++super.exposed; run() }
+}
+// FILE: Fields.java
+public class Fields {
+    public int number1;
+    public Counter counter;
 }

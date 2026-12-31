@@ -148,6 +148,97 @@ actual typealias A<T> = lib.Box<T>
 actual typealias B<T> = lib.Box<T>
 actual typealias C<T> = lib.Same<T>
 actual class D : lib.Base()
+// CASE: overloads beside the member that a class inherits
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class Beside() { fun <T> f(x: T): String }
+expect class Above() { fun <T> f(x: T): String }
+expect class Generic() { fun <T> f(x: List<T>): String }
+expect class Alias() { fun <T> f(x: T): String }
+expect class OfJava() { fun <T> f(x: T) }
+expect class Bound<K>() { fun <T> f(x: T, y: List<K>): String }
+expect class First() { fun <U> f(x: U): String }
+expect class Last() { fun <T> f(x: T): String }
+expect class Hidden() { fun <T> f(x: Foo, y: T): String }
+expect class Foo()
+expect class Inside() { class N(); fun <T> f(x: N, y: T): String }
+fun common() = Beside().f("") + Above().f("") + Generic().f(listOf(1)) + Alias().f("") + Bound<Int>().f(1, listOf(2)) + First().f(1) + Last().f(1) + Inside().f(Inside.N(), 1) + Hidden().f(Foo(), 1)
+// FILE: Main.kt
+open class B { fun <T> f(x: T): String = "b" }
+open class L { fun <T> f(x: List<T>): String = "l" }
+open class G<P> { fun <T> f(x: T, y: P): String = "g" }
+open class D : B() { fun <U> f(x: Int): String = "d" }
+interface I { fun <U> f(x: U): String }
+open class O : I { final override fun <T> f(x: T): String = "o" }
+actual class Beside : B() { fun <U> f(x: Int): String = "beside" }
+actual class Above : D()
+actual class Generic : L() { fun <U> f(x: U): String = "generic" }
+actual typealias Alias = D
+actual class OfJava : J() { fun <U> f(x: Int) {} }
+actual class Bound<K> : G<List<K>>()
+actual class First : I, O()
+actual class Last : O(), I
+open class F { fun <T> f(x: Foo, y: T): String = "f" }
+open class E : F() { class Foo; fun <U> f(x: Foo, y: U): String = "e" }
+actual class Hidden : E()
+actual class Foo
+open class M { fun <T> f(x: Inside.N, y: T): String = "m" }
+open class S : M() { fun <U> f(x: Int, y: U): String = "s" }
+actual class Inside : S() { actual class N }
+fun main() = println(common())
+// FILE: J.java
+public class J { public <T> void f(T x) {} }
+// CASE: other names for members with type arguments of a supertype
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class One { fun <T> f(x: T, y: List<Int>) }
+expect class Two { fun <X> f(x: X, y: Int); fun <Y> g(x: Y) }
+expect class Three<K>(x: K) { constructor(x: K, y: Int); fun <X> f(x: X, y: K) }
+// FILE: Main.kt
+open class G<P> { fun <U> f(x: U, y: P) {}; fun <V> g(x: V) {} }
+class H<P>(x: P) { constructor(x: P, y: Int) : this(x); fun <U> f(x: U, y: P) {} }
+actual class One : G<List<Int>>()
+actual class Two : G<Int>()
+actual typealias Three<K> = H<K>
+// CASE: a missing constructor
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class None(x: Int)
+expect class Other(x: Int)
+expect class Secondary { constructor(x: Int) }
+expect class Generic<T>(x: T)
+// FILE: Main.kt
+actual class None
+actual class Other actual constructor(x: String)
+actual class Secondary
+actual class Generic<U>
+// CASE: nested classes without an expect constructor
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C {
+    class Unwritten<T>
+    class Written<T>
+    inner class Inner<T>
+    interface Interface<T>
+}
+fun common(x: C.Written<Int>) = x
+// FILE: Main.kt
+actual class C {
+    actual class Unwritten<U>
+    actual class Written<U>(val x: U)
+    actual inner class Inner<U>(val x: U)
+    actual interface Interface<U>
+}
+fun main() = println(common(C.Written(1)).x)
+// CASE: a nested class with a constructor that its expect class doesn't have
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C { class N<T>; class Same<T>() }
+// FILE: Main.kt
+actual class C {
+    actual class N<U> actual constructor()
+    actual class Same<U> actual constructor()
+}
 // CASE: constructors without an expect one
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

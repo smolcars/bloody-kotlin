@@ -98,9 +98,9 @@ pub fn decl_name(d: syntax.Node) -> arena.Bytes needs { arena.Memory } {
     }
 }
 
-/// The primary constructor of `d` as a secondary one. None if it has none. An `expect` class has only the constructors it writes.
-pub fn primary_ctor(d: syntax.ClassDeclPtr) -> Option<syntax.SecondaryCtorPtr> needs { arena.Memory } {
-    if !d.get().has_primary || d.get().modifiers.expect && !d.get().written_primary { return .None }
+/// The primary constructor of `d` as a secondary one. None if it has none. An `expect` class and those inside it have only the constructors they write.
+pub fn primary_ctor(d: syntax.ClassDeclPtr, is_expected: bool) -> Option<syntax.SecondaryCtorPtr> needs { arena.Memory } {
+    if !d.get().has_primary || is_expected && !d.get().written_primary { return .None }
     let parameters = check.ctor_params(d.get().ctor_params)
     .Some(syntax.SecondaryCtorPtr.new_(syntax.SecondaryCtor { modifiers: d.get().ctor_mods, p: if d.get().written_primary { d.get().ctor_p } else { check.decl_name_pos(.Some(d.as_node())) }, params: parameters }))
 }
@@ -343,31 +343,105 @@ priv fn Matching.has_member(m: Matching, q: checks.ExpectedMember, mut late: Vec
         .FunDecl(f) => {
             let found = m.functions_for(class, f, q.type_parameters)
             if found.functions.is_empty() { return false }
-            if found.functions.len() == 1 { m.compare_type_parameter_names(q, "'${f.get().name.to_str()}'", [f.get().type_params.at(i).get().name.to_str() for i in 0..f.get().type_params.len()], found.functions[0].get().type_params) }
-            if found.functions.len() == 1 { m.pair_with_symbol(q, .Function(found.functions[0]), found.functions[0].get().owner) } else { m.report_several(q.member, f, found, mut late) }
+            if found.functions.len() == 1 {
+                m.compare_with_inherited(q, class, f)
+                m.pair_with_symbol(q, .Function(found.functions[0]), found.functions[0].get().owner)
+            } else {
+                m.report_several(q.member, f, found, mut late)
+            }
             true
         }
         .PropDecl(p) => m.has_property(q, class, p.get().name)
         // Inherited nested classes aren't looked up.
         .ClassDecl(_) => true
+        // Only a typealias asks for a constructor, which isn't inherited.
         // shortcut: only its names are compared, until something looks for a constructor with the parameters. K2 wants one.
         .SecondaryCtor(_) => {
             class.ensure()
-            m.compare_type_parameter_names(q, "the constructor", q.type_parameters, class.get().type_params)
+            if class.get().type_params.len().to_u64() == q.type_parameters.len() && !has_names(class.get().type_params, q.type_parameters) { m.report_other_names(q, "the constructor") }
             true
         }
         _ => false
     }
 }
 
-/// Reports the class of `q` if its `member`, which it doesn't declare as `actual`, has other names for its type parameters.
-priv fn Matching.compare_type_parameter_names(m: Matching, q: checks.ExpectedMember, member: str, expected: [str], actual: arena.Row<types.TypeParamSymPtr>) needs { arena.Memory } {
-    if expected.len() != actual.len().to_u64() { return }
-    for i in 0..expected.len() {
-        if actual.at(i.to_i64()).get().name.is(expected[i]) { continue }
-        let class = m.nodes.at(q.class).node
-        return m.checker_of(q.class).report_described(check.decl_name_pos(.Some(class)), checks.different_member_names(check.name_of(class).to_str(), member))
+/// Reports the class of `q` if the function that `class` has for the `expect` one `f`, without declaring it as `actual`, has other names for its type parameters.
+/// shortcut: if `class` inherits several, one with the names is enough, until something knows which of them K2 takes: that of the first supertype it writes.
+priv fn Matching.compare_with_inherited(m: Matching, q: checks.ExpectedMember, class: types.ClassSymPtr, f: syntax.FunDeclPtr) needs { arena.Memory } {
+    if f.get().type_params.len() == 0 { return }
+    let expected = m.symbol_of_expected(q, class, f)
+    // A type that isn't known is the same as any other.
+    if expected.get().ext && check.has_error_type(expected.get().recv) || expected.get().params.any_match({ p => check.has_error_type(p.get().type) }) || expected.get().contexts.any_match({ p => check.has_error_type(p.get().type) }) { return }
+    let found: Vec<types.FunSymPtr> = []
+    let seen = Set.new<types.ClassSymPtr>()
+    m.checker_of(q.class).add_functions_like(class, class, expected, mut seen, mut found)
+    let names: Vec<str> = [f.get().type_params.at(i).get().name.to_str() for i in 0..f.get().type_params.len()]
+    if found.is_empty() || found.any({ g => has_names(g.get().type_params, names) }) { return }
+    m.report_other_names(q, "'${f.get().name.to_str()}'")
+}
+
+/// Adds the functions with the parameters of `expected` that `class` has from `from`: its own, or else those of its supertypes.
+priv fn CheckerPtr.add_functions_like(c: check.CheckerPtr, class: types.ClassSymPtr, from: types.ClassSymPtr, expected: types.FunSymPtr, mut seen: Set<types.ClassSymPtr>, mut found: Vec<types.FunSymPtr>) needs { arena.Memory } {
+    if !seen.insert(from) { return }
+    from.ensure()
+    if from.get().methods.get(expected.get().name).find({ g => !g.get().private && c.same_params(class.this(), expected, g) }) is .Some(own) {
+        found.push(own)
+        return
     }
+    if from.get().super is .Some(super) { c.add_functions_like(class, super, expected, mut seen, mut found) }
+    let interfaces = from.get().interfaces
+    for i in 0..interfaces.len() { c.add_functions_like(class, interfaces.at(i), expected, mut seen, mut found) }
+}
+
+/// A symbol for `f`, a member of the `expect` class for `class`, with the type parameters of `class` for those of the `expect` one.
+priv fn Matching.symbol_of_expected(m: Matching, q: checks.ExpectedMember, class: types.ClassSymPtr, f: syntax.FunDeclPtr) -> types.FunSymPtr needs { arena.Memory } {
+    let c = m.checker_of(q.member)
+    let own = new_parameters(f.get().type_params)
+    let around = new_parameters(syntax.ClassDeclPtr.expect(m.nodes.at(q.around[q.around.len() - 1]).node).get().type_params)
+    let arguments = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    for i in 0..around.len() { if i < class.get().type_params.len() { arguments.set(around.at(i), types.Arg { t: types.param_type(class.get().type_params.at(i)) }) } }
+    // shortcut: a type with a class nested in an `expect` one isn't known, until something looks for it in the class for that one.
+    let nested = arena.Row<types.TypeParamSymPtr> {}
+    for id in q.around {
+        let members = syntax.ClassDeclPtr.expect(m.nodes.at(id).node).get().members
+        for i in 0..members.len() {
+            if syntax.node(members.at(i)) is .ClassDecl(d) {
+                nested.push(types.TypeParamSymPtr.new_(types.TypeParamSym { name: d.get().name }))
+                arguments.set(nested.at(nested.len() - 1), types.Arg { t: types.INVALID_TYPE })
+            }
+        }
+    }
+    c.quietly({ =>
+        let state = c.get().state
+        c.update { it => it.state = check.State { r#scope: check.Scope.new(), type_parameters: own.clipped().with_all(around).with_all(nested) } }
+        let (parameters, contexts) = (arena.Row<types.VarSymPtr> {}, arena.Row<types.VarSymPtr> {})
+        for i in 0..f.get().params.len() { parameters.push(c.param_sym(f.get().params.at(i), c.type_in_expected(arguments, f.get().params.at(i).get().type), f.as_node())) }
+        for i in 0..f.get().modifiers.contexts.len() { contexts.push(c.param_sym(f.get().modifiers.contexts.at(i), c.type_in_expected(arguments, f.get().modifiers.contexts.at(i).get().type), f.as_node())) }
+        let receiver = c.type_in_expected(arguments, f.get().recv)
+        c.update { it => it.state = state }
+        types.FunSymPtr.new_(types.FunSym { name: f.get().name, type_params: own, params: parameters, contexts: contexts, ext: f.get().recv.is_some(), recv: receiver, resolved: true })
+    })
+}
+
+/// The type `written` with the type arguments `of`, or an invalid one if it isn't written.
+priv fn CheckerPtr.type_in_expected(c: check.CheckerPtr, of: arena.Table<types.TypeParamSymPtr, types.Arg>, written: Option<syntax.TypeRefPtr>) -> types.Type needs { arena.Memory } {
+    if written is .Some(written) { types.subst_apply(of, c.resolve_type_ref(written)) } else { types.INVALID_TYPE }
+}
+
+priv fn new_parameters(written: arena.Row<syntax.TypeParamPtr>) -> arena.Row<types.TypeParamSymPtr> needs { arena.Memory } {
+    let made: Vec<types.TypeParamSymPtr> = [types.TypeParamSymPtr.new_(types.TypeParamSym { name: written.at(i).get().name, index: i }) for i in 0..written.len()]
+    arena.Row.of<types.TypeParamSymPtr>(made)
+}
+
+priv fn has_names(parameters: arena.Row<types.TypeParamSymPtr>, names: [str]) -> bool needs { arena.Memory } {
+    for i in 0..names.len() { if !parameters.at(i.to_i64()).get().name.is(names[i]) { return false } }
+    true
+}
+
+/// Reports the class of `q`, whose `member` has other names for its type parameters.
+priv fn Matching.report_other_names(m: Matching, q: checks.ExpectedMember, member: str) needs { arena.Memory } {
+    let class = m.nodes.at(q.class).node
+    m.checker_of(q.class).report_described(check.decl_name_pos(.Some(class)), checks.different_member_names(check.name_of(class).to_str(), member))
 }
 
 /// `class` and all its supertypes, the nearest first.

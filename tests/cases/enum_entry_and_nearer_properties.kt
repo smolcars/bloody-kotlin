@@ -227,6 +227,32 @@ interface C; class X : C; class Y : C
 context(c: C) var E.N.B: String get() = "extension"; set(v) { println("setter $v") }
 enum class E { A, B; class N { companion object { var B = "n" }; context(x: X, y: Y) fun f() { println(B); B = "after"; println(B) } } }
 fun main() { context(X(), Y()) { E.N().f() } }
+// CASE: an extension property whose receiver decides its context argument
+interface Box<T>
+class C<T>(val v: T)
+context(c: C<T>) val <T> Box<T>.B: String get() = "extension" + c.v
+val Any.D: String get() = "any"; context(c: C<T>) val <T> Box<T>.D: String get() = "box" + c.v
+enum class E : Box<Int> { A, B;
+    context(x: C<String>, y: C<Int>) fun f() = B
+    class N : Box<Int> { companion object { val B = "n" }; context(x: C<String>, y: C<Int>) fun f() = B + D }
+}
+fun main() { context(C("s"), C(2)) { println(E.A.f()); println(E.N().f()); println(E.N().D) } }
+// CASE: private properties beside others of one name in a companion block
+// OPTIONS: -Xcompanion-blocks-and-extensions
+class C
+open class M { companion { val B: String get() = "public"; context(c: C) private val B: String get() = "private" } }
+class O { companion { context(c: C) val B: String get() = "public"; private val B: String get() = "private" } }
+companion val O.B: String get() = "extension"
+enum class E { A, B; class N : M() { context(c: C) fun f() = B } }
+context(c: C) fun g() = M.B
+fun main() { context(C()) { println(E.N().f()); println(g()) }; println(O.B) }
+// CASE: a companion extension of the enum with the name of an entry
+// OPTIONS: -Xcompanion-blocks-and-extensions
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+enum class E { A, B; fun f() = t(B) + t(E.B); class N { fun f() = t(B) + t(C) }; companion object { private val B = "cb"; fun q() = t(B) + t(E.B) } }
+companion val E.B: String get() = "extension"
+companion val E.C: String get() = "extension"
+fun main() { println(E.A.f()); println(E.N().f()); println(E.q()); println(t(E.B)); println(E.C) }
 // CASE: two static properties of one name that apply
 // OPTIONS: -Xcompanion-blocks-and-extensions
 // NAMES:

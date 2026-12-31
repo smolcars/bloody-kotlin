@@ -298,6 +298,14 @@ interface B<T> { fun p(x: T): String = "B" }
 @X interface I : B<String?> { fun p(x: String) = "I" }
 fun main() { }
 
+// CASE: an_annotation_named_like_a_mode_on_an_interface
+// OPTIONS: -jvm-default=no-compatibility
+// FILE: Main.kt
+annotation class JvmDefaultWithCompatibility
+interface B<T> { fun p(x: T): String = "B" }
+@JvmDefaultWithCompatibility interface I : B<String?> { fun p(x: String) = "I" }
+fun main() { println((object : I {}).p("s")) }
+
 // CASE: annotation_in_a_cycle
 // REJECT: cycle in the inheritance hierarchy
 // FILE: Main.kt

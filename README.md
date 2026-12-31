@@ -189,7 +189,7 @@ not support.
 
 Put [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 and Clang on `PATH`. Set `BLOODY_KOTLIN_WORK` to an
-existing absolute directory on a mounted external volume. Then run this
+existing private directory with an absolute path and enough disk space. Then run this
 from the checkout.
 
 ```sh

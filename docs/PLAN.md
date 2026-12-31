@@ -28,9 +28,12 @@ drops the errors and tries again, while other state stays changed, and each
 kind of branch and number literal has rules of its own. The work now goes in
 this order:
 
-1. [x] **Safety net.** CI runs the checks, Kotlin conformance, the small
-   programs, the native tests and 3,030 generated programs on every pull
-   request. `proof check` runs the whole check before a merge.
+1. [x] **Safety net.** CI runs Kotlin conformance, the small programs,
+   native tests and generated programs on changes to code going to `main`.
+   - [x] [Compare complete programs against the base](INDEPENDENCE.md#compiler-regression-gate).
+     Replaying #725 against its parent found five new and ten changed
+     differences in 430 programs. Replaying #740 found four new invalid
+     acceptances in six programs. Both parents passed against themselves.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone
@@ -317,23 +320,23 @@ above](#what-counts) and compare each test with that new reference and the
 
 Use at most **two sub-agents** at once, including reviewers. Allow one heavy
 build or suite at a time on the 24 GiB host. Use four Blood build workers.
-Give editing agents separate worktrees on the external drive.
+Give editing agents separate worktrees in private work directories.
 
-Work goes through small pull requests, merged with the full-send skill. A
-change of behavior gets reviews by Opus and Gemini on high, for at most four
-rounds. If CI proves that the output stays the same, one round by Gemini is
-enough.
+Work goes through small pull requests. Follow [AGENTS.md](../AGENTS.md)
+for publication and the review loop. Give each shared compiler rule one
+writer at a time. Keep each finding and its whole reproducer across rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the tests of the tools on every pull request and on `main`. It
 also builds the compiler and compares all 19,348 of JetBrains' cases, the
 small programs and the generated ones with their baselines. A changed row fails the check, better or worse. Changes to
-documentation alone don't start it.
+documentation alone run only path classification and the
+[required check](INDEPENDENCE.md#compiler-regression-gate).
 
-A run with a change to the compiler takes about four minutes and a quarter
+Before the regression gate, a run with a compiler change took about four minutes and a quarter
 (24 runner minutes, measured on 2026-12-30), where one after another on one
 machine took ten (13.5 runner minutes). The tests already use all four cores,
-so only more machines make it faster. A run starts eight jobs and 20 run at a
+so only more machines make it faster. Up to eight jobs run together and 20 run at a
 time, so the third pull request at the same moment has to wait for some. A
 change to how the tools call JetBrains' compiler makes it compile every program
 again once, 13 minutes in all. Release builds, server measurements and app tests stay

@@ -65,8 +65,9 @@ compilers. For behavior of the command itself, add a failing check to
 Use the [pinned versions](PLAN.md#inputs) and a case-sensitive work
 filesystem. Set `JAVA_HOME` to a JDK 21 with sources and `KOTLIN_HOME` to
 the [Kotlin 2.5.0 distribution](BASELINES.md). Put both `bin` directories
-on `PATH`. Keep a private home, temporary files, JVM and tool caches on
-the external volume. Set `BLOOD_CACHE_DIR` there too, because Blood keeps
+on `PATH`. Keep a private home, temporary files, JVM and tool caches in
+`BLOODY_KOTLIN_WORK`. Use an existing, absolute, canonical directory
+other than the filesystem root. Set `BLOOD_CACHE_DIR` there too, because Blood keeps
 each checkout's build cache in the user cache folder by default. Keep the
 temporary path short, because Blood creates a socket there and Linux limits
 its length. Kotlin fixture classes with names differing only in
@@ -123,14 +124,49 @@ proof check-gradle
 proof check-repeats
 ```
 
-[CI](../.github/workflows/ci.yml) runs these for every pull request, except `proof check-gradle`, and fails on any difference from the
-baseline. A change that makes a report better also has to update the report.
-A pull request into a branch `proof/...` gets only the job `check`, so nothing builds the compiler there.
-`proof lost-programs` finds programs that got lost, but not native tests.
-Such a branch collects several pull requests, and the one that tests it against `main` runs everything.
-A draft runs nothing until it's marked as ready, and marking a pull request as a draft stops its run.
-Skipped checks aren't passed ones: a push seconds before the mark can leave the newest commit without a run.
-Then mark it as a draft and as ready again.
+### Compiler regression gate
+
+Require `compiler-regression-gate` from GitHub Actions on `main` in the
+repository rules, with up-to-date branches and no bypass actors. The
+[workflow](../.github/workflows/ci.yml) supplies the result. GitHub enforces
+it only while that rule is active. Review changes to the workflow, proof
+tools, test cases and expectations as carefully as compiler changes.
+
+For a ready pull request, `tested` verifies both parents of the test merge
+and classifies its complete diff against the first parent. Documentation
+alone needs no compiler. A pull request into `proof/...` runs `check` and
+gets the full run when the bundle targets `main`. Only PRs into `main`
+report the required name. After retargeting, reopen the PR or push to run
+the checks against the new base. Mark drafts ready to start the checks.
+
+For code going to `main`, the gate requires `check`, `build`, all five
+`programs` jobs, `main-record` and `record`. Missing results, failed or
+skipped jobs and incomplete records block the change. CI runs the checks
+above except `proof check-gradle`. A frozen report that improves still needs
+an update. Inspect each changed row with Kotlin before updating anything.
+
+The differential run compares each input with Kotlin 2.5.0 and a build of
+the first parent. A new difference or a different wrong result fails even
+if the total improves. Fixes and unchanged differences pass. Replay the
+[saved interactions](../tests/generated/Regressions.kt) from the candidate
+checkout with an absolute path to the older binary.
+
+```sh
+proof compare-generated --replay --base "$BASE"
+```
+
+Keep the original expression. Add a separate `// CASE: run NAME` or
+`// CASE: reject NAME` with `fun main()`. The prefix before the first case
+is shared. Each program compiles alone. Kotlin must give the declared
+outcome. A missing build or refusal without a source diagnostic fails
+the replay. A crash or compiler timeout fails unless it occurs on the old
+build alone and the candidate agrees with Kotlin. A program that hangs
+at run time still fails the replay. The comparison checks
+acceptance and JVM output. Use
+`proof compare-cases` for diagnostic names and locations.
+`proof lost-programs` checks for removed cases, including replays.
+
+### Program and class reports
 
 The programs run in the five jobs `programs (…)`, which get ready while the job `build` makes the compiler. Two of them
 share `tests/cases` with `--part 1/2` and `--part 2/2`. A new suite goes into the one that takes the least time.

@@ -4,6 +4,19 @@ Maintain the Kotlin/JVM 2.5.0 compiler directly in Blood 0.0.28. The Go
 port is complete. The [independence guide](docs/INDEPENDENCE.md) describes
 the source layout, test prerequisites and verification commands.
 
+## Pick the task
+
+| Task | Local skill |
+| --- | --- |
+| Reproduce and fix one Kotlin rule | [kotlin-compiler-fix](.agents/skills/kotlin-compiler-fix/SKILL.md) |
+| Compare Kotlin, the base and the change on identical inputs | [kotlin-differential-test](.agents/skills/kotlin-differential-test/SKILL.md) |
+| Review a compiler change or recheck a finding | [kotlin-compiler-review](.agents/skills/kotlin-compiler-review/SKILL.md) |
+
+Give one writer ownership of a shared rule at a time. Record the issue,
+base commit, rule, affected packages and controls before parallel work.
+Serialize changes to the same decision even when they touch different files.
+Other agents can reduce examples, verify or review independently.
+
 ## Before a change
 
 - State assumptions and the observable result that will prove the change.
@@ -51,7 +64,10 @@ when the user approves each one.
 - Never alter expectations, skip a test or loosen a comparison to get a
   passing result.
 - Verify tools are present and inspect skips. Compare individual test
-  outcomes, including subtests.
+  outcomes, including subtests. Keep the complete reproducer when reducing
+  it. A new or changed disagreement on one program blocks the change, even
+  if other programs improve. Preserve interaction cases in the
+  [regression suite](docs/INDEPENDENCE.md#compiler-regression-gate).
 - Use `proof build`, `proof compare-cases`, `proof compare-kotlin`,
   `proof record-outputs`, `proof compare-records` and `proof check-server`
   directly instead of raw `blood build` or ad-hoc
@@ -66,9 +82,11 @@ when the user approves each one.
 
 ## Storage and privacy
 
-- Use an absolute `BLOODY_KOTLIN_WORK` on the designated external drive.
-  Verify the mount first. Stop if it is absent. Keep clones, app copies,
-  worktrees, tools, logs, builds, caches and temporary files there. Set
+- Set `BLOODY_KOTLIN_WORK` to an existing, private, absolute directory
+  with enough free space on a case-sensitive filesystem. Local storage,
+  a container volume and an external drive all work. If using a mount,
+  verify it first. Keep disposable clones, app copies, worktrees, tools,
+  logs, builds, caches and temporary files there. Set
   `TMPDIR`, JVM temp and home, Blood and Clang caches and
   `KC_KOTLINC_CACHE` explicitly. Check tools for hard-coded temp paths.
 - Work only on pinned, disposable app copies. Leave original repositories,
@@ -87,7 +105,10 @@ review loop has each one reviewed by two models that didn't write it. Never
 commit to `main` directly. Do not push during a round. Rebase onto the latest
 `main`, recheck what that could affect and merge only when CI is green.
 Force-push only your own branch, with `--force-with-lease`. Fix a red `main`
-first.
+first. Require `compiler-regression-gate` on the current merge candidate.
+Never bypass it. Carry open finding IDs and reproducers across review
+rounds. If the same rule keeps breaking, isolate it before expanding the
+fix. At the review limit, hand off the failing inputs and remaining work.
 
 CI time and cost matter. Test locally first. Use GitHub's standard runners
 and ask the user before moving to paid ones. Only the last test of many pull

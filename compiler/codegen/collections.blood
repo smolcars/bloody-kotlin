@@ -68,8 +68,11 @@ fn collection_supertypes(class: types.ClassSymPtr) -> Vec<types.Type> needs { ar
         next += 1
         t.class_symbol().ensure()
         let known = Substitution.in_type(t)
-        for written in t.class_symbol().get().supers.view() {
-            let super = known.apply(written)
+        let written_supers = t.class_symbol().get().supers.view()
+        // The Kotlin collection that `ArrayList<E>` purely is comes last, but is the one that says what its elements are.
+        let is_java = check.is_java_class(t.class_symbol())
+        for i in 0..written_supers.len() {
+            let super = known.apply(written_supers[if is_java { written_supers.len() - 1 - i } else { i }])
             if super.kind != .Class { continue }
             let written_class = super.class ?? { continue }
             if seen.contains(written_class) { continue }
@@ -89,13 +92,32 @@ fn CachePtr.collection_bridge(cache: codegen.CachePtr, class: types.ClassSymPtr,
     false
 }
 
+/// The Kotlin member that a superclass's method for `f` calls. `super.f()` calls it, since the method would call the override.
+fn CachePtr.member_behind_bridge(cache: codegen.CachePtr, class: types.ClassSymPtr, f: types.FunSymPtr) -> Option<types.FunSymPtr> needs { arena.Memory } {
+    let method = f.jvm().concat(fun_desc(f))
+    let found: Option<types.FunSymPtr> = .None
+    let at: Option<types.ClassSymPtr> = .Some(class)
+    while at is .Some(current) && !check.is_java_class(current) {
+        current.ensure()
+        for m in cache.collection_methods_of(current) {
+            if !(m.role is .Bridge | .ErasedBridge | .TypeSafe) || !m.method.eq(method) { continue }
+            if current.get().external && !library_methods(current).any({ written => written.0.eq(m.target) }) { continue }
+            method = m.target
+            let (name, descriptor) = name_and_descriptor(method)
+            found = .Some(types.FunSymPtr.new_(types.FunSym { name: f.get().name, jvm_name: name, owner: .Some(current), params: m.params, ret: m.result, desc: descriptor, resolved: true }))
+        }
+        at = current.get().super
+    }
+    found
+}
+
 /// The methods with code of a class's superclasses.
 priv fn CachePtr.superclass_methods(cache: codegen.CachePtr, class: types.ClassSymPtr) -> MethodTable needs { arena.Memory } {
     let found = MethodTable.new()
     let super = class.get().super
     while super is .Some(current) {
         current.ensure()
-        for (method, is_final) in cache.methods_with_code(current).all() { if !found.has(method) { found.set(method, is_final) } }
+        for (method, is_final) in cache.methods_with_code(current).all() { if is_final || !found.has(method) { found.set(method, is_final) } }
         super = current.get().super
     }
     found
@@ -117,6 +139,22 @@ priv fn CachePtr.methods_with_code(cache: codegen.CachePtr, class: types.ClassSy
     found
 }
 
+/// How a class sees the types that a member has for its collection's type parameters.
+@derive(Copy, Eq)
+enum ElementTypes {
+    /// As Kotlin's collection has them.
+    Exact
+    /// The same, but a primitive in its box: in what a Java class declares that purely is a Kotlin collection, as `ArrayList`.
+    Boxed
+    /// As Java's `E!`: in its box, and it may be null.
+    Platform
+}
+
+priv fn ElementTypes.of(e: ElementTypes, t: types.Type, declared: types.Type) -> types.Type needs { arena.Memory } {
+    let is_kept = e == .Exact || e == .Boxed && !t.is_primitive() || t.is_nullable && !t.is_platform || t.kind == .Unit
+    if !declared.is_param() || is_kept { t } else { types.Type { is_nullable: true, is_platform: true, is_null_of_parameter: false, is_not_null: false, ..t } }
+}
+
 /// The collection methods of a class while they are found.
 priv struct CollectionMethods {
     class: types.ClassSymPtr
@@ -126,6 +164,8 @@ priv struct CollectionMethods {
     /// The collection types that a superclass implements. It has the methods for them, as the library's `AbstractList` has.
     by_super: Vec<types.ClassSymPtr>
     is_list: bool
+    /// The nearest superclass of a library, if it is a collection. `Object` is none.
+    library: Option<types.ClassSymPtr>
     added: Set<Vec<u8>> = Set.new<Vec<u8>>()
     overrides: Set<Vec<u8>> = Set.new<Vec<u8>>()
     found: Vec<CollectionMethod> = []
@@ -137,6 +177,25 @@ priv fn CollectionMethods.is_added(c: CollectionMethods, method: arena.Bytes) ->
 /// Whether a superclass has a method that isn't final.
 priv fn CollectionMethods.inherits_open(c: CollectionMethods, method: arena.Bytes) -> bool needs { arena.Memory } { c.inherited.has(method) && !c.inherited.is_final(method) }
 
+/// How the class sees the types in a member that Java has as `java`.
+priv fn CollectionMethods.elements_in(c: CollectionMethods, java: arena.Bytes) -> ElementTypes needs { arena.Memory } {
+    let class = c.library
+    let from_java = class is .Some(library) && check.is_java_class(library)
+    if from_java && class is .Some(library) && !is_pure_collection(library) { return .Platform }
+    while class is .Some(current) {
+        current.ensure()
+        for (method, _) in library_methods(current) { if method.eq(java) { return if from_java { .Boxed } else { .Exact } } }
+        class = current.get().super
+    }
+    // Kotlin's `MutableMap` doesn't have this one, only Java's.
+    if java.starts_with(arena.text("remove(Ljava/lang/Object;Ljava/lang/Object;)")) { .Platform } else { .Exact }
+}
+
+/// Whether a Java class is a Kotlin collection of its type parameters as they are, and not of an `E!`.
+priv fn is_pure_collection(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    class.get().supers.any_match({ super => super.class is .Some(collection) && collection.get().java.is_some() && super.args.len() > 0 && !super.args.at(0).t.is_platform })
+}
+
 priv fn CollectionMethods.add(mut c: CollectionMethods, m: CollectionMethod) needs { arena.Memory } {
     if !c.added.insert(m.method.view().to_vec()) { return }
     c.found.push(m)
@@ -145,13 +204,21 @@ priv fn CollectionMethods.add(mut c: CollectionMethods, m: CollectionMethod) nee
 
 /// The methods that a class of the program gets for its Kotlin collection types.
 fn CachePtr.collection_methods(cache: codegen.CachePtr, class: types.ClassSymPtr) -> Vec<CollectionMethod> needs { arena.Memory } {
-    if class.get().interface || class.get().external { return [] }
+    if class.get().external { [] } else { cache.collection_methods_of(class) }
+}
+
+/// The same, also for a class of a library.
+priv fn CachePtr.collection_methods_of(cache: codegen.CachePtr, class: types.ClassSymPtr) -> Vec<CollectionMethod> needs { arena.Memory } {
+    if class.get().interface { return [] }
     let supers = collection_supertypes(class)
     if supers.is_empty() { return [] }
     let by_super: Vec<types.ClassSymPtr> = if class.get().super is .Some(super) { [t.class_symbol() for t in collection_supertypes(super)] } else { [] }
     let is_list = false
     for t in supers { is_list = is_list || t.class_symbol().get().kotlin_name.view() == b"kotlin/collections/MutableList" }
-    let c = CollectionMethods { class, inherited: cache.superclass_methods(class), own: declared_methods(class, true), by_super, is_list }
+    let library = class.get().super
+    while library is .Some(program) && !program.get().external { library = program.get().super }
+    if library is .Some(other) && collection_supertypes(other).is_empty() { library = .None }
+    let c = CollectionMethods { class, inherited: cache.superclass_methods(class), own: declared_methods(class, true), by_super, is_list, library }
     for t in supers { c.add_properties(t) }
     for t in supers { if t.class_symbol().get().kotlin_name.view() == b"kotlin/collections/MutableList" { c.add_remove_at(t) } }
     for t in supers { for m in type_safe_members(t.class_symbol().get().kotlin_name.view()) { c.add_type_safe(t, m) } }
@@ -182,14 +249,23 @@ priv fn CollectionMethods.add_properties(mut c: CollectionMethods, t: types.Type
             if own_descriptor.view_of() != java_descriptor {
                 // An override of another type, `keys: ImmutableSet<K>`, has a final method with its type and a bridge with Java's.
                 let own = lasting([java_name, own_descriptor])
-                c.add(CollectionMethod { role: .Bridge, method: own, target: lasting([types.getter_jvm(p).view(), own_descriptor]) })
-                if !c.has(java) { c.add(CollectionMethod { role: .ErasedBridge, method: java, target: own }) }
+                if !c.inherited.is_final(own) { c.add(CollectionMethod { role: .Bridge, method: own, target: lasting([types.getter_jvm(p).view(), own_descriptor]), result: types.getter_type(p) }) }
+                if !c.has(java) { c.add(CollectionMethod { role: .ErasedBridge, method: java, target: own, result: types.getter_type(p) }) }
                 continue
             }
         }
-        let result = known.apply(getter.get().ret)
+        let narrowed = c.narrowed_getter(java_name, java)
+        let result = narrowed ?? known.apply(getter.get().ret)
         let descriptor = known_descriptor(result) ?? { continue }
         let kotlin = lasting([types.getter_name(arena.text(name)).view(), "()", descriptor.view()])
+        if narrowed.is_some() && !c.has(kotlin) {
+            let own = lasting([java_name, "()", descriptor.view()])
+            if c.inherited.is_final(own) { continue }
+            c.add(CollectionMethod { role: .CallsJava, method: kotlin, target: own, result })
+            c.add(CollectionMethod { role: .Bridge, method: own, target: kotlin, result })
+            c.add(CollectionMethod { role: .ErasedBridge, method: java, target: kotlin, result })
+            continue
+        }
         if c.inherits_open(java) && !c.has(kotlin) && !c.is_added(java) && !c.own.has(java) {
             // The Kotlin member calls a Java superclass's, as `ArrayList`'s `size()`, and Java's is a final bridge to the Kotlin member.
             c.add(CollectionMethod { role: .CallsJava, method: kotlin, target: java, result })
@@ -207,6 +283,19 @@ priv fn CollectionMethods.add_properties(mut c: CollectionMethods, t: types.Type
     }
 }
 
+/// The result type that a Java superclass gives the getter `java` of a collection, if it isn't the collection's: the `KeySetView` of a `ConcurrentHashMap`'s `keySet()`.
+priv fn CollectionMethods.narrowed_getter(c: CollectionMethods, name: [u8], java: arena.Bytes) -> Option<types.Type> needs { arena.Memory } {
+    let class = c.library
+    while class is .Some(current) && check.is_java_class(current) {
+        current.ensure()
+        for f in current.get().methods.get(lasting_text(name)).view() {
+            if f.get().params.len() == 0 && !f.get().static && !java.ends_with(fun_desc(f)) { return .Some(supertype_arguments(c.class, .Some(current)).apply(f.get().ret)) }
+        }
+        class = current.get().super
+    }
+    .None
+}
+
 /// Adds the methods for `removeAt(int)`, which is Java's `remove(int)`: a final bridge with the class's result type, unboxed, and one
 /// with Java's.
 priv fn CollectionMethods.add_remove_at(mut c: CollectionMethods, t: types.Type) needs { arena.Memory } {
@@ -215,9 +304,11 @@ priv fn CollectionMethods.add_remove_at(mut c: CollectionMethods, t: types.Type)
         let java_name = f.jvm().view()
         let java = lasting([java_name, fun_desc(f).view()])
         let params = f.get().params.view()
-        let result = seen_result(known, f.get().ret)
+        let elements = c.elements_in(java)
+        let overridden = value_result(take_types_of_override(.Some(c.class), b"removeAt", params, false, false))
+        let result = overridden ?? seen_result(known, f.get().ret, elements)
         let descriptor = descriptor_of_member(params, result) ?? { continue }
-        let taken = with_value(known.apply(f.get().ret), f.get().ret)
+        let taken = overridden ?? elements.of(known.apply(f.get().ret), f.get().ret)
         let unboxed = descriptor_of_member(params, taken) ?? { continue }
         let kotlin = lasting([seen_name("removeAt", params, result).view(), descriptor.view()])
         if c.inherits_open(java) && !c.has(kotlin) {
@@ -229,7 +320,7 @@ priv fn CollectionMethods.add_remove_at(mut c: CollectionMethods, t: types.Type)
         }
         let bridge = lasting([java_name, unboxed.view()])
         if !c.inherited.is_final(bridge) { c.add(CollectionMethod { role: .Bridge, method: bridge, target: kotlin, params: arena.Row.of(params), result: taken }) }
-        if !c.inherited.has(java) && !c.is_added(java) { c.add(CollectionMethod { role: .ErasedBridge, method: java, target: kotlin, result }) }
+        if !c.inherited.has(java) && !c.is_added(java) { c.add(CollectionMethod { role: .ErasedBridge, method: java, target: kotlin, params: arena.Row.of(params), result }) }
     }
 }
 
@@ -265,30 +356,34 @@ priv fn type_safe_members(kotlin: [u8]) -> Vec<TypeSafeMember> {
 priv fn CollectionMethods.add_type_safe(mut c: CollectionMethods, t: types.Type, m: TypeSafeMember) needs { arena.Memory } {
     let member = arena.text(m.name).view()
     let is_remove = member == b"remove"
-    // Default methods of Java's `Map`. Only a superclass implements them.
+    // Default methods of Java's `Map`. Only a superclass implements them, and only a library's the hidden `remove(key, value)`.
     let is_default = m.no_match == .LastArgument || m.checked == 2
-    if is_default && !c.by_super.contains(t.class_symbol()) { return }
+    if is_default && !c.by_super.contains(t.class_symbol()) || m.checked == 2 && c.library.is_none() { return }
     let known = Substitution.in_type(t)
     for f in t.class_symbol().get().methods.get(arena.text(m.name)).view() {
         if f.get().platform && !is_default || f.get().static || is_remove && f.get().params.len() != m.checked.to_i64() { continue }
         let java_descriptor = fun_desc(f).view()
         let java = lasting([member, java_descriptor])
-        let params = seen_params(known, f)
-        take_types_of_override(.Some(c.class), member, params, false)
-        if is_remove { for p in params { c.box_removed(t, p, java) } }
+        let elements = c.elements_in(java)
+        let params = seen_params(known, f, elements)
+        // Kotlin doesn't show Java's `remove(key, value)`.
+        let is_hidden = f.get().platform && elements == .Platform
+        let override = take_types_of_override(.Some(c.class), member, params, false, is_hidden)
+        let unboxed = [p.get().type for p in params]
+        if is_remove { for p in params { c.box_removed(t, p, java, elements) } }
         // An override's `remove(key, value)` takes an int.
-        if is_default { take_types_of_override(.Some(c.class), member, params, true) }
+        if is_default { let _ = take_types_of_override(.Some(c.class), member, params, true, is_hidden) }
         let checked: Vec<bool> = []
-        for p in params[0..m.checked] {
-            let held = p.get().type
-            // Kotlin takes the `String!` of a `HashMap<String, V>` for a `String`.
-            if held.is_platform {
+        for i in 0..m.checked {
+            let held = if override is .Some(own) { own.get().params.view()[i].get().type } else if c.library.is_none() { unboxed[i] } else { params[i].get().type }
+            // The `Integer` of a `HashMap<Int, V>` isn't null.
+            if held.is_platform && elements != .Platform {
                 held.is_platform = false
                 held.is_nullable = false
             }
-            checked.push(types.may_be_null(held))
+            checked.push(types.may_be_null(held) || held.is_boxed)
         }
-        let result = seen_result(known, f.get().ret)
+        let result = value_result(override) ?? seen_result(known, f.get().ret, elements)
         let name = seen_name(member, params, result)
         let descriptor = descriptor_of_member(params, result) ?? { continue }
         let kotlin = lasting([name.view(), descriptor.view()])
@@ -299,7 +394,12 @@ priv fn CollectionMethods.add_type_safe(mut c: CollectionMethods, t: types.Type,
         if c.overrides.insert(kotlin.view().to_vec()) { c.found.push(CollectionMethod { role: .Override, method: kotlin, ..bridge }) }
         // The `Object` parameter of a generic class is the class's, too.
         if descriptor.view() == java_descriptor && name.view() == member { continue }
-        if !c.has(kotlin) { c.add_member(kotlin, java, bridge, is_remove && params.len() == 1, is_default) }
+        let removes_element = is_remove && params.len() == 1
+        // An override of a superclass's boxed `remove` takes the element unboxed. An overload `remove(Int)` is none.
+        let is_own = override is .Some(own) && own.get().owner == .Some(c.class)
+        let overrides_boxed = removes_element && is_own && !c.own.has(kotlin) && !c.inherited.is_final(kotlin) && c.own.has(lasting([name.view(), "(I)Z"]))
+        // A superclass with the final bridge has the member that it calls, too, maybe with other types.
+        if !c.has(kotlin) && (is_default || !c.inherited.is_final(java)) || overrides_boxed { c.add_member(kotlin, java, bridge, removes_element && override.is_some(), is_default) }
         // The bridge with Java's descriptor and, if the result has another type, one with the class's.
         let has_other_result = jvm_result(descriptor.view()) != jvm_result(java_descriptor)
         if !c.has_final(java) { c.add(CollectionMethod { is_synthetic: has_other_result, is_erased: true, ..bridge }) }
@@ -320,23 +420,24 @@ priv fn CollectionMethods.add_type_safe(mut c: CollectionMethods, t: types.Type,
 /// Whether the class or a superclass has a method as final.
 priv fn CollectionMethods.has_final(c: CollectionMethods, method: arena.Bytes) -> bool needs { arena.Memory } { c.inherited.is_final(method) || c.own.is_final(method) }
 
-/// Boxes the parameter of `remove`, if it would be an int: `remove(int)` is `removeAt` for Java. Other primitives stay: `remove(long)`.
-priv fn CollectionMethods.box_removed(c: CollectionMethods, t: types.Type, p: types.VarSymPtr, java: arena.Bytes) needs { arena.Memory } {
-    if types.Type.same(p.get().type, types.INT_TYPE) { p.update { it => it.type = p.get().type.nullable() } }
+/// Boxes the parameter of a collection's `remove`, if it would be an int: `remove(int)` is `removeAt` for Java. Other primitives stay: `remove(long)`.
+priv fn CollectionMethods.box_removed(c: CollectionMethods, t: types.Type, p: types.VarSymPtr, java: arena.Bytes, elements: ElementTypes) needs { arena.Memory } {
+    if t.class_symbol().get().kotlin_name.view() != b"kotlin/collections/MutableCollection" { return }
+    if p.get().type.kind == .Int { p.update { it => it.type = p.get().type.nullable() } }
     let overrides_list = c.is_list && c.inherited.has(java)
-    // For `E : Int`, over the method of a list class.
-    if overrides_list && types.Type.same(types.held_as(p.get().type), types.INT_TYPE) { p.update { it => it.type = types.Type.nullable(types.INT_TYPE) } }
+    // For `E : Int`, over the method of a list or a Java class.
+    if (overrides_list || elements == .Boxed) && types.Type.same(types.held_as(p.get().type), types.INT_TYPE) { p.update { it => it.type = types.Type.nullable(types.INT_TYPE) } }
     // For a value class over an Int.
-    if t.class_symbol().get().kotlin_name.view() == b"kotlin/collections/MutableCollection" && types.unboxed(p.get().type) && desc(p.get().type).view() == b"I" {
+    if types.unboxed(p.get().type) && desc(p.get().type).view() == b"I" {
         if !p.get().type.is_param() || overrides_list { p.update { it => it.type = types.boxed(p.get().type) } }
     }
 }
 
 /// Adds the Kotlin member itself, which neither the class nor a superclass has.
 priv fn CollectionMethods.add_member(
-    mut c: CollectionMethods, kotlin: arena.Bytes, java: arena.Bytes, bridge: CollectionMethod, removes_element: bool, is_default: bool,
+    mut c: CollectionMethods, kotlin: arena.Bytes, java: arena.Bytes, bridge: CollectionMethod, overrides_remove: bool, is_default: bool,
 ) needs { arena.Memory } {
-    if removes_element {
+    if overrides_remove {
         let held = bridge.param(0)
         let element = unboxed_element(held)
         let (name, _) = name_and_descriptor(kotlin)
@@ -345,7 +446,7 @@ priv fn CollectionMethods.add_member(
             // kc's override takes the element unboxed.
             let p = types.VarSymPtr.new_(bridge.params.at(0).get())
             p.update { it => it.type = element }
-            return c.add(CollectionMethod { role: .ErasedBridge, method: kotlin, target: unboxed, params: arena.Row.of([p]) })
+            return c.add(CollectionMethod { role: .ErasedBridge, method: kotlin, target: unboxed, params: arena.Row.of([p]), checked: arena.Row.of([true]) })
         }
     }
     if c.inherited.has(java) || is_default {
@@ -371,13 +472,13 @@ priv fn CollectionMethods.add_unsupported(mut c: CollectionMethods, supers: [typ
         for f in functions_by_name(mutable) {
             if f.get().static || f.get().platform && !is_mutating(f.get().name.view()) || f.get().owner != .Some(mutable) { continue }
             let own = f.get().params.view()
-            let params = seen_params(known, f)
+            let params = seen_params(known, f, .Exact)
             // Java's `K` is a platform type.
             for i in 0..own.len() { if f.get().platform && own[i].get().type.is_param() && params[i].get().type.is_primitive() { params[i].update { it => it.type = params[i].get().type.nullable() } } }
             let java_name = f.jvm().view()
             let java_descriptor = fun_desc(f).view()
             let java = lasting([java_name, java_descriptor])
-            let result = seen_result(known, f.get().ret)
+            let result = seen_result(known, f.get().ret, .Exact)
             let is_remove = f.get().name.view() == b"remove"
             let kotlin = java
             // Java's `remove(key, value)` has no other form.
@@ -430,18 +531,15 @@ fn is_bridge_of(class: types.ClassSymPtr, method: arena.Bytes) -> bool needs { a
 
 /// The result type of a member as a class sees it. One that is declared with a type parameter is boxed. A `V?` that is Unit is
 /// `kotlin.Unit`, as `Map<K, Unit>`'s `get` returns, and a `V` that is Unit is `void`, as its `getOrDefault`.
-priv fn seen_result(known: Substitution, declared: types.Type) -> types.Type needs { arena.Memory } {
+priv fn seen_result(known: Substitution, declared: types.Type, elements: ElementTypes) -> types.Type needs { arena.Memory } {
     let result = known.apply(declared)
     if !declared.is_param() { return result }
-    result = with_value(result, declared)
-    if result.is_primitive() { result = result.nullable() }
+    result = elements.of(result, declared)
+    // In what a Java class declares, also a `T : Int`.
+    let held = types.held_as(result)
+    if held.is_primitive() && (elements == .Boxed || result.is_primitive()) { result = held.nullable() }
     if declared.is_nullable && result.kind == .Unit { result = types.class_type(.Some(codegen.UNIT_CLASS)).nullable() }
     result
-}
-
-/// A `V!` for a Java class's type parameter that isn't declared as nullable, as in its `Map<K!, V!>`: the value itself, if `V` is a value class.
-priv fn with_value(t: types.Type, declared: types.Type) -> types.Type needs { arena.Memory } {
-    if declared.is_param() && t.is_platform && !declared.is_nullable && types.is_value(types.held_as(t)) { t.non_null() } else { t }
 }
 
 /// The JVM name of a member as a class sees it, which is mangled if one of the types is a value class.
@@ -450,33 +548,56 @@ priv fn seen_name(name: [u8], params: [types.VarSymPtr], result: types.Type) -> 
 }
 
 /// The parameters of a member as a class sees them.
-priv fn seen_params(known: Substitution, f: types.FunSymPtr) -> Vec<types.VarSymPtr> needs { arena.Memory } {
+priv fn seen_params(known: Substitution, f: types.FunSymPtr, elements: ElementTypes) -> Vec<types.VarSymPtr> needs { arena.Memory } {
     let params: Vec<types.VarSymPtr> = []
     for p in f.get().params.view() {
         let own = types.VarSymPtr.new_(p.get())
         let t = known.apply_in(p.get().type)
-        own.update { it => it.type = with_value(t, p.get().type) }
+        own.update { it => it.type = elements.of(t, p.get().type) }
         params.push(own)
     }
     params
 }
 
 /// Gives the parameters of a Java class's member the types that the override of the class or a superclass has: the `Int!` of a
-/// `HashMap<Int, V>` is an int if that is an `Int`. Unless `all` do, only platform types change.
-priv fn take_types_of_override(class: Option<types.ClassSymPtr>, name: [u8], params: [types.VarSymPtr], all: bool) needs { arena.Memory } {
+/// `HashMap<Int, V>` is an int if that is an `Int`. Unless `all` do, only platform types change. It returns the override. That of an `is_hidden`
+/// member needs no `override`, and an `Int` can stand for its `Int?`.
+priv fn take_types_of_override(class: Option<types.ClassSymPtr>, name: [u8], params: [types.VarSymPtr], all: bool, is_hidden: bool) -> Option<types.FunSymPtr> needs { arena.Memory } {
     let class = class
     while class is .Some(current) && !current.get().external {
         for f in current.get().methods.get(lasting_text(name)).view() {
             let own = f.get().params.view()
             if f.get().owner != .Some(current) || f.get().static || f.get().ext || own.len() != params.len() { continue }
-            let is_override = true
-            for i in 0..params.len() { is_override = is_override && desc(own[i].get().type.nullable()).view() == desc(params[i].get().type.nullable()).view() }
+            if f.get().type_params.len() > 0 || f.get().contexts.len() > 0 { continue }
+            // An overload has no `override`. Members made by the compiler have no declaration.
+            let is_override = if syntax.node(f.get().decl) is .FunDecl(d) { is_hidden || d.get().modifiers.override } else { true }
+            for i in 0..params.len() { is_override = is_override && (is_hidden || is_as_nullable(own[i].get().type, params[i].get().type)) && has_same_class(own[i].get().type, params[i].get().type) }
             if !is_override { continue }
             for i in 0..params.len() { if (all || params[i].get().type.is_platform) && !own[i].get().type.has_params() { params[i].update { it => it.type = own[i].get().type } } }
-            return
+            return .Some(f)
         }
         class = current.get().super
     }
+    .None
+}
+
+/// Whether the parameter of an override can have the nullability of `own`. A `remove(Int)` that overrides another interface's doesn't override that of a list of `Int?`.
+priv fn is_as_nullable(own: types.Type, overridden: types.Type) -> bool needs { arena.Memory } { overridden.is_platform || types.may_be_null(own) == types.may_be_null(overridden) }
+
+/// Whether both types are the same on the JVM if they are nullable, and the same value class if they are one.
+priv fn has_same_class(own: types.Type, overridden: types.Type) -> bool needs { arena.Memory } {
+    desc(own.nullable()).view() == desc(overridden.nullable()).view() && value_class(own) == value_class(overridden)
+}
+
+/// The value class of a type, if it's one: an `N?` can be a `String` on the JVM.
+priv fn value_class(t: types.Type) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+    let held = types.held_as(t)
+    if types.is_value(held) { held.class } else { .None }
+}
+
+/// The result of an override, if it's a value class.
+priv fn value_result(override: Option<types.FunSymPtr>) -> Option<types.Type> needs { arena.Memory } {
+    if override is .Some(f) && types.is_value(f.get().ret) { .Some(f.get().ret) } else { .None }
 }
 
 /// The type of an element that `remove` takes boxed, as an `Integer`, unboxed: Int, or the value class over an Int.

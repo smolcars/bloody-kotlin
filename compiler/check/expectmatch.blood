@@ -133,26 +133,46 @@ priv fn add_member(members: arena.Table<check.MatchKey, arena.Row<syntax.Node>>,
 
 pub fn val_var(mutable: bool) -> arena.Bytes needs { arena.Memory } { if mutable { arena.text("var") } else { arena.text("val") } }
 
-/// For each checker, whether its file is in a common fragment, one that another refines.
-pub fn in_common_fragments(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row<check.Fragment>) -> Vec<bool> needs { arena.Memory } {
-    let of_path = Map.new<str, i64>()
-    let is_refined: Vec<bool> = []
-    let rest = -1i64
-    for i in 0..fragments.len() {
-        let f = fragments.at(i)
-        for k in 0..f.paths.len() { of_path.insert(f.paths.at(k).to_str(), i) }
-        if f.takes_rest { rest = i }
-        is_refined.push(fragments.any_match({ other => other.refines.any_match({ name => name.eq(f.name) }) }))
+/// The number of the fragment that each file belongs to, or none.
+pub fn fragment_homes(fragments: [check.Fragment], paths: [arena.Bytes]) -> Vec<Option<u64>> needs { arena.Memory } {
+    let named = arena.Table.new<arena.Bytes, u64>()
+    // The one that has all the others.
+    let rest: Option<u64> = .None
+    for k in 0..fragments.len() {
+        for path in fragments[k].paths.view() { named.set(path, k) }
+        if fragments[k].takes_rest { rest = .Some(k) }
     }
-    let is_common: Vec<bool> = []
-    for i in 0..checkers.len() {
-        let path = checkers.at(i).get().file.get().path
-        let fragment = of_path.lookup(rt.paths.host().clean(path).to_str()) ?? {
-            if disk.absolute(path.view()) is .Some(absolute) { of_path.lookup(arena.Bytes.of(absolute).to_str()) ?? rest } else { rest }
-        }
-        is_common.push(fragment >= 0 && is_refined[fragment.to_u64()])
+    let homes: Vec<Option<u64>> = []
+    for path in paths {
+        let home = named.find(rt.paths.host().clean(path))
+        if home is .None && disk.absolute(path.view()) is .Some(full) { home = named.find(arena.Bytes.of(full)) }
+        homes.push(if home is .None { rest } else { home })
     }
-    is_common
+    homes
+}
+
+priv fn fragment_number(fragments: [check.Fragment], name: arena.Bytes) -> Option<u64> needs { arena.Memory } {
+    for k in 0..fragments.len() { if fragments[k].name.eq(name) { return .Some(k) } }
+    .None
+}
+
+/// Whether another fragment refines it. That makes it a common one.
+pub fn is_refined(fragments: [check.Fragment], k: u64) -> bool needs { arena.Memory } {
+    for f in fragments { for name in f.refines.view() { if fragment_number(fragments, name) == .Some(k) { return true } } }
+    false
+}
+
+/// Marks the fragments that one sees: itself and those it refines, directly or not.
+pub fn visible_fragments(fragments: [check.Fragment], k: u64) -> Vec<bool> needs { arena.Memory } {
+    let sees = Vec.filled(fragments.len(), false)
+    see(fragments, k, mut sees)
+    sees
+}
+
+priv fn see(fragments: [check.Fragment], k: u64, mut sees: Vec<bool>) needs { arena.Memory } {
+    if sees[k] { return }
+    sees[k] = true
+    for name in fragments[k].refines.view() { if fragment_number(fragments, name) is .Some(refined) { see(fragments, refined, mut sees) } }
 }
 
 pub fn checker_files(checkers: arena.Row<check.CheckerPtr>) -> arena.Row<syntax.FilePtr> needs { arena.Memory } {
@@ -165,10 +185,11 @@ priv struct Matching {
     checkers: arena.Row<check.CheckerPtr>
     known: checks.KnownAliases
     nodes: check.DescribedNodes
+    visible: Vec<Vec<bool>>
 }
 
 /// Reports how the program's `actual` declarations differ from its `expect` ones. Returns the errors that `missing_actuals` adds: the
-/// `expect` declarations in common fragments that no `actual` one is for, and the members that a class has several of.
+/// `expect` declarations that no `actual` one is for, and the members that a class has several of.
 pub fn match_expects(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row<check.Fragment>) -> arena.Row<check.LateError> needs { arena.Memory } {
     if checkers.len() == 0 || checkers.at(0).get().u.get().options.not_multiplatform || !checkers.at(0).get().u.get().options.matches_expects { return arena.Row<check.LateError> {} }
     let nodes = DescribedNodes {}
@@ -193,17 +214,40 @@ pub fn match_expects(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row
         }
     }
     if expected.is_empty() && actual.is_empty() { return arena.Row<check.LateError> {} }
-    let m = Matching { checkers: checkers, known: known_aliases(check.checker_files(checkers)), nodes: nodes }
+    let files = check.checker_files(checkers)
+    let m = Matching {
+        checkers: checkers, known: known_aliases(files), nodes: nodes,
+        visible: [check.visible_fragments(fragments.view(), k) for k in 0..fragments.view().len()],
+    }
     let late: Vec<check.LateError> = []
-    let unmatched = m.known.match_declarations(expected, actual, { question => m.answer(question, mut late) }, { result => m.record(result) })
+    let fallback: Vec<check.LateError> = []
+    let unmatched = m.known.match_declarations(expected, actual, { e, a => m.relation(e, a) }, { question => m.answer(question, mut late) }, { result => m.record(result, mut fallback) })
     for id in unmatched {
         let d = m.nodes.at(id).node
         let c = m.checker_of(id)
         if check.optional_expectation(.Some(d)) || c.get().u.get().options.lenient && has_placeholder(d) { continue }
-        // Without fragments, the module is its own common one, as with kotlinc's `-Xmulti-platform`.
-        if fragments.len() == 0 || c.get().is_in_common_code { late.push(late_error(c, expect_position(d), checks.no_actual(check.name_of(d).to_str()))) }
+        late.push(late_error(c, expect_position(d), checks.no_actual(check.name_of(d).to_str())))
     }
-    arena.Row.of<check.LateError>(late)
+    // Keep refusing an unresolved actual if it is the only problem left.
+    arena.Row.of<check.LateError>(if late.is_empty() { fallback } else { late })
+}
+
+/// Only an actual declaration in a refining fragment can implement an expect. Without fragment options all files
+/// belong to one module. The common views leave matching diagnostics to the platform view.
+priv fn Matching.relation(m: Matching, expected: u64, actual: u64) -> checks.FragmentRelation needs { arena.Memory } {
+    let c = m.checker_of(actual)
+    if c.get().u.get().options.only.is_some() { return .Refines }
+    let e = m.checker_of(expected).get().fragment
+    let a = c.get().fragment
+    if a is .Some(platform) && e is .Some(common) && platform != common && m.visible[platform][common] { return .Refines }
+    if a != e { return .Unrelated }
+    // When both errors are suppressed the backend still needs the compatibility checks of the pair.
+    let at = actual_position(m.nodes.at(actual).node)
+    if c.is_suppressed_name(at, "ACTUAL_WITHOUT_EXPECT") && c.is_suppressed_name(at, "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE") {
+        let other = check.decl_name_pos(.Some(m.nodes.at(expected).node))
+        if m.checker_of(expected).is_suppressed_name(other, "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE") { return .Refines }
+    }
+    .Same
 }
 
 priv fn late_error(c: check.CheckerPtr, at: syntax.Pos, report: (str, str)) -> check.LateError needs { arena.Memory } {
@@ -256,9 +300,21 @@ priv fn Matching.classes_at(m: Matching, ids: [u64]) -> arena.Row<syntax.ClassDe
 }
 
 /// Reports a problem, and keeps the pairs for the checks of annotations, default values and unused results.
-priv fn Matching.record(m: Matching, result: checks.MatchResult) needs { arena.Memory } {
+priv fn Matching.record(m: Matching, result: checks.MatchResult, mut fallback: Vec<check.LateError>) needs { arena.Memory } {
     match result {
-        .Problem { at, error, message } => m.checker_of(at).report_described(problem_position(m.nodes.at(at).node), (error.clone(), message.clone()))
+        .Problem { at, error, message } => {
+            let d = m.nodes.at(at).node
+            // An error type in the signature or a suppression leaves this diagnostic out in K2.
+            // shortcut: keep the refusal if nothing else fails, until unmatched actuals are safe to generate.
+            if error == "ACTUAL_WITHOUT_EXPECT" && syntax.node(d) is .FunDecl(f) && f.get().sym is .Some(sym) {
+                if check.has_error_type(sym.get().ret) || sym.get().params.any_match({ p => check.has_error_type(p.get().type) }) ||
+                    m.checker_of(at).is_suppressed_name(problem_position(d), error) {
+                    fallback.push(late_error(m.checker_of(at), problem_position(d), (error.clone(), message.clone())))
+                    return
+                }
+            }
+            m.checker_of(at).report_described(problem_position(d), (error.clone(), message.clone()))
+        }
         .InferredType { expected, actual } => {
             let c = m.checker_of(actual)
             let e = m.nodes.at(expected).node

@@ -303,11 +303,6 @@ fun f(operator: Int, infix: Int) = operator + infix
 fun main() = println("${(V(1) + V(2)).n} ${V(1) to V(2)} ${(V(3) - V(1)).n} ${f(1, 2)}")
 // CASE: expected declarations without a common module
 // NAMES: -Xmulti-platform
-// ONLY OURS: Main.kt:3:1: NO_ACTUAL_FOR_EXPECT
-// ONLY OURS: Main.kt:4:1: NO_ACTUAL_FOR_EXPECT
-// ONLY JETBRAINS: Main.kt:1:12: EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE
-// ONLY JETBRAINS: Main.kt:2:12: ACTUAL_WITHOUT_EXPECT
-// ONLY JETBRAINS: Main.kt:2:12: EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE
 expect fun f(): Int
 actual fun f(): Int = 1
 expect val x: Int

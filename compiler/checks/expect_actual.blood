@@ -24,6 +24,11 @@ pub struct MatchedDeclaration {
     pub is_mutable: bool = false
     pub is_in_companion_block: bool = false
     pub is_primary_constructor: bool = false
+    /// It is a primary constructor that nobody wrote.
+    /// shortcut: a class nested in an `expect` one has it too, where K2 has no constructor, until common calls are resolved with the `expect` class's
+    /// own members. Without it, `N(1)` could take the constructor of the `actual` class instead of the companion's `invoke`.
+    pub is_unwritten: bool = false
+    /// A constructor has those of its class, as in K2.
     pub type_parameters: Vec<str> = []
     /// The context parameters, with their names.
     pub contexts: Vec<(str, WrittenType)> = []
@@ -50,6 +55,8 @@ pub struct MatchedClass {
     pub is_inner: bool
     /// Whether its `actual` class can be an object: a final class that declares no constructor.
     pub can_be_object: bool
+    /// Whether its primary constructor needn't be marked `actual`: nobody wrote it, or it is that of an annotation or a value class.
+    pub has_implied_constructor: bool = false
     pub members: Vec<MatchedDeclaration>
 }
 
@@ -83,6 +90,8 @@ pub enum ClassQuestion {
     HasMember(ExpectedMember)
     /// Whether the class has a static member of Java's for this one in a companion block.
     HasStatic { class: u64, member: u64 }
+    /// Whether the class has as many type parameters as `names`, but calls them something else.
+    HasOtherParameterNames { class: u64, names: Vec<str> }
 }
 
 pub struct ExpectedMember {
@@ -207,6 +216,7 @@ priv fn KnownAliases.match_declaration(known: KnownAliases, a: MatchedDeclaratio
     for place in places {
         if !known.is_same_callable(expected[place], [], a, []) { continue }
         known.compare_matched(expected[place], [], a, [], found)
+        if has_other_type_parameters(a, expected, places) { found(other_type_parameter_names(a)) }
         if is_inferred(expected[place], a) { found(.InferredType { expected: expected[place].id, actual: a.id }) }
         found(.Pair(MatchedPair { expected: expected[place].id, actual: a.id, class: .None, around: [], is_reported_at_class: false }))
         return .Some(place)
@@ -266,8 +276,10 @@ priv fn KnownAliases.match_class(known: KnownAliases, e: MatchedDeclaration, a: 
                 if !is_inherited { is_missing = true }
                 continue
             }
+            // Two can be for one member: see `has_other_type_parameters`.
+            let is_renamed = !member.is_unwritten && !is_matched[place] && has_other_type_parameters(actual.members[place], expected.members, places)
             is_matched[place] = true
-            known.compare_members(member, a, actual.members[place], inside, answer, found)
+            known.compare_members(member, a, actual.members[place], inside, is_renamed, answer, found)
         }
     }
     if is_missing { found(problem(a, "NO_ACTUAL_CLASS_MEMBER_FOR_EXPECTED_CLASS", "actual class '${a.name}' has no corresponding members for expected class members")) }
@@ -282,14 +294,18 @@ priv fn KnownAliases.member_for(known: KnownAliases, e: MatchedDeclaration, cand
     .None
 }
 
-/// Compares the member `e` with `a`, which is for it, in `class`.
-priv fn KnownAliases.compare_members(known: KnownAliases, e: MatchedDeclaration, class: MatchedDeclaration, a: MatchedDeclaration, outer: OuterClasses, answer: (ClassQuestion) -> bool, found: (MatchResult) -> ()) {
+/// Compares the member `e` with `a`, which is for it, in `class`. `is_renamed` is about the type parameters of `a`.
+priv fn KnownAliases.compare_members(known: KnownAliases, e: MatchedDeclaration, class: MatchedDeclaration, a: MatchedDeclaration, outer: OuterClasses, is_renamed: bool, answer: (ClassQuestion) -> bool, found: (MatchResult) -> ()) {
     if a.is_typealias {
         if a.is_actual { found(problem(a, "EXPECT_ACTUAL_INCOMPATIBLE_NESTED_TYPE_ALIAS", "actual typealias '${a.name}' can't actualize the expected nested class: only a top-level actual typealias can")) }
         return
     }
     if e.kind != .Class && !a.is_actual && !a.is_primary_constructor { return }
-    if e.kind != .Class && a.is_actual { known.compare_matched(e, outer.expected_parameters, a, outer.actual_parameters, found) }
+    let is_compared = a.is_actual || a.is_primary_constructor && class.class is .Some(around) && around.has_implied_constructor
+    if e.kind != .Class && is_compared {
+        known.compare_matched(e, outer.expected_parameters, a, outer.actual_parameters, found)
+        if is_renamed { found(other_type_parameter_names(a)) }
+    }
     found(.Pair(MatchedPair { expected: e.id, actual: a.id, class: .Some(class.id), around: outer.expected.clone(), is_reported_at_class: e.kind != .Class && !a.is_actual }))
     if e.kind == .Class { known.match_class(e, a, outer, answer, found) }
 }
@@ -317,16 +333,23 @@ priv fn match_typealias(e: MatchedDeclaration, a: MatchedDeclaration, answer: (C
             for i in places {
                 let m = class.members[i]
                 if m.is_in_companion_block != is_in_companion_block { continue }
+                if m.kind == .Constructor { continue }
                 let is_there = if is_in_companion_block {
                     answer(.HasStatic { class: a.id, member: m.id })
                 } else {
-                    m.kind == .Class || m.kind == .Constructor || answer(.HasMember(ExpectedMember { class: a.id, member: m.id, around: [e.id], type_parameters: [name.clone() for name in e.type_parameters] }))
+                    m.kind == .Class || answer(.HasMember(ExpectedMember { class: a.id, member: m.id, around: [e.id], type_parameters: [name.clone() for name in e.type_parameters] }))
                 }
                 if is_there { continue }
                 found(problem(a, "NO_ACTUAL_CLASS_MEMBER_FOR_EXPECTED_CLASS", "actual typealias '${a.name}' has no corresponding members for expected class members"))
                 return
             }
         }
+    }
+    // Last, as nothing looks for a constructor with the same parameters: without one, the error above would be right.
+    let has_constructors = class.members.any({ m => m.kind == .Constructor })
+    if has_constructors && answer(.HasOtherParameterNames { class: a.id, names: [name.clone() for name in e.type_parameters] }) {
+        let message = "the type parameter names of the constructor in '${a.name}' are different from its expected declaration's"
+        for m in class.members { if m.kind == .Constructor { found(problem(a, "EXPECT_ACTUAL_INCOMPATIBLE_CLASS_SCOPE", message)) } }
     }
 }
 
@@ -359,25 +382,34 @@ priv fn all_names(outer: [str], own: [str]) -> Vec<str> {
     names
 }
 
-/// Reports what differs between `e` and `a` although they match.
+/// Reports what differs between `e` and `a` although they match, except for the names of type parameters: see `has_other_type_parameters`.
 priv fn KnownAliases.compare_matched(known: KnownAliases, e: MatchedDeclaration, e_outer: [str], a: MatchedDeclaration, a_outer: [str], found: (MatchResult) -> ()) {
+    for i in 0..e.contexts.len() {
+        if i < a.contexts.len() && e.contexts[i].0 != a.contexts[i].0 {
+            found(problem(a, "EXPECT_ACTUAL_INCOMPATIBLE_CONTEXT_PARAMETER_NAMES", "the context parameter names of ${a.description()} are different from its expected declaration's"))
+            break
+        }
+    }
     if e.is_mutable != a.is_mutable {
         found(problem(a, "EXPECT_ACTUAL_INCOMPATIBLE_PROPERTY_KIND", "actual property '${a.name}' is ${val_or_var(a.is_mutable)}, but its expected declaration is ${val_or_var(e.is_mutable)}"))
-        return
     }
     if !e.result.is_missing() && !a.result.is_missing() {
         if !known.is_same(e, a, { d, file => known.text_of(d.result, all_names(if d.id == e.id { e_outer } else { a_outer }, d.type_parameters), file) }) {
             let (error, message) = different_result(a.kind, a.name)
             found(problem(a, error, message))
-            return
         }
     }
-    for i in 0..e.contexts.len() {
-        if i < a.contexts.len() && e.contexts[i].0 != a.contexts[i].0 {
-            found(problem(a, "EXPECT_ACTUAL_INCOMPATIBLE_CONTEXT_PARAMETER_NAMES", "the context parameter names of ${a.description()} are different from its expected declaration's"))
-            return
-        }
-    }
+}
+
+/// Whether none of the `places` in `expected`, those with the kind and name of `a`, calls its type parameters as `a` does.
+/// shortcut: `a` may have been matched with the wrong overload, as bounds aren't compared and types only as text. The right one is among these, so
+/// valid code has no error, but the names of another overload are accepted. Once K2's match is certain, compare with that one alone.
+priv fn has_other_type_parameters(a: MatchedDeclaration, expected: [MatchedDeclaration], places: [u64]) -> bool {
+    a.kind != .Class && !places.any({ i => expected[i].type_parameters == a.type_parameters })
+}
+
+priv fn other_type_parameter_names(a: MatchedDeclaration) -> MatchResult {
+    problem(a, "EXPECT_ACTUAL_INCOMPATIBLE_TYPE_PARAMETER_NAMES", "the type parameter names of ${a.description()} are different from its expected declaration's")
 }
 
 priv fn val_or_var(is_mutable: bool) -> str { if is_mutable { "var" } else { "val" } }

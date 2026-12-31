@@ -244,6 +244,24 @@ val R.B: String get() = "top"
 val R.D: String get() = "top"
 val <T> Q<T>.C: String get() = "top"
 fun main() { context("abc") { with(S()) { with(R()) { println(B + D) }; println(Q<String>().C); println(Q<Int>().C); println(Q<Int>().E) } } }
+// CASE: of a type parameter beside one of its argument
+open class Parent { val String.B get() = "member" }
+class S<T> : Parent() { @Deprecated("", level = DeprecationLevel.HIDDEN) val T.B get() = "hidden" }
+class U<T> { @get:JvmName("tb") @Deprecated("", level = DeprecationLevel.HIDDEN) val T.B get() = "hidden"; val String.B get() = "own" }
+open class Base<T> { context(x: String) val Int.B get() = "context" }
+class V<T> : Base<T>() { context(x: T) @Deprecated("", level = DeprecationLevel.HIDDEN) val Int.B get() = "hidden" }
+val String.B get() = "top"
+val Int.B get() = "top"
+fun main() {
+    with(S<String>()) { println("".B); with("") { println(B) } }; with(U<String>()) { println("".B); with("") { println(B) } }
+    context("x") { with(V<String>()) { println(1.B); with(1) { println(B) } } }
+}
+// CASE: beside a private one of the superclass
+class R
+open class Base { private val R.B: String get() = "private"; fun f(s: S) = with(s) { R().B } }
+class S : Base() { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.B: String get() = "hidden" }
+val R.B: String get() = "top"
+fun main() { println(Base().f(S())); println(with(S()) { R().B }) }
 // CASE: that overrides, in a generic class
 class R; class Q<T>
 open class Base<T> { context(x: T) open val R.B: String get() = "base"; open val Q<T>.C: String get() = "base"; open val <U : Any> Q<U>.D: String get() = "base" }

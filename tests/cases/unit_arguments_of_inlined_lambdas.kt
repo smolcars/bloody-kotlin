@@ -77,8 +77,12 @@ inline fun <T> java(j: J<T>, f: (T) -> Unit) = f(j.get())
 inline fun <T> branch(b: Boolean, l: List<T>, x: T, f: (T) -> Unit) = f(if (b) l[0] else x)
 inline fun <T> cast(x: Any?, f: (T) -> Unit) = f(x as T)
 inline fun <T> value(x: T, f: (T) -> Unit) { println("before"); f(x); println("after") }
-suspend fun waited(i: Int): Int = suspendCoroutine { println("suspended"); it.resume(i) }
-suspend inline fun <T> suspending(l: List<T>, f: suspend (T, Int) -> Unit) = f(l[0], waited(2))
+@JvmInline value class V(val n: Int)
+inline fun <T> smart(x: T, f: (T) -> Unit) { if (x is V) f(x) else if (x is Int) f(x) else if (x is Long) f(x) else if (x is String) f(x) else println("else") }
+inline fun <T> smartElements(l: List<T>, f: (T) -> Unit) { for (x in l) try { smart(x, f) } catch (e: ClassCastException) { println("caught") } }
+var waiting: Continuation<Int>? = null
+suspend fun waited(): Int = suspendCoroutine { println("suspended"); waiting = it }
+suspend inline fun <T> suspending(l: List<T>, f: suspend (T, Int) -> Unit) = f(l[0], waited())
 class Box<T>(val v: T) { inline fun use(f: (T) -> Unit) = f(v) }
 inline var <T> List<T>.watch: (T) -> Unit
     get() = {}
@@ -110,9 +114,14 @@ fun all(x: Any?) {
     ran("value") { value(l[0]) { println("body $it") } }
     ran("suspending") {
         suspend { suspending(l) { _, i -> println("body $i") } }.startCoroutine(Continuation(EmptyCoroutineContext) { println(it.exceptionOrNull()?.javaClass) })
+        println("started")
+        waiting!!.resume(2)
     }
 }
 fun main() {
+    for (x in listOf(V(1), 1, 1L, "s", Unit)) ran("smart") { smart((listOf(x) as List<Unit>)[0]) { println("body") } }
+    for (x in listOf(V(1), 1, 1L, "s", Unit)) ran("smart element") { (listOf(x) as List<Unit>).let { l -> each(l) { println("body") } } }
+    ran("smart in the function") { for (x in listOf(V(1), 1, 1L, "s", Unit)) smartElements(listOf(x) as List<Unit>) { println("body") } }
     all(3)
     all(Unit)
     all(null)

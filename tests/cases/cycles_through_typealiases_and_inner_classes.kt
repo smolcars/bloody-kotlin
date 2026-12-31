@@ -342,3 +342,164 @@ class Bottom : Boxed<Int>(1), Both, Left {
     inner class Own : In()
 }
 fun main() { println("${Bottom().Own().get()} ${Bottom().Own().name()} ${Bottom().name()}") }
+
+// CASE: missing_name_and_outer_class_without_arguments
+// REJECT: unresolved
+// FILE: Main.kt
+open class O<T> :
+    A() {
+    open inner class B<V>
+}
+open class A :
+    O.B<Missing>()
+fun main() {}
+
+// CASE: missing_name_and_outer_class_with_too_many_arguments
+// REJECT: unresolved
+// FILE: Main.kt
+open class O<T> :
+    A() {
+    open inner class B<V>
+}
+open class A :
+    O<Int, Int>.B<Missing>()
+fun main() {}
+
+// CASE: missing_name_and_outer_class_of_java_without_arguments
+// REJECT: unresolved
+// FILE: J.java
+public class J<T> extends A { public class Inner<U> {} }
+// FILE: Main.kt
+open class A : J.Inner<Missing>()
+fun main() {}
+
+// CASE: missing_name_and_outer_class_with_arguments
+// NAMES:
+// FILE: Main.kt
+open class O<T> : A() {
+    open inner class B<V>
+    open inner class C
+    class S<W>
+    inner typealias T0 = Any
+    typealias T1 = Any
+}
+open class A :
+    O<Int>.B<Missing>()
+fun main() {}
+
+// CASE: missing_name_in_the_arguments_of_the_outer_class
+// NAMES:
+// FILE: Main.kt
+open class O<T> : A() {
+    open inner class B<V>
+    open inner class C
+    class S<W>
+    inner typealias T0 = Any
+    typealias T1 = Any
+}
+open class A :
+    O<Missing>.B<Missing2>()
+fun main() {}
+
+// CASE: missing_name_and_outer_class_with_arguments_beside_another_cycle
+// NAMES:
+// FILE: Main.kt
+open class A :
+    O<Int>.B<Missing>,
+    Z {
+    constructor()
+}
+interface Z :
+    A
+open class O<T> :
+    A() {
+    open inner class B<V>
+    inner typealias T0 = Any
+    inner typealias T1<V> = B<V>
+}
+fun main() {}
+
+// CASE: missing_name_and_outer_class_of_java_with_arguments
+// NAMES:
+// FILE: J.java
+public class J<T> extends A { public class Inner<U> {} }
+// FILE: Main.kt
+open class A :
+    J<Int>.Inner<Missing>,
+    Z {
+    constructor()
+}
+interface Z :
+    A
+fun main() {}
+
+// CASE: inner_alias_without_outer_arguments
+// NAMES:
+// FILE: Main.kt
+open class O<T> : A() {
+    open inner class B<V>
+    open inner class C
+    class S<W>
+    inner typealias T0 = Any
+    typealias T1 = Any
+}
+open class A :
+    O.T0()
+fun main() {}
+
+// CASE: inner_alias_without_outer_arguments_in_its_class
+// NAMES:
+// FILE: Main.kt
+open class O<T> : O.B() {
+    inner typealias B = Any
+}
+fun main() {}
+
+// CASE: inner_alias_without_outer_arguments_beside_another_cycle
+// NAMES:
+// FILE: Main.kt
+open class A :
+    O.T0,
+    Z {
+    constructor()
+}
+interface Z :
+    A
+open class O<T> :
+    A() {
+    open inner class B<V>
+    inner typealias T0 = Any
+    inner typealias T1<V> = B<V>
+}
+fun main() {}
+
+// CASE: alias_of_an_inner_alias_without_outer_arguments
+// NAMES:
+// FILE: Main.kt
+typealias X =
+    O.T0
+open class A :
+    X {
+    constructor()
+}
+open class O<T> :
+    A() {
+    open inner class B<V>
+    inner typealias T0 = Any
+    inner typealias T1<V> = B<V>
+}
+fun main() {}
+
+// CASE: inner_alias_with_outer_arguments
+// NAMES:
+// FILE: Main.kt
+open class O<T> : A() {
+    open inner class B<V>
+    open inner class C
+    class S<W>
+    inner typealias T0 = Any
+    typealias T1 = Any
+}
+open class A :
+    O<Int>.T0()
+fun main() {}

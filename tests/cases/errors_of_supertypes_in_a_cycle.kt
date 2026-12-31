@@ -1021,3 +1021,466 @@ fun f(): Int {
     return X<Int>().B().i
 }
 fun main() { O<Int>().P(); println(f()) }
+
+// CASE: missing_argument_of_a_delegate_without_a_primary_constructor
+// NAMES:
+// FILE: Main.kt
+interface I<T> : C<T>
+class C<T> : I<
+    Missing
+> by TODO() {
+    constructor()
+}
+fun main() {}
+
+// CASE: missing_argument_of_a_delegate_without_a_primary_constructor_in_a_later_file
+// NAMES:
+// FILE: A.kt
+interface I<T> :
+    C<T>
+// FILE: Main.kt
+class C<T> :
+    I<Missing> by d {
+    constructor()
+}
+val d: I<Int> = TODO()
+fun main() {}
+
+// CASE: missing_argument_beside_a_delegate_without_a_primary_constructor
+// NAMES:
+// FILE: Main.kt
+interface J
+interface I<T> : C<T>
+class C<T> : J by TODO(), I<
+    Missing
+> {
+    constructor()
+}
+fun main() {}
+
+// CASE: missing_arguments_beside_and_in_a_delegate_without_a_primary_constructor
+// NAMES:
+// FILE: Main.kt
+interface I<T> :
+    C<T>
+interface K<T> :
+    C<T>
+class C<T> :
+    I<Missing>,
+    K<Missing2> by d {
+    constructor()
+}
+val d: K<Int> = TODO()
+fun main() {}
+
+// CASE: call_beside_a_lost_superclass
+// NAMES:
+// FILE: Main.kt
+open class Parent(val s: String)
+open class A : Parent("a"),
+    A {
+    constructor(i: Int) : super("b")
+}
+fun main() {}
+
+// CASE: call_with_a_wrong_argument_beside_a_lost_superclass
+// NAMES:
+// FILE: Main.kt
+open class Parent(val s: String)
+open class A : Parent(1),
+    A {
+    constructor(i: Int) : super("b")
+}
+fun main() {}
+
+// CASE: call_beside_a_lost_superclass_with_another_constructor
+// NAMES:
+// FILE: Main.kt
+open class Parent(val s: String)
+open class A :
+    Parent("a"),
+    B {
+    constructor(i: Int) : super("b")
+}
+open class B :
+    A(1)
+fun main() {}
+
+// CASE: call_with_a_wrong_argument_beside_a_lost_superclass_with_another_constructor
+// NAMES:
+// FILE: Main.kt
+open class Parent(val s: String)
+open class A :
+    Parent(1),
+    B {
+    constructor(i: Int) : super("b")
+}
+open class B :
+    A(1)
+fun main() {}
+
+// CASE: call_with_a_wrong_argument_beside_a_lost_superclass_in_a_local_class
+// NAMES:
+// FILE: Main.kt
+fun f() {
+    open class Parent(val s: String)
+    open class A :
+        Parent(1),
+        A {
+        constructor(i: Int) : super("b")
+    }
+}
+fun main() {}
+
+// CASE: call_with_a_wrong_argument_beside_a_lost_superclass_in_a_lambda
+// NAMES:
+// FILE: Main.kt
+fun <T> twice(x: () -> T) = x()
+fun <T> twice(x: () -> T, y: Int) = x()
+fun f() = twice {
+    open class Parent(val s: String)
+    open class A :
+        Parent(1),
+        A {
+        constructor(i: Int) : super("b")
+    }
+    1
+}
+fun main() {}
+
+// CASE: call_with_a_wrong_argument_in_a_lambda_without_a_cycle
+// NAMES:
+// FILE: Main.kt
+fun <T> twice(x: () -> T) = x()
+fun <T> twice(x: () -> T, y: Int) = x()
+fun f() = twice {
+    open class Parent(val s: String)
+    open class A :
+        Parent(1) {
+        constructor(i: Int) : super("b")
+    }
+    A(1)
+}
+fun main() {}
+
+// CASE: call_of_a_generic_class_beside_a_lost_superclass
+// NAMES:
+// FILE: Main.kt
+open class G<T>(t: T)
+open class A :
+    G<Int>("a"),
+    A {
+    constructor(i: Int) : super(1)
+}
+fun main() {}
+
+// CASE: call_by_an_alias_beside_a_lost_superclass
+// NAMES:
+// FILE: Main.kt
+open class Parent(val s: String)
+typealias X = Parent
+open class A :
+    X(1),
+    A {
+    constructor(i: Int) : super("b")
+}
+fun main() {}
+
+// CASE: call_with_a_wrong_argument_beside_a_lost_interface
+// NAMES:
+// FILE: Main.kt
+open class Parent(val s: String)
+interface I :
+    A
+open class A :
+    Parent(1),
+    I {
+    constructor(i: Int) : super("b")
+}
+fun main() {}
+
+// CASE: alias_of_itself_with_an_annotation_above
+// REJECT: typealias should
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+typealias T =
+    @Mark
+    T
+fun main() {}
+
+// CASE: alias_with_an_annotation_in_both_kinds_of_cycles
+// REJECT: typealias should
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+open class A : B() {
+    typealias T = @Mark
+        U
+    typealias U = T
+}
+open class B : A.T()
+fun main() {}
+
+// CASE: alias_of_a_function_with_an_annotation_above
+// NAMES:
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+typealias T =
+    @Mark
+    suspend () -> T
+fun main() {}
+
+// CASE: alias_in_a_cycle_with_an_annotation_above
+// NAMES:
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+open class A :
+    B() {
+    typealias T =
+        @Mark
+        A
+}
+open class B :
+    A.T()
+fun main() {}
+
+// CASE: parentheses
+// NAMES:
+// FILE: Main.kt
+interface I :
+    (
+    (
+    I
+    )
+    )
+fun main() {}
+
+// CASE: parentheses_around_an_annotation
+// NAMES:
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+interface I :
+    (
+    @Mark
+    I
+    )
+fun main() {}
+
+// CASE: parentheses_around_a_class
+// NAMES:
+// FILE: Main.kt
+open class A : (
+    B
+)
+open class B : A()
+fun main() {}
+
+// CASE: parentheses_around_a_nullable_type
+// NAMES:
+// FILE: Main.kt
+interface I : (
+    I
+)?
+fun main() {}
+
+// CASE: parentheses_in_a_local_class
+// NAMES:
+// FILE: Main.kt
+fun f() {
+    open class A :
+        (
+        A
+        )
+}
+fun main() {}
+
+// CASE: parentheses_in_an_earlier_file
+// NAMES:
+// FILE: A.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+interface I :
+    (
+    J
+    )
+// FILE: Main.kt
+interface J :
+    @Mark
+    I
+fun main() {}
+
+// CASE: annotations_in_brackets
+// NAMES:
+// FILE: Main.kt
+@Target(AnnotationTarget.TYPE) annotation class Mark
+@Target(AnnotationTarget.TYPE) annotation class Other
+interface I :
+    @[Other
+    Mark]
+    I
+fun main() {}
+
+// CASE: alias_in_parentheses
+// NAMES:
+// FILE: Main.kt
+typealias T =
+    (
+    T
+    )
+fun main() {}
+
+// CASE: alias_in_parentheses_in_a_cycle
+// NAMES:
+// FILE: Main.kt
+open class A :
+    B() {
+    typealias T =
+        (
+        A
+        )
+}
+open class B :
+    A.T()
+fun main() {}
+
+// CASE: aliases_in_parentheses_in_both_kinds_of_cycles
+// NAMES:
+// FILE: Main.kt
+typealias T = (
+    U
+)
+typealias U = (T)
+open class A : B() { typealias V = (
+    B) }
+open class B : A.V()
+fun main() {}
+
+// CASE: nullable_alias_in_parentheses
+// NAMES:
+// FILE: Main.kt
+typealias T =
+    (
+    T
+    )?
+fun main() {}
+
+// CASE: enum
+// NAMES:
+// FILE: Main.kt
+@Suppress("x")
+internal
+enum class E :
+    B { X }
+interface B :
+    E
+fun main() {}
+
+// CASE: enum_with_a_comment
+// NAMES:
+// FILE: Main.kt
+/** doc */
+enum class E : B { X }
+interface B : E
+fun main() {}
+
+// CASE: enum_with_an_annotation
+// NAMES:
+// FILE: Main.kt
+annotation class Name(val s: String)
+@Name(
+    "x"
+)
+enum class E :
+    B { X }
+interface B :
+    E
+fun main() {}
+
+// CASE: enum_that_names_itself
+// NAMES:
+// FILE: Main.kt
+enum class E :
+    E { X }
+fun main() {}
+
+// CASE: enum_that_names_its_nested_interface
+// NAMES:
+// FILE: Main.kt
+class C {
+    @Suppress("x")
+    private
+    enum class E :
+        E.N { X; interface N }
+}
+fun main() {}
+
+// CASE: enum_that_names_itself_by_an_alias
+// NAMES:
+// FILE: Main.kt
+typealias X = E
+enum class E :
+    X { Y }
+fun main() {}
+
+// CASE: enum_in_two_cycles
+// NAMES:
+// FILE: Main.kt
+interface A :
+    E
+interface B :
+    E
+enum class E :
+    A,
+    B { X }
+fun main() {}
+
+// CASE: two_enums_in_cycles
+// NAMES:
+// FILE: Main.kt
+interface A :
+    E,
+    F
+enum class E :
+    A { X }
+enum class F :
+    A { X }
+fun main() {}
+
+// CASE: enum_in_a_later_file
+// NAMES:
+// FILE: A.kt
+interface B :
+    E
+// FILE: Main.kt
+enum class E :
+    B { X }
+fun main() {}
+
+// CASE: enum_in_an_earlier_file
+// NAMES:
+// FILE: A.kt
+enum class E :
+    B { X }
+// FILE: Main.kt
+interface B :
+    E
+fun main() {}
+
+// CASE: enum_nested_in_a_class_of_a_cycle
+// NAMES:
+// FILE: Main.kt
+interface A : B {
+    enum class E { X }
+}
+interface B : A
+fun main() {}
+
+// CASE: enum_that_names_a_cycle
+// NAMES:
+// FILE: Main.kt
+interface A :
+    A
+enum class E :
+    A { X }
+enum class F { Y }
+enum class G : I { Z }
+interface I
+fun main() {}

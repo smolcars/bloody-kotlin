@@ -20,6 +20,7 @@
 /// `builder: `, `call: `, `cast: `, `read: ` or `remove: `.
 namespace compare_generated
 
+pub const REPLAY: str = "tests/generated/Regressions.kt"
 priv const PRELUDE: str = "tests/generated/Prelude.kt"
 priv const KNOWN: str = "tests/generated/known.tsv"
 priv const HEADER: str = "program\tjetbrains\tours"
@@ -66,6 +67,8 @@ priv struct Options {
     compiler: Option<str>
     @cli.Command(value_name: "FILE", help: "An older build. A difference that it has too doesn't count")
     base: Option<str>
+    @cli.Command(help: "Run the saved whole programs against --base instead of generating statements")
+    replay: bool
     @cli.Command(help: "Run JetBrains' compiler again and keep nothing of it")
     no_cache: bool
     @cli.Command(help: "Record the differences of this run as known")
@@ -74,8 +77,8 @@ priv struct Options {
     jobs: u64 = 4
 }
 
-priv fn Options.is_default(options: Options) -> bool {
-    options.statements.is_empty() && options.base is .None && options.seed == 1 && options.count == COUNT && options.trees == TREES && options.builders == 0 && options.calls == 0 && options.nulls == 0 && options.casts == 0 && options.reads == 0 && options.removes == 0
+priv fn Options.default_generation(options: Options) -> bool {
+    options.statements.is_empty() && options.seed == 1 && options.count == COUNT && options.trees == TREES && options.builders == 0 && options.calls == 0 && options.nulls == 0 && options.casts == 0 && options.reads == 0 && options.removes == 0
 }
 
 /// What came of a statement or a program: what it printed, or why there is nothing to run.
@@ -250,7 +253,7 @@ fn without_numbers(text: str) -> str {
 // The compilers.
 
 /// What all threads read. JetBrains' compiler is no build of ours.
-priv struct Task { setup: compilers.Setup, builds: Vec<Option<str>>, prelude: str, batches: Vec<Vec<generated.Statement>>, nests: Vec<generated.Nest> }
+priv struct Task { setup: compilers.Setup, builds: Vec<Option<str>>, prelude: str, batches: Vec<Vec<generated.Statement>>, whole: Vec<(str, str)>, replay: bool }
 
 /// Compiles a program with one of the builds and runs it.
 priv fn attempt(setup: compilers.Setup, mut worker: compilers.Worker, build: Option<str>, folder: str, text: str) -> Outcome needs { std.sys.Fs, std.sys.Process } fails { work.Refused } {
@@ -278,7 +281,9 @@ priv fn compile_and_run(setup: compilers.Setup, mut worker: compilers.Worker, bu
         worker.compile(setup, .JetBrains, compilers.Module { sources: [source.clone()], root: "$folder/src", classpath: library.clone(), out: out.clone(), options: ["-nowarn"] })?
     }
     if failure(done) is .Some(why) { return why }
-    .Printed(scan.without_end(worker.run_java("$out:$library", "MainKt")?.text, "\n"))
+    let ran = worker.run_java("$out:$library", "MainKt")?
+    if ran.code != 0 { return .Crashed(ran.text.clone()) }
+    .Printed(scan.without_end(ran.text, "\n"))
 }
 
 /// Why there are no classes to run, if there are none.
@@ -300,7 +305,7 @@ priv fn work_through(task: Task, next: std.sync.Atomic<u64>) -> Part needs { std
     let worker = compilers.Worker.new(task.setup)
     loop {
         let i = next.fetch_add(1, .SeqCst)
-        if i >= (task.batches.len() + task.nests.len()) * task.builds.len() { break }
+        if i >= (task.batches.len() + task.whole.len()) * task.builds.len() { break }
         try { part.found.push((i, do_job(task, i, mut worker)?)) } catch {
             work.Refused { why } => { part.failure = "With ${task.builds[i % task.builds.len()] ?? "JetBrains' compiler"}: $why" }
             std.sys.IoError { path, kind } => { part.failure = "$path: ${kind.message()}" }
@@ -318,17 +323,51 @@ priv fn work_through(task: Task, next: std.sync.Atomic<u64>) -> Part needs { std
 }
 
 priv fn do_job(task: Task, i: u64, mut worker: compilers.Worker) -> Map<u64, Outcome> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, work.Refused } {
-    let build = task.builds[i % task.builds.len()].clone()
+    let index = i % task.builds.len()
+    let build = task.builds[index].clone()
     let folder = task.setup.folder_for("$i")?
     defer compilers.remove(folder)
     let number = i / task.builds.len()
     if number < task.batches.len() {
         return typed_outcomes(task.prelude, task.batches[number]) { text => try attempt(task.setup, mut worker, build, folder, text) }?
     }
-    let outcome = attempt(task.setup, mut worker, build, folder, generated.nested(task.nests[number - task.batches.len()]))?
+    let (name, text) = task.whole[number - task.batches.len()].clone()
+    let outcome = attempt(task.setup, mut worker, build, folder, text)?
     let found: Map<u64, Outcome> = Map.new()
-    found.insert(0, outcome.of_nest())
+    found.insert(0, if task.replay {
+        let who: ReplayBuild = match index { 0 => .Kotlin, 1 => .Candidate, _ => .Base }
+        checked_program(name, outcome, who)?
+    } else { outcome.of_nest() })
     found
+}
+
+/// Each case is a separate compilation, even when another one is refused.
+fn replays(text: str) -> Vec<(str, str)> fails { work.Refused } {
+    let cases = case_files.split("replay", text)?
+    for (name, source) in cases {
+        if !(name.starts_with("replay/run ") || name.starts_with("replay/reject ")) || !source.contains("fun main()") {
+            fail work.refuse("$REPLAY needs named run or reject cases with a main function: $name")
+        }
+    }
+    cases
+}
+
+@derive(Copy)
+enum ReplayBuild { Kotlin, Candidate, Base }
+
+/// A crash on the base can be the bug being fixed. Any wrong answer then counts as changed.
+fn checked_program(name: str, outcome: Outcome, who: ReplayBuild) -> Outcome fails { work.Refused } {
+    if who is .Base && (outcome is .Crashed(_) | .Slow) { return outcome.clone() }
+    let reference = who is .Kotlin
+    let reject = name.starts_with("replay/reject ")
+    if outcome is .Printed(text) && (!reference || !reject) { return .Printed("printed: ${one_line(text)}") }
+    if outcome is .Refused(said) {
+        // A per-file panic in codegen/files.blood also exits with 1.
+        if said.contains("Main.kt: code generation failed: ") {
+            if who is .Base { return .Crashed(said.clone()) }
+        } else if (!reference || reject) && !errors_in(said).is_empty() { return outcome.clone() }
+    }
+    fail work.refuse("Unexpected result for $name: ${outcome.shown()}")
 }
 
 /// What a program of nested calls prints in one line, without what is different in each run.
@@ -385,21 +424,26 @@ pub fn Verdict.counts(verdict: Verdict, with_base: bool) -> bool { verdict == .N
 pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, work.Refused, cli.Usage } {
     let options = cli.parse<Options>(args)?
     if options.jobs == 0 { fail cli.refuse("--jobs has to be at least 1") }
-    if options.update_known && (options.compiler is .Some(_) || !options.is_default()) { fail cli.refuse("--update-known records the default run") }
+    if options.replay && (options.base is .None || !options.default_generation()) { fail cli.refuse("--replay needs --base and no generation options or statements") }
+    if options.update_known && (options.compiler is .Some(_) || options.base.is_some() || !options.default_generation()) { fail cli.refuse("--update-known records the default run") }
     let root = git.root()?
     let compiler = work.compiler(options.compiler)?
     let builds: Vec<Option<str>> = [.None, .Some(compiler.clone())]
     if options.base is .Some(older) { builds.push(.Some(std.sys.Fs.resolve(older)?)) }
-    let (names, statements) = programs_of(options)?
-    let nests: Vec<generated.Nest> = if options.statements.is_empty() { generated.NESTED.to_vec() } else { [] }
+    let (names, statements): (Vec<str>, Vec<generated.Statement>) = if options.replay { ([], []) } else { programs_of(options)? }
+    let whole: Vec<(str, str)> = if options.replay {
+        replays(work.read(std.path.join(root, REPLAY))?)?
+    } else if options.statements.is_empty() {
+        [("nested: ${nest.name}", generated.nested(nest)) for nest in generated.NESTED]
+    } else { [] }
     let known = if options.base is .None { read_known(work.read(std.path.join(root, KNOWN))?)? } else { Map.new() }
-    if options.is_default() && !options.update_known { all_ran(known, names, nests)? }
+    if options.base is .None && options.default_generation() && !options.update_known { all_ran(known, names, whole)? }
     let start = std.sys.Clock.now()
     let results = {
         let tmp = work.scratch("generated")?
         defer std.test.TempDir.close_quiet(move tmp)
         let setup = compilers.Setup.new(root, compiler, tmp.path(), !options.no_cache, false)?
-        run_all(Task { setup, builds, prelude: work.read(std.path.join(root, PRELUDE))?, batches: batches(statements), nests }, names, options.jobs)?
+        run_all(Task { setup, builds, prelude: work.read(std.path.join(root, PRELUDE))?, batches: batches(statements), whole, replay: options.replay }, names, options.jobs)?
     }
     if options.base.is_some() { known = differences_of_base(results) }
     report(results, known, options, (std.sys.Clock.now() - start + 500_000_000) / 1_000_000_000)?
@@ -461,9 +505,9 @@ priv fn batches(statements: Vec<generated.Statement>) -> Vec<Vec<generated.State
 }
 
 /// A known difference of a program that the default run doesn't have would never be missed.
-fn all_ran(known: Map<str, (str, str)>, names: Vec<str>, nests: Vec<generated.Nest>) fails { work.Refused } {
+fn all_ran(known: Map<str, (str, str)>, names: Vec<str>, whole: Vec<(str, str)>) fails { work.Refused } {
     for name in known.keys_view() {
-        if !names.contains(name) && !nests.any({ nest => name == "nested: ${nest.name}" }) { fail work.refuse("$KNOWN has a program that the default run doesn't have: $name") }
+        if !names.contains(name) && !whole.any({ one => name == one.0 }) { fail work.refuse("$KNOWN has a program that the default run doesn't have: $name") }
     }
 }
 
@@ -477,7 +521,7 @@ priv fn run_all(task: Task, names: Vec<str>, jobs: u64) -> Vec<Compared> needs {
     }
     let results: Vec<Compared> = []
     let count = task.builds.len()
-    for number in 0..task.batches.len() + task.nests.len() {
+    for number in 0..task.batches.len() + task.whole.len() {
         let keys: Vec<u64> = if number < task.batches.len() { [one.key for one in task.batches[number]] } else { [0] }
         for key in keys {
             let all: Vec<Outcome> = []
@@ -486,7 +530,7 @@ priv fn run_all(task: Task, names: Vec<str>, jobs: u64) -> Vec<Compared> needs {
                 let .Some(outcome) = some.lookup(key) else { fail work.refuse("A statement has no result") }
                 all.push(outcome)
             }
-            let name = if number < task.batches.len() { names[key].clone() } else { "nested: ${task.nests[number - task.batches.len()].name}" }
+            let name = if number < task.batches.len() { names[key].clone() } else { task.whole[number - task.batches.len()].0.clone() }
             results.push(Compared { name, theirs: all[0].clone(), ours: all[1].clone(), base: all.get_cloned(2) })
         }
     }
@@ -495,6 +539,8 @@ priv fn run_all(task: Task, names: Vec<str>, jobs: u64) -> Vec<Compared> needs {
 
 /// All generated remove calls should run to the end with Kotlin, including the null and wrong-type controls.
 fn Compared.check_reference(result: Compared) fails { work.Refused } {
+    if result.theirs is .Slow | .Crashed(_) { fail work.refuse("Kotlin failed on ${result.name}: ${result.theirs.shown()}") }
+    if result.theirs is .Printed(text) && text.starts_with("died: ") { fail work.refuse("Incomplete Kotlin output for ${result.name}") }
     if !result.name.starts_with(generated.REMOVE) { return }
     if result.theirs is .Printed(text) && text.contains("]; | ") && text.ends_with("];") { return }
     fail work.refuse("Kotlin did not finish ${result.name}: ${result.theirs.shown()}")
@@ -513,7 +559,7 @@ priv fn report(results: Vec<Compared>, known: Map<str, (str, str)>, options: Opt
             rows.push("${result.name}\t$theirs\t$ours")
         }
         if verdict == .New { new += 1 } else if verdict.counts(options.base.is_some()) { changed += 1 }
-        if verdict.counts(options.base.is_some()) || !options.statements.is_empty() {
+        if verdict.counts(options.base.is_some()) || options.replay || !options.statements.is_empty() {
             let base = if result.base is .Some(base) { "  base      ${base.shown()}\n" } else { "" }
             std.sys.Stdio.write_out("${verdict.name()}: ${result.name}\n  jetbrains ${result.theirs.shown()}\n  ours      ${result.ours.shown()}\n$base")?
         }

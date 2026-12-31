@@ -8,8 +8,8 @@ in the private work folder.
 
 ## Setup
 
-1. Set `BLOODY_KOTLIN_WORK` to an existing absolute directory on the
-   external volume. Verify the mount. Set `TMPDIR` to its `tmp` subdirectory.
+1. Set `BLOODY_KOTLIN_WORK` to the absolute path of a private work directory
+   with room for the app copies. Set `TMPDIR` to its `tmp` subdirectory.
    Run `proof fetch-apps` from the repository root to fetch or check the
    source pins.
 2. Place a separate Android SDK in `tools/sdk` under the work folder. Provide

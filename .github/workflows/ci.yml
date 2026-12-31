@@ -3,11 +3,10 @@ name: Blood
 on:
   push:
     branches: [main]
-    paths-ignore: &docs ['**.md', 'docs/images/**', 'licenses/**', LICENSE]
-  # A draft runs nothing. Marking a pull request as one also stops its run, which gives a runner to another.
+    paths-ignore: ['**.md', 'docs/images/**', 'licenses/**', LICENSE]
+  # A required check must report even on docs. Classify the whole merge diff below.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-    paths-ignore: *docs
 
 permissions:
   actions: read
@@ -30,24 +29,45 @@ concurrency:
 # of them, and the pull request that tests it against main runs everything.
 jobs:
   # A pull request that was up to date has been checked as main is now. Then main only refreshes
-  # the caches. Without a runner for pull requests.
+  # the caches. On pull requests check both parents before trusting the first as the baseline.
   tested:
-    if: github.event_name == 'push'
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
       run: ${{ steps.find.outputs.run }}
+      docs: ${{ steps.scope.outputs.docs }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
+          git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths"
+          docs=true
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              AGENTS.md|README.md|NOTICE.md|LICENSE|licenses/*|docs/*.md|docs/images/*|.agents/skills/*/SKILL.md) ;;
+              *) docs=false; break ;;
+            esac
+          done < "$RUNNER_TEMP/paths"
+          echo "docs=$docs" >> "$GITHUB_OUTPUT"
       - id: find
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "run=$(.github/actions/tools/stored.sh passed "tree-$(git rev-parse 'HEAD^{tree}')")" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
   check:
-    if: ${{ !github.event.pull_request.draft }}
+    needs: tested
+    if: needs.tested.outputs.docs != 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # Half of that if main has saved the compiled tests
     steps:
@@ -118,7 +138,8 @@ jobs:
 
   # Everything below needs the compiler. Main always builds it, to save its objects for the others.
   build:
-    if: ${{ !github.event.pull_request.draft && !startsWith(github.base_ref, 'proof/') }}
+    needs: tested
+    if: needs.tested.outputs.docs != 'true' && !startsWith(github.base_ref, 'proof/')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -137,7 +158,7 @@ jobs:
   # The parts take about as long as each other, and get ready while the compiler is built.
   programs:
     needs: tested
-    if: ${{ !cancelled() && !github.event.pull_request.draft && !startsWith(github.base_ref, 'proof/') }}
+    if: needs.tested.outputs.docs != 'true' && !startsWith(github.base_ref, 'proof/')
     name: programs (${{ matrix.part }})
     strategy:
       fail-fast: false
@@ -204,7 +225,7 @@ jobs:
         if: steps.needed.outputs.needed && matrix.part != 'suites'
         with:
           path: /work/w/cache/cases-v3
-          key: kotlinc-${{ matrix.part }}-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-${{ hashFiles('tests/cases/**', 'tests/fixtures/testdata/**', 'tests/fixtures/checks/**', 'tests/generated/Prelude.kt', 'tools/proof/generated.blood', 'tools/proof/programs.blood', 'tools/proof/program_shapes.blood', 'tools/proof/compare_broken.blood', 'tools/proof/mutations.blood', 'tools/inputs.tsv') }}
+          key: kotlinc-${{ matrix.part }}-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-${{ hashFiles('tests/cases/**', 'tests/fixtures/testdata/**', 'tests/fixtures/checks/**', 'tests/generated/Prelude.kt', 'tests/generated/Regressions.kt', 'tools/proof/generated.blood', 'tools/proof/programs.blood', 'tools/proof/program_shapes.blood', 'tools/proof/compare_broken.blood', 'tools/proof/mutations.blood', 'tools/inputs.tsv') }}
           restore-keys: |
             kotlinc-${{ matrix.part }}-${{ hashFiles('tools/proof/compilers.blood', 'tools/CaseWorker.java') }}-
       - name: Get the compiler
@@ -235,7 +256,8 @@ jobs:
           done <<< "$COMMANDS"
           exit $failed
       # Some of these are wrong with main too, so its compiler says what is new.
-      - name: Compare builders, calls, tests of nulls, smart casts, reads and remove calls with main
+      - name: Compare generated and saved programs with the base
+        id: regressions
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' && matrix.part == 'programs' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -255,7 +277,11 @@ jobs:
           fi
           chmod +x /work/w/base/bloody-kotlin
           proof compare-generated --count 0 --trees 0 --builders 400 --calls 400 --nulls 400 --casts 400 --reads 400 --removes 400 --base /work/w/base/bloody-kotlin
-          echo "Builders, calls, tests of nulls, smart casts, reads and remove calls: $((SECONDS - start)) s"
+          proof compare-generated --replay --base /work/w/base/bloody-kotlin
+          echo "Differential comparisons: $((SECONDS - start)) s"
+      - name: Require both comparisons on pull requests
+        if: always() && github.event_name == 'pull_request' && matrix.part == 'programs'
+        run: test "${{ steps.regressions.outcome }}" = success
       - uses: actions/upload-artifact@v7
         if: ${{ failure() && matrix.part == 'suites' }}
         with:
@@ -289,7 +315,8 @@ jobs:
   # What the compiler of main writes. Mostly an earlier run has recorded it. If not, as after a change to
   # the tools, this takes four minutes, so it doesn't wait for the others.
   main-record:
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && !startsWith(github.base_ref, 'proof/') }}
+    needs: tested
+    if: github.event_name == 'pull_request' && needs.tested.outputs.docs != 'true' && !startsWith(github.base_ref, 'proof/')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     outputs:
@@ -309,8 +336,6 @@ jobs:
         run: echo "commit=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/record-outputs
         id: record
-        # Then the report says that there was nothing to compare with.
-        continue-on-error: true
         with:
           commit: ${{ steps.base.outputs.commit }}
           name: old
@@ -355,7 +380,7 @@ jobs:
             exit 1
           fi
       - name: Get the record of main
-        if: github.event_name == 'pull_request' && needs.main-record.outputs.record
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           RECORD: ${{ needs.main-record.outputs.record }}
@@ -366,6 +391,10 @@ jobs:
           }
           mkdir -p /work/w/record/old
           tar --zstd -xf /work/w/record/old.packed/record.tar.zst -C /work/w/record/old
+          for suite in cases programs generated box diagnostics; do
+            test -f "/work/w/record/old/$suite.done"
+            test -f "/work/w/record/new/$suite.done"
+          done
       # After main's record is there, which can have the same name.
       - uses: actions/upload-artifact@v7
         if: steps.pack.outputs.complete
@@ -380,3 +409,36 @@ jobs:
         with:
           old: main
           new: this pull request
+
+  # A result on a staging branch must never satisfy main's rule after a retarget.
+  # Give it a different name. GitHub counts a skipped job as successful.
+  compiler-regression-gate:
+    name: ${{ github.base_ref == 'main' && 'compiler-regression-gate' || 'staging-gate' }}
+    if: always() && github.event_name == 'pull_request'
+    needs: [tested, check, build, programs, main-record, record]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Require every applicable job
+        env:
+          SCOPE: ${{ needs.tested.result }}
+          DOCS: ${{ needs.tested.outputs.docs }}
+          CHECK: ${{ needs.check.result }}
+          BUILD: ${{ needs.build.result }}
+          PROGRAMS: ${{ needs.programs.result }}
+          BASELINE: ${{ needs.main-record.result }}
+          RECORD: ${{ needs.record.result }}
+        run: |
+          test "$SCOPE" = success
+          if [ "$DOCS" = true ]; then
+            echo "Only documentation changed."
+            exit 0
+          fi
+          test "$DOCS" = false
+          test "$CHECK" = success
+          # Stacked branches get the full run when their bundle targets main.
+          if [[ "$GITHUB_BASE_REF" == proof/* ]]; then exit 0; fi
+          for job in BUILD PROGRAMS BASELINE RECORD; do
+            echo "$job: ${!job}"
+            test "${!job}" = success
+          done

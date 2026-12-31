@@ -393,3 +393,79 @@ expect fun f()
 // FILE: Main.kt
 context(a: A)
 actual fun f() {}
+// CASE: only the expect has a default in the same module
+// NAMES: -Xmulti-platform
+expect fun f(x: Int = 1): Int
+actual fun f(x: Int) = x
+fun g(): String = f()
+// CASE: the default after suppressing the declaration errors
+// NAMES: -Xmulti-platform
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(x: Int = 1): Int
+actual fun f(x: Int) = x
+fun g(): String = f()
+// CASE: no conflict on the call with an omitted argument
+// NAMES: -Xmulti-platform
+expect fun f(x: Int = 1): Int
+actual fun f(x: Int) = x
+fun main() = println(f())
+// CASE: a default cannot supply a missing JVM target
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: no JVM implementation
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(x: Int = 1): Int
+actual fun f(x: Int) = x
+fun main() = println(f())
+// CASE: a suppressed default without a call
+// OPTIONS: -Xmulti-platform
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(x: Int = 1): Int
+actual fun f(x: Int) = x
+fun main() = println("ok")
+// CASE: a default on a common function
+// OPTIONS: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f(x: Int = 1): Int
+// FILE: Main.kt
+actual fun f(x: Int) = x
+fun main() = println(f())
+// CASE: a default across fragments
+// OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+expect fun f(x: Int = 1): Int
+// FILE: Main.kt
+actual fun f(x: Int) = x
+fun main() = println(f())
+// CASE: two expects beside an actual in common
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f()
+expect fun f()
+actual fun f() {}
+// FILE: Main.kt
+fun main() = println("ok")
+// CASE: three declarations in a common fragment
+// NAMES: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+expect fun f()
+expect fun f()
+actual fun f() {}
+// FILE: Main.kt
+fun main() = println("ok")
+// CASE: two actuals beside an expect in common
+// NAMES: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+expect fun f()
+actual fun f() {}
+actual fun f() {}
+// FILE: Main.kt
+fun main() = println("ok")
+// CASE: a default supplied through an intermediate fragment
+// OPTIONS: -Xmulti-platform -Xfragments=common,mid,jvm -Xfragment-refines=mid:common,jvm:mid -Xfragment-sources=common:$SRC/A.kt,mid:$SRC/B.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+expect fun f(x:Int = 1): Int
+fun g() = f()
+// FILE: B.kt
+actual fun f(x:Int) = x
+// FILE: Main.kt
+fun main() = println(g())

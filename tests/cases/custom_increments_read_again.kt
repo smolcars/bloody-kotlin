@@ -321,3 +321,115 @@ fun main() {
     for (each in listOf(Holder("each"))) ++each.x
     parameter(Holder("parameter"))
 }
+
+// CASE: implicit receivers and names
+package app
+
+class Counter(val n: Int) {
+    operator fun inc(): Counter { println("inc $n"); return Counter(n + 1) }
+    operator fun plus(more: Int) = Counter(n + more)
+}
+
+class Holder(val name: String) {
+    var x = Counter(1)
+        get() { println("get $name"); return field }
+        set(value) { println("set $name ${value.n}"); field = value }
+}
+
+object Single { var x = Counter(1); object Deep { var x = Counter(1) } }
+class Companion { companion object { var x = Counter(1) } }
+
+val shared = Holder("shared")
+val String.extension: Holder get() { println("extension"); return shared }
+val top: Holder get() { println("top"); return shared }
+
+class Scope {
+    val own: Holder get() { println("own"); return shared }
+    val Int.member: Holder get() { println("member"); return shared }
+
+    fun run() {
+        ++own.x
+        own.x += 1
+        with(1) {
+            ++member.x
+            member.x++
+            println((++member.x).n)
+        }
+    }
+}
+
+fun String.run() {
+    ++extension.x
+    extension.x++
+    extension.x += 1
+    println((extension.x++).n)
+    println((++extension.x).n)
+}
+
+fun main() {
+    "".run()
+    Scope().run()
+    ++top.x
+    ++app.top.x
+    ++Single.x
+    ++app.Single.x
+    ++app.Single.Deep.x
+    ++Companion.x
+    println(Single.x.n)
+    ++Java.x
+    Java.x += 1
+    println(Java.x.n)
+}
+// FILE: Java.java
+package app;
+public class Java { public static Counter x = new Counter(1); }
+
+// CASE: receivers that are built-in properties
+operator fun String.inc() = this + "!"
+
+var kept = ""
+var Int.x: String
+    get() { println("get $this"); return "x" }
+    set(value) { println("set $this $value") }
+var Any?.y: String
+    get() { println("get $this"); return kept }
+    set(value) { println("set $this"); kept = value }
+
+var count = 0
+fun source(): String { println("source"); return "a".repeat(++count) }
+fun char(): Char { println("char"); return 'a' + ++count }
+
+enum class Kind { ONE, TWO }
+fun kind(): Kind { println("kind"); return Kind.entries[++count % 2] }
+
+class Text : CharSequence {
+    override val length: Int get() { println("length"); return ++count }
+    override fun get(index: Int) = 'a'
+    override fun subSequence(startIndex: Int, endIndex: Int) = this
+    fun run() { ++length.x; length.x += "+" }
+}
+
+class Items : ArrayList<Int>() {
+    override val size: Int get() { println("size"); return ++count }
+    fun run() { ++size.x; size.x++ }
+}
+
+fun main() {
+    println(++source().length.x)
+    source().length.x++
+    source().length.x += "+"
+    ++char().code.x
+    char().code.x += "+"
+    ++kind().ordinal.x
+    ++kind().name.y
+    ++listOf(source()).size.x
+    ++arrayOf(source()).size.x
+    ++mapOf(source() to 1).keys.y
+    ++source()::class.y
+    Text().run()
+    Items().run()
+    with(Text()) { ++length.x; println(++length.x) }
+    with(Items()) { ++size.x; size.x += "+" }
+    with(source()) { ++length.x }
+    with(char()) { ++code.x }
+}

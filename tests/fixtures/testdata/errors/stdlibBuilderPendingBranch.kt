@@ -1,13 +1,12 @@
-// A call in a branch of an if in a builder's lambda that only the
-// builder's variable gives a type to, while nothing bounds it yet, is
-// inferred with the other branches: their join bounds the variable,
-// whatever the lambda does after.
+// The value of the last branches in a builder's lambda is the Unit that the
+// lambda returns. While nothing bounds the builder's variable yet, a call
+// that gives such a value makes it a Unit, whatever the lambda does after.
 
 fun first(arg: Boolean) = buildList {
     if (arg) {
         removeLast()
     } else {
-        add(42) // ERROR type mismatch: inferred type is Int but Boolean was expected
+        add(42) // ERROR type mismatch: inferred type is Int but Unit was expected
     }
 }
 

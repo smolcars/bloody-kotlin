@@ -429,3 +429,72 @@ fun main() {
     println((digits as Collection<Any?>).contains(null))
     println((digits as Collection<Any?>).contains("b"))
 }
+
+// CASE: unsigned_contains_default_below_bridge
+// FILE: lib/Full.kt
+package lib
+
+interface Full<E> : Collection<E> {
+    override fun contains(element: E): Boolean {
+        println("has $element")
+        return true
+    }
+}
+
+abstract class Elements<E> : Collection<E>
+abstract class Unsigned : Elements<UInt>()
+
+// FILE: Main.kt
+class Numbers : lib.Unsigned(), lib.Full<UInt> {
+    override val size get() = 1
+    override fun isEmpty() = false
+    override fun iterator() = listOf(7u).iterator()
+    override fun containsAll(elements: Collection<UInt>) = true
+}
+
+@Suppress("UNCHECKED_CAST")
+fun main() {
+    val numbers: Collection<UInt> = Numbers()
+    println(numbers.contains(7u))
+    println((numbers as Collection<Any?>).contains(null))
+    println((numbers as Collection<Any?>).contains(7))
+}
+
+// CASE: unsigned_remove_default_wrong_arguments
+// FILE: lib/Kept.kt
+package lib
+
+interface Kept<E> : MutableCollection<E> {
+    override fun remove(element: E): Boolean {
+        println("keep $element")
+        return false
+    }
+}
+
+abstract class Elements<E> : MutableCollection<E>
+abstract class Unsigned : Elements<UInt>()
+
+// FILE: Main.kt
+class Numbers : lib.Unsigned(), lib.Kept<UInt> {
+    private val values = mutableListOf(7u)
+    override val size get() = values.size
+    override fun isEmpty() = values.isEmpty()
+    override fun iterator() = values.iterator()
+    override fun contains(element: UInt) = values.contains(element)
+    override fun containsAll(elements: Collection<UInt>) = values.containsAll(elements)
+    override fun add(element: UInt) = values.add(element)
+    override fun addAll(elements: Collection<UInt>) = values.addAll(elements)
+    override fun clear() = values.clear()
+    override fun removeAll(elements: Collection<UInt>) = values.removeAll(elements)
+    override fun retainAll(elements: Collection<UInt>) = values.retainAll(elements)
+}
+
+// `remove(7u)` still throws, see #631.
+@Suppress("UNCHECKED_CAST")
+fun main() {
+    val numbers: MutableCollection<UInt> = Numbers()
+    println((numbers as MutableCollection<Any?>).remove(null))
+    println((numbers as MutableCollection<Any?>).remove(7))
+    println(numbers.contains(7u))
+    println(numbers.size)
+}

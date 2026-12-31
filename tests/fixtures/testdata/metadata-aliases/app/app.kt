@@ -3,12 +3,6 @@ package app
 
 import lib.*
 
-@Target(AnnotationTarget.TYPE)
-annotation class A(val name: String)
-
-@Target(AnnotationTarget.TYPE)
-annotation class B
-
 typealias Own<T> = Holder<@B T>
 typealias OfOwn<T> = List<Own<T>>
 

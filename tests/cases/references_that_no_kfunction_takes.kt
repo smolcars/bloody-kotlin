@@ -44,6 +44,8 @@ fun <T> two(f: KFunction1<Boolean, List<T>>, g: KFunction1<Boolean, List<T>>) = 
 fun <A> first(f: KFunction1<List<A>, Int>) = println(f.name)
 fun <T> suspends(f: KSuspendFunction1<Boolean, List<T>>) = println(f.name)
 fun <T> anyCount(f: KFunction<List<T>>) = println(f.name)
+fun <T> projected(f: KFunction1<Boolean, out List<T>>) = println(f.name)
+fun <T> unbound(f: KFunction2<Boolean, List<T>, List<T>>) = println(f.name)
 fun strings(f: KFunction1<Boolean, List<String>>) = println(f.name)
 fun ofInt(b: Int): List<Int> = listOf(b)
 fun wrong(b: Int) = if (b) listOf(1) else listOf(2)
@@ -84,3 +86,13 @@ fun b6() { first(::length); strings(::ofInt) }
 fun b7() { suspends(::later); suspends(::ofBoolean); show(::later) }
 fun b8() { anyCount(::ofInt); anyCount(::oneInt) }
 fun b9() { val x: Int = ""; show(::ofInt); val y: Int = "" }
+fun c1() { projected(::ofInt); projected(::unknown); projected(::unknownAlone); projected(::ofBoolean) }
+fun c2() = unbound(C::member)
+
+// CASE: what is said of a reference that doesn't fit
+// REJECT: cannot infer type for type parameter 'T'
+// REJECT: C::member is a KFunction2<C, Int, List<Int>>, which doesn't fit KFunction2<Boolean, List<T>, List<T>>
+import kotlin.reflect.KFunction2
+class C { fun member(b: Int) = listOf(b) }
+fun <T> unbound(f: KFunction2<Boolean, List<T>, List<T>>) = println(f.name)
+fun main() = unbound(C::member)

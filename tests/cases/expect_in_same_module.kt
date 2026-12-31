@@ -439,3 +439,238 @@ fun main() {
     println(First().x)
     println(Second().x)
 }
+// CASE: an implicit nullable bound with the missing expect suppressed
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val <T> T.x: Int
+actual val <T : Any?> T.x: Int get() = 1
+// CASE: an implicit nullable bound
+// NAMES: -Xmulti-platform
+expect val <T> T.x: Int
+actual val <T : Any?> T.x: Int get() = 1
+// CASE: nullable and unconstrained receivers
+// NAMES: -Xmulti-platform
+expect val <T> T.x: Int
+actual val <T> T?.x: Int get() = 1
+// CASE: an implicit nullable bound on ordinary properties
+// NAMES: -Xmulti-platform
+val <T> T.x: Int get() = 0
+val <T : Any?> T.x: Int get() = 1
+// CASE: a property pair beside a classifier
+// NAMES: -Xmulti-platform
+expect val x: Int
+actual val x: Int = 1
+class x
+// CASE: both kinds of pair beside another declaration
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect val x: Int
+actual val x: Int = 1
+class x
+expect class C
+actual class C
+val C: Int = 1
+// CASE: an ordinary extension beside an expect
+// NAMES: -Xmulti-platform
+expect val Int.y: Int
+val Int.y: Int get() = 1
+// CASE: ordinary counterparts without the actual modifier
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect val x: Int
+val x: Int = 1
+expect class C
+class C
+expect val Int.y: Int
+val Int.y: Int get() = 1
+// CASE: property overloads compared by their receiver bounds
+// NAMES: -Xmulti-platform
+class A { interface Bound }
+class B { interface Bound }
+interface Box<T>
+expect val <T : A.Bound> T.x: Int
+actual val <T : B.Bound> T.x: Int get() = 1
+expect val <T : Box<out Number>> T.y: Int
+actual val <T : Box<in Number>> T.y: Int get() = 1
+expect val <T : Box<out A.Bound>> T.z: Int
+actual val <U : Box<out A.Bound>> U.z: Int get() = 1
+expect val <T : Number> T.n: Int
+actual val <T : kotlin.Number> T.n: Int get() = 1
+expect val <T> T.p: Int
+actual val <T> T?.p: Int get() = 1
+expect val <T> T.r: Int
+actual val <T : Any?> T.r: Int get() = 1
+expect val <T> T.s: Int
+actual val <T> T.s: Int get() = 1
+// CASE: reading an ambiguous extension with the missing expect suppressed
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val <T> T.x: Int
+actual val <T : Any?> T.x: Int get() = 1
+fun main() = println(1.x)
+// CASE: an ordinary typealias beside an expect class
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect class C
+typealias C = String
+// CASE: an ordinary class and property before their expects
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+val x: Int = 1
+expect val x: Int
+class C
+expect class C
+// CASE: a classifier and a property in a pair
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect val x: Int
+class x
+expect class C
+val C: Int = 1
+// CASE: suppressing a mixed property and classifier conflict
+// OPTIONS: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect val x: Int
+actual val x: Int = 1
+class x
+fun main() = println("ok")
+// CASE: a property beside a classifier without an expect
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+val x: Int = 1
+class x
+fun main() = println("ok")
+// CASE: a read still sees both suppressed extensions
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect val Int.foo: Int
+actual val Int.foo: Int get() = 123
+fun main() = println(1.foo)
+// CASE: two unused suppressed extensions
+// OPTIONS: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect val Int.foo: Int
+actual val Int.foo: Int get() = 123
+fun main() = println("ok")
+// CASE: an unused hidden extension getter
+// OPTIONS: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val Int.foo: Int
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual val Int.foo: Int get() = 123
+fun main() = println("ok")
+// CASE: a hidden extension getter has no emitted target for a read
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: no JVM implementation
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val Int.foo: Int
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual val Int.foo: Int get() = 123
+fun main() = println(1.foo)
+// CASE: a hidden extension getter has no emitted target for a reference
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: no JVM implementation
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val Int.foo: Int
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual val Int.foo: Int get() = 123
+fun main() = println((Int::foo).get(1))
+// CASE: a private extension cannot implement a public expect
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect val Int.foo: Int
+fun main() = println(1.foo)
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+private actual val Int.foo: Int get() = 123
+// CASE: a read still sees equivalent bounds with both conflicts suppressed
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect val <T> T.x: Int
+actual val <T : Any?> T.x: Int get() = 1
+fun main() = println(1.x)
+// CASE: a read of ordinary extensions with equivalent bounds
+// NAMES: -Xmulti-platform
+val <T> T.x: Int get() = 2
+val <T : Any?> T.x: Int get() = 1
+fun main() = println(1.x)
+// CASE: a read of two extensions in one module
+// NAMES: -Xmulti-platform
+expect val Int.foo: Int
+actual val Int.foo: Int get() = 2
+fun main() = println(1.foo)
+// CASE: an extension pair does not conflict with a classifier
+// NAMES: -Xmulti-platform
+expect val Int.foo: Int
+actual val Int.foo: Int get() = 2
+class foo
+// CASE: distinct property receivers in one module
+// NAMES: -Xmulti-platform
+expect val Int.foo: Int
+actual val String.foo: Int get() = 2
+// CASE: a typealias before an ordinary expect class
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+typealias C = String
+expect class C
+// CASE: a bad initializer without the suppressed mixed group
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+val bad: String = 3
+// CASE: a read of a suppressed property pair beside a classifier
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect val x: Int
+actual val x: Int = 1
+class x
+fun main() = println(x)
+// CASE: a bad initializer and a read beside a classifier
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect val x: Int
+actual val x: Int = 1
+class x
+val bad: String = 3
+fun main() = println(x)
+// CASE: a suppressed mixed group across files with a read
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect val x: Int
+class x
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+actual val x: Int = 1
+fun main() = println(x)
+// CASE: a read beside an ordinary property and an expect
+// NAMES: -Xmulti-platform
+expect val x: Int
+val x: Int = 1
+fun main() = println(x)
+// CASE: a read beside an ordinary property and a classifier
+// NAMES: -Xmulti-platform
+val x: Int = 1
+class x
+fun main() = println(x)
+// CASE: a second classifier beside a suppressed property pair
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect val x: Int
+actual val x: Int = 1
+class x
+class x
+fun main() = println(x)
+// CASE: inferring the result of a read of a suppressed property pair
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "REDECLARATION")
+expect val x: Int
+actual val x: Int = 1
+class x
+val inferred = x
+// CASE: reading a property with only the two module errors suppressed
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+expect val x: Int
+actual val x: Int = 1
+fun main() = println(x)

@@ -202,6 +202,36 @@ class M { companion { context(c: C) val B: String get() = "block" }; fun none() 
 @get:JvmName("ofN") companion val E.N.B: String get() = "extension"
 @get:JvmName("ofM") companion val M.B: String get() = "extension"
 fun main() { println(E.N().none()); println(M().none()); context(C()) { println(E.N().one()); println(M().one()) } }
+// CASE: several properties of one name in companion blocks and extensions
+// OPTIONS: -Xcompanion-blocks-and-extensions
+class X(var n: Int); class Y(var n: Int); fun t(x: String) = "String"; fun t(x: Any) = "Any"
+enum class E { A, B, D;
+    class N {
+        companion { context(x: X) var B: Any get() = x.n; set(v) { x.n = 5 }; context(y: Y) var B: String get() = "y" + y.n; set(v) { y.n = 7 } }
+        fun none() = B; context(x: X) fun one() = t(B); context(y: Y) fun two() = t(B) + N.B
+        context(y: Y) fun set() { B = "z"; println(B); B += "q"; println(D); D = "r" }
+    }
+    class M { companion { context(x: X) val B: String get() = "x"; val B: String get() = "plain" }; fun f() = B }
+}
+class O { companion { context(x: X) val B: String get() = "x"; val B: String get() = "plain" }; fun f() = B }
+companion val E.N.B: String get() = "extension"
+@get:JvmName("ofO") companion val O.B: String get() = "extension"
+context(x: X) companion val E.N.D: Any get() = "dx"
+context(y: Y) companion var E.N.D: String get() = "dy"; set(v) { println("D $v") }
+fun main() {
+    println(E.N().none()); context(X(1)) { println(E.N().one()) }; context(Y(1)) { println(E.N().two()); E.N().set() }
+    println(E.M().f()); println(O().f())
+}
+// CASE: extension properties with ambiguous context arguments
+interface C; class X : C; class Y : C
+context(c: C) var E.N.B: String get() = "extension"; set(v) { println("setter $v") }
+enum class E { A, B; class N { companion object { var B = "n" }; context(x: X, y: Y) fun f() { println(B); B = "after"; println(B) } } }
+fun main() { context(X(), Y()) { E.N().f() } }
+// CASE: two static properties of one name that apply
+// OPTIONS: -Xcompanion-blocks-and-extensions
+// NAMES:
+class X
+enum class E { A, B; class M { companion { context(x: X) val B: String get() = "x"; val B: String get() = "plain" }; context(x: X) fun f(): Any = B; context(x: X) fun g(): Any = M.B; fun h(): Any = M.B } }
 // CASE: errors in what comes before an entry
 // NAMES:
 enum class E { A, B;

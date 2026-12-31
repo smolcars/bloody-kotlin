@@ -65,6 +65,28 @@ public class JavaAccessors {
     public void setOther(int value) {}
 }
 
+// CASE: getField() of Java beside an interface
+// REJECT: accessing super members from public-API inline
+interface Marker
+
+class Child : JavaAccessors(), Marker {
+    inline fun reads(run: () -> Unit) { println(super.field); run() }
+    inline fun set(run: () -> Unit) { super.field = 1; run() }
+}
+
+class ChildOfDefault : Default, Marker {
+    inline fun reads(run: () -> Unit) { println(super.field); run() }
+}
+// FILE: JavaAccessors.java
+public class JavaAccessors {
+    public int getField() { return 1; }
+    public void setField(int value) {}
+}
+// FILE: Default.java
+public interface Default {
+    default int getField() { return 1; }
+}
+
 // CASE: an inline parameter
 // NAMES:
 operator fun <T, V> Function1<T, V>.inc() = this

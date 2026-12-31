@@ -480,6 +480,12 @@ fun whenSize(b: Boolean) = buildList { when (size) { 7 -> removeFirst(); 8 -> "s
 fun whenTry(b: Boolean) = buildList { when { b -> try { removeFirst() } catch (e: Exception) { removeLast() } } }
 fun tryWhen(b: Boolean) = buildList { if (b) { try { when { b -> removeAt(0); size > 3 -> removeLast() } } catch (e: Exception) { removeFirst() } }; println() }
 fun tryBeside(b: Boolean) = buildList { if (b) { try { removeFirst() } catch (e: Exception) { removeLast() } } else "s" }
+fun boundWhen(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; when { b -> removeFirst() } }
+fun boundIf(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; if (b) { if (size > 1) removeFirst() else removeLast() } }
+fun boundTry(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; try { if (b) removeFirst() } catch (e: Exception) { removeLast() } }
+fun boundFunction(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; if (b) removeFirst() else { { 1 } }; println() }
+fun boundLong(b: Boolean) = buildList { if (b) { val s: CharSequence = removeAt(0) }; if (b) removeFirst() else 1L; println() }
+fun boundString(b: Boolean) = buildList { if (b) { val s: CharSequence = removeAt(0) }; if (b) removeFirst() else "s"; println() }
 fun tryThrow(b: Boolean) = buildList { if (b) return@buildList; try { removeFirst() } catch (e: Exception) { throw e }; println() }
 fun ifThrow(b: Boolean) = buildList { if (b) return@buildList; if (size > 1) removeAt(0) else throw Exception(); println() }
 fun valThrow(b: Boolean) = buildList { if (b) return@buildList; val x = if (size > 1) removeFirst() else throw Exception(); println() }
@@ -502,6 +508,12 @@ fun main() {
     show("tryLasts", tryLasts(false))
     show("tryReturn", tryReturn(false))
     show("tryBothAdd", tryBothAdd(false))
+    show("boundWhen", boundWhen(false))
+    show("boundIf", boundIf(false))
+    show("boundTry", boundTry(false))
+    show("boundFunction", boundFunction(false))
+    show("boundLong", boundLong(false))
+    show("boundString", boundString(false))
     show("whenOnly", whenOnly(false))
     show("whenSize", whenSize(false))
     show("whenTry", whenTry(false))

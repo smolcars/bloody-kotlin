@@ -1,0 +1,241 @@
+// In Kotlin, an `expect` declaration can't be private, nor can a member of an `expect` class, but constructors and setters can.
+// CASE: at the top level
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+annotation class Tag
+private expect fun f(): Int
+expect private val v: Int
+private expect var Int.w: Int
+private expect class C
+private expect interface I
+private expect object O
+private expect enum class E { A }
+private expect annotation class A()
+@Tag
+private
+expect suspend fun <T> g(x: T): T
+context(s: String) private expect fun h(): Int
+expect fun visible(): Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+private actual val v: Int = 1
+private actual var Int.w: Int
+    get() = this
+    set(x) {}
+private actual class C
+private actual interface I
+private actual object O
+private actual enum class E { A }
+private actual annotation class A actual constructor()
+@Tag private actual suspend fun <T> g(x: T): T = x
+context(s: String) private actual fun h(): Int = 1
+actual fun visible(): Int = 1
+// CASE: property of an interface
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// ONLY OURS: Main.kt:2:18: NO_ACTUAL_CLASS_MEMBER_FOR_EXPECTED_CLASS
+// FILE: common.kt
+expect interface I { private val x: Int }
+// FILE: Main.kt
+actual interface I
+// CASE: members
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C() {
+    fun a(): Int; private fun b(): Int; val c: Int; private val d: Int
+    private fun Int.e(): Int
+    private class N {
+        private var x: Int
+        fun y()
+    }
+    class M { private interface P }
+    companion object { private fun z(): Int }
+}
+expect open class D {
+    private companion object
+    protected fun p()
+    internal fun q()
+}
+expect object O { private object P }
+expect enum class E { A; private fun f(): Int }
+// FILE: Main.kt
+actual class C actual constructor() {
+    actual fun a(): Int = 1
+    private actual fun b(): Int = 1
+    actual val c: Int = 1
+    private actual val d: Int = 1
+    private actual fun Int.e(): Int = 1
+    private actual class N {
+        private actual var x: Int = 1
+        actual fun y() {}
+    }
+    actual class M { private actual interface P }
+    actual companion object { private actual fun z(): Int = 1 }
+}
+actual open class D {
+    private actual companion object
+    protected actual fun p() {}
+    internal actual fun q() {}
+}
+actual object O { private actual object P }
+actual enum class E { A; private actual fun f(): Int = 1 }
+// CASE: members marked as expect
+// ONLY OURS: common.kt:4:30: NON_ABSTRACT_FUNCTION_WITH_NO_BODY
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C { private expect class N { private expect fun f(): Int } }
+class D {
+    private expect class N
+    expect class M { private fun f(): Int }
+    private fun own() = 1
+}
+// FILE: Main.kt
+actual class C { private actual class N { private actual fun f(): Int = 1 } }
+// CASE: members of enum entries
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// ONLY JETBRAINS: common.kt:1:23: EXPECTED_ENUM_ENTRY_WITH_BODY
+// FILE: common.kt
+expect enum class E { A { private fun f(): Int; private inner class N } }
+// FILE: Main.kt
+actual enum class E { A }
+// CASE: members in a companion block
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt -XXLanguage:+CompanionBlocks -XXLanguage:+CompanionExtensions
+// FILE: common.kt
+expect class C { companion { private fun f(): Int; fun g(): Int } }
+private expect companion fun C.h(): Int
+// FILE: Main.kt
+actual class C { companion { private actual fun f(): Int = 1; actual fun g(): Int = 1 } }
+private actual companion fun C.h(): Int = 1
+// CASE: beside other visibilities
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// ONLY JETBRAINS: common.kt:1:1: INCOMPATIBLE_MODIFIERS
+// ONLY JETBRAINS: common.kt:1:9: INCOMPATIBLE_MODIFIERS
+// ONLY JETBRAINS: common.kt:2:1: INCOMPATIBLE_MODIFIERS
+// ONLY JETBRAINS: common.kt:2:17: INCOMPATIBLE_MODIFIERS
+// FILE: common.kt
+private public expect fun f(): Int
+internal expect private val v: Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+private actual val v: Int = 1
+// CASE: beside other errors
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+private expect fun f(): Int
+expect class C() { private fun g(): Int }
+val x: Int = ""
+fun common() = C().onlyPlatform()
+// FILE: Main.kt
+private actual fun f(): Int = 1
+actual class C actual constructor() { private actual fun g(): Int = 1; fun onlyPlatform() = 1 }
+val y: Int = ""
+// CASE: without an actual declaration
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+private expect fun f(): Int
+expect class C { private fun g(): Int }
+// FILE: Main.kt
+fun main() {}
+// CASE: in the fragment between
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,mid,jvm -Xfragment-refines=mid:common,jvm:mid -Xfragment-sources=common:$SRC/common.kt,mid:$SRC/mid.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+private expect fun f(): Int
+expect class C { private fun g(): Int }
+// FILE: mid.kt
+private actual fun f(): Int = 1
+private expect val v: Int
+// FILE: Main.kt
+actual class C { private actual fun g(): Int = 1 }
+private actual val v: Int = 1
+// CASE: common sources without fragments
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xcommon-sources=$SRC/common.kt
+// FILE: common.kt
+@OptIn(ExperimentalMultiplatform::class)
+@OptionalExpectation
+private expect annotation class A()
+private fun own() = 1
+// FILE: Main.kt
+private fun platform() = 1
+// CASE: beside a syntax error of the platform
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// ONLY JETBRAINS: Main.kt:3:13: SYNTAX
+// FILE: common.kt
+private expect fun f(): Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+actual clas X
+// CASE: suppressed
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+@Suppress("expected_private_declaration") expect class C {
+    private fun g(): Int
+    private class N { private val x: Int }
+}
+expect class D {
+    @Suppress("EXPECTED_" + "PRIVATE_DECLARATION") private fun g(): Int
+}
+// FILE: Main.kt
+private actual fun f(): Int = 1
+actual class C {
+    private actual fun g(): Int = 1
+    private actual class N { private actual val x: Int = 1 }
+}
+actual class D { private actual fun g(): Int = 1 }
+// CASE: suppressed with all errors
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// ONLY JETBRAINS: common.kt:1:11: warning: ERROR_SUPPRESSION
+// FILE: common.kt
+@Suppress("errors") expect class C { private fun g(): Int }
+// FILE: Main.kt
+actual class C { private actual fun g(): Int = 1 }
+// CASE: suppressed for others only
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+private expect fun g(): Int
+@Suppress("ERRORS") private expect fun h(): Int
+@Suppress("warnings") private expect fun i(): Int
+expect class C {
+    @Suppress("EXPECTED_PRIVATE_DECLARATION") private fun a(): Int
+    private fun b(): Int
+}
+// FILE: Main.kt
+private actual fun f(): Int = 1
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private actual fun g(): Int = 1
+private actual fun h(): Int = 1
+private actual fun i(): Int = 1
+actual class C { private actual fun a(): Int = 1; private actual fun b(): Int = 1 }
+// CASE: private and allowed
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+private fun own() = 1
+private class Own(private val x: Int) { private fun f() = x; fun g() = f() + own() }
+expect class C private constructor() {
+    constructor(x: Int)
+    var v: Int
+        private set
+    fun f(): Int
+}
+expect value class V private constructor(private val x: Int)
+expect sealed class S private constructor()
+expect var top: Int
+    private set
+fun common(): Int = Own(2).g() + C(3).f() + C(3).v + top
+// FILE: Main.kt
+private const val HIDDEN = 5
+private class Hidden { private val x = HIDDEN; fun f() = x }
+actual class C private actual constructor() {
+    actual constructor(x: Int) : this() { v = x }
+    actual var v: Int = 0
+        private set
+    private fun hidden() = Hidden().f()
+    private class N { private val n = 1 }
+    actual fun f(): Int = hidden()
+}
+@JvmInline
+actual value class V private actual constructor(private actual val x: Int)
+actual sealed class S private actual constructor()
+actual var top: Int = 7
+    private set
+fun main() = println(common())

@@ -131,6 +131,24 @@ enum class E { A, B;
     class O { companion object { val B = "o" }; class P { companion object { context(c: C) val B: Any get() = 1 }; fun none() = t(B) } }
 }
 fun main() { context(C()) { println(E.N().one()); println(E.M().one()) }; println(E.N().none()); println(E.M().none()); println(E.O.P().none()) }
+// CASE: after smart casts of this and as targets
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+interface Duo<T, U>
+var <T> Duo<T, String>.B: String get() = "unfit"; set(v) { println("unfit setter $v") }
+var <T> Duo<T, Int>.D: String get() = "extension"; set(v) { println("setter $v") }
+enum class E { A, B, D;
+    open class N { fun f() = if (this is M) t(B) + t(D) + "$B$D" else ""; fun set() { if (this is M) { D = "1"; D += "2" } } }
+    class M : N(), Duo<String, Int>
+    open class O { fun set() { if (this is P) { B = "3"; B += "4"; println(B) } }; companion object { var B = "o" } }
+    class P : O(), Duo<String, Int>
+    class Q : Duo<String, Int> { fun set() { B = "5"; B += "6"; println(B); D = "7"; with("") { B = "8" }; println(B) }; companion object { var B = "q"; var D = "q" } }
+}
+fun main() { println(E.M().f()); E.M().set(); E.P().set(); E.Q().set() }
+// CASE: beside inherited extension properties with context parameters
+class C; class R
+open class Base<T> { context(c: T) val R.B: String get() = "inherited" }
+enum class E { A, B; class N : Base<C>() { context(c: C) fun one() = with(R()) { B }; fun none() = with(R()) { B } } }
+fun main() { context(C()) { println(E.N().one()) }; println(E.N().none()) }
 // CASE: a lambda with an entry captures no instance
 import java.io.*
 interface Marker
@@ -164,6 +182,26 @@ enum class E { A, B, D;
 }
 context(c: C) companion val E.N.D: String get() = "extension"
 fun main() { println(E.N().none()); context(C()) { println(E.N().one()) } }
+// CASE: companion blocks and extensions with context parameters as targets
+// OPTIONS: -Xcompanion-blocks-and-extensions
+class C(var n: Int)
+enum class E { A, B, D;
+    class N {
+        companion { context(c: C) var B: Int get() = c.n; set(value) { c.n = value } }
+        context(c: C) fun block(): Int { B += 3; B = B * 2; N.B += 1; B++; return B }
+        context(c: C) fun extension(): Int { D += 3; D = D * 2; N.D += 1; D++; return D }
+    }
+}
+context(c: C) companion var E.N.D: Int get() = c.n; set(value) { c.n = value }
+fun main() { context(C(2)) { println(E.N().block()); println(E.N().extension()) } }
+// CASE: a companion extension beside a companion block's property without context arguments
+// OPTIONS: -Xcompanion-blocks-and-extensions
+class C
+enum class E { A, B; class N { companion { context(c: C) val B: String get() = "block" }; fun none() = B; context(c: C) fun one() = B } }
+class M { companion { context(c: C) val B: String get() = "block" }; fun none() = B; context(c: C) fun one() = B }
+@get:JvmName("ofN") companion val E.N.B: String get() = "extension"
+@get:JvmName("ofM") companion val M.B: String get() = "extension"
+fun main() { println(E.N().none()); println(M().none()); context(C()) { println(E.N().one()); println(M().one()) } }
 // CASE: errors in what comes before an entry
 // NAMES:
 enum class E { A, B;

@@ -9,6 +9,22 @@ fun interface SuspSam {
     suspend fun run(): Any
 }
 
+interface SuspRun {
+    suspend fun go(): Any
+}
+
+fun runNow(f: () -> Any): Any = f()
+inline fun srcSusp(crossinline f: suspend () -> Any): suspend () -> Any = { f() }
+inline fun srcSam(crossinline f: suspend () -> Any): SuspSam = SuspSam { f() }
+inline fun srcObj(crossinline f: suspend () -> Any): SuspRun = object : SuspRun {
+    override suspend fun go(): Any = f()
+}
+inline fun crossObj(crossinline f: () -> Any): () -> Any = {
+    object {
+        fun v() = f()
+    }.v()
+}
+
 @JvmInline value class Other(val s: String)
 @JvmInline value class Inner(val n: Int)
 
@@ -26,8 +42,23 @@ class Ordinary(val x: Int) {
         class Local
         Local()
     }
+    fun serialNested(): () -> Any = @JvmSerializableLambda { runNow { object {} } }
     fun suspNestedIndy(): suspend () -> Any = { ({ object {} })() }
     fun suspSam(): SuspSam = SuspSam { object {} }
+    fun crossSusp(): suspend () -> Any = srcSusp { object {} }
+    fun crossSuspLocal(): suspend () -> Any = srcSusp {
+        class Local
+        Local()
+    }
+    fun crossSuspCap(): suspend () -> Any = srcSusp {
+        object {
+            val captured = x
+        }
+    }
+    fun crossSuspSam(): SuspSam = srcSam { object {} }
+    fun crossSuspObj(): SuspRun = srcObj { object {} }
+    fun crossSuspNested(): suspend () -> Any = { runSusp(srcSusp { object {} }) }
+    fun crossObjInSusp(): suspend () -> Any = { crossObj { object {} }() }
 }
 
 @JvmInline value class RefBox(val s: String) {
@@ -100,8 +131,23 @@ class Ordinary(val x: Int) {
         serialTypedObj = object {}
         "$x:$n"
     }
+    fun serialNested(): () -> Any = @JvmSerializableLambda { runNow { object {} } }
     fun suspNestedIndy(): suspend () -> Any = { ({ object {} })() }
     fun suspSam(): SuspSam = SuspSam { object {} }
+    fun crossSusp(): suspend () -> Any = srcSusp { object {} }
+    fun crossSuspLocal(): suspend () -> Any = srcSusp {
+        class Local
+        Local()
+    }
+    fun crossSuspCap(): suspend () -> Any = srcSusp {
+        object {
+            val captured = x
+        }
+    }
+    fun crossSuspSam(): SuspSam = srcSam { object {} }
+    fun crossSuspObj(): SuspRun = srcObj { object {} }
+    fun crossSuspNested(): suspend () -> Any = { runSusp(srcSusp { object {} }) }
+    fun crossObjInSusp(): suspend () -> Any = { crossObj { object {} }() }
     fun suspNestedObj(): suspend () -> Any = {
         object {
             fun inner(): Any = object {}
@@ -156,8 +202,16 @@ fun main() {
     describe("ord.suspLambdaLocal", runSusp(o.suspLambdaLocal()))
     describe("ord.serialLambdaObj", o.serialLambdaObj()())
     describe("ord.serialLambdaLocal", o.serialLambdaLocal()())
+    describe("ord.serialNested", o.serialNested()())
     describe("ord.suspNestedIndy", runSusp(o.suspNestedIndy()))
     describe("ord.suspSam", runSusp { o.suspSam().run() })
+    describe("ord.crossSusp", runSusp(o.crossSusp()))
+    describe("ord.crossSuspLocal", runSusp(o.crossSuspLocal()))
+    describe("ord.crossSuspCap", runSusp(o.crossSuspCap()))
+    describe("ord.crossSuspSam", runSusp { o.crossSuspSam().run() })
+    describe("ord.crossSuspObj", runSusp { o.crossSuspObj().go() })
+    describe("ord.crossSuspNested", runSusp(o.crossSuspNested()))
+    describe("ord.crossObjInSusp", runSusp(o.crossObjInSusp()))
 
     val rb = RefBox("hi")
     describe("refBox.make()", rb.make())
@@ -203,8 +257,16 @@ fun main() {
     describe("box.serialLambdaLocal", b.serialLambdaLocal()())
     b.serialLambdaTyped()(2).length
     describe("box.serialLambdaTyped", Box.serialTypedObj)
+    describe("box.serialNested", b.serialNested()())
     describe("box.suspNestedIndy", runSusp(b.suspNestedIndy()))
     describe("box.suspSam", runSusp { b.suspSam().run() })
+    describe("box.crossSusp", runSusp(b.crossSusp()))
+    describe("box.crossSuspLocal", runSusp(b.crossSuspLocal()))
+    describe("box.crossSuspCap", runSusp(b.crossSuspCap()))
+    describe("box.crossSuspSam", runSusp { b.crossSuspSam().run() })
+    describe("box.crossSuspObj", runSusp { b.crossSuspObj().go() })
+    describe("box.crossSuspNested", runSusp(b.crossSuspNested()))
+    describe("box.crossObjInSusp", runSusp(b.crossObjInSusp()))
     describe("box.suspNestedObj", runSusp(b.suspNestedObj()))
     describe("box.inlDirect", b.inlDirect())
     describe("box.nested", b.nested())

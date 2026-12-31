@@ -277,6 +277,26 @@ actual typealias F = kotlin.String
 package lib
 import lib.C as Any
 class Used(val x: Any)
+// CASE: an imported typealias of Unit with its name
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt,jvm:$SRC/Star.kt,jvm:$SRC/Class.kt
+// FILE: lib/Lib.kt
+package lib
+typealias Unit = kotlin.Unit
+// FILE: common.kt
+expect class A
+expect class B
+expect class C
+expect class D
+// FILE: Main.kt
+import lib.Unit
+actual typealias A = Unit
+actual typealias B = Unit?
+// FILE: Star.kt
+import lib.*
+actual typealias C = Unit
+// FILE: Class.kt
+import kotlin.Unit
+actual typealias D = Unit
 // CASE: a star import's typealias of a built-in class leaves the class
 // OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: lib/Lib.kt

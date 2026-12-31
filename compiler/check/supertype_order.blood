@@ -1,6 +1,9 @@
 /// Where kotlinc reports the cycles among classes. That depends on the order in which it resolves their supertypes.
 namespace check
 
+priv const RECURSIVE_ALIAS: str = "recursive type alias in expansion"
+priv const CYCLE: str = "there's a cycle in the inheritance hierarchy for this type"
+
 /// kotlinc resolves the supertypes of the classes of one file after the other, ordered by path. After each file, it looks for cycles
 /// among what is resolved by then, and makes the supertypes in them errors, which lead no further:
 ///
@@ -41,26 +44,36 @@ priv fn SupertypeOrder.of(c: check.CheckerPtr) -> SupertypeOrder needs { arena.M
     }
 }
 
-/// Chooses where to report the cycles that `find_cycles` found in the program.
+/// Reports the cycles that `find_cycles` found in the program, and takes the supertypes in them from their classes.
 fn place_cycles(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
     let files = checkers.duplicate()
     files.sort_by({ a, b => a.get().file.get().path.cmp(b.get().file.get().path) < 0 })
     let order = SupertypeOrder.of(files.at(0))
     for c in files.view() {
         order.visit(c.get().file.get().decls)
-        order.break_cycles()
-        for alias in order.cyclic_aliases {
-            // An earlier file is done.
-            if c.checker_of_alias(alias) is .Some(file) && file.get().file.get().path.cmp(c.get().file.get().path) >= 0 {
-                file.drop_type_errors(aliased_type(alias))
-                file.report(aliased_type(alias).get().p, "RECURSIVE_TYPEALIAS_EXPANSION", "recursive type alias in expansion: ${alias.get().name.to_str()}")
-            }
-        }
+        order.break_cycles(c)
         order.place_cycles_of(c)
+    }
+    for c in files.view() { order.note_late_errors(c) }
+}
+
+/// Notes the supertypes that kotlinc made errors only when it was done with their file, so that nothing is reported there:
+///
+///     interface A : B, C   // a.kt: no error, but neither B nor C leads anywhere once b.kt is done
+///     interface B : A      // b.kt: CYCLIC_INHERITANCE_HIERARCHY
+///     interface C : A      // c.kt: no error
+priv fn SupertypeOrder.note_late_errors(o: SupertypeOrder, c: check.CheckerPtr) needs { arena.Memory } {
+    for d in c.get().cyclic_classes.view() {
+        for s in o.resolved.get(.Class(d.get().symbol())).view() {
+            let .Some(supertype) = s.written else { continue }
+            if !s.is_cyclic || c.is_refused_as_cycle(supertype) { continue }
+            // By now, a typealias in the cycle stands for an error.
+            if o.u.class_named_by(supertype.get().type).is_none() { c.lose_supertype(d, supertype) } else { o.u.get().type_links.set(supertype.get().type, .None) }
+        }
     }
 }
 
-/// Chooses where to report the cycles that `find_cycles` found among these local classes.
+/// The same for those among the file's local classes.
 fn CheckerPtr.place_local_cycles(c: check.CheckerPtr) needs { arena.Memory } {
     if c.get().cyclic_classes.len() == 0 { return }
     let order = SupertypeOrder.of(c)
@@ -70,22 +83,46 @@ fn CheckerPtr.place_local_cycles(c: check.CheckerPtr) needs { arena.Memory } {
 priv fn SupertypeOrder.place_cycles_of(mut o: SupertypeOrder, c: check.CheckerPtr) needs { arena.Memory } {
     // Those in the body of an enum entry are resolved only now.
     for d in c.get().cyclic_classes.view() { o.resolve(.Class(d.get().symbol())) }
-    o.break_cycles()
+    o.break_cycles(c)
     for d in c.get().cyclic_classes.view() {
-        let places: Vec<syntax.Pos> = []
         for s in o.resolved.get(.Class(d.get().symbol())).view() {
-            let .Some(written) = s.written else { continue }
-            if !s.is_cyclic { continue }
-            c.drop_type_errors(written)
-            places.push(written.get().p)
+            let .Some(supertype) = s.written else { continue }
+            if s.is_cyclic { c.refuse_cycle(d, supertype) }
         }
-        c.update { it => it.class_notes.cycles.put(d, arena.Row.of<syntax.Pos>(places)) }
     }
 }
 
-/// Drops the errors in a type that a cycle makes an error: that it's final, its missing names and its projections. kotlinc puts the error
-/// for the cycle in place of the whole type.
-priv fn CheckerPtr.drop_type_errors(c: check.CheckerPtr, written: syntax.TypeRefPtr) needs { arena.Memory } {
+/// Reports a supertype that is in a cycle and takes it from its class.
+fn CheckerPtr.refuse_cycle(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr) needs { arena.Memory } {
+    let written = supertype.get().type
+    // An interface has lost its delegate by now.
+    c.drop_type_errors(written, supertype.get().delegate.is_some() || c.has_error_with(written.get().p, arena.text(DELEGATION_IN_INTERFACE)))
+    c.report(start_of(written), "CYCLIC_INHERITANCE_HIERARCHY", CYCLE)
+    c.lose_supertype(d, supertype)
+}
+
+priv fn CheckerPtr.lose_supertype(c: check.CheckerPtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr) needs { arena.Memory } {
+    c.update { it =>
+        it.class_notes.with_unknown_supertypes.put(d, true)
+        it.class_notes.lost_supertypes.put(supertype, supertype.get().t)
+    }
+    c.get().u.take_supertype(d, supertype)
+}
+
+fn CheckerPtr.is_refused_as_cycle(c: check.CheckerPtr, supertype: syntax.SuperTypePtr) -> bool needs { arena.Memory } { c.has_error_with(start_of(supertype.get().type), arena.text(CYCLE)) }
+
+/// Where a type starts, with its annotations.
+priv fn start_of(written: syntax.TypeRefPtr) -> syntax.Pos needs { arena.Memory } { if written.get().annotations.len() > 0 { written.get().annotations.at(0).p } else { written.get().p } }
+
+/// What is wrong with a supertype only if its type isn't an error.
+priv const RULES_FOR_SUPERTYPES: [str; 11] = [
+    "FINAL_SUPERTYPE", "INACCESSIBLE_OUTER_CLASS_RECEIVER", "INNER_CLASS_CONSTRUCTOR_NO_RECEIVER", "INTERFACE_WITH_SUPERCLASS", "MANY_CLASSES_IN_SUPERTYPE_LIST",
+    "NO_VALUE_FOR_PARAMETER", "NULLABLE_SUPERTYPE", "NULLABLE_SUPERTYPE_THROUGH_TYPEALIAS_ERROR", "SINGLETON_IN_SUPERTYPE", "SUPERTYPE_APPEARS_TWICE", "SUPERTYPE_NOT_INITIALIZED"
+]
+
+/// Drops the errors in a type that a cycle makes an error: those for supertypes, its missing names and its projections. kotlinc puts the
+/// error for the cycle in place of the whole type. The names are still missing in the type of a delegate.
+priv fn CheckerPtr.drop_type_errors(c: check.CheckerPtr, written: syntax.TypeRefPtr, has_delegate: bool) needs { arena.Memory } {
     let names: Vec<(syntax.Pos, arena.Bytes)> = []
     ref_types(.Some(written), { t =>
         let message = arena.text("unresolved or unsupported type: ").concat(t.get().name)
@@ -94,8 +131,8 @@ priv fn CheckerPtr.drop_type_errors(c: check.CheckerPtr, written: syntax.TypeRef
     })
     let kept = c.get().diagnostics.errs.remove_matching({ error =>
         let (name, at) = (error.get().name, error.get().pos)
-        name.is("FINAL_SUPERTYPE") && syntax.Pos.same(at, written.get().p)
-            || name.is("UNRESOLVED_REFERENCE") && names.any({ n => syntax.Pos.same(at, n.0) && error.get().msg.eq(n.1) })
+        syntax.Pos.same(at, written.get().p) && RULES_FOR_SUPERTYPES.any({ rule => name.is(rule) })
+            || name.is("UNRESOLVED_REFERENCE") && !has_delegate && names.any({ n => syntax.Pos.same(at, n.0) && error.get().msg.eq(n.1) })
             || name.is("PROJECTION_IN_IMMEDIATE_ARGUMENT_TO_SUPERTYPE") && written.arguments().any_match({ argument => syntax.Pos.same(at, argument.get().p) })
     })
     c.update { it => it.diagnostics.errs = kept }
@@ -131,7 +168,7 @@ priv fn SupertypeOrder.resolve(mut o: SupertypeOrder, named: check.NamedInType) 
 }
 
 priv fn SupertypeOrder.resolve_aliases_in(mut o: SupertypeOrder, type: syntax.TypeRefPtr) needs { arena.Memory } {
-    if o.u.named_by(type, types.INVALID_TYPE) is .Some(.Alias(alias)) {
+    if o.u.named_by(type) is .Some(.Alias(alias)) {
         o.resolve(.Alias(alias))
         return
     }
@@ -154,29 +191,39 @@ priv fn SupertypeOrder.prepare(mut o: SupertypeOrder, named: check.NamedInType, 
     o.prepared.set(outer, o.prepared.get(outer) | kind)
 }
 
-/// Resolves all supertypes of a class, but not those of a class that is being resolved.
+/// Resolves all supertypes of a class, but not those of a class that is being resolved. Annotations aren't among them.
 priv fn SupertypeOrder.follow(mut o: SupertypeOrder, named: check.NamedInType, followed: arena.Table<check.NamedInType, bool>) needs { arena.Memory } {
     if followed.get(named) { return }
     followed.set(named, true)
     o.resolve(named)
-    for s in o.resolved.get(named).view() { if s.named is .Some(n) && !s.is_cyclic { o.follow(n, followed) } }
+    for s in o.resolved.get(named).view() { if s.named is .Some(n) && !s.is_cyclic && !s.is_annotation { o.follow(n, followed) } }
 }
 
-/// Makes the supertypes in a cycle errors.
-priv fn SupertypeOrder.break_cycles(mut o: SupertypeOrder) needs { arena.Memory } {
+/// Makes the supertypes in a cycle errors, and reports the typealiases in one. `c` is of the file that kotlinc has come to.
+priv fn SupertypeOrder.break_cycles(mut o: SupertypeOrder, c: check.CheckerPtr) needs { arena.Memory } {
     o.cyclic_aliases = []
     let added = std.mem.take(mut o.added)
     for named in added { o.find_cycles_from(named) }
     o.seen.clear()
     o.cyclic.clear()
+    for alias in o.cyclic_aliases {
+        let file = c.checker_of_alias(alias) ?? c
+        let written = aliased_type(alias)
+        // An earlier file is done: the typealias still stands for its type.
+        if file.get().file.get().path.cmp(c.get().file.get().path) < 0 { continue }
+        alias.update { it => it.cyclic = true }
+        // `report_cycle` has reported those that are also in a cycle of typealiases only.
+        if file.has_error_with(start_of(written), arena.text(RECURSIVE_ALIAS)) { continue }
+        file.drop_type_errors(written, false)
+        file.report(start_of(written), "RECURSIVE_TYPEALIAS_EXPANSION", "$RECURSIVE_ALIAS: ${alias.get().name.to_str()}")
+    }
 }
 
 priv fn SupertypeOrder.find_cycles_from(mut o: SupertypeOrder, named: check.NamedInType) needs { arena.Memory } {
     if !o.u.can_lead_back(named, o.library) { return }
     if o.seen.get(named) {
         let start = o.way.index_of(named) ?? { return }
-        // `report_cycle` is for a cycle of typealiases only.
-        if o.way[start..].any({ n => n is .Class(_) }) { for i in start..o.way.len() { o.cyclic.set(o.way[i], true) } }
+        for i in start..o.way.len() { o.cyclic.set(o.way[i], true) }
         return
     }
     o.seen.set(named, true)

@@ -1,0 +1,344 @@
+// What a supertype leads to for kotlinc isn't always the class it stands for. A typealias for its own parameter leads nowhere, and an
+// annotation in a typealias leads to its class. The way from class to superclass has to end in both.
+
+// CASE: identity_alias
+// NAMES:
+// FILE: Main.kt
+typealias Id<T> = T
+open class A : Id<A>()
+fun main() {}
+
+// CASE: identity_alias_in_two_files
+// NAMES:
+// FILE: A.kt
+typealias Id<T> = T
+open class A : Id<B>()
+// FILE: Main.kt
+open class B : A()
+fun main() {}
+
+// CASE: identity_alias_of_a_type_that_is_not_null
+// NAMES:
+// FILE: Main.kt
+typealias NotNull<X> = X & Any
+open class A : NotNull<A>() { fun f() = 1 }
+fun main() {}
+
+// CASE: identity_alias_in_a_local_class
+// REJECT: typealias should expand to a class
+// FILE: Main.kt
+typealias Id<X> = X
+val x = object {
+open inner class A :
+    Id<B>()
+open inner class B :
+    A()
+}
+fun main() {}
+
+// CASE: identity_alias_beside_another_cycle
+// NAMES:
+// FILE: Main.kt
+typealias Id<X> = X
+open class S0
+open class B :
+    S0()
+open class U :
+    Id<A>()
+open class D1 :
+    D2()
+open class D2 :
+    D1()
+fun main() {}
+
+// CASE: identity_alias_and_a_cycle_in_later_files
+// NAMES:
+// FILE: A.kt
+typealias Id<X> = X
+open class A :
+    Id<A>()
+// FILE: B.kt
+open class D1 :
+    D2()
+// FILE: Main.kt
+open class D2 :
+    D1()
+fun main() {}
+
+// CASE: identity_alias_and_a_cycle_in_earlier_files
+// NAMES:
+// FILE: A.kt
+typealias Id<X> = X
+open class D1 :
+    D2()
+// FILE: B.kt
+open class D2 :
+    D1()
+// FILE: Main.kt
+open class A :
+    Id<A>()
+fun main() {}
+
+// CASE: annotation_on_an_alias
+// NAMES:
+// FILE: Main.kt
+open class S
+typealias T = @A.N S
+open class A : T() {
+    @Target(AnnotationTarget.TYPE) annotation class N
+}
+fun main() {}
+
+// CASE: annotation_on_an_alias_of_an_earlier_file
+// NAMES:
+// FILE: A.kt
+open class S
+typealias T = @A.N S
+// FILE: Main.kt
+open class A : T() {
+    @Target(AnnotationTarget.TYPE) annotation class N
+}
+fun main() {}
+
+// CASE: annotation_on_an_alias_leads_no_further
+// NAMES:
+// FILE: A.kt
+open class S0
+typealias AT = @A.N S0
+open class A :
+    BT() {
+    @Target(AnnotationTarget.TYPE) annotation class N
+}
+// FILE: Main.kt
+typealias BT = @B.N S0
+open class B :
+    AT() {
+    @Target(AnnotationTarget.TYPE) annotation class N
+}
+fun main() {}
+
+// CASE: annotation_on_an_alias_before_a_nested_class
+// NAMES:
+// FILE: A.kt
+open class S0
+typealias AT = @A.N S0
+open class B :
+    AT() {
+    open class N
+}
+// FILE: Main.kt
+open class A :
+    B.N() {
+    @Target(AnnotationTarget.TYPE) annotation class N
+}
+fun main() {}
+
+// CASE: outer_class_without_arguments
+// NAMES:
+// FILE: A.kt
+open class A : O.B()
+// FILE: Main.kt
+open class O<T> {
+    open inner class B : A()
+}
+fun main() {}
+
+// CASE: inner_class_with_a_missing_argument
+// NAMES:
+// FILE: Main.kt
+open class O<T> : B() {
+    open inner class Inner<X>
+}
+open class B : O<Int>.Inner<Missing>()
+fun main() {}
+
+// CASE: nullable_inner_class
+// NAMES:
+// FILE: Main.kt
+open class O<T> : B() {
+    open inner class Inner
+}
+open class B : O<Int>.Inner?()
+fun main() {}
+
+// CASE: inner_alias
+// NAMES:
+// FILE: Main.kt
+open class O<T> : O<Int>.TA() {
+    inner typealias TA = Any
+}
+fun main() {}
+
+// CASE: alias_in_a_local_class
+// NAMES:
+// FILE: Main.kt
+fun f() {
+    open class O {
+        typealias T = A
+        open inner class A : T()
+    }
+}
+fun main() {}
+
+// CASE: alias_of_an_alias_of_itself
+// NAMES:
+// FILE: Main.kt
+open class A : B() {
+    typealias T = U
+    typealias U = T
+}
+open class B : A.T()
+fun main() {}
+
+// CASE: nested_class_named_in_a_nested_class
+// NAMES:
+// FILE: A.kt
+open class S0
+open class C :
+    T0() {
+    open class N : A.N()
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: B.kt
+open class B<T> :
+    A() {
+    open class N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: C.kt
+open class A :
+    C.N() {
+    open class N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: D.kt
+typealias T0 = @A.M S0
+// FILE: Main.kt
+fun main() {}
+
+// CASE: outer_class_by_an_annotation
+// NAMES:
+// FILE: A.kt
+open class S0
+typealias T0 = @CO.C.M S0
+// FILE: B.kt
+open class CO : T0() {
+open class C :
+    B.N() {
+    open class N : CO.C()
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+}
+open class A :
+    A() {
+    open class N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: C.kt
+open class B :
+    CO.C() {
+    open class N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: Main.kt
+fun main() {}
+
+// CASE: five_classes_in_four_files
+// NAMES:
+// FILE: A.kt
+interface S0
+typealias T0 = @A.M S0
+interface EO {
+interface E :
+    B<Int>,
+    C {
+    interface N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+}
+interface A :
+    T0,
+    B<Int> {
+    interface N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: B.kt
+interface C :
+    EO.E {
+    interface N : D
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+typealias T2 = @B.M S0
+// FILE: C.kt
+typealias T3 = D
+// FILE: D.kt
+interface D :
+    T2,
+    T3 {
+    interface N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+typealias T1 = @D.M S0
+interface B<T> :
+    T1,
+    EO.E {
+    interface N
+    @Target(AnnotationTarget.TYPE) annotation class M
+}
+// FILE: Main.kt
+fun main() {}
+
+// CASE: unknown_name_beside_another_cycle
+// NAMES:
+// FILE: Main.kt
+open class S0
+open class B<T> :
+    S0()
+open class U :
+    A()
+open class D1 :
+    D2()
+open class D2 :
+    D1()
+fun main() {}
+
+// CASE: wrong_count_and_a_cycle_in_later_files
+// NAMES:
+// FILE: A.kt
+open class A<T> :
+    A()
+// FILE: B.kt
+open class D1 :
+    D2()
+// FILE: Main.kt
+open class D2 :
+    D1()
+fun main() {}
+
+// CASE: wrong_count_and_a_cycle_in_earlier_files
+// NAMES:
+// FILE: A.kt
+open class D1 :
+    D2()
+// FILE: B.kt
+open class D2 :
+    D1()
+// FILE: Main.kt
+open class A<T> :
+    A()
+fun main() {}
+
+// CASE: diamond_without_a_cycle
+// FILE: Main.kt
+interface Top { fun name() = "top" }
+interface Left : Top { interface Nested : Top }
+interface Right : Left.Nested, Top
+typealias Both = Right
+typealias Boxed<T> = Box<T>
+open class Box<T>(val value: T) : Left {
+    open inner class In : Both { fun get() = value }
+}
+class Bottom : Boxed<Int>(1), Both, Left {
+    inner class Own : In()
+}
+fun main() { println("${Bottom().Own().get()} ${Bottom().Own().name()} ${Bottom().name()}") }

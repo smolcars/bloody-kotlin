@@ -2,13 +2,19 @@
 namespace check
 
 /// Checks the arguments of the supertypes of `d` that don't resolve, as K2 does: `class A : Undefined(id(materialize()))` can't infer
-/// the types of `id` and `materialize`.
+/// the types of `id` and `materialize`. For a supertype in a cycle, K2 also checks the call of the constructor.
 pub fn CheckerPtr.error_super_args(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
     let class = d.get().symbol()
     for i in 0..d.get().supers.len() {
         let supertype = d.get().supers.at(i)
         let call = supertype.get().call ?? { continue }
         if supertype.get().t.kind != .Invalid { continue }
+        if c.lost_superclass(supertype) is .Some(super) {
+            c.call_lost_superclass(d, call, supertype, super)
+            continue
+        }
+        // Beside a superclass, only a class in a cycle is looked at.
+        if d.get().super_call.is_some() { continue }
         c.enter_supertypes(class)
         c.check_unresolved_arguments(call)
         c.update { it => it.checking.lookup_cls = .None }
@@ -28,19 +34,61 @@ priv fn CheckerPtr.enter_supertypes(c: check.CheckerPtr, class: types.ClassSymPt
 pub fn CheckerPtr.no_primary_super_args(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
     let call = c.get().class_notes.super_calls.find(d) ?? { return }
     if d.get().super_call.is_some() || d.get().symbol().get().super.is_none() { return }
+    for supertype in d.get().supers.view() {
+        if c.lost_superclass(supertype) is .Some(super) {
+            c.call_lost_superclass(d, call, supertype, super)
+            return
+        }
+    }
     d.update { it => it.super_call = .Some(call) }
     c.super_ctor(d)
     d.update { it => it.super_call = .None }
 }
 
+/// The class that a supertype in a cycle was, if that's one with a constructor to call.
+priv fn CheckerPtr.lost_superclass(c: check.CheckerPtr, supertype: syntax.SuperTypePtr) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+    if !c.get().class_notes.lost_supertypes.has(supertype) { return .None }
+    let class = c.get().u.class_named_by(supertype.get().type) ?? { return .None }
+    if class.get().interface || class.get().object { .None } else { .Some(class) }
+}
+
+/// Checks the call of `super`, which `d` doesn't inherit from any more.
+priv fn CheckerPtr.call_lost_superclass(c: check.CheckerPtr, d: syntax.ClassDeclPtr, call: syntax.CallPtr, supertype: syntax.SuperTypePtr, super: types.ClassSymPtr) needs { arena.Memory } {
+    let t = c.get().class_notes.lost_supertypes.get(supertype)
+    // Without valid type arguments, only the receiver and the arguments on their own are checked.
+    // An unknown type argument was an error of the supertype, not another one of the call.
+    if t.kind == .Class && check.has_error_type(t) { call.update { it => it.type_args = .Some(class_arguments(call.get().expr_base.p, super, t)) } }
+    let is_known = super.get().type_params.len() == 0 || t.kind == .Class && !t.args.list().any_match({ argument => argument.variance != .Invariant })
+    c.call_superclass(d, call, super, if t.kind == .Class { .Some(t) } else { .None }, is_known)
+}
+
 /// Checks the call of the superclass of `d`.
 pub fn CheckerPtr.super_ctor(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+    let call = d.get().super_call ?? { return }
+    let class = d.get().symbol()
+    let super = rt.known(class.get().super, "superclass whose constructor is called")
+    let supertype: Option<types.Type> = .None
+    for t in class.get().supers.view() { if t.kind == .Class && t.class == .Some(super) && t.args.len() > 0 { supertype = .Some(t) } }
+    c.call_superclass(d, call, super, supertype, true)
+}
+
+/// Checks the call of the constructor of `super`, which has its type arguments from `supertype`. If those aren't known, only its receiver
+/// and its arguments.
+priv fn CheckerPtr.call_superclass(c: check.CheckerPtr, d: syntax.ClassDeclPtr, call: syntax.CallPtr, super: types.ClassSymPtr, supertype: Option<types.Type>, is_known: bool) needs { arena.Memory } {
     let class = d.get().symbol()
     c.enter_supertypes(class)
     c.update { it => it.state.around = if !class.get().anonymous { .Some(arena.Ref.new(check.State { class: .Some(class), is_in_initializer: true })) } else if c.get().local_classes.surroundings.find(class) is .Some(known) { known.around } else { .None } }
     let around = c.get().checking.super_ctor_call
-    c.update { it => it.checking.super_ctor_call = d.get().super_call }
-    c.check_superclass_call(d)
+    c.update { it => it.checking.super_ctor_call = .Some(call) }
+    if c.has_lost_name(class, super, type_of_call(d, call)) {
+        call.update { it => it.ctor = .Some(super) }
+        c.check_unresolved_arguments(call)
+    } else if is_known {
+        c.check_superclass_call(d, call, super, supertype)
+    } else {
+        call.update { it => it.ctor = .Some(super) }
+        if c.super_outer(class, call) { c.check_unresolved_arguments(call) }
+    }
     c.end_initializer(.Some(class))
     c.update { it =>
         it.checking.lookup_cls = .None
@@ -48,12 +96,26 @@ pub fn CheckerPtr.super_ctor(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs 
     }
 }
 
-priv fn CheckerPtr.check_superclass_call(c: check.CheckerPtr, d: syntax.ClassDeclPtr) needs { arena.Memory } {
+/// Whether the type of a call of `super` in the supertypes of `class` names nothing any more. K2 looks it up again for the call, when the
+/// classes in a cycle have lost their supertypes: `open class B : A() { class C : Inner() }` with an `Inner` in A, and `open class A : B()`.
+priv fn CheckerPtr.has_lost_name(c: check.CheckerPtr, class: types.ClassSymPtr, super: types.ClassSymPtr, written: Option<syntax.TypeRefPtr>) -> bool needs { arena.Memory } {
+    let written = written ?? { return false }
+    if class.get().local || class.get().anonymous { return false }
+    let is_around_lost = false
+    let outer = class.get().outer
+    while outer is .Some(current) {
+        // `lookup_class` doesn't know the local classes around.
+        if current.get().local || current.get().anonymous { return false }
+        if syntax.node(current.get().decl) is .ClassDecl(around) && c.get().class_notes.with_unknown_supertypes.get(around) { is_around_lost = true }
+        outer = current.get().outer
+    }
+    is_around_lost && c.lookup_alias(written.get().name).is_none() && c.lookup_class(written.get().name) != .Some(super)
+}
+
+priv fn CheckerPtr.check_superclass_call(c: check.CheckerPtr, d: syntax.ClassDeclPtr, call: syntax.CallPtr, super: types.ClassSymPtr, supertype: Option<types.Type>) needs { arena.Memory } {
     let class = d.get().symbol()
-    let call = d.get().super_call ?? { return }
-    let super = rt.known(class.get().super, "superclass whose constructor is called")
     let _ = c.look_from(call.get().expr_base.p)
-    let constructors = constructors_with_all_arguments(call, super, check.super_cands(class))
+    let constructors = constructors_with_all_arguments(call, super, check.constructors_for_subclass(super, supertype))
     if constructors.len() == 0 {
         c.report(call.get().expr_base.p, "SEALED_INHERITOR_IN_DIFFERENT_MODULE", "${super.display_name().to_str()} has no constructor that a subclass can call")
         c.check_unresolved_arguments(call)
@@ -76,10 +138,7 @@ priv fn CheckerPtr.check_superclass_call(c: check.CheckerPtr, d: syntax.ClassDec
     let wanted = check.NO_WANT
     if call.type_arguments().len() == 0 {
         // The supertype gives the type arguments: `class D : FooStr()` for `typealias FooStr = Foo<String>`.
-        for i in 0..class.get().supers.len() {
-            let t = class.get().supers.at(i)
-            if t.kind == .Class && t.class == .Some(super) && t.args.len() > 0 { wanted = t }
-        }
+        if supertype is .Some(t) && t.args.len() > 0 { wanted = t }
         if wanted.kind != .Invalid && wanted.args.list().any_match({ argument => argument.variance != .Invariant }) {
             c.report_alias_with_projections(call.get().expr_base.p, check.alias_projection_error(written, arena.text("PROJECTION_IN_IMMEDIATE_ARGUMENT_TO_SUPERTYPE")), wanted)
             c.check_unresolved_arguments(call)
@@ -95,7 +154,7 @@ priv fn CheckerPtr.check_superclass_call(c: check.CheckerPtr, d: syntax.ClassDec
     c.enter_call()
     let _ = c.resolve(call, constructors, wanted, .None)
     c.leave_calls(before)
-    if class.get().object { c.check_uses_of_itself(class, call, class.get().outer == class.get().super) }
+    if class.get().object { c.check_uses_of_itself(class, call, class.get().outer == .Some(super)) }
     // The class passes on what a local superclass captures.
     if super.get().local { c.local_constructed(super) }
 }

@@ -26,9 +26,6 @@ fn CheckerPtr.inherits(c: check.CheckerPtr, class: types.ClassSymPtr, target: ty
     CycleSearch { u: c.get().u, library: library, target: target, seen: arena.Table.new<check.NamedInType, bool>() }.finds_above(.Class(class))
 }
 
-/// Whether `class` is `target` or leads to it.
-priv fn CheckerPtr.leads_to(c: check.CheckerPtr, class: types.ClassSymPtr, target: types.ClassSymPtr, library: LibraryClasses) -> bool needs { arena.Memory } { class == target || c.inherits(class, target, library) }
-
 priv fn CycleSearch.finds(search: CycleSearch, named: check.NamedInType) -> bool needs { arena.Memory } { named == .Class(search.target) || search.finds_above(named) }
 
 priv fn CycleSearch.finds_above(search: CycleSearch, named: check.NamedInType) -> bool needs { arena.Memory } {
@@ -41,7 +38,7 @@ priv fn CycleSearch.finds_above(search: CycleSearch, named: check.NamedInType) -
 priv fn UniversePtr.leads_to_any(u: check.UniversePtr, named: check.NamedInType, is_searched: (check.NamedInType) -> bool) -> bool needs { arena.Memory } {
     if class_around(named) is .Some(outer) && is_searched(.Class(outer)) { return true }
     // Most of what a search sees, so without the list.
-    if named is .Class(class) && syntax.node(class.get().decl) is .ClassDecl(d) { return d.get().supers.any_match({ s => u.named_by(s.get().type, s.get().t) is .Some(n) && is_searched(n) }) }
+    if named is .Class(class) && syntax.node(class.get().decl) is .ClassDecl(d) { return d.get().supers.any_match({ s => u.named_by(s.get().type) is .Some(n) && is_searched(n) }) }
     u.supertypes_of(named).any_match({ s => s.named is .Some(n) && is_searched(n) })
 }
 
@@ -70,10 +67,12 @@ fn UniversePtr.can_lead_back(u: check.UniversePtr, named: check.NamedInType, lib
 struct NamedSupertype {
     /// None if it's an error.
     named: Option<check.NamedInType>
-    /// None if it isn't one of the program.
-    written: Option<syntax.TypeRefPtr> = .None
+    /// None if it isn't one of the program's classes.
+    written: Option<syntax.SuperTypePtr> = .None
     /// Whether it is an error because of a cycle.
     is_cyclic: bool = false
+    /// Whether it's the class of an annotation on what a typealias stands for.
+    is_annotation: bool = false
 }
 
 /// The supertypes of a class, as they are written, or what a typealias stands for.
@@ -81,7 +80,8 @@ fn UniversePtr.supertypes_of(u: check.UniversePtr, named: check.NamedInType) -> 
     let found: Vec<NamedSupertype> = []
     match named {
         .Alias(alias) => {
-            let written: Option<check.NamedInType> = if alias.get().decl.is_some() { u.named_by(aliased_type(alias), alias.get().type) } else if alias.get().type.class is .Some(class) { .Some(.Class(class)) } else { .None }
+            if u.get().alias_checkers.find(alias) is .Some(c) { for annotation in c.annotations_of_expansion(alias).view() { found.push(NamedSupertype { named: .Some(annotation), is_annotation: true }) } }
+            let written: Option<check.NamedInType> = if alias.get().decl.is_some() { u.named_by(aliased_type(alias)) } else if alias.get().type.class is .Some(class) { .Some(.Class(class)) } else { .None }
             found.push(NamedSupertype { named: written })
         }
         .Class(class) => {
@@ -91,7 +91,7 @@ fn UniversePtr.supertypes_of(u: check.UniversePtr, named: check.NamedInType) -> 
                 if class.get().super is .Some(super) { found.push(NamedSupertype { named: .Some(.Class(super)) }) }
                 for interface in class.get().interfaces.view() { found.push(NamedSupertype { named: .Some(.Class(interface)) }) }
             } else if syntax.node(class.get().decl) is .ClassDecl(d) {
-                for supertype in d.get().supers.view() { found.push(NamedSupertype { named: u.named_by(supertype.get().type, supertype.get().t), written: .Some(supertype.get().type) }) }
+                for supertype in d.get().supers.view() { found.push(NamedSupertype { named: u.named_by(supertype.get().type), written: .Some(supertype) }) }
             }
         }
     }
@@ -100,19 +100,8 @@ fn UniversePtr.supertypes_of(u: check.UniversePtr, named: check.NamedInType) -> 
 
 fn aliased_type(alias: types.AliasSymPtr) -> syntax.TypeRefPtr needs { arena.Memory } { syntax.TypeAliasDeclPtr.expect(alias.get().declaration()).get().aliased_type() }
 
-/// The class or typealias that a type names, which is resolved to `t`. With the wrong number of type arguments that's none: for kotlinc,
-/// such a type is an error. If `t` is a class, it always counts, so that no search among supertypes meets a cycle that isn't known.
-fn UniversePtr.named_by(u: check.UniversePtr, written: syntax.TypeRefPtr, t: types.Type) -> Option<check.NamedInType> needs { arena.Memory } {
-    if u.classifier(written) is .Some(named) {
-        let count = match named {
-            .Class(class) => own_type_params(class)
-            .Alias(alias) => alias.get().type_params.len()
-        }
-        if written.arguments().len() == count { return .Some(named) }
-    }
-    // Also `Outer<A>.Inner`, which isn't noted by its name.
-    if t.kind == .Class && t.class is .Some(class) { .Some(.Class(class)) } else { .None }
-}
+/// The class or typealias that a type names, or none if the type is an error for kotlinc.
+fn UniversePtr.named_by(u: check.UniversePtr, written: syntax.TypeRefPtr) -> Option<check.NamedInType> needs { arena.Memory } { u.get().type_links.find(written) ?? u.classifier(written) }
 
 fn class_around(named: check.NamedInType) -> Option<types.ClassSymPtr> needs { arena.Memory } {
     match named {
@@ -128,28 +117,36 @@ priv fn outer_class(class: types.ClassSymPtr) -> Option<types.ClassSymPtr> needs
     if class.get().outer is .Some(outer) { .Some(outer) } else { class.get().source_outer }
 }
 
-/// Finds the classes of the program that inherit from themselves. It runs before `check_supers` breaks the cycles, so that each class in
-/// one is reported.
-pub fn find_cycles(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+/// Finds the cycles among the classes of the program, reports them and breaks them. Whatever goes from a class to its superclasses without
+/// an end of its own has to run after this.
+pub fn break_cycles(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
     let seen = arena.Table.new<check.NamedInType, bool>()
     // Few programs have a cycle, and to look for one takes less time than to look for the way from each class back to it.
-    if checkers.any_match({ c => c.get().classes.any_match({ d => c.get().u.leads_to_cycle(.Class(d.get().symbol()), c.libraries_in_cycles(), seen) }) }) {
+    if checkers.any_match({ c => c.leads_to_cycle(seen) }) {
         for c in checkers.view() { c.find_cycles() }
         check.place_cycles(checkers)
     }
+    check.end_supertypes(checkers)
+}
+
+/// The same for the classes of a local one.
+fn CheckerPtr.break_local_cycles(c: check.CheckerPtr) needs { arena.Memory } {
+    c.find_cycles()
+    c.place_local_cycles()
+    check.end_supertypes(arena.Row.of([c]))
+}
+
+/// Whether a class of the file leads to a cycle, or a typealias does by its annotations. `report_cycle` finds the other cycles of typealiases.
+priv fn CheckerPtr.leads_to_cycle(c: check.CheckerPtr, seen: arena.Table<check.NamedInType, bool>) -> bool needs { arena.Memory } {
+    let (u, library) = (c.get().u, c.libraries_in_cycles())
+    c.get().classes.any_match({ d => u.leads_to_cycle(.Class(d.get().symbol()), library, seen) })
+        || c.get().aliases.any_match({ d => d.get().aliased_type().get().annotations.len() > 0 && d.get().sym is .Some(alias) && u.leads_to_cycle(.Alias(alias), library, seen) })
 }
 
 /// Finds the classes of the file that inherit from themselves.
-fn CheckerPtr.find_cycles(c: check.CheckerPtr) needs { arena.Memory } {
+priv fn CheckerPtr.find_cycles(c: check.CheckerPtr) needs { arena.Memory } {
     let library = c.libraries_in_cycles()
-    for i in 0..c.get().classes.len() {
-        let d = c.get().classes.at(i)
-        let class = d.get().symbol()
-        if !c.inherits(class, class, library) { continue }
-        c.update { it => it.cyclic_classes = c.get().cyclic_classes.with(d) }
-        let kept = class.get().supers.duplicate().remove_matching({ t => t.kind == .Class && c.leads_to(t.class_symbol(), class, library) })
-        c.update { it => it.class_notes.kept_supertypes.put(d, kept) }
-    }
+    for d in c.get().classes.view() { if c.inherits(d.get().symbol(), d.get().symbol(), library) { c.update { it => it.cyclic_classes = c.get().cyclic_classes.with(d) } } }
 }
 
 /// Classes of the class path can inherit from those of the program that take the place of theirs: an `interface ToSubstitute :

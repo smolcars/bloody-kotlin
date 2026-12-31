@@ -48,7 +48,12 @@ priv fn is_qualified(ref: syntax.TypeRefPtr) -> bool needs { arena.Memory } { re
 
 /// Resolves a type of an inner class or one with type arguments before its last name, `Outer<A>.Inner<B>`.
 pub fn CheckerPtr.inner_type(c: check.CheckerPtr, ref: syntax.TypeRefPtr) -> types.Type needs { arena.Memory } {
-    if c.report_package_arguments(ref) is .Some(package) { return c.resolve_type(without_outer(ref, package)) }
+    if c.report_package_arguments(ref) is .Some(package) {
+        let plain = without_outer(ref, package)
+        let t = c.resolve_type(plain)
+        c.record_type_link(ref, c.get().u.named_by(plain))
+        return t
+    }
     let a = c.lookup_alias(ref.get().name)
     if a is .Some(a) && a.get().outer.is_some() && ref.get().outer is .Some(outer) && check.inner_alias(a) { return c.outer_alias_type(a, ref, outer) }
     if a is .Some(a) && c.get().checking.ref_lhs {
@@ -68,6 +73,8 @@ pub fn CheckerPtr.inner_type(c: check.CheckerPtr, ref: syntax.TypeRefPtr) -> typ
     class.ensure()
     // kotlinc still uses the type then.
     if class.get().external && class.get().private && !class.get().package_private && !c.sees_everything() { c.report_inner(last_name_place(ref), .Invisible, [class.display_name().to_str()]) }
+    // For kotlinc it's an error to have type arguments before an alias or a nested class that aren't inner.
+    if ref.get().outer.is_some() { c.record_type_link(ref, if class.get().inner && a.is_none() { .Some(.Class(class)) } else { .None }) }
     if class.get().inner { c.inner_class_type(class, ref) } else { c.nested_class_type(ref) }
 }
 
@@ -112,6 +119,7 @@ priv fn CheckerPtr.inner_class_type(c: check.CheckerPtr, class: types.ClassSymPt
     let count = ref.arguments().len()
     let is_reference = c.get().checking.ref_lhs
     if count != own && !(is_reference && count > own && count <= class.get().type_params.len()) {
+        c.record_type_link(ref, .None)
         c.report_inner(ref.get().p, .ArgumentCount, [check.count_args(own).to_str(), class.display_name().to_str()])
         return types.INVALID_TYPE
     }
@@ -122,10 +130,12 @@ priv fn CheckerPtr.inner_class_type(c: check.CheckerPtr, class: types.ClassSymPt
         c.update { it => it.checking.ref_lhs_outer = is_reference }
         let t = c.resolve_type(written_outer)
         c.update { it => it.checking.ref_lhs_outer = false }
+        if c.get().u.named_by(written_outer).is_none() { c.record_type_link(ref, .None) }
         t
     } else { c.outer_type_around(class, ref) }
     if outer.kind == .Invalid { return outer }
     let .Some(owner) = c.outer_as(outer, rt.known(class.get().outer, "class around an inner class")) else {
+        c.record_type_link(ref, .None)
         c.report_inner(ref.get().p, .NotInnerOf, [ref.get().name.to_str(), c.shown(outer)])
         return types.INVALID_TYPE
     }
@@ -168,11 +178,15 @@ priv fn CheckerPtr.outer_type_around(c: check.CheckerPtr, class: types.ClassSymP
         let star = types.generic_type(.Some(class), arena.Row.filled<types.Arg>(count, types.Arg { variance: .Star }))
         c.report_inner(ref.get().p, .MissingArguments, [check.count_args(count).to_str(), c.shown(types.class_type(.Some(class))), c.shown(star)])
     } else if is_qualified(ref) {
+        c.record_type_link(ref, .None)
         c.report_inner(ref.get().p, .ArgumentCount, [check.count_args(class.get().outer_params).to_str(), outer.display_name().to_str()])
     } else {
         let captured = arena.Row<types.TypeParamSymPtr> {}
         for i in 0..parameters.len() { if !c.type_param_in_scope(parameters.at(i)) { captured.push(parameters.at(i)) } }
-        if !c.alias_captures(check.captured_params(captured)) { c.report_inner(ref.get().p, .MissingOuterArguments, [class.display_name().to_str(), outer.display_name().to_str(), ref.get().name.to_str()]) }
+        if !c.alias_captures(check.captured_params(captured)) {
+            c.record_type_link(ref, .None)
+            c.report_inner(ref.get().p, .MissingOuterArguments, [class.display_name().to_str(), outer.display_name().to_str(), ref.get().name.to_str()])
+        }
     }
     types.INVALID_TYPE
 }
@@ -402,6 +416,7 @@ priv fn without_arguments_from(ref: syntax.TypeRefPtr, outer: syntax.TypeRefPtr)
 /// The type of an `inner` alias of a class with type arguments before it: `C<Int>.Alias` for `typealias Alias = D` in a `C<T>`.
 priv fn CheckerPtr.outer_alias_type(c: check.CheckerPtr, a: types.AliasSymPtr, ref: syntax.TypeRefPtr, before: syntax.TypeRefPtr) -> types.Type needs { arena.Memory } {
     let outer = c.resolve_type(before)
+    c.record_type_link(ref, if c.get().u.named_by(before).is_some() && ref.arguments().len() == a.get().type_params.len() { .Some(.Alias(a)) } else { .None })
     if outer.kind == .Invalid { return outer }
     let plain = syntax.TypeRefPtr.new_(ref.get())
     plain.update { it => it.outer = .None }
@@ -479,7 +494,7 @@ pub fn CheckerPtr.has_super_outer(c: check.CheckerPtr, class: types.ClassSymPtr,
     let errors = c.get().diagnostics.errs.len()
     let (outer, _) = c.implicit_outer(rt.known(x.get().constructed().get().outer, "class around an inner superclass"), x.get().expr_base.p)
     c.update { it => it.diagnostics.errs = c.get().diagnostics.errs.sub(0, errors) }
-    outer.is_some() || c.is_in_cycle(.Some(class))
+    outer.is_some()
 }
 
 /// Finds the outer instance for `x`, the call of the constructor of the superclass of `class`, if that one is inner. It's the innermost implicit receiver
@@ -492,13 +507,10 @@ pub fn CheckerPtr.super_outer(c: check.CheckerPtr, class: types.ClassSymPtr, x: 
         x.update { it => it.outer = outer }
         return true
     }
-    // A class that inherits from itself has lost its supertypes, and with them the receiver.
-    if !c.is_in_cycle(.Some(class)) {
-        if c.outer_inaccessible(needed) {
-            c.report_inner(x.get().expr_base.p, .InaccessibleReceiver, [needed.display_name().to_str()])
-        } else {
-            c.report_inner(x.get().expr_base.p, .NoReceiver, [x.get().constructed().display_name().to_str()])
-        }
+    if c.outer_inaccessible(needed) {
+        c.report_inner(x.get().expr_base.p, .InaccessibleReceiver, [needed.display_name().to_str()])
+    } else {
+        c.report_inner(x.get().expr_base.p, .NoReceiver, [x.get().constructed().display_name().to_str()])
     }
     let _ = c.args(x, .None)
     false
@@ -536,11 +548,6 @@ pub fn CheckerPtr.has_implicit_outer(c: check.CheckerPtr, outer: types.ClassSymP
         if t.kind == .Class && types.ClassSymPtr.is_subclass_of(t.class_symbol(), outer) { return true }
     }
     c.get().state.class is .Some(cls) && cls.is_subclass_of(outer)
-}
-
-/// Whether a class or one around it inherits from itself.
-priv fn CheckerPtr.is_in_cycle(c: check.CheckerPtr, class: Option<types.ClassSymPtr>) -> bool needs { arena.Memory } {
-    class is .Some(class) && (c.get().cyclic_classes.any_match({ d => d.get().sym == .Some(class) }) || c.is_in_cycle(class.get().outer))
 }
 
 /// Makes the class `class`, which `d` declares in `outer`, an inner one.

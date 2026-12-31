@@ -1,0 +1,117 @@
+/// Makes sure that the way from a class to its supertypes ends.
+namespace check
+
+/// A walk over the supertypes that classes really have. Where kotlinc reports a cycle is decided by what the code says (`SupertypeOrder`),
+/// and that can be something else: a `typealias Id<T> = T` leads nowhere, but with `class A : Id<A>()` our A is its own superclass. Most
+/// of the compiler goes up from class to class until there is none, so no such cycle may stay.
+priv struct SupertypeEnds {
+    u: check.UniversePtr
+    library: LibraryClasses
+    /// True for the classes on the way, and false for those whose supertypes end.
+    seen: arena.Table<types.ClassSymPtr, bool>
+    way: Vec<types.ClassSymPtr> = []
+    /// The place on the way of a class that has just lost the supertype that comes next.
+    cut: Option<u64> = .None
+    /// The supertypes that were taken away though kotlinc has no error for them.
+    unreported: Vec<syntax.SuperTypePtr> = []
+}
+
+/// Takes a supertype from a class in each cycle that is left. Reports it, unless what is wrong with that supertype is reported already.
+fn end_supertypes(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    if checkers.len() == 0 { return }
+    let c = checkers.at(0)
+    let walk = SupertypeEnds { u: c.get().u, library: c.libraries_in_cycles(), seen: arena.Table.new<types.ClassSymPtr, bool>() }
+    for c in checkers.view() { for d in c.get().classes.view() { if walk.seen.find(d.get().symbol()).is_none() { walk.visit(d.get().symbol()) } } }
+    if walk.unreported.is_empty() { return }
+    for c in checkers.view() { for d in c.get().classes.view() { for s in d.get().supers.view() { if walk.unreported.contains(s) { c.refuse_cycle(d, s) } } } }
+}
+
+priv fn SupertypeEnds.visit(mut w: SupertypeEnds, class: types.ClassSymPtr) needs { arena.Memory } {
+    let place = w.way.len()
+    w.seen.set(class, true)
+    w.way.push(class)
+    let i = 0i64
+    while direct_supertype(class, i) is .Some(s) {
+        i += 1
+        if !w.u.can_lead_back(.Class(s), w.library) { continue }
+        match w.seen.find(s) {
+            .None => w.visit(s)
+            .Some(true) => w.cut_way_to(s)
+            .Some(false) => {}
+        }
+        let cut = w.cut ?? { continue }
+        if cut < place {
+            // Not all of its supertypes have been seen, and it isn't on the way any more.
+            w.seen.remove(class)
+            let _ = w.way.pop() ?? class
+            return
+        }
+        w.cut = .None
+        i = 0
+    }
+    w.seen.set(class, false)
+    let _ = w.way.pop() ?? class
+}
+
+/// Breaks the cycle from `target` to the end of the way and back to it. A cycle of Java classes stays, `java_cycle` reports it.
+priv fn SupertypeEnds.cut_way_to(mut w: SupertypeEnds, target: types.ClassSymPtr) needs { arena.Memory } {
+    let start = w.way.index_of(target) ?? { return }
+    let last: Option<(u64, syntax.ClassDeclPtr, syntax.SuperTypePtr)> = .None
+    for i in start..w.way.len() {
+        let next = if i + 1 < w.way.len() { w.way[i + 1] } else { target }
+        let .ClassDecl(d) = syntax.node(w.way[i].get().decl) else { continue }
+        let supertype = d.get().supers.find({ s => s.get().t.kind == .Class && s.get().t.class == .Some(next) }) ?? { continue }
+        last = .Some((i, d, supertype))
+        if w.u.class_named_by(supertype.get().type) != .Some(next) {
+            w.u.take_supertype(d, supertype)
+            w.cut = .Some(i)
+            return
+        }
+    }
+    let (i, d, supertype) = last ?? { return }
+    w.u.take_supertype(d, supertype)
+    w.unreported.push(supertype)
+    w.cut = .Some(i)
+}
+
+/// The class that a type names for kotlinc, also by typealiases, or none if the type is an error or a type parameter.
+fn UniversePtr.class_named_by(u: check.UniversePtr, written: syntax.TypeRefPtr) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+    let seen = Set.new<types.AliasSymPtr>()
+    let named = u.named_by(written)
+    while named is .Some(.Alias(alias)) {
+        if alias.get().decl.is_none() { return alias.get().type.class }
+        if alias.get().cyclic || !seen.insert(alias) { return .None }
+        named = u.named_by(aliased_type(alias))
+    }
+    if named is .Some(.Class(class)) { .Some(class) } else { .None }
+}
+
+/// The supertype `i` of a class: its superclass, then its interfaces, then the classes that it can't have.
+priv fn direct_supertype(class: types.ClassSymPtr, i: i64) -> Option<types.ClassSymPtr> needs { arena.Memory } {
+    if class.get().external { class.ensure() }
+    let k = i
+    if class.get().super is .Some(super) {
+        if k == 0 { return .Some(super) }
+        k -= 1
+    }
+    let interfaces = class.get().interfaces
+    if k < interfaces.len() { return .Some(interfaces.at(k)) }
+    k -= interfaces.len()
+    if k < class.get().error_supers.len() { .Some(class.get().error_supers.at(k)) } else { .None }
+}
+
+/// Takes the supertype `supertype` from the class `d`, as if it were an error.
+fn UniversePtr.take_supertype(u: check.UniversePtr, d: syntax.ClassDeclPtr, supertype: syntax.SuperTypePtr) needs { arena.Memory } {
+    let taken = supertype.get().t
+    supertype.update { it => it.t = types.INVALID_TYPE }
+    if taken.kind != .Class { return }
+    let (class, super) = (d.get().symbol(), taken.class_symbol())
+    class.update { it =>
+        it.supers = class.get().supers.duplicate().remove_matching({ t => t.kind == .Class && t.class == .Some(super) })
+        it.interfaces = class.get().interfaces.duplicate().remove_matching({ s => s == super })
+        it.error_supers = class.get().error_supers.duplicate().remove_matching({ s => s == super })
+    }
+    if class.get().super != .Some(super) { return }
+    class.update { it => it.super = u.get().library.classes.class(arena.text("java/lang/Object")) }
+    d.update { it => it.super_call = .None }
+}

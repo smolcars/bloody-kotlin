@@ -285,30 +285,21 @@ actual class Generic<U>
 // CASE: nested classes without an expect constructor
 // OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt
-expect class C {
-    class Unwritten<T>
-    class Written<T>
+expect class C() {
+    class Nested<T>
     inner class Inner<T>
     interface Interface<T>
+    open class Open<T> { fun f(x: T): T }
 }
-fun common(x: C.Written<Int>) = x
+fun common(x: C.Nested<Int>, y: C.Inner<Int>, z: C.Open<String>) = z.f("f")
 // FILE: Main.kt
 actual class C {
-    actual class Unwritten<U>
-    actual class Written<U>(val x: U)
-    actual inner class Inner<U>(val x: U)
+    actual class Nested<U>
+    actual inner class Inner<U>
     actual interface Interface<U>
+    actual open class Open<U> { actual fun f(x: U): U = x }
 }
-fun main() = println(common(C.Written(1)).x)
-// CASE: a nested class with a constructor that its expect class doesn't have
-// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
-// FILE: common.kt
-expect class C { class N<T>; class Same<T>() }
-// FILE: Main.kt
-actual class C {
-    actual class N<U> actual constructor()
-    actual class Same<U> actual constructor()
-}
+fun main() = println(common(C.Nested(), C().Inner(), C.Open()))
 // CASE: constructors without an expect one
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

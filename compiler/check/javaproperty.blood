@@ -16,27 +16,22 @@ pub fn CheckerPtr.java_property1(c: CheckerPtr, x: syntax.MemberPtr, receiver: t
 /// `java_property1` in `class`, that of `receiver`, whether or not the code can see the class.
 fn CheckerPtr.property_in(c: CheckerPtr, class: types.ClassSymPtr, x: syntax.MemberPtr, receiver: types.Type, is_any: bool) -> Option<types.Type> needs { arena.Memory } {
     x.update { it => it.is_synthetic = false }
+    let hidden: Option<types.FunSymPtr> = .None
     if c.bind_kotlin_property(x, class) {
         // As one of the program, it gives way where it's read.
-        if c.is_being_read(x.get().name) && deprecated_hidden(x.get().called_getter()) {
-            x.update { it =>
-                it.getter = .None
-                it.setter = .None
-            }
-            return .None
-        }
-        return .Some(types.subst_apply(c.member_subst(receiver, x.get().called_getter().get().owner), x.get().called_getter().get().ret))
+        hidden = .Some(x.get().called_getter())
+        if !c.is_being_read(x.get().name) || !deprecated_hidden(x.get().called_getter()) { return .Some(types.subst_apply(c.member_subst(receiver, x.get().called_getter().get().owner), x.get().called_getter().get().ret)) }
+    }
+    // Not those of the hidden property, nor of an earlier check of x, an extension property's: a member setTextColor isn't the setter of TextView.textColor.
+    x.update { it =>
+        it.getter = .None
+        it.setter = .None
     }
     // Nor is a name one that can't start a Java identifier, as `1` of get1().
     let name = x.get().name
     let (first, _) = name.first_char()
     if !unicode.is_letter(first) && first != '_' && first != '$' { return .None }
     let kind = c.kind_of_getter(class, name)
-    // Not those of an earlier check of x, an extension property's: a member setTextColor isn't the setter of TextView.textColor.
-    x.update { it =>
-        it.getter = .None
-        it.setter = .None
-    }
     let getter_name = if kind == .Accessor { types.getter_name(name) } else { name }
     // JDK 21's List.getFirst() and getLast(), hidden in Kotlin's List, aren't its properties: `list.last` is the program's or the standard
     // library's. Those of a Java class's or the program's overrides of them are, deprecated (see deprecated_override_of_hidden).
@@ -46,7 +41,7 @@ fn CheckerPtr.property_in(c: CheckerPtr, class: types.ClassSymPtr, x: syntax.Mem
         // K2's getters of a property, getUrl() and getURL() of url, of which two are ambiguous.
         let found: Vec<types.FunSymPtr> = []
         for possible in names_of_getters(name) {
-            let getter = c.getter_of(class, possible, kind, is_any)
+            let getter = c.getter_of(class, possible, kind, is_any, hidden)
             if getter is .Some(getter) { found.push(getter) }
         }
         if found.is_empty() { return .None }
@@ -59,7 +54,7 @@ fn CheckerPtr.property_in(c: CheckerPtr, class: types.ClassSymPtr, x: syntax.Mem
         let of_getter = found[0].get().name
         setter_name = arena.text("set").concat(of_getter.from(if of_getter.starts_with(arena.text("get")) { 3 } else { 2 }))
     } else {
-        x.update { it => it.getter = c.getter_of(class, name, kind, is_any) }
+        x.update { it => it.getter = c.getter_of(class, name, kind, is_any, hidden) }
     }
     let getter = x.get().getter ?? { return .None }
     if getter.get().in_progress && !getter.get().resolved {
@@ -161,8 +156,9 @@ priv fn is_of_interface(f: types.FunSymPtr) -> bool needs { arena.Memory } { f.g
 /// The method of a name that is a property's getter in a class, if there is one.
 ///
 /// Only Java methods are seen as properties, and the program's overrides of them; not generic ones, nor an annotation's elements, but by their
-/// own names. isX() is the getter of isX whatever its result, as Rx's Maybe.isEmpty(), a Single<Boolean>.
-priv fn CheckerPtr.getter_of(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes, kind: GetterKind, is_any: bool) -> Option<types.FunSymPtr> needs { arena.Memory } {
+/// own names. isX() is the getter of isX whatever its result, as Rx's Maybe.isEmpty(), a Single<Boolean>. An override of `hidden`, the getter of a
+/// library's property that the code can't read, is one too.
+priv fn CheckerPtr.getter_of(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes, kind: GetterKind, is_any: bool, hidden: Option<types.FunSymPtr>) -> Option<types.FunSymPtr> needs { arena.Memory } {
     let is_own_name = kind != .Accessor
     let methods = if is_own_name && c.names_special_getter(class, name) { methods_of_name(class, name) } else { c.getters_named(class, name) }
     if !is_any { methods = c.accessible(.Some(class), methods, arena.Row<types.ClassSymPtr> {}) }
@@ -172,7 +168,8 @@ priv fn CheckerPtr.getter_of(c: CheckerPtr, class: types.ClassSymPtr, name: aren
         // A program's getFirst() without override doesn't override JDK 21's, hidden in Kotlin's List, and isn't a property's getter.
         if syntax.node(f.get().decl) is .FunDecl(declared) && !declared.get().modifiers.override && (name.is("getFirst") || name.is("getLast")) { continue }
         if !c.is_accessor_in(class, f) || f.get().params.len() != 0 || f.get().type_params.len() != 0 || f.get().unsupported || f.get().ret.kind == .Unit { continue }
-        if overrides_kotlin_fun(.Some(class), f) || !is_own_name && f.get().owner is .Some(owner) && is_annotation_class(owner) { continue }
+        let is_of_hidden = hidden is .Some(getter) && getter.jvm().eq(f.jvm())
+        if overrides_kotlin_fun(.Some(class), f) && !is_of_hidden || !is_own_name && f.get().owner is .Some(owner) && is_annotation_class(owner) { continue }
         found = .Some(f)
     }
     found
@@ -264,7 +261,7 @@ priv fn has_parameters_of(methods: [types.FunSymPtr], f: types.FunSymPtr) -> boo
 priv fn CheckerPtr.is_setter_above(c: CheckerPtr, class: types.ClassSymPtr, f: types.FunSymPtr, getter: types.FunSymPtr, mut search: SetterSearch) -> bool needs { arena.Memory } {
     for t in direct_supertypes(class).view() {
         if t.kind != .Class { continue }
-        let base = c.getter_of(t.class_symbol(), getter.get().name, .Accessor, true) ?? { continue }
+        let base = c.getter_of(t.class_symbol(), getter.get().name, .Accessor, true, .None) ?? { continue }
         check.peek_fun(base)
         let setter = c.setter_of(t.class_symbol(), base, mut search)
         // An override can return another type, and take another one than the T of a generic superclass.
@@ -372,7 +369,7 @@ priv fn args_of_property(args: arena.Table<types.TypeParamSymPtr, types.Arg>) ->
 /// name, decapitalized back, is the property's.
 ///
 /// getURL() isn't uRL's, nor getКУ() кУ's: only ASCII letters change case.
-priv fn names_of_getters(property: arena.Bytes) -> Vec<arena.Bytes> needs { arena.Memory } {
+fn names_of_getters(property: arena.Bytes) -> Vec<arena.Bytes> needs { arena.Memory } {
     let first_word = 1i64
     while first_word < property.len() && is_lower_ascii(property.at(first_word)) { first_word += 1 }
     let get = arena.text("get")

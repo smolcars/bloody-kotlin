@@ -238,3 +238,54 @@ class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val f: () -> Stri
 fun R.f() = "function"
 val R.f: () -> String get() = { "visible" }
 fun main() { val r = R(); println((r.f)() + (r.g)() + r.g()); with(r) { println((f)() + (g)() + g()) } }
+// CASE: a java getter that has another property
+// FILE: J.java
+public class J extends R { public String getURL() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var uRL: String = "hidden" }
+val R.uRL get() = "visible"
+fun main() { println(J().uRL); println(with(J()) { uRL }) }
+// CASE: java overrides a getter that may be null
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String? = "hidden" }
+fun main() { val s: String = J().b; println(s); val t: String = with(J()) { b }; println(t) }
+// CASE: java overrides one of a library that may be null
+// FILE: lib/Lib.kt
+package lib
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String? = "hidden" }
+// FILE: J.java
+public class J extends lib.R { public String getB() { return "java"; } }
+// FILE: Main.kt
+fun main() { val s: String = J().b; println(s); val t: String = with(J()) { b }; println(t) }
+// CASE: java overrides a boolean getter
+// FILE: J.java
+public class J extends R { public boolean isB() { return true; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var isB: Boolean = false }
+val R.isB get() = "visible"
+fun main() { println(J().isB); println(with(J()) { isB }); println(R().isB) }
+// CASE: a java getter with an acronym
+// FILE: J.java
+public class J extends R { public String getURL() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var url: String = "hidden" }
+val R.url get() = "visible"
+fun main() { println(J().url); println(with(J()) { url }) }
+// CASE: java overrides and a smart cast
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String = "hidden" }
+val R.b get() = "visible"
+fun main() { val r: R = J(); if (r is J) println(r.b); println(r.b); val n: R? = r; println(n?.b); if (n is J) println(n?.b) }
+// CASE: java overrides twice
+// FILE: J.java
+public class J extends R { public String getB() { return "java"; } }
+// FILE: K.java
+public class K extends J { public String getB() { return "k"; } public void setB(String s) { System.out.println("set " + s); } }
+// FILE: Main.kt
+open class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) open var b: String = "hidden" }
+val R.b get() = "visible"
+fun main() { println(K().b); K().b = "x"; K().b += "y"; println(J().b); with(K()) { b += "z" } }

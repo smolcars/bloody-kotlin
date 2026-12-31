@@ -267,6 +267,9 @@ pub fn CheckerPtr.next_enclosing(c: check.CheckerPtr, k: types.ClassSymPtr) -> O
 /// The class that the code is in, or in whose static scope it is.
 pub fn CheckerPtr.first_enclosing(c: check.CheckerPtr) -> Option<types.ClassSymPtr> needs { arena.Memory } { if c.get().state.class is .Some(cls) { .Some(cls) } else { c.get().state.static_class } }
 
+/// Whether it's an enum class of the program that has an entry with the name. The entry comes before its companion and what is around the enum.
+fn declares_entry(class: types.ClassSymPtr, name: arena.Bytes) -> bool needs { arena.Memory } { is_enum_of_program(class) && class.get().fields.find(name).is_some() }
+
 /// All the classes around the code, from the innermost one.
 pub fn CheckerPtr.enclosing_classes(c: check.CheckerPtr) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
     let classes = arena.Row<types.ClassSymPtr> {}
@@ -287,15 +290,14 @@ pub fn CheckerPtr.scope_class(c: check.CheckerPtr) -> Option<types.ClassSymPtr> 
 }
 
 /// The objects whose members are in scope without a receiver, from the innermost one.
-pub fn CheckerPtr.scope_objects(c: check.CheckerPtr) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
+pub fn CheckerPtr.scope_objects(c: check.CheckerPtr) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } { c.objects_before({ _ => false }) }
+
+/// Those of the classes further in than the first one around the code that `ends`. That may also be the superclass of one, as an enum is of its entry's body.
+priv fn CheckerPtr.objects_before(c: check.CheckerPtr, ends: (types.ClassSymPtr) -> bool) -> arena.Row<types.ClassSymPtr> needs { arena.Memory } {
     if c.get().state.is_in_companion_extension { return arena.Row<types.ClassSymPtr> {} }
-    let around: Vec<types.ClassSymPtr> = []
-    let k = c.first_enclosing()
-    while k is .Some(current) {
-        around.push(current)
-        k = c.next_enclosing(current)
-    }
-    arena.Row.of(checks.objects_in_scope(around, c.get().state.class, c.get().state.annotated_class, { k => k.get().object }, { k => k.get().companion }, { k => superclass_of(k) }))
+    let around = c.enclosing_classes()
+    let nearer = around.first(around.find_index(ends) ?? around.len())
+    arena.Row.of(checks.objects_in_scope(nearer.view(), c.get().state.class, c.get().state.annotated_class, { k => k.get().object }, { k => k.get().companion }, { k => if superclass_of(k) is .Some(super) && !ends(super) { .Some(super) } else { .None } }))
 }
 
 /// The same without the object that the code is in, whose members are those of `this`, and the companions that the code can't see
@@ -305,7 +307,11 @@ fn CheckerPtr.objects_beside_class(c: check.CheckerPtr) -> arena.Row<types.Class
 
 /// Whether an object in scope may have a property with the name, or there is an extension property that fits it.
 pub fn CheckerPtr.object_has_prop(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
-    c.scope_objects().any_match({ object => c.member_prop_of(object, name) || c.has_ext_prop(name, object.this()) })
+    c.any_has_prop(c.scope_objects(), name)
+}
+
+priv fn CheckerPtr.any_has_prop(c: check.CheckerPtr, objects: arena.Row<types.ClassSymPtr>, name: arena.Bytes) -> bool needs { arena.Memory } {
+    objects.any_match({ object => c.member_prop_of(object, name) || c.may_mean_extension(name, object.this()) && c.has_ext_prop(name, object.this()) })
 }
 
 /// Whether the object has a member property with the name: one of the program, or a getter or field of a class of the class path.
@@ -347,7 +353,10 @@ pub fn CheckerPtr.visible_static_fields(c: check.CheckerPtr, cls: types.ClassSym
     let visible = arena.Row<types.VarSymPtr> {}
     let fields = check.static_fields(cls, name)
     for i in 0..fields.len() {
-        if c.visible_field(.Some(fields.at(i))) { visible.push(fields.at(i)) }
+        let field = fields.at(i)
+        // A companion block may have several properties of the name.
+        let all = if field.get().companion_block { field.get().owner_class().get().static_props.get(name) } else { arena.Row.of([field]) }
+        if all.find({ p => c.visible_field(.Some(p)) }) is .Some(seen) { visible.push(seen) }
     }
     visible
 }
@@ -450,14 +459,35 @@ pub fn CheckerPtr.enum_in_scope(c: check.CheckerPtr) -> Option<types.ClassSymPtr
     k
 }
 
-/// The entry with a name of an enum class around the code, or nil.
-pub fn CheckerPtr.enum_entry_in_scope(c: check.CheckerPtr, name: arena.Bytes) -> Option<types.VarSymPtr> needs { arena.Memory } {
+/// The innermost enum class around the code that has an entry with the name, or nil.
+fn CheckerPtr.enum_with_entry(c: check.CheckerPtr, name: arena.Bytes) -> Option<types.ClassSymPtr> needs { arena.Memory } {
     let k = c.first_enclosing()
-    while k is .Some(current) {
-        if is_enum_of_program(current) && current.get().fields.find(name) is .Some(entry) { return .Some(entry) }
-        k = c.next_enclosing(current)
+    while k is .Some(current) && !declares_entry(current, name) { k = c.next_enclosing(current) }
+    k
+}
+
+/// Whether a property that isn't a member of the class around the code comes before the entry with the name of an enum around it. As in K2, it's one of `this`, or of an object or a companion further in than the enum.
+fn CheckerPtr.is_entry_hidden(c: check.CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let probe = syntax.IdentPtr.new_(syntax.Ident { name: name })
+    let (errors, warnings, lambdas) = (c.get().diagnostics.errs.len(), c.get().diagnostics.warns.len(), c.get().state.lambdas)
+    // The lambdas around the code capture nothing for a look. Whoever reads the property checks it again.
+    c.update { it => it.state.lambdas = arena.Row<syntax.LambdaPtr> {} }
+    let is_found = c.check_receiver_property(probe).is_some()
+    c.update { it =>
+        it.state.lambdas = lambdas
+        it.diagnostics.warns = c.get().diagnostics.warns.sub(0, warnings)
     }
-    .None
+    if probe.get().member is .Some(member) { c.drop_errors_of_read(member, errors) }
+    is_found
+}
+
+/// Whether the property that `member` reads, with the errors after the first `before` ones, doesn't apply, and the code is in an enum with an entry of its name. As in K2, the search goes on then, as it finds the entry at last.
+fn CheckerPtr.gives_way_to_entry(c: check.CheckerPtr, member: syntax.MemberPtr, before: i64) -> bool needs { arena.Memory } {
+    if c.enum_with_entry(member.get().name).is_none() { return false }
+    if c.get().diagnostics.errs.from(before).any_match({ e => c.is_error_of_read(e, member) && checks.is_inapplicable_property(e.get().name.to_str()) }) { return true }
+    if member.get().prop is .Some(property) && c.is_hidden_here(property) { return true }
+    let getter = member.get().getter ?? { return false }
+    c.is_getter_hidden(getter, member.get().name) || getter.get().ext && c.extension_getters(member.get().name, syntax.node(member.get().receiver()).type()).len() == 0
 }
 
 /// The enum class that `entries` without a qualifier is of, or nil: the innermost one, unless it or a class in it has a member `entries`.
@@ -500,15 +530,16 @@ fn member_of(receiver: syntax.IdentPtr, x: syntax.IdentPtr) -> syntax.MemberPtr 
 }
 
 /// Checks a name as a property of an object in scope: in `class A { companion object { val n = 1 } }`, `n` in `A` is `Companion.n`. None if no
-/// object has one.
+/// object further in than an enum with an entry of the name has one.
 pub fn CheckerPtr.object_member(c: check.CheckerPtr, x: syntax.IdentPtr) -> Option<types.Type> needs { arena.Memory } {
-    let objects = c.scope_objects()
+    let objects = c.objects_before({ class => declares_entry(class, x.get().name) })
+    if !c.any_has_prop(objects, x.get().name) { return .None }
     for i in 0..objects.len() {
         let object = check.implicit_object(objects.at(i), x.get().expr_base.p)
         let m = member_of(object, x)
         let errors = c.get().diagnostics.errs.len()
         let t = c.expr(m.as_node(), check.NO_WANT)
-        if c.get().diagnostics.errs.len() == errors {
+        if c.get().diagnostics.errs.len() == errors && !c.gives_way_to_entry(m, errors) {
             x.update { it => it.member = .Some(m) }
             return .Some(t)
         }

@@ -298,13 +298,20 @@ run them again and never use their results to tune the compiler.
 ## Checks for each delivery
 
 Run focused tests during development. Before shipping a change to shared
-compiler behavior, run everything in the [verification guide](INDEPENDENCE.md#verification):
-native tests, workspace check, lint, the build, the
+compiler behavior, run everything in the [verification guide](INDEPENDENCE.md#verification)
+except the app builds: native tests, workspace check, lint, the build, the
 eight Kotlin reports, the [small programs](../tests/cases) and the
-[server checks](RUNTIME.md#server-checks). Then build the
-[nine apps](APPS.md) and compare each test with the
-[reference](BASELINES.md). Open the apps again if the change can affect
-generated code.
+[server checks](RUNTIME.md#server-checks). A bug fix also needs a regression
+test, and CI has to be green. No pull request has to build or open the real
+apps, but a bug can still be reproduced in one.
+
+### Final app sweep
+
+When the project's bug backlog is fixed, check the [nine apps](APPS.md) once on
+`main` with all fixes merged. Build each in full with JetBrains' compiler and with
+ours, both fresh, and run its unit tests. Audit both builds as [described
+above](#what-counts) and compare each test with that new reference and the
+[recorded results](BASELINES.md). Then open all nine apps.
 
 ## Resources and delivery
 

@@ -462,8 +462,26 @@ fun atTrys(b: Boolean) = buildList { try { removeAt(0) } catch (e: Exception) { 
 fun atAddStr(b: Boolean) = buildList { if (b) removeAt(0) else 1L; add(1) }
 fun atWhenNull(b: Boolean) = buildList { val x = when { b -> removeAt(0); else -> null }; println(x) }
 fun atElseif(b: Boolean) = buildList { if (b) removeAt(0) else if (size > 2) 1 else "s"; println() }
+fun tryInt(b: Boolean) = buildList { if (b) try { removeFirst() } catch (e: Exception) { 1 } }
+fun tryLast(b: Boolean) = buildList { try { removeFirst() } catch (e: Exception) { 1 } }
+fun tryMid(b: Boolean) = buildList { try { removeFirst() } catch (e: Exception) { 1 }; println() }
+fun tryStr(b: Boolean) = buildList { try { removeAt(0) } catch (e: Exception) { "s" }; println() }
+fun tryNullable(b: Boolean) = buildList { val x = try { removeAt(0) } catch (e: Exception) { null }; add(x); add(1) }
+fun function(b: Boolean) = buildList { if (b) removeAt(0) else { { 1 } }; println() }
+fun functions(b: Boolean) = buildList { when { b -> removeAt(0); size > 3 -> null; else -> { { 1 } } }; println() }
+fun function1(b: Boolean) = buildList { if (b) removeFirst() else { fun(x: Int) = x }; println() }
+fun listOfOther(b: Boolean) = buildList { if (b) removeAt(0) else emptyList<Int>(); println() }
 fun main() {
     show("valS", valS(false))
+    show("tryInt", tryInt(false))
+    show("tryLast", tryLast(false))
+    show("tryMid", tryMid(false))
+    show("tryStr", tryStr(false))
+    show("tryNullable", tryNullable(false))
+    show("function", function(false))
+    show("functions", functions(false))
+    show("function1", function1(false))
+    show("listOfOther", listOfOther(false))
     show("valSuse", valSuse(false))
     show("valNull", valNull(false))
     show("three", three(false))
@@ -603,5 +621,20 @@ fun main() {
         t("Double nestU") { if (b) { if (b) of<Double>(x).removeLast() else println() } else println() }; t("Double nest") { if (b) { if (b) of<Double>(x).removeLast() else 7.0 } else 7.0 }; t("Double mix") { if (b) { if (b) of<Double>(x).removeLast() else 7.0 } else listOf(1) }; t("Double try") { if (b) try { of<Double>(x).removeLast() } finally { } else 7.0 }
         t("Boolean alone") { of<Boolean>(x).removeLast() }; t("Boolean if") { if (b) of<Boolean>(x).removeLast() else println() }; t("Boolean same") { if (b) of<Boolean>(x).removeLast() else true }; t("Boolean long") { if (b) of<Boolean>(x).removeLast() else 5L }
         t("Boolean nestU") { if (b) { if (b) of<Boolean>(x).removeLast() else println() } else println() }; t("Boolean nest") { if (b) { if (b) of<Boolean>(x).removeLast() else true } else true }; t("Boolean mix") { if (b) { if (b) of<Boolean>(x).removeLast() else true } else listOf(1) }; t("Boolean try") { if (b) try { of<Boolean>(x).removeLast() } finally { } else true }
+    }
+}
+// CASE: the box of a value class over an object is opened beside values of other types
+@JvmInline value class S(val s: String)
+@JvmInline value class C(val s: String) : Comparable<C> { override fun compareTo(other: C) = 0 }
+@JvmInline value class N(val s: String?)
+@Suppress("UNCHECKED_CAST") fun <T> of(x: Any?) = arrayListOf<Any?>(x, x) as MutableList<T>
+fun t(n: String, f: () -> Unit) = println("$n " + try { f(); "ok" } catch (e: Throwable) { e.javaClass.simpleName })
+fun main() {
+    val b = true
+    for (x in listOf(null, listOf(1), S("s"), C("c"), N("n"))) {
+        println(x)
+        t("S alone") { of<S>(x).removeLast() }; t("S int") { if (b) of<S>(x).removeLast() else 1 }; t("S same") { if (b) of<S>(x).removeLast() else S("s") }; t("S nest") { if (b) { if (b) of<S>(x).removeLast() else S("s") } else 1 }; t("S nestU") { if (b) { if (b) of<S>(x).removeLast() else S("s") } else println() }; t("S nestI") { if (b) { if (b) of<S>(x).removeLast() else 1 } else 1 }; t("S right") { if (!b) 1 else { if (!b) S("s") else of<S>(x).removeLast() } }; t("S try") { if (b) try { of<S>(x).removeLast() } finally { } else S("s") }
+        t("C alone") { of<C>(x).removeLast() }; t("C int") { if (b) of<C>(x).removeLast() else 1 }; t("C same") { if (b) of<C>(x).removeLast() else C("s") }; t("C nest") { if (b) { if (b) of<C>(x).removeLast() else C("s") } else 1 }; t("C nestU") { if (b) { if (b) of<C>(x).removeLast() else C("s") } else println() }; t("C nestI") { if (b) { if (b) of<C>(x).removeLast() else 1 } else 1 }; t("C right") { if (!b) 1 else { if (!b) C("s") else of<C>(x).removeLast() } }; t("C try") { if (b) try { of<C>(x).removeLast() } finally { } else C("s") }
+        t("N alone") { of<N>(x).removeLast() }; t("N int") { if (b) of<N>(x).removeLast() else 1 }; t("N same") { if (b) of<N>(x).removeLast() else N("s") }; t("N nest") { if (b) { if (b) of<N>(x).removeLast() else N("s") } else 1 }; t("N nestU") { if (b) { if (b) of<N>(x).removeLast() else N("s") } else println() }; t("N nestI") { if (b) { if (b) of<N>(x).removeLast() else 1 } else 1 }; t("N right") { if (!b) 1 else { if (!b) N("s") else of<N>(x).removeLast() } }; t("N try") { if (b) try { of<N>(x).removeLast() } finally { } else N("s") }
     }
 }

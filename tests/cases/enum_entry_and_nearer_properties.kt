@@ -237,6 +237,31 @@ enum class E : Box<Int> { A, B;
     class N : Box<Int> { companion object { val B = "n" }; context(x: C<String>, y: C<Int>) fun f() = B + D }
 }
 fun main() { context(C("s"), C(2)) { println(E.A.f()); println(E.N().f()); println(E.N().D) } }
+// CASE: hidden properties in each scope before an entry
+// OPTIONS: -Xcompanion-blocks-and-extensions
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+class C
+enum class E { A, B;
+    class Member { @Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden"; fun f() = t(B) }
+    class InCompanion { companion object { @Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden"; fun g() = t(B) }; fun f() = t(B) + g() }
+    object InObject { @Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden"; class N { fun f() = t(B) } }
+    class ByExtension { fun f() = t(B) }
+    class InBlock { companion { @Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden" }; fun f() = t(B) }
+    class ByStatic { fun f() = t(B) }
+    class Cast : Open(); open class Open { fun f() = if (this is Cast) t(B) else "" }
+    class Below : Block() { fun f() = t(B) }
+    class Outer { companion object { val B: String = "outer" }; class N { companion { @Deprecated("", level = DeprecationLevel.HIDDEN) val B: Any get() = 1 }; fun f() = t(B) } }
+}
+open class Block { companion { context(c: C) private val B: String get() = "private"; @Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden" } }
+@Deprecated("", level = DeprecationLevel.HIDDEN) val E.ByExtension.B: String get() = "hidden"
+@Deprecated("", level = DeprecationLevel.HIDDEN) @get:JvmName("ofCast") val E.Cast.B: String get() = "hidden"
+@Deprecated("", level = DeprecationLevel.HIDDEN) @get:JvmName("ofStatic") companion val E.ByStatic.B: String get() = "hidden"
+class Plain { companion { @Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden" }; fun f() = t(B) }
+@get:JvmName("ofPlain") companion val Plain.B: Any get() = "extension"
+fun main() {
+    println(E.Member().f()); println(E.InCompanion().f()); println(E.InObject.N().f()); println(E.ByExtension().f()); println(E.InBlock().f())
+    println(E.ByStatic().f()); println(E.Cast().f()); println(E.Below().f()); println(E.Outer.N().f()); println(Plain().f())
+}
 // CASE: context parameters with type parameters of the class
 interface C<T>; class X<T> : C<T>; class Y<T> : C<T>
 enum class E { A, B; class N<T> { context(c: C<T>) val B: String get() = "n"; context(x: X<T>, y: Y<T>) fun two() = B; context(x: X<T>) fun one() = B } }

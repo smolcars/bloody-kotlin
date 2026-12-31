@@ -10,6 +10,19 @@ inline fun kept(x: String, noinline f: (String) -> Any? = { "body:$it" }): Any? 
 inline fun nested(f: () -> (String) -> Any? = { { s -> "body:$s" } }): (String) -> Any? = f()
 fun ordinary(x: String, f: (String) -> Any? = { "body:$it" }): Any? = f(x)
 inline fun returned(): (String) -> Any? = { "body:$it" }
+var kept: Any? = null
+fun nullText(): String = (listOf(null) as List<String>)[0]
+inline var top: (String) -> Any?
+    get() = { "got:$it" }
+    set(f) { kept = f(nullText()) }
+var stored: (String) -> Any?
+    get() = { "got:$it" }
+    set(f) { kept = f(nullText()) }
+class C {
+    inline var member: (String) -> Any?
+        get() = { "got:$it" }
+        set(f) { kept = f(nullText()) }
+}
 // FILE: Main.kt
 import lib.*
 fun nullStr(): String { val l: List<String> = J.nullList(); return l[0] }
@@ -24,6 +37,10 @@ fun main() {
     t("nested") { nested()(nullStr()) }
     t("ordinary") { ordinary(nullStr()) }
     t("returned") { returned()(nullStr()) }
+    t("setter") { top = { "b:$it" }; kept }
+    t("qualified setter") { lib.top = { "b:$it" }; kept }
+    t("setter that isn't inline") { stored = { "b:$it" }; kept }
+    t("member setter") { C().member = { "b:$it" }; kept }
 }
 
 // CASE: omitted arguments

@@ -96,6 +96,13 @@ fun main() {
     t("context", context, null)
     val contexts: context(String, String) () -> Any? = { ran() }
     t("second context", contexts, "a", null)
+    val namedContext: context(String) () -> Any? = context(`$contextName`: String) fun(): Any? { return ran() }
+    val unnamedContext: context(String) () -> Any? = context(_: String) fun(): Any? { return ran() }
+    t("context named like an unnamed one", namedContext, null)
+    t("context of a function without a name", unnamedContext, null)
+    t("unit", { x: Unit -> ran() }, null)
+    t("unit receiver", fun Unit.(): Any? { return ran() }, null)
+    t("second unit", { a: String, b: Unit -> ran() }, "a", null)
     t("captures", captures, null)
     t("array", { x: Array<String> -> ran() }, null)
     t("serializable", @JvmSerializableLambda { x: String -> ran() }, null)
@@ -107,6 +114,7 @@ fun main() {
     val widerReceiver: String.() -> Any? = fun String?.(): Any? { return ran() }
     val anyReceiver: String.() -> Any? = fun Any?.(): Any? { return ran() }
     val widerContext: context(String) () -> Any? = context(s: String?) fun(): Any? { return ran() }
+    t("nullable unit", { x: Unit? -> ran() }, null)
     t("wider", wider, null)
     t("wider function", widerFunction, null)
     t("wider receiver", widerReceiver, null)
@@ -132,6 +140,7 @@ fun main() {
     t("nullable value", { x: Maybe -> ran() }, Maybe(null))
     t("text", { x: Text -> ran() }, Text("a"))
     // Valid calls run.
+    t("valid unit", { x: Unit -> ran() }, Unit)
     t("valid", { a: Any, b: String -> ran() }, 1, "b")
 }
 
@@ -160,6 +169,19 @@ class C {
 inline var C.ext: F
     get() = { "got:$it" }
     set(v) { kept = v(nullStr()) }
+class Scope(var kept: Any? = null)
+context(s: Scope)
+inline var contextual: F
+    get() = { "got:$it" }
+    set(v) { s.kept = v(nullStr()) }
+context(s: Scope)
+var stored: F
+    get() = { "got:$it" }
+    set(v) { s.kept = v(nullStr()) }
+var top: F
+    get() = { "got:$it" }
+    inline set(v) { topKept = v(nullStr()) }
+var topKept: Any? = null
 inline fun two(a: F = { "a:$it" }, crossinline b: F = { "b:$it" }, noinline c: F = { "c:$it" }): Any? = "${a(nullStr())} ${b(nullStr())} " + try { c(nullStr()) } catch (e: NullPointerException) { "npe" }
 inline fun anon(f: F = fun(s: String): Any? = "anon:$s"): Any? = f(nullStr())
 inline fun paren(f: F = ({ "paren:$it" })): Any? = f(nullStr())
@@ -191,6 +213,9 @@ fun main() {
     t("plusAssign") { val d = C(); d += { "b:$it" }; d.kept }
     t("setter") { c.p = { "b:$it" }; c.kept }
     t("extension setter") { c.ext = { "b:$it" }; c.kept }
+    t("contextual setter") { with(Scope()) { contextual = { "b:$it" }; kept } }
+    t("contextual setter that isn't inline") { with(Scope()) { stored = { "b:$it" }; kept } }
+    t("top-level setter") { top = { "b:$it" }; topKept }
     t("getter escapes") { (c.p as (Any?) -> Any?)(null) }
     t("member default") { c.member() }
     t("safe member default") { (c as C?)?.member() }
@@ -247,4 +272,3 @@ fun badCtxNullable() {
 fun badCtxSuper() {
     val f: context(String) () -> Int = context(s: Any) fun(): Int { return s.length }
 }
-

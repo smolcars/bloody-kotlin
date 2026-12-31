@@ -14,6 +14,16 @@ interface SuspRun {
 }
 
 fun runNow(f: () -> Any): Any = f()
+inline fun wrap(crossinline f: () -> Any): () -> Any = { f() }
+inline fun wrapFwd(crossinline g: () -> Any): () -> Any = wrap { g() }
+inline fun wrapDirectFwd(crossinline g: () -> Any): () -> Any = wrap(g)
+inline fun wrapWithBookends(crossinline f: () -> Any): () -> Triple<Any, Any, Any> = {
+    val before = object {}
+    val mid = f()
+    val after = object {}
+    Triple(before, mid, after)
+}
+inline fun wrapSusp(crossinline f: () -> Any): suspend () -> Any = { f() }
 inline fun srcSusp(crossinline f: suspend () -> Any): suspend () -> Any = { f() }
 inline fun srcSam(crossinline f: suspend () -> Any): SuspSam = SuspSam { f() }
 inline fun srcObj(crossinline f: suspend () -> Any): SuspRun = object : SuspRun {
@@ -59,6 +69,27 @@ class Ordinary(val x: Int) {
     fun crossSuspObj(): SuspRun = srcObj { object {} }
     fun crossSuspNested(): suspend () -> Any = { runSusp(srcSusp { object {} }) }
     fun crossObjInSusp(): suspend () -> Any = { crossObj { object {} }() }
+    inline fun inlineWrap(before: () -> Unit): () -> Any {
+        before()
+        return wrap { object {} }
+    }
+    inline fun inlineWrapFwd(before: () -> Unit): () -> Any {
+        before()
+        return wrapFwd { object {} }
+    }
+    inline fun inlineWrapDirectFwd(before: () -> Unit): () -> Any {
+        before()
+        return wrapDirectFwd { object {} }
+    }
+    inline fun inlineSuspWrap(crossinline before: () -> Unit): suspend () -> Any = {
+        before()
+        wrap { object {} }()
+    }
+    inline fun inlineWrapBookends(before: () -> Unit): () -> Triple<Any, Any, Any> {
+        before()
+        return wrapWithBookends { object {} }
+    }
+    fun wrapSuspDirect(): suspend () -> Any = wrapSusp { object {} }
 }
 
 @JvmInline value class RefBox(val s: String) {
@@ -148,6 +179,27 @@ class Ordinary(val x: Int) {
     fun crossSuspObj(): SuspRun = srcObj { object {} }
     fun crossSuspNested(): suspend () -> Any = { runSusp(srcSusp { object {} }) }
     fun crossObjInSusp(): suspend () -> Any = { crossObj { object {} }() }
+    inline fun inlineWrap(before: () -> Unit): () -> Any {
+        before()
+        return wrap { object {} }
+    }
+    inline fun inlineWrapFwd(before: () -> Unit): () -> Any {
+        before()
+        return wrapFwd { object {} }
+    }
+    inline fun inlineWrapDirectFwd(before: () -> Unit): () -> Any {
+        before()
+        return wrapDirectFwd { object {} }
+    }
+    inline fun inlineSuspWrap(crossinline before: () -> Unit): suspend () -> Any = {
+        before()
+        wrap { object {} }()
+    }
+    inline fun inlineWrapBookends(before: () -> Unit): () -> Triple<Any, Any, Any> {
+        before()
+        return wrapWithBookends { object {} }
+    }
+    fun wrapSuspDirect(): suspend () -> Any = wrapSusp { object {} }
     fun suspNestedObj(): suspend () -> Any = {
         object {
             fun inner(): Any = object {}
@@ -193,6 +245,14 @@ fun describe(label: String, obj: Any?) {
     println("$label|${c.enclosingClass?.name}|${c.enclosingMethod}|${c.enclosingConstructor}")
 }
 
+fun describeBookends(label: String, t: Triple<Any, Any, Any>) {
+    describe("$label.mid", t.second)
+    val bm = t.first.javaClass.enclosingMethod
+    val mm = t.second.javaClass.enclosingMethod
+    val am = t.third.javaClass.enclosingMethod
+    println("$label.bookends|same=${bm == am}|beforeDiff=${bm != mm}|afterDiff=${am != mm}|name=${bm?.name}")
+}
+
 fun main() {
     val o = Ordinary(1)
     describe("ord.make()", o.make())
@@ -212,6 +272,12 @@ fun main() {
     describe("ord.crossSuspObj", runSusp { o.crossSuspObj().go() })
     describe("ord.crossSuspNested", runSusp(o.crossSuspNested()))
     describe("ord.crossObjInSusp", runSusp(o.crossObjInSusp()))
+    describe("ord.inlineWrap", o.inlineWrap {}())
+    describe("ord.inlineWrapFwd", o.inlineWrapFwd {}())
+    describe("ord.inlineWrapDirectFwd", o.inlineWrapDirectFwd {}())
+    describe("ord.inlineSuspWrap", runSusp(o.inlineSuspWrap {}))
+    describeBookends("ord.inlineWrapBookends", o.inlineWrapBookends {}())
+    describe("ord.wrapSuspDirect", runSusp(o.wrapSuspDirect()))
 
     val rb = RefBox("hi")
     describe("refBox.make()", rb.make())
@@ -267,6 +333,12 @@ fun main() {
     describe("box.crossSuspObj", runSusp { b.crossSuspObj().go() })
     describe("box.crossSuspNested", runSusp(b.crossSuspNested()))
     describe("box.crossObjInSusp", runSusp(b.crossObjInSusp()))
+    describe("box.inlineWrap", b.inlineWrap {}())
+    describe("box.inlineWrapFwd", b.inlineWrapFwd {}())
+    describe("box.inlineWrapDirectFwd", b.inlineWrapDirectFwd {}())
+    describe("box.inlineSuspWrap", runSusp(b.inlineSuspWrap {}))
+    describeBookends("box.inlineWrapBookends", b.inlineWrapBookends {}())
+    describe("box.wrapSuspDirect", runSusp(b.wrapSuspDirect()))
     describe("box.suspNestedObj", runSusp(b.suspNestedObj()))
     describe("box.inlDirect", b.inlDirect())
     describe("box.nested", b.nested())

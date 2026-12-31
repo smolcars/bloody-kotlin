@@ -2,24 +2,33 @@
 ///
 /// It writes random statements about number literals, branches, `?:`, generic calls, overloads and lambdas, which call the
 /// functions of tests/generated/Prelude.kt. It also writes trees of `if`, `when`, `try`, `?:` and `!!` alone, for each way to
-/// use a value, and nests thirty kinds of call deeply, since a compiler that checks an argument twice takes twice as long
-/// for each level.
+/// use a value, and bodies of `buildList` whose branches take elements out, which decide the type of the element. That type
+/// is printed too. And it nests thirty kinds of call deeply, since a compiler that checks an argument twice takes twice as
+/// long for each level.
 ///
 /// The default run is the one that CI makes. tests/generated/known.tsv lists its differences. A new one fails, and so does
 /// one that is gone, until --update-known records it.
 ///
-/// For a longer search raise --count and --trees or change --seed. About one statement in fifty differs already, so give the
-/// compiler from before a change as --base: then a difference that it has too doesn't count. Statements given as arguments
-/// run instead of generated ones.
+/// For a longer search raise --count, --trees and --builders or change --seed. Many programs differ already, so give the
+/// compiler from before a change as --base: then a difference that it has too doesn't count. One that is new or another than
+/// before fails, however many the change fixed. CI runs the builders only like that, as a fourth of them is wrong. If a
+/// wrong result has to become another wrong one, tests/generated/changed.tsv lists it. A program that was right can't be.
+/// Statements given as arguments run instead of generated ones, also as the report names them, with their `tree: ` or
+/// `builder: `.
 namespace compare_generated
 
 priv const PRELUDE: str = "tests/generated/Prelude.kt"
 priv const KNOWN: str = "tests/generated/known.tsv"
+/// Programs that a change made wrong in another way, which only counts with --base.
+priv const CHANGED: str = "tests/generated/changed.tsv"
 priv const HEADER: str = "program\tjetbrains\tours"
 /// How many statements a program has.
 priv const BATCH: u64 = 50
 priv const COUNT: u64 = 3000
 priv const TREES: u64 = 400
+/// What the names of trees and builders start with.
+priv const TREE: str = "tree: "
+priv const BUILDER: str = "builder: "
 /// How long our compiler may take, in nanoseconds. A call that is checked twice at each level takes minutes.
 priv const LIMIT: u64 = 10_000_000_000
 /// How many characters of an error are shown.
@@ -37,6 +46,8 @@ priv struct Options {
     count: u64 = COUNT
     @cli.Command(help: "Trees of branches to generate")
     trees: u64 = TREES
+    @cli.Command(help: "Builders with branches to generate")
+    builders: u64 = 0
     @cli.Command(value_name: "FILE", help: "Another build of our compiler")
     compiler: Option<str>
     @cli.Command(value_name: "FILE", help: "An older build. A difference that it has too doesn't count")
@@ -50,7 +61,7 @@ priv struct Options {
 }
 
 priv fn Options.is_default(options: Options) -> bool {
-    options.statements.is_empty() && options.base is .None && options.seed == 1 && options.count == COUNT && options.trees == TREES
+    options.statements.is_empty() && options.base is .None && options.seed == 1 && options.count == COUNT && options.trees == TREES && options.builders == 0
 }
 
 /// What came of a statement or a program: what it printed, or why there is nothing to run.
@@ -74,12 +85,29 @@ pub fn Outcome.shown(outcome: Outcome) -> str {
     }
 }
 
+/// The type that Prelude's `element` can't take, because it's `Nothing` or an intersection. The builder itself is fine then.
+priv fn untaken(why: str) -> Option<str> {
+    if why.contains("cannot use 'Nothing' as reified type parameter") { return .Some("'Nothing'") }
+    let parts = why.split("was inferred to the intersection of [")
+    if parts.len() == 1 { return .None }
+    // The compilers don't list them in the same order.
+    let all = parts[1].split("].")[0].split(" & ")
+    all.sort()
+    .Some(std.text.join(all, " & "))
+}
+
+/// A builder whose element has such a type is compared by that, as nothing can run it.
+fn Outcome.of_builder(outcome: Outcome) -> Outcome {
+    if outcome is .Refused(why) && untaken(why) is .Some(type_) { .Printed("<$type_> isn't run") } else { outcome.clone() }
+}
+
 // The statements.
 
 /// A text with its breaks and tabs written out, for one column of a table.
 priv fn one_line(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
 
-/// The errors in what a compiler said, each with its line in Main.kt. The last one of a line counts.
+/// The errors in what a compiler said, each with its line in Main.kt. The last one of a line counts, but one about
+/// the type of a builder's element only if there is no other.
 priv fn errors_in(said: str) -> Map<u64, str> {
     let found: Map<u64, str> = Map.new()
     for line in said.split("\n") {
@@ -90,7 +118,8 @@ priv fn errors_in(said: str) -> Map<u64, str> {
             if end == at || !line.matches_at(end, ":") { continue }
             let column = scan.digits(line, end + 1)
             if column == end + 1 || !line.matches_at(column, ": ") || line.matches_at(column + 2, "warning") { continue }
-            if (try std.num.parse_u64(line[at..end])).ok() is .Some(number) { found.insert(number, line[column + 2..].clone()) }
+            let why = line[column + 2..].clone()
+            if (try std.num.parse_u64(line[at..end])).ok() is .Some(number) && (untaken(why) is .None || !found.contains(number)) { found.insert(number, why) }
             break
         }
     }
@@ -346,28 +375,44 @@ pub fn main_(args: Vec<str>) -> u8 needs { work.System, std.sys.Clock, std.tasks
         let setup = compilers.Setup.new(root, compiler, tmp.path(), !options.no_cache, false)?
         run_all(Task { setup, builds, prelude: work.read(std.path.join(root, PRELUDE))?, batches: batches(statements), nests }, names, options.jobs)?
     }
-    if options.base.is_some() {
-        for result in results { if result.base is .Some(base) && difference(result.theirs, base) is .Some(both) { known.insert(result.name.clone(), both) } }
-    }
+    if options.base.is_some() { known = differences_of_base(results, read_known(work.read(std.path.join(root, CHANGED))?)?) }
     report(results, known, options, (std.sys.Clock.now() - start + 500_000_000) / 1_000_000_000)?
+}
+
+/// What the older build got wrong, or what `changed` says that such a program does now.
+fn differences_of_base(results: Vec<Compared>, changed: Map<str, (str, str)>) -> Map<str, (str, str)> {
+    let known: Map<str, (str, str)> = Map.new()
+    for result in results {
+        let .Some(base) = result.base else { continue }
+        let .Some(before) = difference(result.theirs, base) else { continue }
+        let now = difference(result.theirs, result.ours)
+        known.insert(result.name.clone(), if now is .Some(both) && changed.lookup(result.name) == now { both.clone() } else { before })
+    }
+    known
 }
 
 /// The names of the programs and what they run.
 priv fn programs_of(options: Options) -> (Vec<str>, Vec<generated.Statement>) {
     let (names, statements): (Vec<str>, Vec<generated.Statement>) = ([], [])
-    let texts = if options.statements.is_empty() { generated.statements(options.seed, options.count) } else { options.statements.clone() }
-    for text in texts {
-        if names.contains(text) { continue }
-        statements.push(generated.Statement { key: names.len(), text: text.clone() })
-        names.push(text.clone())
+    let all = options.statements.clone()
+    if all.is_empty() {
+        all = generated.statements(options.seed, options.count)
+        for text in generated.trees(options.seed, options.trees) { all.push("$TREE$text") }
+        for text in generated.builders(options.seed, options.builders) { all.push("$BUILDER$text") }
     }
-    if options.statements.is_empty() {
-        for text in generated.trees(options.seed, options.trees) {
-            statements.push(generated.Statement { key: names.len(), text: generated.tree_statement(text) })
-            names.push("tree: $text")
-        }
+    for name in all {
+        if names.contains(name) { continue }
+        statements.push(generated.Statement { key: names.len(), text: statement(name) })
+        names.push(name.clone())
     }
     (names, statements)
+}
+
+/// What a program with this name runs.
+fn statement(name: str) -> str {
+    if name.starts_with(TREE) { return generated.tree_statement(name[TREE.len()..].clone()) }
+    if name.starts_with(BUILDER) { return generated.builder_statement(name[BUILDER.len()..].clone()) }
+    name.clone()
 }
 
 priv fn batches(statements: Vec<generated.Statement>) -> Vec<Vec<generated.Statement>> {
@@ -405,7 +450,7 @@ priv fn run_all(task: Task, names: Vec<str>, jobs: u64) -> Vec<Compared> needs {
             for build in 0..count {
                 let .Some(some) = found.get_view(number * count + build) else { fail work.refuse("A program has no result") }
                 let .Some(outcome) = some.lookup(key) else { fail work.refuse("A statement has no result") }
-                all.push(outcome)
+                all.push(if number < task.batches.len() && names[key].starts_with(BUILDER) { outcome.of_builder() } else { outcome })
             }
             let name = if number < task.batches.len() { names[key].clone() } else { "nested: ${task.nests[number - task.batches.len()].name}" }
             results.push(Compared { name, theirs: all[0].clone(), ours: all[1].clone(), base: all.get_cloned(2) })
@@ -427,7 +472,8 @@ priv fn report(results: Vec<Compared>, known: Map<str, (str, str)>, options: Opt
         }
         if verdict == .New { new += 1 } else if verdict.counts(options.base.is_some()) { changed += 1 }
         if verdict.counts(options.base.is_some()) || !options.statements.is_empty() {
-            std.sys.Stdio.write_out("${verdict.name()}: ${result.name}\n  jetbrains ${result.theirs.shown()}\n  ours      ${result.ours.shown()}\n")?
+            let base = if result.base is .Some(base) { "  base      ${base.shown()}\n" } else { "" }
+            std.sys.Stdio.write_out("${verdict.name()}: ${result.name}\n  jetbrains ${result.theirs.shown()}\n  ours      ${result.ours.shown()}\n$base")?
         }
     }
     std.sys.Stdio.write_out("${results.len()} programs in $seconds s, $refused refused by JetBrains. $different differ, $new of them new. $changed known ones changed.\n")?

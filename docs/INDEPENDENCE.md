@@ -174,6 +174,26 @@ takes about seven minutes:
 proof compare-generated --seed 2 --count 20000 --trees 4000 --base OLD_COMPILER
 ```
 
+It also writes bodies of `buildList` whose branches take elements out, with an earlier bound of
+the element or none, and with the value of the branches used or dropped. It compares whether they
+compile, the type that the element gets, and what they print. About a fourth of them is wrong still
+(#675), so they only run against an older build. CI takes the one of `main` and fails if a builder
+that was right is wrong, if one is wrong in another way than before, or if one that was refused by
+mistake compiles to something wrong. Fixes don't make up for that. To do the same for a change to the
+inference, and with other builders than CI has:
+
+```sh
+proof compare-generated --count 0 --trees 0 --builders 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --builders 1000 --seed 2 --base OLD_COMPILER
+```
+
+To run single ones again, give their names as the report has them:
+`proof compare-generated --base OLD_COMPILER 'builder: if (b) { removeAt(0) } else { 1 }'`.
+Reduce a builder that got worse to a case in `tests/cases` with its fix. If a wrong one has to
+become wrong in another way, add its row to [changed.tsv](../tests/generated/changed.tsv) with what
+both compilers do and say why in the pull request. It takes no builder that was right. For another
+form of builder, add a line to the `BUILDER_` tables in [generated](../tools/proof/generated.blood).
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

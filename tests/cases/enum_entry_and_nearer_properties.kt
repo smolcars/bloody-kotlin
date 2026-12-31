@@ -82,6 +82,43 @@ val E.B get() = "extension"
 val E.Companion.A get() = "extension"
 enum class E { A, B; fun f() = t(B) + t(A); companion object { fun q() = t(B) + t(A) }; class N { fun f() = t(B) } }
 fun main() { println(E.A.f()); println(E.q()); println(E.N().f()) }
+// CASE: in the bodies of entries
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+enum class E {
+    A { override fun f() = t(B); override fun obj() = object { fun f() = t(B) }.f(); override fun lambda() = listOf(1).map { t(B) }.toString() },
+    B, C { val D = "own"; override fun f() = t(D) }, D;
+    open fun f() = t(B); open fun obj() = ""; open fun lambda() = ""
+    companion object { val B = "cb"; val D = "cd"; val F = "cf" }
+}
+fun main() { for (e in E.entries) println("${e.f()} ${e.obj()} ${e.lambda()}") }
+// CASE: beside properties that don't apply
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+interface C; class C1 : C; class C2 : C
+interface Box<T>
+val <T : CharSequence> Box<T>.A get() = "extension"
+context(c: C) val E.B: String get() = "extension"
+enum class E : Box<Int> { A, B; fun f() = t(A) + t(B)
+    class N {
+        fun f() = t(B); context(c: C) fun one() = t(B); context(a: C1, b: C2) fun two() = t(B)
+        companion object { context(c: C) val B: String get() = "n"; fun f() = t(B); context(c: C) fun one() = t(B); context(a: C1, b: C2) fun two() = t(B) }
+    }
+}
+fun main() {
+    println(E.A.f()); println(E.N().f()); println(E.N.f())
+    context(C1()) { println(E.N().one()); println(E.N.one()); context(C2()) { println(E.N().two()); println(E.N.two()) } }
+}
+// CASE: a lambda with an entry captures no instance
+import java.io.*
+interface Marker
+enum class E { A, B;
+    open class N { fun maker(): () -> E { if (this is Marker) return (@JvmSerializableLambda { B }); return { B } } }
+    class M : N(), Marker
+}
+fun main() { val f = E.M().maker(); ObjectOutputStream(ByteArrayOutputStream()).writeObject(f); println(f()) }
+// CASE: beside a property at top level whose type comes from the read
+val B = E.N().q()
+enum class E { A, B; class N { companion object { val B = E.B }; fun q() = B } }
+fun main() { println(B) }
 // CASE: beside companion blocks and extensions
 // OPTIONS: -Xcompanion-blocks-and-extensions
 fun t(x: String) = "String"; fun t(x: Any) = "Any"

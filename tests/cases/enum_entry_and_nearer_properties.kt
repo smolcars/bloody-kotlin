@@ -95,7 +95,6 @@ fun main() { println(Out.E.A.f()); println(Out.E.N().f()); println(Z.E.D.f()) }
 // NAMES:
 enum class E { A, B;
     class N { fun f(): Int = B; companion object { val B = missing(); fun g(): Int = B } }
-    class D { fun f() = B; companion object { @Deprecated("") val B = "" } }
     class R { fun f() = B; companion object { val B = g(); fun g() = B } }
     class V { fun f() { B = "" }; companion object { val B = "" } }
     class P : Base() { fun f(): Int = B }
@@ -103,3 +102,9 @@ enum class E { A, B;
     companion object { val B = 1; fun f(): String = B }
 }
 open class Base { companion object { private val B = "" } }
+// CASE: a deprecated property before an entry
+// NAMES:
+enum class E { A, B;
+    class D { fun f() = B; companion object { @Deprecated("") val B = "" } }
+    fun f() = B
+}

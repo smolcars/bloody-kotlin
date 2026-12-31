@@ -215,13 +215,25 @@ pub fn match_expects(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row
     }
     if expected.is_empty() && actual.is_empty() { return arena.Row<check.LateError> {} }
     let files = check.checker_files(checkers)
+    let names = arena.Table.new<arena.Bytes, bool>()
+    for d in expected { if d.kind != .Function { names.set(check.name_of(nodes.at(d.id).node), true) } }
+    let others: Vec<checks.MatchedDeclaration> = []
+    if names.len() > 0 {
+        for i in 0..files.len() {
+            for d in files.at(i).get().decls.view() {
+                if syntax.node(d) is .FunDecl(_) || check.is_expect(.Some(d)) || check.actual(d) || !names.has(check.name_of(d)) { continue }
+                if nodes.describe(d, i.to_u64(), false) is .Some(other) { others.push(other) }
+            }
+        }
+    }
     let m = Matching {
         checkers: checkers, known: known_aliases(files), nodes: nodes,
         visible: [check.visible_fragments(fragments.view(), k) for k in 0..fragments.view().len()],
     }
+    if checkers.at(0).get().u.get().options.only.is_none() { m.non_function_conflicts(expected, actual, others) }
     let late: Vec<check.LateError> = []
     let fallback: Vec<check.LateError> = []
-    let unmatched = m.known.match_declarations(expected, actual, { e, a => m.relation(e, a) }, { question => m.answer(question, mut late) }, { result => m.record(result, mut fallback) })
+    let unmatched = m.known.match_declarations(expected, actual, { e, a => m.can_match(e, a) }, { question => m.answer(question, mut late) }, { result => m.record(result, mut fallback) })
     for id in unmatched {
         let d = m.nodes.at(id).node
         let c = m.checker_of(id)
@@ -232,22 +244,56 @@ pub fn match_expects(checkers: arena.Row<check.CheckerPtr>, fragments: arena.Row
     arena.Row.of<check.LateError>(if late.is_empty() { fallback } else { late })
 }
 
-/// Only an actual declaration in a refining fragment can implement an expect. Without fragment options all files
-/// belong to one module. The common views leave matching diagnostics to the platform view.
-priv fn Matching.relation(m: Matching, expected: u64, actual: u64) -> checks.FragmentRelation needs { arena.Memory } {
+/// Matching is independent of conflicts. Even a hidden declaration that doesn't conflict has to
+/// implement an expect from a different fragment, unless ACTUAL_WITHOUT_EXPECT was suppressed.
+priv fn Matching.can_match(m: Matching, expected: u64, actual: u64) -> bool needs { arena.Memory } {
     let c = m.checker_of(actual)
-    if c.get().u.get().options.only.is_some() { return .Refines }
+    if c.get().u.get().options.only.is_some() { return true }
     let e = m.checker_of(expected).get().fragment
     let a = c.get().fragment
-    if a is .Some(platform) && e is .Some(common) && platform != common && m.visible[platform][common] { return .Refines }
-    if a != e { return .Unrelated }
-    // When both errors are suppressed the backend still needs the compatibility checks of the pair.
-    let at = actual_position(m.nodes.at(actual).node)
-    if c.is_suppressed_name(at, "ACTUAL_WITHOUT_EXPECT") && c.is_suppressed_name(at, "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE") {
-        let other = check.decl_name_pos(.Some(m.nodes.at(expected).node))
-        if m.checker_of(expected).is_suppressed_name(other, "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE") { return .Refines }
+    if a != e { return a is .Some(platform) && e is .Some(common) && m.visible[platform][common] }
+    // Suppression still leaves the backend's compatibility checks on this pair.
+    c.is_suppressed_name(actual_position(m.nodes.at(actual).node), "ACTUAL_WITHOUT_EXPECT")
+}
+
+/// A package can only hold one of the two classes or properties. Compare the declarations here,
+/// using the same visibility and conflict counts as for the functions in the package.
+priv fn Matching.non_function_conflicts(m: Matching, expected: [checks.MatchedDeclaration], actual: [checks.MatchedDeclaration], others: [checks.MatchedDeclaration]) needs { arena.Memory } {
+    let declarations = [d.clone() for d in expected if d.kind != .Function]
+    if declarations.is_empty() { return }
+    for d in actual { if d.kind != .Function { declarations.push(d.clone()) } }
+    for d in others { declarations.push(d.clone()) }
+    let overloads: Vec<checks.Overload> = []
+    for d in declarations {
+        let mods = check.decl_modifiers(m.nodes.at(d.id).node)
+        overloads.push(checks.Overload {
+            name: d.name.clone(), file: d.file, fragment: m.checker_of(d.id).get().fragment, is_expect: check.is_expect(.Some(m.nodes.at(d.id).node)),
+            is_private: mods is .Some(p) && p.get().visibility == syntax.PRIVATE,
+            is_hidden: d.kind == .Property && mods is .Some(p) && p.hidden(),
+        })
     }
-    .Same
+    let ordinary = Set.new<u64>()
+    let conflicts = checks.overload_conflicts(overloads, { i, k =>
+        let a = declarations[i]
+        let b = declarations[k]
+        if a.kind != b.kind || m.known.files[a.file].package != m.known.files[b.file].package || overloads[i].fragment != overloads[k].fragment { return false }
+        if a.kind == .Property && (!m.known.is_same_callable(a, [], b, []) || !check.props_conflict(m.nodes.at(a.id).node, m.nodes.at(b.id).node)) { return false }
+        // The regular redeclaration check already reports conflicts among the non-expect declarations.
+        if !overloads[i].is_expect && !overloads[k].is_expect {
+            let _ = ordinary.insert(i)
+            let _ = ordinary.insert(k)
+        }
+        true
+    })
+    for (i, pair) in conflicts {
+        if ordinary.contains(i) { continue }
+        let d = declarations[i]
+        let at = problem_position(m.nodes.at(d.id).node)
+        let error = if pair { checks.same_module(d.name) }
+            else if d.kind == .Class { ("CLASSIFIER_REDECLARATION", "redeclaration: ${d.name}") }
+            else { ("REDECLARATION", "conflicting declarations: ${d.name}") }
+        m.checker_of(d.id).report_described(at, error)
+    }
 }
 
 priv fn late_error(c: check.CheckerPtr, at: syntax.Pos, report: (str, str)) -> check.LateError needs { arena.Memory } {
@@ -304,6 +350,11 @@ priv fn Matching.record(m: Matching, result: checks.MatchResult, mut fallback: V
     match result {
         .Problem { at, error, message } => {
             let d = m.nodes.at(at).node
+            if error == "EXPECT_ACTUAL_INCOMPATIBLE_RETURN_TYPE" && m.checker_of(at).get().u.get().options.fragments.len() == 0 {
+                // Only a suppressed pair reaches compatibility checking in a single module.
+                fallback.push(late_error(m.checker_of(at), problem_position(d), (error.clone(), message.clone())))
+                return
+            }
             // An error type in the signature or a suppression leaves this diagnostic out in K2.
             // shortcut: keep the refusal if nothing else fails, until unmatched actuals are safe to generate.
             if error == "ACTUAL_WITHOUT_EXPECT" && syntax.node(d) is .FunDecl(f) && f.get().sym is .Some(sym) {
@@ -323,10 +374,17 @@ priv fn Matching.record(m: Matching, result: checks.MatchResult, mut fallback: V
         .Pair(p) => {
             let c = m.checker_of(p.actual)
             let a = m.nodes.at(p.actual).node
+            let e = m.nodes.at(p.expected).node
+            let ec = m.checker_of(p.expected)
+            if p.class.is_none() && c.get().fragment == ec.get().fragment && c.get().u.get().options.only.is_none() &&
+                syntax.node(a) is .FunDecl(af) && af.get().modifiers.visibility == syntax.PRIVATE &&
+                syntax.node(e) is .FunDecl(ef) && ef.get().modifiers.visibility != syntax.PRIVATE {
+                fallback.push(late_error(ec, expect_position(e), ("EXPECT_ACTUAL_IR_INCOMPATIBILITY", "the visibilities of the expect and actual functions are different")))
+            }
             let class: Option<syntax.ClassDeclPtr> = if p.class is .Some(id) { m.class_at(id) } else { .None }
             c.update { it => it.matches.pairs = c.get().matches.pairs.with(check.ExpectPair {
-                ec: m.checker_of(p.expected),
-                e: m.nodes.at(p.expected).node,
+                ec: ec,
+                e: e,
                 eclasses: m.classes_at(p.around),
                 a: .Some(a),
                 acls: class,

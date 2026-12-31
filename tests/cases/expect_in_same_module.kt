@@ -135,3 +135,146 @@ expect fun f(): Int
 actual fun f(): Int = 1
 // FILE: Main.kt
 expect fun f(): Int
+// CASE: a hidden implementation cannot be called through an expect
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: unresolved reference
+// FILE: A.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+// FILE: Main.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual fun f(): Int = 1
+fun main() = println(f())
+// CASE: a hidden implementation without a call
+// OPTIONS: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual fun f(): Int = 1
+fun main() = println("ok")
+// CASE: a hidden actual property
+// OPTIONS: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect val x: Int
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual val x: Int = 1
+fun main() = println("ok")
+// CASE: a hidden actual property without suppression
+// NAMES: -Xmulti-platform
+expect val x: Int
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual val x: Int = 1
+// CASE: a private expect in another file
+// OPTIONS: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("EXPECTED_PRIVATE_DECLARATION", "EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE")
+private expect fun f(): Int
+// FILE: Main.kt
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+actual fun f(): Int = 1
+fun main() = println("ok")
+// CASE: three properties
+// NAMES: -Xmulti-platform
+expect val x: Int
+actual val x: Int = 1
+actual val x: Int = 2
+// CASE: three classes
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect class X
+actual class X
+actual class X
+// CASE: property receivers with distinct bounds
+// NAMES: -Xmulti-platform
+expect val <T : Number> T.x: Int
+actual val <T : CharSequence> T.x: Int get() = 1
+// CASE: an expect main is not a second entry point
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+expect fun main()
+// FILE: Main.kt
+actual fun main() {}
+// CASE: two ordinary entry points
+// OPTIONS: -Xmulti-platform
+// FILE: A.kt
+fun main() = println("other")
+// FILE: Main.kt
+fun main() = println("ok")
+// CASE: a reference cannot target a discarded expect
+// OPTIONS: -Xmulti-platform
+// UNSUPPORTED: no JVM implementation
+// FILE: A.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+// FILE: Main.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual fun f(): Int = 1
+fun main() = println((::f)())
+// CASE: calling an expect beside a private implementation
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+fun main() = println(f())
+// FILE: Main.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+private actual fun f(): Int = 1
+// CASE: a visible expect does not hide an independent type error
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+// FILE: Main.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual fun f(): Int = 1
+fun main() = println("ok")
+val bad: String = 2
+// CASE: calling a hidden function alone
+// NAMES: -Xmulti-platform
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual fun f(): Int = 1
+fun main() = println(f())
+// CASE: two expects for a property and a class
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect val x: Int
+expect val x: Int
+actual val x: Int = 2
+expect class A
+expect class A
+actual class A
+// CASE: a third declaration without an actual modifier
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect val x: Int
+actual val x: Int = 1
+val x: Int = 2
+expect class X
+actual class X
+class X
+// CASE: hidden classes and properties differ
+// NAMES: -Xmulti-platform -Xexpect-actual-classes
+expect class X
+@Deprecated("old", level = DeprecationLevel.HIDDEN)
+actual class X
+// CASE: the private property conflicts in its own file
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+private expect val x: Int
+// FILE: Main.kt
+actual val x: Int = 1
+// CASE: suppressing just the missing expect leaves both conflicts
+// NAMES: -Xmulti-platform
+@file:Suppress("ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+actual fun f(): String = ""
+// CASE: a private implementation without a call
+// NAMES: -Xmulti-platform
+// FILE: A.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+expect fun f(): Int
+// FILE: Main.kt
+@file:Suppress("EXPECT_AND_ACTUAL_IN_THE_SAME_MODULE", "ACTUAL_WITHOUT_EXPECT")
+private actual fun f(): Int = 1
+fun main() = println("ok")

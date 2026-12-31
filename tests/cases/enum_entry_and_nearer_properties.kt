@@ -288,6 +288,29 @@ fun main() {
     println(E.Member().f()); println(E.InCompanion().f()); println(E.InObject.N().f()); println(E.ByExtension().f()); println(E.InBlock().f())
     println(E.ByStatic().f()); println(E.Cast().f()); println(E.Open().g(E.Cast())); println(E.Outer.N().f()); println(E.q()); println(E.OnAccessor().f()); println(E.A.g(E.OfReceiver())); println(Plain().f()); Plain().set()
 }
+// CASE: assignments of properties with hidden getters
+// OPTIONS: -Xcompanion-blocks-and-extensions
+class R { @get:Deprecated("", level = DeprecationLevel.HIDDEN) var B: String get() = "hidden"; set(v) { println("receiver $v") } }
+class S { var B: String get() = "outer"; set(v) { println("outer $v") } }
+class X
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) var X.B: String get() = "hidden"; set(v) { println("extension $v") }
+enum class E { A, B;
+    fun one(r: R) { with(r) { B = "1" } }
+    fun two(s: S, r: R) { with(s) { with(r) { B = "2"; println(B) } } }
+    fun three(s: S, x: X) { with(s) { with(x) { B = "3"; println(B) } } }
+    class Member { @get:Deprecated("", level = DeprecationLevel.HIDDEN) var B: String get() = "hidden"; set(v) { println("member $v") }; fun f() { B = "4"; println(B) } }
+    class InCompanion { companion object { @get:Deprecated("", level = DeprecationLevel.HIDDEN) var B: String get() = "hidden"; set(v) { println("companion $v") } }; fun f() { B = "5"; println(B) } }
+    class InBlock { companion { @get:Deprecated("", level = DeprecationLevel.HIDDEN) var B: String get() = "hidden"; set(v) { println("block $v") } }; fun f() { B = "6"; println(B) } }
+    class ByExtension { fun f() { B = "7"; println(B) } }
+    class ByStatic { fun f() { B = "8"; println(B) } }
+    class Cast : Open() { @get:Deprecated("", level = DeprecationLevel.HIDDEN) var B: String get() = "hidden"; set(v) { println("cast $v") } }
+    open class Open { fun f() { if (this is Cast) { B = "9"; println(B) } } }
+}
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) @get:JvmName("e") @set:JvmName("setE") var E.ByExtension.B: String get() = "hidden"; set(v) { println("own extension $v") }
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) @get:JvmName("s") @set:JvmName("setS") companion var E.ByStatic.B: String get() = "hidden"; set(v) { println("static $v") }
+fun main() {
+    E.A.one(R()); E.A.two(S(), R()); E.A.three(S(), X()); E.Member().f(); E.InCompanion().f(); E.InBlock().f(); E.ByExtension().f(); E.ByStatic().f(); E.Cast().f()
+}
 // CASE: context parameters with type parameters of the class
 interface C<T>; class X<T> : C<T>; class Y<T> : C<T>
 enum class E { A, B; class N<T> { context(c: C<T>) val B: String get() = "n"; context(x: X<T>, y: Y<T>) fun two() = B; context(x: X<T>) fun one() = B } }

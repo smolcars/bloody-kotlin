@@ -316,6 +316,18 @@ annotation class Suppress(vararg val names: String)
 // FILE: Main.kt
 class Suppress
 private actual fun f(): Int = 1
+// CASE: a class of the platform called Suppress beside a syntax error
+// OTHER ORDER: ours prints all warnings before the errors, where kotlinc sorts both by place, and files by name
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+annotation class Tag
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+@Tag private expect fun g(): Int
+// FILE: Main.kt
+class Suppress
+private actual fun f(): Int = 1
+@Tag private actual fun g(): Int = 1
+fun o( { }
 // CASE: a class of the platform called Suppress and a missing actual
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

@@ -62,3 +62,14 @@ class M<T> { fun take(p: String = "", f: T) = "member" }
 fun none(m: M<in (Int) -> Int>, take: M<in (Int) -> Int>.(() -> Int) -> String) = m.take { 1 }
 fun one(m: M<in (Int) -> Int>, take: M<in (Int) -> Int>.((Int) -> Int) -> String) = m.take { x: Int -> x }
 fun main() { println(none(M()) { "value" }); println(one(M()) { "value" }) }
+
+// CASE: of the class of a receiver that takes functions, beside another member
+// REJECT: type mismatch
+class M<T> { fun take(f: T) = 1; fun take(p: Int = 0, f: (Int) -> Int) = 3 }
+fun go(m: M<in (Int) -> Int>, take: M<in (Int) -> Int>.(() -> Int) -> String): String = m.take { 1 }
+fun main() = println(go(M()) { "value" })
+
+// CASE: with a bound that a receiver of numbers gives
+class M<T> { fun <X : T> take(p: Int = 0, f: X) = "member" }
+fun go(m: M<in Int>, take: M<in Int>.(() -> Int) -> String) = m.take { 1 }
+fun main() = println(go(M<Int>()) { "value" })

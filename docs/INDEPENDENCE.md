@@ -224,6 +224,23 @@ That gives other programs for the same seed. No list has them, but the native te
 Replace one that is gone with another of its kind. Print only what the test decides, and don't give
 the value to a function of the prelude that could check it.
 
+And it checks a value, assigns the variable that it came from on some of the ways that follow, and then uses the value. The assignment is in
+a branch, a loop, a `finally` block that a jump may run, a lambda, or on a way that ends in `error("")` or `return`. A check
+may come again after it. The value is a variable, or a property of an object that a variable holds. In some programs another variable
+holds the object, or only another one is assigned, so the smart cast has to stay. Each program runs eight times, for each way and with
+values that the check doesn't hold for. It prints which `got` was called. So a smart cast that is lost calls another one or
+is refused, and one that is kept too long calls another one, throws, or compiles where Kotlin refuses it. Kotlin refuses about a sixth. Some smart casts that Kotlin keeps are lost still
+(#634, #644). For a change to smart casts:
+
+```sh
+proof compare-generated --count 0 --trees 0 --casts 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --casts 2000 --seed 2 --base OLD_COMPILER
+proof compare-generated --base OLD_COMPILER 'cast: val first: String? = if (d) "a" else null; val other: String? = if (yes) "b" else null; var s = first; if (s == null) return "none"; run { if (c) { s = other; error("") } }; return got(s)'
+```
+
+For another way to the use, add a line to `CAST_FLOWS`, and for another holder one to `CAST_SUBJECTS`. The native test names programs of
+seed 1 that found real bugs, and controls. Replace one that is gone with another of its kind.
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

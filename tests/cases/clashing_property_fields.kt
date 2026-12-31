@@ -391,3 +391,189 @@ class ClashDelegatedPropsSuffix {
     @JvmField val `$$delegatedProperties$1`: Array<KProperty<*>> = emptyArray()
     val x by D()
 }
+
+// CASE: clash_of_renamed_fields
+// REJECT: the same JVM signature
+import kotlin.reflect.KProperty
+interface I { fun f(): Int = 7 }
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = "$v:${p.name}" }
+val ii = object : I {}
+object A : I by ii { private val `$$delegate_0` = ii; private val `$$delegate_0$1` = ii }
+class B { companion object {
+   private val x = 1
+   private val `x$1` = 2 }
+   private val x = 1 }
+class B2 { companion object {
+   private val x = 1
+   }
+   private val x = 1
+   private val `x$1` = 2 }
+class B3 {
+   private val `x$1` = 2
+   companion object {
+   @JvmField val x = 1
+   }
+   @Suppress("a")
+   private val x = 1
+ }
+enum class E { P;
+  private val `$VALUES$1` = arrayOf<E>()
+  private val `$VALUES` = arrayOf<E>() }
+class F(private val `$$delegate_0`: I) : I by ii {
+  private val `$$delegate_0$1` = ii }
+class F2(private val `$$delegate_0`: I) : I by TODO() {
+  private val `$$delegate_0$1` = ii }
+class F3(@JvmField val `$$delegate_0`: String) : I by TODO() {
+  private val `$$delegate_0$1` = ii }
+class G { val p by D("a")
+  private val `$$delegatedProperties` = arrayOf<KProperty<*>>()
+  private val `$$delegatedProperties$1` = arrayOf<KProperty<*>>() }
+class H {
+
+}
+class K {
+  private val x = 1
+  private val `x$1` = ""
+  companion object { const val x = 1 } }
+class Bl { private val x = 1
+  private val `x$1` = 1
+  private val String.x get() = 1
+  companion object { private const val x = 2 } }
+class M { private val x = 1
+  @JvmField val `x$1` = 1
+  companion object { private const val x = 2 } }
+val loc = object : I by ii { private val `$$delegate_0` = ii
+   private val `$$delegate_0$1` = ii }
+fun main() {}
+
+// CASE: clash_of_renamed_delegates
+// REJECT: the same JVM signature
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = "$v:${p.name}" }
+class X { val x by D("a")
+  fun s() = `x$delegate`
+}
+val y by D("a")
+
+fun f() { val l by D("a")
+
+}
+class S { val x by D("a"); fun `x$delegate`() = 1 }
+val `x$delegate` = "outer"
+class T { val x by D("a"); val r: String = `x$delegate` }
+class U { val `x$delegate` by D("a"); val x by D("b"); private val `x$delegate$delegate` = D("a") }
+class V { val x by D("a"); private val `x$delegate` = D("b"); private val `x$delegate$1` = D("c") }
+val w by D("a"); private val `w$delegate` = D("b"); private val `w$delegate$1` = D("c")
+fun main() {}
+
+// CASE: clash_of_a_renamed_instance
+// REJECT: the same JVM signature
+object Ob { private val INSTANCE = 3; private val `INSTANCE$1` = 4; fun s() = INSTANCE + `INSTANCE$1` }
+fun main() { println(Ob.s()) }
+
+// CASE: delegate_beside_its_name
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = "$v:${p.name}" }
+val x by D("a"); private val `x$delegate` = "q"
+private val `y$delegate` = D("r"); val y by D("b")
+class X { private val `z$delegate` = 5; val z by D("c"); fun s() = z + `z$delegate` }
+object O { val x by D("o"); private val `x$delegate` = "oq"; fun s() = x + `x$delegate` }
+class C { companion object { val x by D("co"); private val `x$delegate` = "cq"; fun s() = x + `x$delegate` } }
+class L { val x by lazy { "l" }; val `x$delegate` = "lq"; fun s() = x + `x$delegate` }
+class P(val `x$delegate`: String) { val x by D("p"); fun s() = x + `x$delegate` }
+class Q0(var n: Int) { operator fun getValue(t: Any?, p: KProperty<*>) = n; operator fun setValue(t: Any?, p: KProperty<*>, v: Int) { n = v } }
+class Q { var x by Q0(1)
+  var `x$delegate` = 3; fun s(): Int { x = 9; `x$delegate` = 8; return x * 10 + `x$delegate` } }
+fun main() { println(x + `x$delegate`); println(y + `y$delegate`.v); println(X().s()); println(O.s()); println(C.s()); println(L().s()); println(P("pp").s()); println(Q().s())
+ fun loc(): String { val x by D("loc"); val `x$delegate` = "lq"; return x + `x$delegate` }; println(loc()) }
+
+// CASE: delegate_has_no_name
+// REJECT: unresolved reference
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = "$v:${p.name}" }
+class X { val x by D("a")
+  fun s() = `x$delegate`
+}
+val y by D("a")
+val z = `y$delegate`
+fun f() { val l by D("a")
+  println(`l$delegate`)
+}
+class S { val x by D("a"); fun `x$delegate`() = 1 }
+val `x$delegate` = "outer"
+class T { val x by D("a"); val r: String = `x$delegate` }
+class U { val `x$delegate` by D("a"); val x by D("b"); private val `x$delegate$delegate` = D("a") }
+class V { val x by D("a"); private val `x$delegate` = D("b"); private val `x$delegate$1` = D("c") }
+val w by D("a"); private val `w$delegate` = D("b"); private val `w$delegate$1` = D("c")
+fun main() {}
+
+// CASE: delegate_of_nothing
+interface I { fun f(): Int = 7 }
+class A : I by TODO()
+class A2(private val `$$delegate_0`: I) : I by TODO()
+class A3 : I by throw Exception()
+fun main() { for (c in listOf(A::class.java, A2::class.java, A3::class.java)) c.declaredFields.forEach { println(it) } }
+
+// CASE: delegates_of_a_serializable_class
+// PLUGIN: serialization
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+@Serializable
+class A(val a: Int) {
+    private val b by lazy { a + 1 }
+    val c by lazy { b + 1 }
+    fun sum() = a + b + c
+}
+fun main() {
+    println(Json.decodeFromString<A>("{\"a\": 1}").sum())
+    println(A(2).sum())
+}
+
+// CASE: delegate_beside_a_variable
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = v }
+val x by D("a")
+var `x$delegate` = "b"
+    set(v) { field = "set:$v" }
+fun main() {
+    `x$delegate` = "c"
+    println(x + ":" + `x$delegate`)
+}
+
+// CASE: delegate_beside_a_variable_of_another_file
+// FILE: A.kt
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = v }
+val x by D("a")
+var `x$delegate` = "b"
+// FILE: Main.kt
+fun main() {
+    `x$delegate` = "c"
+    println(x + ":" + `x$delegate`)
+}
+
+// CASE: delegate_beside_a_captured_variable
+import kotlin.reflect.KProperty
+class D(val v: String) { operator fun getValue(t: Any?, p: KProperty<*>) = v }
+fun test(): String {
+    val `x$delegate` = D("cap")
+    val o = object {
+        val `$x` by D("in")
+        fun run() = `x$delegate`.v + ":" + `$x`
+    }
+    return o.run()
+}
+fun main() { println(test()) }
+
+// CASE: property_named_like_the_references
+import kotlin.reflect.KProperty
+@JvmField val `$$delegatedProperties`: Array<KProperty<*>> = emptyArray()
+class D { operator fun getValue(t: Any?, k: KProperty<*>) = k.name }
+val x by D()
+fun main() { println(x); println(`$$delegatedProperties`.size) }
+
+// CASE: property_named_like_the_references_of_none
+private val `$$delegatedProperties` = 1
+val x by lazy { "x" }
+fun main() { println(Class.forName("MainKt").getDeclaredField("\$\$delegatedProperties").name) }

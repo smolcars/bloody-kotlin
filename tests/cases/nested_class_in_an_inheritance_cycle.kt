@@ -54,6 +54,17 @@ fun main() {}
 
 // CASE: cycle_of_three_files
 // REJECT: cycle in the inheritance hierarchy
+// FILE: Main.kt
+open class A : B()
+fun main() {}
+// FILE: Y.kt
+open class B : C()
+// FILE: Z.kt
+open class C : A() { @Deprecated("") class Nested }
+
+// CASE: annotations_in_each_file_of_a_cycle
+// REJECT: cycle in the inheritance hierarchy
+// OTHER LINES: kotlinc also reports the cycle in an earlier file if the header of a nested class there names something, ours only in the last
 // FILE: A.kt
 open class A : B() { @Deprecated("") class Nested }
 // FILE: B.kt

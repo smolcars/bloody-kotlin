@@ -81,10 +81,8 @@ class Ordinary(val x: Int) {
         before()
         return wrapDirectFwd { object {} }
     }
-    inline fun inlineSuspWrap(crossinline before: () -> Unit): suspend () -> Any = {
-        before()
-        wrap { object {} }()
-    }
+    fun suspWrap(): suspend () -> Any = { wrap { object {} }() }
+    fun serialWrap(): () -> Any = @JvmSerializableLambda { wrap { object {} }() }
     inline fun inlineWrapBookends(before: () -> Unit): () -> Triple<Any, Any, Any> {
         before()
         return wrapWithBookends { object {} }
@@ -191,10 +189,8 @@ class Ordinary(val x: Int) {
         before()
         return wrapDirectFwd { object {} }
     }
-    inline fun inlineSuspWrap(crossinline before: () -> Unit): suspend () -> Any = {
-        before()
-        wrap { object {} }()
-    }
+    fun suspWrap(): suspend () -> Any = { wrap { object {} }() }
+    fun serialWrap(): () -> Any = @JvmSerializableLambda { wrap { object {} }() }
     inline fun inlineWrapBookends(before: () -> Unit): () -> Triple<Any, Any, Any> {
         before()
         return wrapWithBookends { object {} }
@@ -275,7 +271,8 @@ fun main() {
     describe("ord.inlineWrap", o.inlineWrap {}())
     describe("ord.inlineWrapFwd", o.inlineWrapFwd {}())
     describe("ord.inlineWrapDirectFwd", o.inlineWrapDirectFwd {}())
-    describe("ord.inlineSuspWrap", runSusp(o.inlineSuspWrap {}))
+    describe("ord.suspWrap", runSusp(o.suspWrap()))
+    describe("ord.serialWrap", o.serialWrap()())
     describeBookends("ord.inlineWrapBookends", o.inlineWrapBookends {}())
     describe("ord.wrapSuspDirect", runSusp(o.wrapSuspDirect()))
 
@@ -336,7 +333,8 @@ fun main() {
     describe("box.inlineWrap", b.inlineWrap {}())
     describe("box.inlineWrapFwd", b.inlineWrapFwd {}())
     describe("box.inlineWrapDirectFwd", b.inlineWrapDirectFwd {}())
-    describe("box.inlineSuspWrap", runSusp(b.inlineSuspWrap {}))
+    describe("box.suspWrap", runSusp(b.suspWrap()))
+    describe("box.serialWrap", b.serialWrap()())
     describeBookends("box.inlineWrapBookends", b.inlineWrapBookends {}())
     describe("box.wrapSuspDirect", runSusp(b.wrapSuspDirect()))
     describe("box.suspNestedObj", runSusp(b.suspNestedObj()))

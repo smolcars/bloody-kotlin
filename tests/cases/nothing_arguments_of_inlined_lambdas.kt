@@ -296,10 +296,13 @@ fun main() {
 // CASE: the parameter as the result of a lambda
 // FILE: Main.kt
 fun h(x: Any?) { println("h $x") }
+fun two(x: Long, y: Any?) { println("$x $y") }
 inline fun <T, R> use(xs: List<T>, f: (T) -> R) { for (x in xs) f(x) }
 inline fun <T, R> cat(xs: List<T>, f: (T) -> R): String = "a" + f(xs[0])
 inline fun <T, R> keep(xs: List<T>, f: (T) -> R): Any? { val r = f(xs[0]); h(r); return r }
 inline fun <T, R> list(xs: List<T>, f: (T) -> R): List<R> { val o = ArrayList<R>(); for (x in xs) o.add(f(x)); return o }
+inline fun <T> never(xs: List<T>, f: (T) -> Nothing) { f(xs[0]); println("after") }
+inline fun <T> neverValue(xs: List<T>, f: (T) -> Nothing): Any? = f(xs[0])
 inline fun <T, R> twice(xs: List<T>, f: (T) -> R): List<R> = listOf(f(xs[0]), f(xs[0]))
 fun ran(name: String, run: () -> Unit) = try { run(); println("$name ended") } catch (e: Throwable) { println("$name ${e.javaClass.name}") }
 fun main() {
@@ -324,6 +327,12 @@ fun main() {
     ran("map if") { println(l.map { if (b) return@map it; it }) }
     ran("map finally") { println(l.map { try { return@map it } finally { println("f") } }) }
     ran("map throws") { println(l.map { if (b) return@map it; throw it }) }
+    ran("never") { never(l) { return@never it } }
+    ran("never value") { never(l) { it } }
+    ran("never if") { never(l) { if (b) return@never it; it } }
+    ran("never as a value") { h(neverValue(l) { it }) }
+    ran("called at once") { l.forEach { x -> two(42L, { y: Nothing -> y }(x)) } }
+    ran("beside a value") { l.forEach { x -> two(42L, x.let { y -> if (b) return@let y; y }) } }
     ran("nested") { println(l.map { a -> l.map { c -> return@map a } }) }
     ran("anonymous") { println(l.map(fun(x: Nothing): Nothing { return x })) }
     ran("anonymous any") { println(l.map(fun(x: Nothing): Any? { return x })) }
@@ -383,6 +392,19 @@ fun main() {
     ran("string") { l.forEach { h(it as String) } }
     ran("nothing") { l.forEach { h(it as Nothing) } }
     ran("result") { l.forEach { h(it as Result<Int>) } }
+    val n = l as List<Nothing?>
+    ran("nullable uint") { n.forEach { h(it as UInt) } }
+    ran("nullable uint own") { own(n) { h(it as UInt) } }
+    ran("nullable v") { n.forEach { h(it as V) } }
+    ran("nullable s") { n.forEach { h(it as S) } }
+    ran("nullable v?") { n.forEach { h(it as V?) } }
+    ran("nullable result") { n.forEach { h(it as Result<Int>) } }
+    ran("nullable result typed") { n.forEach { val r: Result<Int> = it as Result<Int>; h(r) } }
+    ran("nullable v typed") { n.forEach { val v: V = it as V; h(v.n) } }
+    ran("nullable int") { n.forEach { h(it as Int) } }
+    ran("nullable string") { n.forEach { h(it as String) } }
+    ran("null as v") { h(null as V) }
+    ran("null as? v") { h(null as? V) }
     ran("elvis v") { l.forEach { h(it ?: V(3)) } }
     ran("elvis v typed") { l.forEach { val v: V = it ?: V(3); h(v) } }
     ran("elvis int") { l.forEach { h(it ?: 3) } }

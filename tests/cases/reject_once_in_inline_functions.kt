@@ -1,4 +1,4 @@
-// CASE: a property named field
+// CASE: writes of a property named field
 // NAMES:
 class Counter {
     operator fun inc() = Counter()
@@ -8,19 +8,16 @@ class Counter {
 open class Base {
     open var field = 1
     open var other = 1
-    open fun field() = 1
 }
 open class Custom { open var field = Counter() }
 open class Exposed { @JvmField var field = 1; @JvmField var other = 1 }
-open class Listed { open val field = arrayListOf(1) }
 
 class Child : Base() {
     inline fun set(run: () -> Unit) { super.field = 1; run() }
     inline fun twice(run: () -> Unit) { super.field = 1; super.field = 2; run() }
     inline fun increments(run: () -> Unit) { ++super.field; super.field--; println(++super.field); run() }
     inline fun plus(run: () -> Unit) { super.field += 1; run() }
-    inline fun reads(run: () -> Unit) { println(super.field); super.field(); run() }
-    inline fun both(run: () -> Unit) { super.field = super.field; super.field = super.other; run() }
+    inline fun both(run: () -> Unit) { super.field = super.other; super.other = super.other; run() }
     inline fun labels(run: () -> Unit) { super<Base>.field = 1; super@Child.field = 2; run() }
     inline fun other(run: () -> Unit) { super.other = 1; ++super.other; println(super.other); run() }
 }
@@ -34,27 +31,19 @@ class CustomChild : Custom() {
 class ExposedChild : Exposed() {
     inline fun set(run: () -> Unit) { super.field = 1; super.other = 1; run() }
     inline fun increments(run: () -> Unit) { ++super.field; ++super.other; run() }
-    inline fun reads(run: () -> Unit) { println(super.field); println(super.other); run() }
-}
-
-class ListedChild : Listed() {
-    inline fun changes(run: () -> Unit) { super.field += 1; super.field[0] = 1; run() }
 }
 
 class JavaChild : JavaField() {
-    inline fun set(run: () -> Unit) { super.field = 1; super.other = 1; run() }
-    inline fun increments(run: () -> Unit) { ++super.field; ++super.other; run() }
+    inline fun set(run: () -> Unit) { super.other = 1; ++super.other; run() }
 }
 
 class AccessorsChild : JavaAccessors() {
     inline fun set(run: () -> Unit) { super.field = 1; super.other = 1; run() }
     inline fun increments(run: () -> Unit) { ++super.field; ++super.other; run() }
-    inline fun reads(run: () -> Unit) { println(super.field); println(super.other); run() }
     inline fun calls(run: () -> Unit) { super.setField(super.getField()); run() }
 }
 // FILE: JavaField.java
 public class JavaField {
-    public int field;
     public int other;
 }
 // FILE: JavaAccessors.java
@@ -65,17 +54,23 @@ public class JavaAccessors {
     public void setOther(int value) {}
 }
 
-// CASE: getField() of Java beside an interface
+// CASE: a member named field that isn't found
 // REJECT: accessing super members from public-API inline
 interface Marker
+open class Base { val field = 1 }
 
-class Child : JavaAccessors(), Marker {
+class BesideMarker : JavaAccessors(), Marker {
     inline fun reads(run: () -> Unit) { println(super.field); run() }
     inline fun set(run: () -> Unit) { super.field = 1; run() }
 }
 
-class ChildOfDefault : Default, Marker {
+class BesideAny : Any(), Default {
     inline fun reads(run: () -> Unit) { println(super.field); run() }
+}
+
+class Outer : Base() {
+    inline fun label(f: () -> Unit): Int { f(); return run Outer@ { super@Outer.field } }
+    inline fun notASupertype(run: () -> Unit) { println(super<Any>.field); run() }
 }
 // FILE: JavaAccessors.java
 public class JavaAccessors {

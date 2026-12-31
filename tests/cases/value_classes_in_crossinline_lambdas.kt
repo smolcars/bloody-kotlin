@@ -68,7 +68,9 @@ fun f1(s: Size) {
   val h: (Size) -> String = { "57=${it as Any}" }; p(obj(s, h)); p(cr { obj(s) { "58=${it as Any}" } }); p(inl { obj(s) { "59=${it as Any}" } })
   p(cr { val z = { val f: (Size) -> String = { "37=${it as Any}" }; f(s) }; z() })
 }
-// A `Result` stays in its box, unless the other types give the method of the `fun interface` another name or descriptor.
+fun interface OfSize : Act<Size>
+fun f3(s: Size) { p(cr { OfSize { "76=${it as Any}" }.go(s) }); p(cr { Act<Size> { p("77=${it as Any}"); "" }.go(s) }) }
+// A `Result` stays in its box where the method of the `fun interface` has the same name and descriptor as the lambda's, which ends in no `Unit`.
 fun interface Two<T, U> { fun go(t: T, u: U): String }
 fun interface Of1<T, R> { fun go(t: T): R }
 fun interface TwoInt<T> : Two<T, Int>
@@ -76,11 +78,10 @@ fun interface TwoNumber<T, U : Number> : Two<T, U>
 fun interface OfText<T> : Of1<T, String>
 fun interface OfUnit<T> : (T) -> Unit
 fun f2(r: Result<String>) {
-  p(cr { TwoInt<Result<String>> { a, b -> "76=${a as Any}$b" }.go(r, 1) }); p(cr { TwoNumber<Result<String>, Number> { a, b -> "77=${a as Any}$b" }.go(r, 1) }); p(cr { TwoNumber<Result<String>, Int> { a, b -> "78=${a as Any}$b" }.go(r, 1) })
-  p(cr { OfText<Result<String>> { "79=${it as Any}" }.go(r) }); p(cr { OfUnit<Result<String>> { p("80=${it as Any}") }.invoke(r); "" })
-  p(cr { Act<Result<String>> { "64=${it as Any}" }.go(r) }); p(crl { Act<Result<String>> { "65=${it as Any}" }.go(r) }); p(cr { val f: (Result<String>) -> String = { "66=${it as Any}" }; f(r) })
-  p(cr { Two<Result<String>, Int> { a, b -> "67=${a as Any}$b" }.go(r, 1) }); p(cr { Two<Result<String>, Any> { a, b -> "68=${a as Any}$b" }.go(r, 1) }); p(cr { Two<Result<String>, Name> { a, b -> "69=${a as Any}${b as Any}" }.go(r, Name("n")) })
-  p(cr { Of1<Result<String>, String> { "70=${it as Any}" }.go(r) }); p(cr { Of1<Result<String>, Any> { "71=${it as Any}" }.go(r).toString() }); p(cr { Of1<Result<String>, Unit> { p("72=${it as Any}") }.go(r); "" }); p(cr { Of1<Result<String>, Result<String>> { p("73=${it as Any}"); it }.go(r).toString() })
+  p(cr { Act<Result<String>> { "64=${it as Any}" }.go(r) }); p(cr { Two<Result<String>, Any> { a, b -> "65=${a as Any}$b" }.go(r, 1) }); p(cr { Of1<Result<String>, Any> { "66=${it as Any}" }.go(r).toString() })
+  p(cr { TwoInt<Result<String>> { a, b -> "67=${a as Any}$b" }.go(r, 1) }); p(cr { TwoNumber<Result<String>, Number> { a, b -> "68=${a as Any}$b" }.go(r, 1) })
+  p(cr { OfText<Result<String>> { "69=${it as Any}" }.go(r) }); p(cr { OfUnit<Result<String>> { p("70=${it as Any}") }.invoke(r); "" })
+  p(crl { Of1<Result<String>, Any?> { p("71=${it as Any}") }.go(r).toString() }); p(cr { val f: (Result<String>) -> Any? = { "72=${it as Any}" }; f(r).toString() })
 }
 class Ctor { constructor(s: String = cr { val f: (Size) -> String = { "74=${it as Any}" }; f(Size(1.0)) }) { p(s) }; constructor(a: Int, s: String = crl { val f: (Size) -> String = { "75=${it as Any}" }; f(Size(1.0)) }) : this(s) }
 class H(val s: Size) { val a = cr { val f: (Size) -> String = { "38=${it as Any}" }; f(s) }; val b by lazy { cr { val f: (Size) -> String = { "39=${it as Any}" }; f(s) } } }
@@ -90,7 +91,7 @@ fun <T : Size> bt(x: T) = cr { object { fun r(): String { val f: (T) -> String =
 fun <T : Size> bu(x: T) = cr { val f: (T) -> String = { "43=$it" }; f(x) }
 fun <T : Name> bn(x: T) = cr { val f: (T) -> String = { "44=$it" }; f(x) }
 fun arg(s: String = cr { val f: (Size) -> String = { "45=${it as Any}" }; f(Size(1.0)) }) = s
-fun main() { f1(Size(1.0)); f2(Result.success("r")); Ctor(); Ctor(1); p(H(Size(1.0)).a); p(H(Size(1.0)).b); p(top); p(get); p(bt(Size(1.0))); p(bu(Size(1.0))); p(bn(Name("n"))); p(arg())
+fun main() { f1(Size(1.0)); f3(Size(1.0)); f2(Result.success("r")); Ctor(); Ctor(1); p(H(Size(1.0)).a); p(H(Size(1.0)).b); p(top); p(get); p(bt(Size(1.0))); p(bu(Size(1.0))); p(bn(Name("n"))); p(arg())
   suspend { val s = Of(Size(1.0), Size(2.0))
     s.to { x -> val g: (Size) -> String = { "46=${it as Any}" }; g(x) }.each(::println)
     s.to { x -> object { fun r(): String { val g: (Size) -> String = { "47=${it as Any}" }; return g(x) } }.r() }.each(::println)

@@ -17,6 +17,8 @@ open class LR : B<Result<String>> { var s = ""
   context(t: Result<String>, u: Result<String>) override val q: String get() = "${t.getOrNull()}"
   context(t: Result<String>) override fun f() = "f"
   context(n: Int, t: Result<String>) override var r: Result<String> get() = t; set(x) {} }
+interface Val<T> { context(t: T) val p: String }
+interface Var : Val<Result<String>> { context(t: Result<String>) override var p: String }
 // FILE: Main.kt
 import l.*
 class CR : B<Result<String>> { var s = ""
@@ -103,7 +105,10 @@ class D3 : D2() { context(t: V) override val p: String get() = "d${t.v}" }
 interface E1<U> { context(t: Result<String>) var p: U; context(t: Result<String>) fun f(u: U): String }
 interface E2<T> { context(t: T) var p: Int; context(t: T) fun f(u: Int): String }
 class E3 : E1<Int>, E2<Result<String>> { context(t: Result<String>) override var p: Int get() = t.getOrThrow().length; set(x) { println("${t.getOrNull()}$x") }; context(t: Result<String>) override fun f(u: Int) = "${t.getOrNull()}$u" }
-fun chain() { context(Result.success("e")) { val e = E3(); e.p = 1; println("${e.p}${e.f(1)}"); val a: E1<Int> = e; a.p = 2; println("${a.p}${a.f(2)}"); val b: E2<Result<String>> = e; b.p = 3; println("${b.p}${b.f(3)}") }
+// Only the getter of a `var` takes a box, if it overrides a `val`.
+class OfVar : Var { context(t: Result<String>) override var p: String get() = "v${t.getOrNull()}"; set(x) { println(x + t.getOrNull()) } }
+fun chain() { context(Result.success("w")) { val v: Var = OfVar(); v.p = "x"; println(v.p); println((v as Val<Result<String>>).p) }
+  context(Result.success("e")) { val e = E3(); e.p = 1; println("${e.p}${e.f(1)}"); val a: E1<Int> = e; a.p = 2; println("${a.p}${a.f(2)}"); val b: E2<Result<String>> = e; b.p = 3; println("${b.p}${b.f(3)}") }
   context(Result.success("c")) { for (c in listOf<C2>(C3(), C5())) { println(c.p); println(c.f()); println((c as C1<Result<String>>).p); println((c as C1<Result<String>>).f()) } }
   context(V("v")) { val d: D2 = D3(); println(d.p); println((d as D1<V>).p) } }
 fun more() { made(); chain(); context(Result.success("l")) { val l = LR(); l.p = "1"; println(l.p); val s = SubLR(); s.p = "2"; println(s.p); println((GLR() as G<Result<String>>).p) }

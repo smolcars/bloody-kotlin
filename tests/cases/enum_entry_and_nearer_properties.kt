@@ -262,6 +262,32 @@ fun main() {
     println(E.Member().f()); println(E.InCompanion().f()); println(E.InObject.N().f()); println(E.ByExtension().f()); println(E.InBlock().f())
     println(E.ByStatic().f()); println(E.Cast().f()); println(E.Below().f()); println(E.Outer.N().f()); println(Plain().f())
 }
+// CASE: hidden getters in each scope before an entry
+// OPTIONS: -Xcompanion-blocks-and-extensions
+fun t(x: String) = "String"; fun t(x: Any) = "Any"
+enum class E { A, B;
+    class Member { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden"; fun f() = t(B) }
+    class InCompanion { companion object { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden"; fun g() = t(B) }; fun f() = t(B) + g() }
+    object InObject { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden"; class N { fun f() = t(B) } }
+    class ByExtension { fun f() = t(B) }
+    class InBlock { companion { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden" }; fun f() = t(B) }
+    class ByStatic { fun f() = t(B) }
+    class OnAccessor { val B: String @Deprecated("", level = DeprecationLevel.HIDDEN) get() = "hidden"; fun f() = t(B) }
+    class OfReceiver; fun g(o: OfReceiver) = with(o) { t(B) }
+    class Cast : Open() { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val B: String get() = "hidden" }
+    open class Open { fun f() = if (this is Cast) t(B) else ""; fun g(c: Cast) = with(c) { t(B) } }
+    class Outer { companion object { val B: String = "outer" }; class N { companion object { @get:Deprecated("", level = DeprecationLevel.HIDDEN) val B: Any get() = 1 }; fun f() = t(B) } }
+    companion object { @get:Deprecated("", level = DeprecationLevel.HIDDEN) private val B: String get() = "hidden"; fun q() = t(B) }
+}
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) val E.ByExtension.B: String get() = "hidden"
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) @get:JvmName("ofStatic") companion val E.ByStatic.B: String get() = "hidden"
+@get:JvmName("ofReceiver") val E.OfReceiver.B: String @Deprecated("", level = DeprecationLevel.HIDDEN) get() = "hidden"
+class Plain { companion { @get:Deprecated("", level = DeprecationLevel.HIDDEN) var B: String get() = "hidden"; set(v) { println("block $v") } }; fun f() = t(B); fun set() { B = "1"; Plain.B = "2" } }
+@get:JvmName("ofPlain") @set:JvmName("setOfPlain") companion var Plain.B: Any get() = "extension"; set(v) { println("extension $v") }
+fun main() {
+    println(E.Member().f()); println(E.InCompanion().f()); println(E.InObject.N().f()); println(E.ByExtension().f()); println(E.InBlock().f())
+    println(E.ByStatic().f()); println(E.Cast().f()); println(E.Open().g(E.Cast())); println(E.Outer.N().f()); println(E.q()); println(E.OnAccessor().f()); println(E.A.g(E.OfReceiver())); println(Plain().f()); Plain().set()
+}
 // CASE: context parameters with type parameters of the class
 interface C<T>; class X<T> : C<T>; class Y<T> : C<T>
 enum class E { A, B; class N<T> { context(c: C<T>) val B: String get() = "n"; context(x: X<T>, y: Y<T>) fun two() = B; context(x: X<T>) fun one() = B } }

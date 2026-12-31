@@ -180,3 +180,27 @@ fun main() {
     println(r.x.invoke())
     println((r.x)())
 }
+// CASE: a hidden inline getter does not hide a deprecated property's setter
+// FILE: lib/Lib.kt
+package api
+open class P
+class R : P()
+var P.B: Int get() = 1; set(v) { println("P $v") }
+@Deprecated("property")
+@get:Deprecated("getter", level = DeprecationLevel.HIDDEN)
+inline var R.B: Int get() = 2; set(v) { println("R $v") }
+// FILE: Main.kt
+import api.*
+fun main() { val r = R(); with(r) { B = 1 }; r.B = 2 }
+// CASE: only the getter gives way on a read
+// FILE: lib/Lib.kt
+package api
+open class P
+class R : P()
+var P.B: Int get() = 1; set(v) { println("P $v") }
+@Deprecated("property")
+@get:Deprecated("getter", level = DeprecationLevel.HIDDEN)
+inline var R.B: Int get() = 2; set(v) { println("R $v") }
+// FILE: Main.kt
+import api.*
+fun main() { val r = R(); println(r.B); with(r) { println(B) } }

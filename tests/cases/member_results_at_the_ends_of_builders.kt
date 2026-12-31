@@ -25,6 +25,7 @@ fun subject(b: Boolean) = buildList { when (b) { true -> removeAt(0); false -> a
 fun withoutElse(b: Boolean) = buildList { when { b -> removeAt(0); !b -> add(42) } }
 fun nested(b: Boolean) = buildList { if (b) { if (!b) removeAt(0) } else add(42) }
 fun whenInIf(b: Boolean) = buildList { if (b) { when { !b -> removeAt(0); else -> 3 } } else add(42) }
+fun ofOuter(b: Boolean) = buildList { if (b) add(1); add(buildList { if (b) removeAt(0) else this.add(42) }) }
 fun ofInnerLambda(b: Boolean) = buildList { listOf(1).forEach { if (b) removeAt(0) else add(42) }; add(3) }
 fun main() {}
 // CASE: a Unit is no argument for an Int
@@ -99,6 +100,86 @@ fun main() {
     show("ofElvis") { ofElvis(it) }
     show("aroundTry") { aroundTry(it) }
     show("inLoop") { inLoop(it) }
+}
+// CASE: a Unit list gives way to the list around it
+inline fun <reified T> show(name: String, list: Collection<T>) = println("$name ${T::class.simpleName} $list")
+fun ifElse(b: Boolean) = buildList { add(buildList { if (b) removeAt(0) else add(42) }) }
+fun whenElse(b: Boolean) = buildList { add(1); add(buildList { when { b -> removeAt(0); else -> add(42) } }) }
+fun text(b: Boolean) = buildList<Any> { add(buildList { if (b) removeAt(0) else add("s") }) }
+fun ofNull(b: Boolean) = buildList { add(buildList { if (b) removeAt(0) else add(null) }) }
+fun ofCall(b: Boolean) = buildList { add(buildList { if (b) removeAt(0) else add(listOf(1)) }) }
+fun branches(b: Boolean) = buildList { add(buildList { if (b) removeAt(0) else add(if (b) 1 else 2) }) }
+fun lambda(b: Boolean) = buildList { add(buildList { if (b) removeAt(0) else add { 3 } }.size) }
+fun ofSet(b: Boolean) = buildSet { add(buildSet { if (b) iterator().next() else add(42) }) }
+fun threeDeep(b: Boolean) = buildList { add(buildList { add(buildList { if (b) removeAt(0) else add(42) }) }) }
+fun declared(b: Boolean) = buildList { add(buildList { if (b) { val u: Unit = removeAt(0) }; add(42) }) }
+fun ordinary(b: Boolean) = mutableListOf<Any>().apply { add(buildList { if (b) removeAt(0) else add(42) }) }
+// These stay in the inner list.
+fun ofUnit(b: Boolean) = buildList { add(3); add(buildList { if (b) removeAt(0) else add(Unit) }) }
+fun before(b: Boolean) = buildList { add(buildList { add(1); if (b) removeAt(0) else add(42) }) }
+fun explicit(b: Boolean) = buildList { add(buildList<Int> { if (b) removeAt(0) else add(42) }) }
+fun expected(b: Boolean): List<List<Int>> = buildList { add(buildList { if (b) removeAt(0) else add(42) }) }
+fun swapped(b: Boolean) = buildList { add(buildList { if (!b) add(42) else removeAt(0) }) }
+fun long(b: Boolean) = buildList { add(buildList { if (b) { val l: Long = removeAt(0) }; add(42) }) }
+fun open() = buildList { add(buildList { add { 3 } }.size) }
+fun lists(b: Boolean) = buildList { add(buildList { if (b) { val l: List<Any> = removeAt(0) }; add(listOf(1)) }) }
+fun nullableLong(b: Boolean) = buildList { add(buildList { if (b) { val l: Long? = removeAt(0) }; add(if (b) null else 1) }) }
+fun nullableLongOfWhen(b: Boolean) = buildList { add(buildList { if (b) { val l: Long? = removeAt(0) }; add(when { b -> null; else -> 1 }) }) }
+fun interface Consumer<T> { fun accept(value: T) }
+class Outer {
+    fun act(block: () -> Unit) = println("outer act")
+    fun handle(f: (String) -> Unit) = println("outer handle")
+    fun task(f: (String) -> Unit) = println("outer task")
+}
+class Box<T> {
+    fun read(): T = error("")
+    fun write(value: T) {}
+    fun act(block: () -> T) = println("inner act")
+    fun handle(f: Consumer<T>) = println("inner handle")
+    fun task(f: suspend (T) -> Unit) = println("inner task")
+}
+fun <T> box(f: Box<T>.() -> Unit) = Box<T>().apply(f)
+fun resultOfLambda(b: Boolean) = Outer().apply { box { if (b) read() else act { Unit } } }
+fun conversions(f: (String) -> Unit) = Outer().apply { box { write("s"); handle(f); task(f) } }
+fun main() {
+    show("nullableLong", nullableLong(false))
+    println(nullableLong(false).last().first() is Long)
+    show("nullableLongOfWhen", nullableLongOfWhen(false))
+    resultOfLambda(false)
+    conversions { }
+    show("ifElse", ifElse(false))
+    show("whenElse", whenElse(false))
+    show("text", text(false))
+    show("ofNull", ofNull(false))
+    show("ofCall", ofCall(false))
+    show("branches", branches(false))
+    println(lambda(false).size)
+    show("ofSet", ofSet(false))
+    show("threeDeep", threeDeep(false))
+    show("declared", declared(false))
+    show("ordinary", ordinary(false))
+    show("ofUnit", ofUnit(false))
+    show("before", before(false))
+    show("explicit", explicit(false))
+    show("expected", expected(false))
+    show("swapped", swapped(false))
+    show("long", long(false))
+    show("open", open())
+    show("lists", lists(false))
+}
+// CASE: an element that may be null
+inline fun <reified T> show(name: String, list: List<T>) = println("$name ${T::class.simpleName} ${null is T} $list")
+fun asserted(b: Boolean) = buildList { if (b) removeAt(0)!! else Unit }
+fun assertedBeforeNull(b: Boolean) = buildList { if (b) removeAt(0)!! else add(null) }
+fun smartCast() = buildList { add(null); val x = removeAt(0); if (x == null) 3 else x }
+fun smartCastBefore(b: Boolean) = buildList { val x = if (b) removeAt(0) else null; if (x != null) x else add(42) }
+fun next(b: Boolean) = buildList { if (b) iterator().next() else Unit }
+fun main() {
+    show("asserted", asserted(false))
+    show("assertedBeforeNull", assertedBeforeNull(false))
+    show("smartCast", smartCast())
+    show("smartCastBefore", smartCastBefore(false))
+    show("next", next(false))
 }
 // CASE: an element that is a Unit
 fun <T> onList(f: MutableList<T>.() -> Unit): List<T> {

@@ -1,0 +1,137 @@
+/// The types that the source gives to values, which tell the type arguments of the extensions that they come from.
+namespace codegen
+
+/// Whether `x` is one of the expressions that `is_used_as` follows.
+fn may_have_used(x: syntax.Node) -> bool needs { arena.Memory } { syntax.node(x) is .Member(_) | .Call(_) | .If(_) | .When(_) | .Try(_) | .Binary(_) | .NotNull(_) | .Checked(_) | .Lambda(_) | .Ident(_) }
+
+/// Records that the source uses `x` as a `t`, for what gives the value of `x`. `t` isn't known if it has type parameters.
+fn GenPtr.is_used_as(g: codegen.GenPtr, x: syntax.Node, t: types.Type) needs { arena.Memory } {
+    if t.kind == .Invalid || t.has_params() && !t.is_func() { return }
+    match syntax.node(x) {
+        .Checked(value) => g.is_used_as(value.get().x, t)
+        .Ident(name) => if name.get().member is .Some(member) { g.is_used_as(member.as_node(), t) }
+        .NotNull(value) => g.is_used_as(value.get().x, t)
+        .Binary(elvis) => if elvis.get().op == syntax.ELVIS {
+            g.is_used_as(elvis.get().x, t)
+            g.is_used_as(elvis.get().y, t)
+        }
+        .If(value) => {
+            g.ends_as(.Some(value.get().then), t)
+            g.ends_as(value.get().otherwise, t)
+        }
+        .When(value) => { for b in value.get().branches.view() { g.ends_as(.Some(b.get().body), t) } }
+        .Try(value) => {
+            g.ends_as(.Some(value.get().body), t)
+            for c in value.get().catches.view() { g.ends_as(.Some(c.get().body), t) }
+        }
+        .Lambda(lambda) => if t.is_func() && t.args.len() > 0 { g.ends_as(lambda.get().body, t.args.at(t.args.len() - 1).t) }
+        .Member(_) => if check.is_of_several_bounds(x) { g.get().shared.update { it => it.used_as.put(x, t) } }
+        .Call(call) => {
+            if check.is_of_several_bounds(x) { g.get().shared.update { it => it.used_as.put(x, t) } }
+            g.passes_on(call, t)
+        }
+        _ => {}
+    }
+}
+
+fn GenPtr.ends_as(g: codegen.GenPtr, b: Option<syntax.BlockPtr>, t: types.Type) needs { arena.Memory } { if block_value(b) is .Some(value) { g.is_used_as(value, t) } }
+
+/// The same for the arguments of the call `x`, whose result is used as a `t`, if that gives them a type: `val b: Box<String> = id(a.b)`.
+priv fn GenPtr.passes_on(g: codegen.GenPtr, x: syntax.CallPtr, t: types.Type) needs { arena.Memory } {
+    // An `Any` doesn't keep the arguments from telling each other's type.
+    if t.kind == .Any || x.get().args.len() == 0 { return }
+    let f = x.get().sym ?? { return }
+    let known = g.told_arguments(x, f, t)
+    if known.len() == 0 { return }
+    for i in 0i64..x.get().args.len() {
+        let p = f.get().params.at(x.place(i))
+        g.is_used_as(x.get().args.at(i), types.subst_apply(known, if p.get().vararg { types.vararg_elem(p.get().type) } else { p.get().type }))
+    }
+}
+
+/// The type arguments of the call `x` of `f` that don't depend on its arguments: those that it writes, or else those that its receiver and the `t` that its result is used as tell.
+fn GenPtr.told_arguments(g: codegen.GenPtr, x: syntax.CallPtr, f: types.FunSymPtr, t: types.Type) -> arena.Table<types.TypeParamSymPtr, types.Arg> needs { arena.Memory } {
+    let made: types.Type = if x.get().ctor is .Some(class) { class.this() } else { f.get().ret }
+    let known = arena.Table.new<types.TypeParamSymPtr, types.Arg>()
+    if has_written_arguments(x) {
+        if x.get().ctor.is_none() { return call_type_arguments(x, f) }
+        find_arguments(made, x.get().expr_base.t, false, known)
+        return known
+    }
+    if f.get().ext && f.get().recv.class is .Some(class) && syntax.node(x.get().fun) is .Member(m) {
+        find_arguments(f.get().recv, as_instance_of(type_of(m.get().receiver()), class), true, known)
+    }
+    if t.kind != .Invalid { find_arguments(made, t, false, known) }
+    known
+}
+
+/// Whether an argument that has a type of its own gives a type for the type parameter `p` of `f`: a `Box<T>` does with `b`, but not with `Box()`.
+fn has_fixed_argument(x: syntax.CallPtr, f: types.FunSymPtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    for i in 0i64..x.get().args.len() {
+        let a = x.get().args.at(i)
+        let given = f.get().params.at(x.place(i)).get().type
+        let has_own_type = match syntax.node(a) {
+            .Ident(_) | .Member(_) => true
+            .Call(call) => given.is_array() || has_written_arguments(call)
+            _ => false
+        }
+        if has_own_type && fixes_no_null(given, type_of(a), p) == .Some(true) { return true }
+    }
+    false
+}
+
+/// Finds what the type parameters in a `declared` are where it's used as a `t`. With `only_fixed`, that isn't enough where the type is only given out.
+priv fn find_arguments(declared: types.Type, t: types.Type, only_fixed: bool, found: arena.Table<types.TypeParamSymPtr, types.Arg>) needs { arena.Memory } {
+    if declared.is_param() {
+        if !found.has(declared.param()) { found.set(declared.param(), types.Arg { t }) }
+        return
+    }
+    if !declared.has_params() { return }
+    let class = declared.class ?? { return }
+    let used = t.class ?? { return }
+    if !class.is_subclass_of(used) { return }
+    let inherited = supertype_arguments(class, t.class).apply(used.this())
+    let (parameters, written, given) = (used.get().type_params, Substitution.in_type(declared).apply(inherited).args.list(), t.args.list())
+    for i in 0..std.num.min(parameters.len(), std.num.min(written.len(), given.len())) {
+        if written.at(i).variance == .Star || given.at(i).variance != .Invariant { continue }
+        if only_fixed && (written.at(i).variance == .Out || parameters.at(i).get().var == .Out) { continue }
+        find_arguments(written.at(i).t, given.at(i).t, only_fixed, found)
+    }
+}
+
+/// Whether a `declared` that is used as a `t` has a type argument without null for the type parameter `p`, if `t` tells it.
+fn fixes_no_null(declared: types.Type, t: types.Type, p: types.TypeParamSymPtr) -> Option<bool> needs { arena.Memory } {
+    if t.kind == .Any { return .Some(false) }
+    let class = declared.class ?? { return .None }
+    let used = t.class ?? { return .None }
+    if !class.is_subclass_of(used) { return .None }
+    let inherited = supertype_arguments(class, t.class).apply(used.this())
+    let written = Substitution.in_type(declared).apply(inherited).args.list()
+    let (parameters, given) = (used.get().type_params, t.args.list())
+    let is_known = true
+    // A `T` that is taken as a `String` and given as one is one, for a `(T) -> T`.
+    let taken: types.Type = types.INVALID_TYPE
+    let given_out: types.Type = types.INVALID_TYPE
+    for i in 0..std.num.min(parameters.len(), std.num.min(written.len(), given.len())) {
+        let (a, b) = (written.at(i), given.at(i))
+        if a.variance == .Star || b.variance == .Star || !a.t.has_params() { continue }
+        if b.t.has_params() {
+            is_known = false
+            continue
+        }
+        let direction = if parameters.at(i).get().var == .Invariant { a.variance } else { parameters.at(i).get().var }
+        if !(a.t.is_param() && a.t.param() == p) {
+            let refuses = fixes_no_null(a.t, b.t, p)
+            if refuses == .Some(true) { return refuses }
+            if refuses.is_none() { is_known = false }
+        } else if !b.t.is_platform && !b.t.is_nullable {
+            match direction {
+                .In => taken = b.t
+                .Out => given_out = b.t
+                _ => if b.variance == .Invariant { return .Some(true) }
+            }
+        }
+    }
+    if taken.kind != .Invalid && types.Type.same(taken, given_out) { return .Some(true) }
+    if is_known { .Some(false) } else { .None }
+}

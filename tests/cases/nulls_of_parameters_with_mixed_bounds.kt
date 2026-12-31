@@ -746,3 +746,268 @@ fun main() {
     t("g2") { gen("a", null) }
     t("m1") { M<String>("a").m() }
 }
+
+// CASE: a null of Java as the receiver of a property is refused where the property's result is used as a type that fixes the type argument
+// FILE: J.java
+public class J { public static String str() { return null; } public static <A> A gen() { return null; } }
+// FILE: lib/L.kt
+class Box<A>
+open class Sup<A>
+class Sub<A> : Sup<A>()
+val <T> T.b: Box<T> where T : Any?, T : CharSequence get() = Box()
+val <T> T.sub: Sub<T> where T : Any?, T : CharSequence get() = Sub()
+val <T> T.n: Int where T : Any?, T : CharSequence get() = 1
+val <T> T.f: (T) -> T where T : Any?, T : CharSequence get() = { it }
+val <T> T.p: Pair<Box<T>, Int> where T : Any?, T : CharSequence get() = Pair(Box(), 1)
+// FILE: Main.kt
+inline fun t(n: String, f: () -> Any?) { println(n + " " + try { f() } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun <X> bx(x: Box<X>) = "ok"
+fun Box<String>.ext() = "ok"
+fun Box<out Any?>.ext2() = "ok"
+fun <X> Box<X>.ext3() = "ok"
+fun lam(f: () -> Box<String>) { f() }
+fun <X> lamx(f: () -> X) { f() }
+class K(var v: Box<String>, val d: Box<String> = J.str().b)
+class L { val z: Box<String> by lazy { J.str().b }; val y = J.str().b; val g: Box<String> get() = J.str().b }
+fun def(x: Box<String> = J.str().b) = "ok"
+fun ex() = J.str().b
+fun main() {
+    val b = Box<String>()
+    val c = b == b
+    t("d1") { val r = if (!c) b else J.str().b; "ok" }
+    t("d2") { val r = if (c) J.str().b else b; "ok" }
+    t("d3") { val r = run { J.str().b }; "ok" }
+    t("d4") { val r: Box<String> = run { J.str().b }; "ok" }
+    t("d5") { lam { J.str().b }; "ok" }
+    t("d6") { lamx<Box<String>> { J.str().b }; "ok" }
+    t("d7") { lamx { J.str().b }; "ok" }
+    t("d9") { bx<String>(if (c) J.str().b else b) }
+    t("e1") { J.str().b.ext() }
+    t("e2") { J.str().b.ext2() }
+    t("e3") { J.str().b.ext3() }
+    t("e4") { J.str().b.ext3<String>() }
+    t("e5") { with(J.str().b) { "ok" } }
+    t("f1") { val k = K(b); k.v = J.str().b; "ok" }
+    t("f2") { K(J.str().b); "ok" }
+    t("f3") { K(b); "ok" }
+    t("f5") { L().y; "ok" }
+    t("f6") { L().g; "ok" }
+    t("f7") { def() }
+    t("f8") { ex(); "ok" }
+    t("g1") { val r: Sup<String> = J.str().sub; "ok" }
+    t("g2") { val r: Sup<out String> = J.str().sub; "ok" }
+    t("g3") { val r: Sup<*> = J.str().sub; "ok" }
+    t("g4") { val r = J.str().sub; "ok" }
+    t("h1") { val r: Int = J.str().n; "ok" }
+    t("h2") { J.str().n + 1; "ok" }
+    t("h3") { val r: (String) -> String = J.str().f; "ok" }
+    t("h4") { val r: (String) -> Any? = J.str().f; "ok" }
+    t("h5") { val r = J.str().f; "ok" }
+    t("i1") { val (x, y) = J.str().p; "ok" }
+    t("i2") { val r: Pair<Box<String>, Int> = J.str().p; "ok" }
+    t("i3") { val r: Pair<Any, Int> = J.str().p; "ok" }
+    t("j1") { val r = J.str().b as Box<String>; "ok" }
+    t("j2") { J.str().b is Box<String>; "ok" }
+    t("j3") { J.str().b == b; "ok" }
+    t("j4") { "${J.str().b is Any}" ; "ok" }
+    t("j5") { val r: Box<String> = when { c -> J.str().b; else -> b }; "ok" }
+    t("j6") { val r: Box<String> = try { J.str().b } finally { }; "ok" }
+    t("j7") { val r: Box<String> = J.str().b!!; "ok" }
+    t("j8") { val r: Box<String> = J.str().b ?: b; "ok" }
+    t("j9") { val r = arrayOf<Box<String>>(J.str().b); "ok" }
+    t("j10") { val r = J.gen<String>().b; "ok" }
+    t("j11") { val r: Box<String> = J.gen<String>().b; "ok" }
+    val nb: Box<String>? = if (c) null else b
+    t("k1") { val r = nb ?: J.str().b; "ok" }
+    t("k2") { val r: Box<String> = nb ?: J.str().b; "ok" }
+    t("k3") { val r = run { if (!c) return@run b; J.str().b }; "ok" }
+    t("k4") { val r = run { if (c) return@run J.str().b; b }; "ok" }
+    t("k5") { lamx { if (!c) return@lamx b; J.str().b }; "ok" }
+    t("k6") { val l = listOf(b).map { J.str().b }; "ok" }
+    t("k7") { val r = try { J.str().b } catch (e: Error) { b }; "ok" }
+    t("k8") { val r = when { c -> J.str().b; else -> null }; "ok" }
+    t("k9") { var r = b; r = if (c) J.str().b else b; "ok" }
+    t("k10") { val f = fun(): Box<String> { return J.str().b }; f.invoke(); "ok" }
+    t("k11") { val h = (fun(): Box<String> = J.str().b); h(); "ok" }
+    t("k12") { val l = mutableListOf(b); l[0] = J.str().b; "ok" }
+    t("k14") { val l = mutableMapOf<Int, Box<String>>(); l[1] = J.str().b; "ok" }
+    t("k15") { val a = arrayOf(b); a[0] = J.str().b; "ok" }
+    t("k16") { val r = nb ?: run { J.str().b }; "ok" }
+    t("k17") { listOf(b).contains(J.str().b); "ok" }
+    t("k19") { val r = generateSequence(b) { J.str().b }.take(2).toList(); "ok" }
+}
+
+// CASE: a null of what Java annotates as not null, also as what a lambda or a list was given, is refused as one of what it doesn't annotate
+// FILE: org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+public @interface NotNull {}
+// FILE: J.java
+public class J { @org.jetbrains.annotations.NotNull public static String str() { return null; } }
+// FILE: lib/L.kt
+class Box<A>
+fun <T> T.e(x: T) where T : Any?, T : CharSequence = "e$this"
+fun <T> T.n() where T : Any?, T : CharSequence = "n$this"
+fun <T> T.bx(x: Box<T>) where T : Any?, T : CharSequence = "bx$this"
+fun <T> T.b(): Box<T> where T : Any?, T : CharSequence = Box()
+val <T> T.p: Box<T> where T : Any?, T : CharSequence get() = Box()
+val <T> T.q: Int where T : Any?, T : CharSequence get() = 1
+fun <T> T.same(): T where T : Any?, T : CharSequence = this
+fun <T> T.pb(x: Box<T>): Box<T> where T : Any?, T : CharSequence = x
+fun <T> T.fx(f: (T) -> Unit) where T : Any?, T : CharSequence = "fx$this"
+fun <T> T.fr(f: () -> T) where T : Any?, T : CharSequence = "fr$this"
+fun <T> T.ar(f: Array<T>) where T : Any?, T : CharSequence = "ar$this"
+operator fun <T> T.times(x: Box<T>) where T : Any?, T : CharSequence = "t$this"
+// FILE: Main.kt
+inline fun t(n: String, f: () -> Any?) { println(n + " " + try { f() } catch (e: Throwable) { e.javaClass.simpleName }) }
+fun <X> id(x: X) = x
+class P<X>(val v: X)
+fun ret() = J.str()
+fun box(b: Box<String>) = "ok"
+fun main() {
+    val b = Box<String>()
+    t("de") { J.str().e("") }
+    t("dn") { J.str().n() }
+    t("dx") { J.str().bx(b) }
+    t("db") { J.str().b(); "ok" }
+    t("dp") { J.str().p; "ok" }
+    t("dq") { J.str().q; "ok" }
+    t("dt") { J.str().times(b) }
+    t("d1") { val z: Box<String> = J.str().b(); "ok" }
+    t("d2") { val z: Box<String> = J.str().p; "ok" }
+    t("d3") { box(J.str().b()) }
+    t("re") { J.str().run { e("") } }
+    t("rn") { J.str().run { n() } }
+    t("rx") { J.str().run { bx(b) } }
+    t("rb") { J.str().run { b() }; "ok" }
+    t("rp") { J.str().run { p }; "ok" }
+    t("rq") { J.str().run { q }; "ok" }
+    t("rt") { J.str().run { times(b) } }
+    t("r1") { val z: Box<String> = J.str().run { b() }; "ok" }
+    t("r2") { val z: Box<String> = J.str().run { p }; "ok" }
+    t("r3") { box(J.str().run { b() }) }
+    t("the") { J.str().run { this.e("") } }
+    t("thn") { J.str().run { this.n() } }
+    t("thx") { J.str().run { this.bx(b) } }
+    t("thb") { J.str().run { this.b() }; "ok" }
+    t("thp") { J.str().run { this.p }; "ok" }
+    t("thq") { J.str().run { this.q }; "ok" }
+    t("tht") { J.str().run { this.times(b) } }
+    t("th1") { val z: Box<String> = J.str().run { this.b() }; "ok" }
+    t("th2") { val z: Box<String> = J.str().run { this.p }; "ok" }
+    t("th3") { box(J.str().run { this.b() }) }
+    t("le") { J.str().let { it.e("") } }
+    t("ln") { J.str().let { it.n() } }
+    t("lx") { J.str().let { it.bx(b) } }
+    t("lb") { J.str().let { it.b() }; "ok" }
+    t("lp") { J.str().let { it.p }; "ok" }
+    t("lq") { J.str().let { it.q }; "ok" }
+    t("lt") { J.str().let { it.times(b) } }
+    t("l1") { val z: Box<String> = J.str().let { it.b() }; "ok" }
+    t("l2") { val z: Box<String> = J.str().let { it.p }; "ok" }
+    t("l3") { box(J.str().let { it.b() }) }
+    t("we") { with(J.str()) { e("") } }
+    t("wn") { with(J.str()) { n() } }
+    t("wx") { with(J.str()) { bx(b) } }
+    t("wb") { with(J.str()) { b() }; "ok" }
+    t("wp") { with(J.str()) { p }; "ok" }
+    t("wq") { with(J.str()) { q }; "ok" }
+    t("wt") { with(J.str()) { times(b) } }
+    t("w1") { val z: Box<String> = with(J.str()) { b() }; "ok" }
+    t("w2") { val z: Box<String> = with(J.str()) { p }; "ok" }
+    t("w3") { box(with(J.str()) { b() }) }
+    t("ae") { J.str().apply { e("") }; "ok" }
+    t("an") { J.str().apply { n() }; "ok" }
+    t("ax") { J.str().apply { bx(b) }; "ok" }
+    t("ab") { J.str().apply { b() }; "ok" }
+    t("ap") { J.str().apply { p }; "ok" }
+    t("aq") { J.str().apply { q }; "ok" }
+    t("at") { J.str().apply { times(b) }; "ok" }
+    t("ve") { J.str().let { val s = it; s.e("") } }
+    t("vn") { J.str().let { val s = it; s.n() } }
+    t("vx") { J.str().let { val s = it; s.bx(b) } }
+    t("vb") { J.str().let { val s = it; s.b() }; "ok" }
+    t("vp") { J.str().let { val s = it; s.p }; "ok" }
+    t("vq") { J.str().let { val s = it; s.q }; "ok" }
+    t("vt") { J.str().let { val s = it; s.times(b) } }
+    t("ie") { id(J.str()).e("") }
+    t("in") { id(J.str()).n() }
+    t("ix") { id(J.str()).bx(b) }
+    t("ib") { id(J.str()).b(); "ok" }
+    t("ip") { id(J.str()).p; "ok" }
+    t("iq") { id(J.str()).q; "ok" }
+    t("it") { id(J.str()).times(b) }
+    t("i1") { val z: Box<String> = id(J.str()).b(); "ok" }
+    t("i2") { val z: Box<String> = id(J.str()).p; "ok" }
+    t("i3") { box(id(J.str()).b()) }
+    t("lie") { listOf(J.str())[0].e("") }
+    t("lin") { listOf(J.str())[0].n() }
+    t("lix") { listOf(J.str())[0].bx(b) }
+    t("lib") { listOf(J.str())[0].b(); "ok" }
+    t("lip") { listOf(J.str())[0].p; "ok" }
+    t("liq") { listOf(J.str())[0].q; "ok" }
+    t("lit") { listOf(J.str())[0].times(b) }
+    t("li1") { val z: Box<String> = listOf(J.str())[0].b(); "ok" }
+    t("li2") { val z: Box<String> = listOf(J.str())[0].p; "ok" }
+    t("li3") { box(listOf(J.str())[0].b()) }
+    t("pe") { P(J.str()).v.e("") }
+    t("pn") { P(J.str()).v.n() }
+    t("px") { P(J.str()).v.bx(b) }
+    t("pb") { P(J.str()).v.b(); "ok" }
+    t("pp") { P(J.str()).v.p; "ok" }
+    t("pq") { P(J.str()).v.q; "ok" }
+    t("pt") { P(J.str()).v.times(b) }
+    t("p1") { val z: Box<String> = P(J.str()).v.b(); "ok" }
+    t("p2") { val z: Box<String> = P(J.str()).v.p; "ok" }
+    t("p3") { box(P(J.str()).v.b()) }
+    t("loe") { val s = J.str(); s.e("") }
+    t("lon") { val s = J.str(); s.n() }
+    t("lox") { val s = J.str(); s.bx(b) }
+    t("lob") { val s = J.str(); s.b(); "ok" }
+    t("lop") { val s = J.str(); s.p; "ok" }
+    t("loq") { val s = J.str(); s.q; "ok" }
+    t("lot") { val s = J.str(); s.times(b) }
+    t("ree") { ret().e("") }
+    t("ren") { ret().n() }
+    t("rex") { ret().bx(b) }
+    t("reb") { ret().b(); "ok" }
+    t("rep") { ret().p; "ok" }
+    t("req") { ret().q; "ok" }
+    t("ret") { ret().times(b) }
+    t("re1") { val z: Box<String> = ret().b(); "ok" }
+    t("re2") { val z: Box<String> = ret().p; "ok" }
+    t("re3") { box(ret().b()) }
+    t("me") { listOf(J.str()).map { it.e("") } }
+    t("mn") { listOf(J.str()).map { it.n() } }
+    t("mx") { listOf(J.str()).map { it.bx(b) } }
+    t("mb") { listOf(J.str()).map { it.b() }; "ok" }
+    t("mp") { listOf(J.str()).map { it.p }; "ok" }
+    t("mq") { listOf(J.str()).map { it.q }; "ok" }
+    t("mt") { listOf(J.str()).map { it.times(b) } }
+    t("fe") { (J.str().let { fun() = it.e("") })() }
+    t("fn") { (J.str().let { fun() = it.n() })() }
+    t("fx") { (J.str().let { fun() = it.bx(b) })() }
+    t("fb") { (J.str().let { fun() = it.b() })(); "ok" }
+    t("fp") { (J.str().let { fun() = it.p })(); "ok" }
+    t("fq") { (J.str().let { fun() = it.q })(); "ok" }
+    t("ft") { (J.str().let { fun() = it.times(b) })() }
+    t("foe") { for (s in listOf(J.str())) println(s.e("")); "ok" }
+    t("fox") { for (s in listOf(J.str())) println(s.bx(b)); "ok" }
+    t("dse") { val (s, u) = Pair(J.str(), 1); s.e("") }
+    t("dsx") { val (s, u) = Pair(J.str(), 1); s.bx(b) }
+    t("whe") { when (val s = J.str()) { else -> s.e("") } }
+    t("wte") { val s: String; s = J.str(); s.e("") }
+    t("vae") { var s = J.str(); s.e("") }
+    t("vbe") { var s = "a"; s = J.str().let { it }; s.e("") }
+    t("ele") { (J.str() ?: "a").e("") }
+    t("nne") { J.str()!!.e("") }
+    t("sae") { J.str().let { x -> x.same() }; "ok" }
+    t("sat") { val z: String = J.str().let { x -> x.same() }; "ok" }
+    t("sac") { J.str().same().e("") }
+    t("sad") { J.str().same(); "ok" }
+    t("pbe") { J.str().let { it.pb(b) }; "ok" }
+    t("pbn") { J.str().let { it.pb(Box()) }; "ok" }
+    t("foo") { J.str().let { it.fx { y -> } } }
+    t("fop") { J.str().let { it.fr { "" } } }
+    t("foq") { J.str().fr { "" } }
+    t("arr") { J.str().let { it.ar(arrayOf("")) } }
+}

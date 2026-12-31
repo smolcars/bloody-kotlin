@@ -309,6 +309,96 @@ annotation class Suppress(vararg val names: String)
 @Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
 // FILE: Main.kt
 @Suppress("EXPECTED_PRIVATE_DECLARATION") private actual fun f(): Int = 1
+// CASE: a class of the platform called Suppress
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+// FILE: Main.kt
+class Suppress
+private actual fun f(): Int = 1
+// CASE: a class of the platform called Suppress and a missing actual
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@Suppress("EXPECTED_PRIVATE_DECLARATION") private expect fun f(): Int
+expect fun other()
+// FILE: Main.kt
+class Suppress
+private actual fun f(): Int = 1
+// CASE: beside an error of the JVM backend
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+private expect fun f(): Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+fun g(x: List<Int>) {}
+fun g(x: List<String>) {}
+// CASE: another common error and a missing actual
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+private expect fun f(): Int
+expect fun other()
+// FILE: Main.kt
+private actual fun f(): Int = 1
+// CASE: suppressed by a constant through many others
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+const val K0 = "EXPECTED_PRIVATE_DECLARATION"
+const val K1 = K0
+const val K2 = K1
+const val K3 = K2
+const val K4 = K3
+const val K5 = K4
+const val K6 = K5
+const val K7 = K6
+const val K8 = K7
+const val K9 = K8
+const val K10 = K9
+const val K11 = K10
+const val K12 = K11
+const val K13 = K12
+const val K14 = K13
+const val K15 = K14
+const val K16 = K15
+const val K17 = K16
+const val K18 = K17
+const val K19 = K18
+const val K20 = K19
+const val K21 = K20
+const val K22 = K21
+const val K23 = K22
+const val K24 = K23
+const val K25 = K24
+const val K26 = K25
+const val K27 = K26
+const val K28 = K27
+const val K29 = K28
+const val K30 = K29
+const val K31 = K30
+const val K32 = K31
+const val K33 = K32
+@Suppress(K33) private expect fun f(): Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+// CASE: suppressed by a name with a dotless i
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+@Suppress("expected_prıvate_declaration") private expect fun f(): Int
+@Suppress("EXPECTED_PRİVATE_DECLARATION") private expect fun g(): Int
+// FILE: Main.kt
+private actual fun f(): Int = 1
+private actual fun g(): Int = 1
+// CASE: a typealias in an enum entry
+// NAMES: -Xlocal-type-aliases -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// ONLY JETBRAINS: common.kt:1:23: EXPECTED_ENUM_ENTRY_WITH_BODY
+// FILE: common.kt
+expect enum class E { A { private typealias X = String } }
+// FILE: Main.kt
+actual enum class E { A }
+// CASE: a typealias of Suppress called OptIn
+// NAMES:
+// FILE: Main.kt
+typealias OptIn = kotlin.Suppress
+@OptIn fun f() {}
 // CASE: private and allowed
 // OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

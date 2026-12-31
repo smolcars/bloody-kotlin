@@ -11,6 +11,10 @@ import l.J
 class P { fun Int.me() = "me$this" }
 fun t(n: String, f: () -> Any?) = println("$n " + try { f() } catch (e: Throwable) { e.javaClass.simpleName })
 fun N.ext() = "ext"
+@JvmInline value class L(val s: String) { inline fun Int.me() = "me$this"; inline operator fun Int.plus(o: String) = "plus$this"; inline val Int.pr get() = "pr$this" }
+@JvmInline value class LI(val s: Int) { inline fun Int.me() = "me$this" }
+fun ran(): Int { println("ran"); return 1 }
+fun none(): Int? { println("none"); return null }
 interface W { fun Int.wi() = "wi$this" }
 @JvmInline value class NW(val s: String) : W { fun Int.me() = "me$this"; operator fun Int.plus(o: NW) = "plus$this"; operator fun Int.invoke() = "call$this"; operator fun Int.get(i: Int) = "get$this" }
 fun main() {
@@ -37,5 +41,7 @@ fun main() {
   t("21") { val n = J.nul<NW>(); with(n) { val i = 1; i() } }
   t("22") { val n = J.nul<NW>(); with(n) { 1[2] } }
   t("23") { with(NW("a")) { 1.wi() + 1.me() + (1 + NW("a")) + 1[2] } }
+  // The check comes before the receiver of an inline extension.
+  t("25") { with(J.nul<L>()) { ran().me() } }; t("26") { with(J.nul<L>()) { ran() + "a" } }; t("27") { with(J.nul<L>()) { ran().pr } }; t("28") { with(J.nul<LI>()) { ran().me() } }; t("29") { with(J.nul<L>()) { none()?.me() } }; t("30") { with(L("a")) { ran().me() } }
   t("24") { val n: N? = null; with(n) { if (this != null) 1.me() else "null" } }
 }

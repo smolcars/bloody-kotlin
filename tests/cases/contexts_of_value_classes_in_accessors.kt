@@ -90,6 +90,22 @@ fun made() { context(Result.success("r")) { for (r in listOf(OfAbstractR(), ByR(
 fun made2() { context(Result.success("m")) { val a: AbstractP = OfAbstractP(); a.p = "1"; println(a.p); val d: DefaultP = ByP(OfDefaultP()); d.p = "2"; println(d.p); gw(d, Result.success("w"), "3")
   val g: AbstractG = OfAbstractG(); println(g.p); println((g as G<Result<String>>).p); println((g as H<Result<String>>).p)
   for (v in listOf(OfVarOfVal(), ByVarOfVal(OfVarOfVal()))) { v.p = "4"; println(v.p); println((v as H<Result<String>>).p) } } }
-fun more() { made(); context(Result.success("l")) { val l = LR(); l.p = "1"; println(l.p); val s = SubLR(); s.p = "2"; println(s.p); println((GLR() as G<Result<String>>).p) }
+// The overridden accessor takes a box because of what it overrides itself.
+interface C1<T> { context(t: T) val p: Any; context(t: T) fun f(): Any }
+interface C2 : C1<Result<String>> { context(t: Result<String>) override val p: Any; context(t: Result<String>) override fun f(): Any }
+class C3 : C2 { context(t: Result<String>) override val p: String get() = t.getOrThrow(); context(t: Result<String>) override fun f(): String = t.getOrThrow() }
+open class C4 { context(t: Result<String>) val p: String get() = "4" + t.getOrThrow(); context(t: Result<String>) fun f(): String = "4" + t.getOrThrow() }
+class C5 : C4(), C2
+interface D1<T> { context(t: T) val p: Any }
+abstract class D2 : D1<V> { context(t: V) abstract override val p: Any }
+class D3 : D2() { context(t: V) override val p: String get() = "d${t.v}" }
+// One overridden member takes the box and the other the value, so the bridge of one of them boxes it.
+interface E1<U> { context(t: Result<String>) var p: U; context(t: Result<String>) fun f(u: U): String }
+interface E2<T> { context(t: T) var p: Int; context(t: T) fun f(u: Int): String }
+class E3 : E1<Int>, E2<Result<String>> { context(t: Result<String>) override var p: Int get() = t.getOrThrow().length; set(x) { println("${t.getOrNull()}$x") }; context(t: Result<String>) override fun f(u: Int) = "${t.getOrNull()}$u" }
+fun chain() { context(Result.success("e")) { val e = E3(); e.p = 1; println("${e.p}${e.f(1)}"); val a: E1<Int> = e; a.p = 2; println("${a.p}${a.f(2)}"); val b: E2<Result<String>> = e; b.p = 3; println("${b.p}${b.f(3)}") }
+  context(Result.success("c")) { for (c in listOf<C2>(C3(), C5())) { println(c.p); println(c.f()); println((c as C1<Result<String>>).p); println((c as C1<Result<String>>).f()) } }
+  context(V("v")) { val d: D2 = D3(); println(d.p); println((d as D1<V>).p) } }
+fun more() { made(); chain(); context(Result.success("l")) { val l = LR(); l.p = "1"; println(l.p); val s = SubLR(); s.p = "2"; println(s.p); println((GLR() as G<Result<String>>).p) }
   val c = GH(); context(Result.success("hi")) { println((c as G<Result<String>>).p); println((c as H<Result<String>>).p); println(c.p); println((HasG() as G<Result<String>>).p) }
   gw(BoxedValue(), 1, V("v")); gw(BoxedContext(), V("a"), "b"); val x = XY(); (x as X<Result<String>>).p = Result.success("x"); (x as Y<Result<String>>).p = Result.success("y"); println(x.p) }

@@ -471,3 +471,51 @@ fun main() {
     println(signed.remove(7))
     println(signed.toList())
 }
+
+// CASE: below_java_class_with_element
+// FILE: JavaNumbers.java
+public class JavaNumbers extends java.util.ArrayList<kotlin.UInt> { }
+
+// FILE: Main.kt
+open class InterfaceFirst : MutableCollection<UInt>, JavaNumbers()
+open class ClassFirst : JavaNumbers(), MutableCollection<UInt>
+open class ClassAlone : JavaNumbers()
+
+class First : InterfaceFirst() {
+    override fun remove(element: UInt): Boolean { println("remove $element"); return false }
+}
+// Kotlin skips these two. Their superclasses take a `UInt!`.
+class Second : ClassFirst() {
+    override fun remove(element: UInt): Boolean { println("remove $element"); return false }
+}
+class Third : ClassAlone() {
+    override fun remove(element: UInt): Boolean { println("remove $element"); return false }
+}
+
+fun main() {
+    for (numbers in listOf<MutableCollection<UInt>>(First(), Second(), Third())) {
+        numbers.add(7u)
+        println(numbers.remove(7u))
+        println(numbers.toList())
+    }
+}
+
+// CASE: null_from_java_below_abstract_member
+// FILE: Caller.java
+public class Caller {
+    static void remove(Mid numbers) {
+        try { System.out.println(numbers.remove((Integer) null)); }
+        catch (NullPointerException e) { System.out.println("null"); }
+    }
+}
+
+// FILE: Main.kt
+abstract class Mid : MutableCollection<Int>
+class Numbers : Mid(), MutableCollection<Int> by mutableListOf(7) {
+    override fun remove(element: Int): Boolean = element > 0
+}
+
+fun main() {
+    Caller.remove(Numbers())
+    println(Numbers().remove(7))
+}

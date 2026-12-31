@@ -1,0 +1,107 @@
+/// The files with which kotlinc knows the supertypes of classes. That decides where it reports a cycle among them.
+namespace check
+
+/// kotlinc resolves the supertypes of the classes of one file after the other, ordered by path, and each time reports the cycles that
+/// it knows by then. The header of a nested class or typealias can name what is nested in the supertypes of the class around it. So
+/// for one of those, kotlinc first resolves all supertypes of the class around it, in whatever file they are:
+///
+///     open class A : B() { class Nested }   // a.kt: CYCLIC_INHERITANCE_HIERARCHY, but no error without Nested
+///     open class B : A()                    // b.kt: CYCLIC_INHERITANCE_HIERARCHY
+@derive(Copy)
+priv struct SupertypeOrder {
+    /// The checker of the file that kotlinc is at, and the path of the one before it.
+    c: check.CheckerPtr
+    before: arena.Bytes
+    known_in: arena.Table<types.ClassSymPtr, arena.Bytes>
+    resolved: arena.Table<types.ClassSymPtr, bool>
+    /// The classes with all their supertypes resolved.
+    followed: arena.Table<types.ClassSymPtr, bool>
+    aliases: arena.Table<types.AliasSymPtr, bool>
+}
+
+/// Notes the file with which kotlinc knows the supertypes of each class.
+fn order_supertypes(checkers: arena.Row<check.CheckerPtr>) needs { arena.Memory } {
+    let files = checkers.duplicate()
+    files.sort_by({ a, b => a.get().file.get().path.cmp(b.get().file.get().path) < 0 })
+    let known_in = arena.Table.new<types.ClassSymPtr, arena.Bytes>()
+    for c in files.view() {
+        for d in c.get().classes.view() { known_in.set(d.get().symbol(), c.get().file.get().path) }
+        c.get().u.update { it => it.supertypes_known_in = known_in }
+    }
+    let (resolved, followed, aliases) = (arena.Table.new<types.ClassSymPtr, bool>(), arena.Table.new<types.ClassSymPtr, bool>(), arena.Table.new<types.AliasSymPtr, bool>())
+    let before = arena.Bytes {}
+    for c in files.view() {
+        SupertypeOrder { c, before, known_in, resolved, followed, aliases }.visit(c.get().file.get().decls)
+        before = c.get().file.get().path
+    }
+}
+
+/// Resolves the supertypes of these declarations and of those nested in them, but not of the ones in the body of an enum entry.
+priv fn SupertypeOrder.visit(o: SupertypeOrder, declarations: arena.Row<syntax.Node>) needs { arena.Memory } {
+    for declaration in declarations.view() {
+        match syntax.node(declaration) {
+            .ClassDecl(d) => {
+                if d.get().enum_entry || d.get().generated { continue }
+                if d.get().sym is .Some(class) { o.resolve(class) }
+                o.visit(d.get().members)
+            }
+            .TypeAliasDecl(d) => { if d.get().sym is .Some(alias) { o.resolve_alias(alias) } }
+            _ => {}
+        }
+    }
+}
+
+/// Resolves the supertypes that a class names. The names can mean what is nested in the supertypes of the classes around it.
+priv fn SupertypeOrder.resolve(o: SupertypeOrder, class: types.ClassSymPtr) needs { arena.Memory } {
+    if class.get().external || o.resolved.get(class) { return }
+    o.resolved.set(class, true)
+    let path = o.c.get().file.get().path
+    if o.known_in.get(class).cmp(path) > 0 { o.known_in.set(class, path) }
+    if class.get().outer is .Some(outer) { o.follow(outer) }
+    let .ClassDecl(d) = syntax.node(class.get().decl) else { return }
+    for supertype in d.get().supers.view() { if o.c.get().u.get().alias_uses.find(supertype.get().type) is .Some(use) { o.resolve_alias(use.get().sym) } }
+}
+
+/// Resolves what an alias stands for, and the aliases in that.
+priv fn SupertypeOrder.resolve_alias(o: SupertypeOrder, alias: types.AliasSymPtr) needs { arena.Memory } {
+    if o.aliases.get(alias) { return }
+    o.aliases.set(alias, true)
+    if alias.get().outer is .Some(outer) { o.follow(outer) }
+    if alias.get().decl is .Some(_) { o.resolve_aliases_in(syntax.TypeAliasDeclPtr.expect(alias.get().declaration()).get().aliased_type()) }
+}
+
+priv fn SupertypeOrder.resolve_aliases_in(o: SupertypeOrder, type: syntax.TypeRefPtr) needs { arena.Memory } {
+    if o.c.get().u.get().alias_uses.find(type) is .Some(use) {
+        o.resolve_alias(use.get().sym)
+        return
+    }
+    for argument in type.arguments().view() { if argument.get().type is .Some(t) { o.resolve_aliases_in(t) } }
+    for t in type.get().params.with_all(type.get().contexts).view() { o.resolve_aliases_in(t) }
+    if type.get().recv is .Some(t) { o.resolve_aliases_in(t) }
+    if type.get().ret is .Some(t) { o.resolve_aliases_in(t) }
+}
+
+/// Resolves all supertypes of a class. In a cycle that was reported in an earlier file, those from the one that leads back on are errors.
+priv fn SupertypeOrder.follow(o: SupertypeOrder, class: types.ClassSymPtr) needs { arena.Memory } {
+    if o.followed.get(class) || class.get().external && !o.c.is_java_source(class) { return }
+    o.followed.set(class, true)
+    o.resolve(class)
+    let is_broken = o.c.inherits(class, class, .JavaSources) && !o.c.is_closed_after(class, .JavaSources, o.before)
+    for supertype in named_supertypes(class) {
+        if is_broken && o.c.leads_back(supertype, class, .JavaSources) { return }
+        o.follow(supertype)
+    }
+}
+
+/// The classes that a class of the program names as its supertypes.
+priv fn named_supertypes(class: types.ClassSymPtr) -> Vec<types.ClassSymPtr> needs { arena.Memory } {
+    let found: Vec<types.ClassSymPtr> = []
+    if class.get().external {
+        class.ensure()
+        if class.get().super is .Some(super) { found.push(super) }
+        for interface in class.get().interfaces.view() { found.push(interface) }
+    } else {
+        for t in class.get().supers.view() { if t.class is .Some(supertype) { found.push(supertype) } }
+    }
+    found
+}

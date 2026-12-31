@@ -140,6 +140,34 @@ val c1: KFunction1<Boolean, List<Int>> = ::default
 val c2: KSuspendFunction1<Boolean, List<Int>> = ::plain
 fun c3(): KFunction1<Boolean, List<Int>> = ::elements
 
+// CASE: arrays for a vararg of a reference that doesn't fit
+// NAMES:
+import kotlin.reflect.*
+fun first(vararg x: Int, y: String = "") = 1
+fun last(x: Int, vararg y: String) = 1
+fun default(x: Int, y: String = "") = 1
+suspend fun later(x: Int, y: String = "") = 1
+fun twice(f: KFunction2<IntArray, IntArray, Unit>) = println(f)
+fun named(f: KFunction2<IntArray, Boolean, Int>) = println(f)
+fun more(f: KFunction3<Boolean, Array<String>, Int, Int>) = println(f)
+fun one(f: KFunction1<Boolean, Int>) = println(f)
+fun <T> arrays(f: KFunction2<Boolean, Array<T>, Int>) = println(f)
+fun <T> any(f: KFunction2<Boolean, T, Int>) = println(f)
+fun <T> nullable(f: KFunction2<Boolean, T?, Int>) = println(f)
+fun <T> given(f: KFunction2<Boolean, T, Int>, x: T) = println(f)
+fun main() {
+    twice(::first)
+    named(::first)
+    more(::last)
+    arrays(::last)
+    any(::last)
+    nullable(::last)
+    given(::last, "")
+    given(::last, arrayOf(""))
+    given(::default, arrayOf(""))
+    one(::later)
+}
+
 // CASE: references that fit without being adapted, and function types that adapt them
 import kotlin.reflect.*
 fun default(b: Int, c: Int = 1) = listOf(b + c)

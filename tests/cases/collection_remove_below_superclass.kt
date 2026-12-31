@@ -519,3 +519,41 @@ fun main() {
     Caller.remove(Numbers())
     println(Numbers().remove(7))
 }
+
+// CASE: null_below_java_class_that_throws
+open class Mid : java.util.TreeSet<Int>()
+class Numbers : Mid() {
+    override fun remove(element: Int): Boolean = element > 0
+}
+
+@Suppress("UNCHECKED_CAST")
+fun main() {
+    val numbers = Numbers() as MutableCollection<Any?>
+    numbers.add(7)
+    try { println(numbers.remove(null)) } catch (e: NullPointerException) { println("null") }
+    println(numbers.remove(7))
+    println(numbers)
+}
+
+// CASE: null_below_library_class_that_throws
+// KNOWN BUG: ours then jetbrains: the null got lost
+// KNOWN BUG: ours then ours: the null got lost
+// FILE: lib/Mid.kt
+package lib
+
+open class Mid : java.util.TreeSet<UInt>()
+
+// FILE: Main.kt
+class Numbers : lib.Mid() {
+    override fun remove(element: UInt): Boolean = element > 0u
+}
+
+@Suppress("UNCHECKED_CAST")
+fun main() {
+    val numbers = Numbers() as MutableCollection<Any?>
+    numbers.add(7u)
+    val result = try { numbers.remove(null) } catch (e: NullPointerException) { "null" }
+    check(result == "null") { "the null got lost" }
+    println(numbers.remove(7u))
+    println(numbers)
+}

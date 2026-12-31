@@ -175,7 +175,7 @@ class K
 class N
 expect class Raw() { fun <T> f(x: List<*>): String }
 expect class Bound() { fun <T : Number> f(x: T): String }
-expect class Outer<K>() { inner class C() { fun <T> f(x: K, y: T): String } }
+expect class Outer<K> { inner class C() { fun <T> f(x: K, y: T): String } }
 open class Parent { class N }
 expect class Nested() : Parent { fun <T> f(x: N, y: T): String }
 // FILE: other.kt
@@ -201,6 +201,41 @@ open class D : B() { fun <U> f(x: String, y: U): kotlin.String = "own" }
 actual class Text : D()
 // FILE: J.java
 public class J { public <T> String f(java.util.List x) { return "raw"; } }
+// CASE: overloads that only their bounds tell apart
+// OPTIONS: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class First() {
+    fun <T : Number> f(x: T): String
+    fun <U : CharSequence> f(x: U): String
+}
+expect class Last() {
+    fun <U : CharSequence> f(x: U): String
+    fun <T : Number> f(x: T): String
+}
+expect class Property() {
+    val <T : Number> T.p: String
+    val <U : CharSequence> U.p: String
+}
+fun common() = First().f(1) + First().f("") + Last().f(1) + Last().f("") + with(Property()) { 1.p + "".p }
+// FILE: Main.kt
+open class B {
+    fun <U : CharSequence> f(x: U): String = "text"
+    val <U : CharSequence> U.p: String get() = "text"
+}
+actual class First : B() { actual fun <T : Number> f(x: T): String = "number" }
+actual class Last : B() { actual fun <T : Number> f(x: T): String = "number" }
+actual class Property : B() { actual val <T : Number> T.p: String get() = "number" }
+fun main() = println(common())
+// CASE: other names than those of all overloads
+// NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
+// FILE: common.kt
+expect class C {
+    fun <T : Number> f(x: T)
+    fun <U : CharSequence> f(x: U)
+}
+// FILE: Main.kt
+open class B { fun <U : CharSequence> f(x: U) {} }
+actual class C : B() { actual fun <V : Number> f(x: V) {} }
 // CASE: a missing constructor
 // NAMES: -Xmulti-platform -Xexpect-actual-classes -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/common.kt,jvm:$SRC/Main.kt
 // FILE: common.kt

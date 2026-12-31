@@ -68,6 +68,14 @@ fun f1(s: Size) {
   val h: (Size) -> String = { "57=${it as Any}" }; p(obj(s, h)); p(cr { obj(s) { "58=${it as Any}" } }); p(inl { obj(s) { "59=${it as Any}" } })
   p(cr { val z = { val f: (Size) -> String = { "37=${it as Any}" }; f(s) }; z() })
 }
+// A `Result` stays in its box, unless the other types give the method of the `fun interface` another name or descriptor.
+fun interface Two<T, U> { fun go(t: T, u: U): String }
+fun interface Of1<T, R> { fun go(t: T): R }
+fun f2(r: Result<String>) {
+  p(cr { Act<Result<String>> { "64=${it as Any}" }.go(r) }); p(crl { Act<Result<String>> { "65=${it as Any}" }.go(r) }); p(cr { val f: (Result<String>) -> String = { "66=${it as Any}" }; f(r) })
+  p(cr { Two<Result<String>, Int> { a, b -> "67=${a as Any}$b" }.go(r, 1) }); p(cr { Two<Result<String>, Any> { a, b -> "68=${a as Any}$b" }.go(r, 1) }); p(cr { Two<Result<String>, Name> { a, b -> "69=${a as Any}${b as Any}" }.go(r, Name("n")) })
+  p(cr { Of1<Result<String>, String> { "70=${it as Any}" }.go(r) }); p(cr { Of1<Result<String>, Any> { "71=${it as Any}" }.go(r).toString() }); p(cr { Of1<Result<String>, Unit> { p("72=${it as Any}") }.go(r); "" }); p(cr { Of1<Result<String>, Result<String>> { p("73=${it as Any}"); it }.go(r).toString() })
+}
 class H(val s: Size) { val a = cr { val f: (Size) -> String = { "38=${it as Any}" }; f(s) }; val b by lazy { cr { val f: (Size) -> String = { "39=${it as Any}" }; f(s) } } }
 val top = cr { val f: (Size) -> String = { "40=${it as Any}" }; f(Size(1.0)) }
 val get get() = cr { val f: (Size) -> String = { "41=${it as Any}" }; f(Size(1.0)) }
@@ -75,7 +83,7 @@ fun <T : Size> bt(x: T) = cr { object { fun r(): String { val f: (T) -> String =
 fun <T : Size> bu(x: T) = cr { val f: (T) -> String = { "43=$it" }; f(x) }
 fun <T : Name> bn(x: T) = cr { val f: (T) -> String = { "44=$it" }; f(x) }
 fun arg(s: String = cr { val f: (Size) -> String = { "45=${it as Any}" }; f(Size(1.0)) }) = s
-fun main() { f1(Size(1.0)); p(H(Size(1.0)).a); p(H(Size(1.0)).b); p(top); p(get); p(bt(Size(1.0))); p(bu(Size(1.0))); p(bn(Name("n"))); p(arg())
+fun main() { f1(Size(1.0)); f2(Result.success("r")); p(H(Size(1.0)).a); p(H(Size(1.0)).b); p(top); p(get); p(bt(Size(1.0))); p(bu(Size(1.0))); p(bn(Name("n"))); p(arg())
   suspend { val s = Of(Size(1.0), Size(2.0))
     s.to { x -> val g: (Size) -> String = { "46=${it as Any}" }; g(x) }.each(::println)
     s.to { x -> object { fun r(): String { val g: (Size) -> String = { "47=${it as Any}" }; return g(x) } }.r() }.each(::println)

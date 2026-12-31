@@ -316,3 +316,18 @@ class M : I, J, K
 import lib.*
 fun f(a: J) { var w by a::p; w = 5 }
 fun main() { f(M()) }
+// CASE: a nullable receiver cannot make a hidden setter available
+// NAMES:
+open class P
+class R : P()
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var R.x: Int get() = 1; set(v) {}
+var P.y: Int get() = 2; set(v) {}
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var R.y: Int get() = 3; set(v) {}
+fun f(n: R?) {
+    n.x = 1
+    n?.x = 2
+    n.y = 3
+    n?.y = 4
+}

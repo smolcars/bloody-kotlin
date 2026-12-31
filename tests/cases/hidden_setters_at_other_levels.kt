@@ -81,3 +81,24 @@ var P.x: Int get() = 1; set(v) {}
 @Experimental @set:Deprecated("", level = DeprecationLevel.HIDDEN)
 var R.x: Int get() = 2; set(v) {}
 fun main() { val r = R(); r.x = r.x; with(r) { x = x } }
+// CASE: an update checks the property even when both accessors only warn
+// NAMES:
+open class A {
+    @Deprecated("property", level = DeprecationLevel.ERROR)
+    @get:Deprecated("read") @set:Deprecated("write")
+    var b = 1
+}
+class B : A()
+fun main() {
+    val a = A()
+    a.b++
+    a.b += 1
+    with(a) { b += 1 }
+    B().b++
+}
+// CASE: an update of a top-level property checks its own level
+// NAMES:
+@Deprecated("property", level = DeprecationLevel.ERROR)
+@get:Deprecated("read") @set:Deprecated("write")
+var b = 1
+fun main() { b++; b += 1 }

@@ -89,3 +89,48 @@ class R
 package api
 var R.x: Int get() = 3; set(v) { println(v) }
 fun main() { R().x = 4; with(R()) { x = 5 }; println(R().x) }
+// CASE: explicit imports with indistinguishable function values
+// UNSUPPORTED: invoking one of several extension properties with values of one type is not supported
+// FILE: lib/Lib.kt
+package api
+open class P
+class R : P()
+val R.x: () -> Int get() = { 2 }
+// FILE: Other.kt
+package other
+import api.P
+val P.x: () -> Int get() = { 3 }
+// FILE: Main.kt
+import api.R
+import other.x
+import api.x
+fun main() { println(R().x()) }
+// CASE: two aliases with indistinguishable function values
+// UNSUPPORTED: invoking one of several extension properties with values of one type is not supported
+// FILE: lib/Lib.kt
+package api
+open class P
+class R : P()
+val P.a: () -> Int get() = { 2 }
+// FILE: Other.kt
+package other
+import api.R
+val R.b: () -> Int get() = { 3 }
+// FILE: Main.kt
+import api.R
+import other.b as x
+import api.a as x
+fun main() { println(R().x()) }
+// CASE: a call through one alias in a split package
+// FILE: lib/Lib.kt
+package api
+open class P
+class R : P()
+val R.x: () -> Int get() = { 2 }
+// FILE: Other.kt
+package api
+val P.x: () -> Int get() = { 3 }
+// FILE: Main.kt
+import api.R
+import api.x as f
+fun main() { with(R()) { println(f()) }; println(R().f.invoke()) }

@@ -355,3 +355,87 @@ actual fun f() = "str"
 @file:Suppress("ACTUAL_WITHOUT_EXPECT")
 expect fun <T> f(v:T): T
 actual fun <U> f(v:U): U = v
+// CASE: a common overload with a differently qualified bound
+// OPTIONS: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+class A { interface Bound }
+class B { interface Bound }
+expect val <T : A.Bound> T.x: Int
+val <T : B.Bound> T.x: Int get() = 1
+// FILE: Main.kt
+actual val <T : A.Bound> T.x: Int get() = 2
+fun main() = println("ok")
+// CASE: a common overload with the opposite projection
+// OPTIONS: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+interface Box<T>
+expect val <T : Box<out Number>> T.x: Int
+val <T : Box<in Number>> T.x: Int get() = 1
+// FILE: Main.kt
+actual val <T : Box<out Number>> T.x: Int get() = 2
+fun main() = println("ok")
+// CASE: qualified bounds across explicit fragments
+// OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+class A { interface Bound }
+class B { interface Bound }
+expect val <T : A.Bound> T.x: Int
+val <T : B.Bound> T.x: Int get() = 1
+// FILE: Main.kt
+actual val <T : A.Bound> T.x: Int get() = 2
+fun main() = println("ok")
+// CASE: projected bounds across explicit fragments
+// OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+interface Box<T>
+expect val <T : Box<out Number>> T.x: Int
+val <T : Box<in Number>> T.x: Int get() = 1
+// FILE: Main.kt
+actual val <T : Box<out Number>> T.x: Int get() = 2
+fun main() = println("ok")
+// CASE: distinct nested bounds in one module
+// NAMES: -Xmulti-platform
+class A { interface Bound }
+class B { interface Bound }
+expect val <T : A.Bound> T.x: Int
+actual val <T : B.Bound> T.x: Int get() = 1
+// CASE: opposite projections in one module
+// NAMES: -Xmulti-platform
+interface Box<T>
+expect val <T : Box<out Number>> T.x: Int
+actual val <T : Box<in Number>> T.x: Int get() = 1
+// CASE: the same nested bound and projection in one module
+// NAMES: -Xmulti-platform
+class A { interface Bound }
+interface Box<T>
+expect val <T : Box<out A.Bound>> T.x: Int
+actual val <U : Box<out A.Bound>> U.x: Int get() = 2
+// CASE: select a getter by the qualified receiver bound
+// OPTIONS: -Xmulti-platform -Xcommon-sources=$SRC/A.kt
+// FILE: A.kt
+class A { interface Bound }
+class B { interface Bound }
+expect val <T : A.Bound> T.x: Int
+val <T : B.Bound> T.x: Int get() = 1
+// FILE: Main.kt
+actual val <T : A.Bound> T.x: Int get() = 2
+class First : A.Bound
+class Second : B.Bound
+fun main() {
+    println(First().x)
+    println(Second().x)
+}
+// CASE: select a getter by the projection in its receiver bound
+// OPTIONS: -Xmulti-platform -Xfragments=common,jvm -Xfragment-refines=jvm:common -Xfragment-sources=common:$SRC/A.kt,jvm:$SRC/Main.kt
+// FILE: A.kt
+interface Box<T>
+expect val <T : Box<out Number>> T.x: Int
+val <T : Box<in Number>> T.x: Int get() = 1
+// FILE: Main.kt
+actual val <T : Box<out Number>> T.x: Int get() = 2
+class First : Box<Int>
+class Second : Box<Any>
+fun main() {
+    println(First().x)
+    println(Second().x)
+}

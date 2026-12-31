@@ -134,3 +134,52 @@ operator fun Log.get(x: Int) = "ext $x"
 fun plus(x: Int?) = run outer@{ println(Log() + (x ?: return@outer "ok")); "done" }
 fun get(x: Int?) = run outer@{ println(Log()[x ?: return@outer "ok"]); "done" }
 fun main() { println(plus(null)); println(plus(3)); println(get(null)); println(get(3)) }
+
+// CASE: a bound reference in a lambda
+class X { fun each(k: String, v: Int) { println(k+v) } }
+fun main() { run { mapOf("a" to 1).forEach(X()::each) } }
+
+// CASE: overloads, members and properties whose types arguments ask for
+class Log { fun show(x: String, y: Any = 1) = "member $x" }
+fun Log.show(x: Int, y: Any = 1) = "ext $x ${y.javaClass.name}"
+fun start(b: Boolean) = Log().show(if (b) start(1) else 0, object {})
+fun start(x: Int) = (object { fun go() = x + 3 }).go()
+fun start(x: Long) = (object { fun go() = object { fun again() = x.toInt() + 4 } }).go().again()
+class K {
+    fun a() = Log().show(b, "")
+    val b = run { class L { fun go() = object { val v = 5 }.v }; L().go() }
+    val c by lazy { listOf(1).map { it + object { val v = 5 }.v }.first() }
+}
+fun main() {
+    println(start(true).substringBefore("Main")); println(start(1)); println(start(2L))
+    println(K().a().substringBefore("Main")); println(Log().show(K().c).substringBefore("java"))
+    val o = object {
+        fun a() = Log().show(b(), object {})
+        fun b() = (object { fun go() = 6 }).go()
+        fun c() = Log().show(d.first(), 1)
+        val d = listOf(1).map { object { val v = it + 7 }.v }
+    }
+    println(o.a().substringBefore("Main")); println(o.b()); println(o.c())
+}
+
+// CASE: a class in an argument whose members ask for each other's types
+class Log { fun show(x: String) = "member $x" }
+fun Log.show(x: Any) = "ext $x"
+fun f(x: Int?) = run<String> {
+    Log().show(object {
+        val p = q() + 1
+        fun q() = (object { fun go() = r() }).go()
+        fun r() = run { class A { val v = x ?: 0 }; A().v }
+        override fun toString() = "$p ${q()} ${r()}"
+    })
+}
+fun main() { println(f(null)); println(f(3)) }
+
+// CASE: nested calls that ask for types
+class Log { fun show(x: String) = 0; fun other(x: String) = 0 }
+fun Log.show(x: Int) = x + 1
+fun Log.other(x: Int) = x + 2
+fun g(b: Boolean?): Int = Log().show(Log().other(if (b ?: return -1) v() else Log().show(w)))
+fun v() = Log().show((object { fun go() = w }).go())
+val w = Log().other({ listOf(1).map { object { val a = it }.a }.first() }())
+fun main() { println(g(null)); println(g(true)); println(g(false)) }

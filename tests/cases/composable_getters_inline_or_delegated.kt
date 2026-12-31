@@ -45,6 +45,17 @@ inline val number: Int @Composable get() { show("number"); return hidden }
 @Composable inline fun Inlined() { show("inline function") }
 @get:NonRestartableComposable @get:Composable inline val annotated: Unit get() { show("annotated") }
 @get:ExplicitGroupsComposable @get:Composable inline val explicit: Unit get() { show("explicit") }
+// One that only reads has no group for an early return either, which is so for functions too.
+@get:ReadOnlyComposable @get:Composable inline val readOnlyEarly: Unit get() { if (hidden == 1) return; show("read-only early") }
+inline val readOnlyEarlyBefore: Unit @ReadOnlyComposable @Composable get() { if (hidden == 1) return; show("read-only early before get") }
+@get:ReadOnlyComposable @get:Composable inline val String.readOnlyEarlyExtension: Unit get() { if (hidden == 1) return; show("read-only early extension") }
+@get:ReadOnlyComposable @get:Composable val readOnlyNumber: Int get() { if (hidden == 1) return 5; return 6 }
+@get:ReadOnlyComposable @get:Composable val readOnlyRestarting: Unit get() { if (hidden == 1) return; show("read-only restarting") }
+@get:ReadOnlyComposable @get:Composable inline val readOnlyShrinking: Unit get() { if (hidden == 5) return; for (i in hidden..1) println(readOnlyFunction(i)) }
+@ReadOnlyComposable @Composable fun readOnlyFunction(k: Int): Int { if (k == 1) return 5; return 6 }
+@ReadOnlyComposable @NonRestartableComposable @Composable fun ReadOnlyStill() { if (hidden == 1) return; show("read-only still") }
+@ReadOnlyComposable @Composable inline fun ReadOnlyInlined() { if (hidden == 1) return; show("read-only inline function") }
+@ReadOnlyComposable @NonRestartableComposable @Composable fun ReadOnlyShrinking() { if (hidden == 5) return; for (i in hidden..1) println(readOnlyFunction(i)) }
 private inline val hiddenFromOthers: Unit @Composable get() { show("private") }
 
 class Member(val n: Int) {
@@ -55,6 +66,7 @@ class Member(val n: Int) {
     companion object { inline val inCompanion: Unit @Composable get() { show("companion") } }
 }
 open class Open(val n: Int) { inline val at: Unit @Composable get() { show("in open") } }
+open class OpenReadOnly(val n: Int) { @get:ReadOnlyComposable @get:Composable open val early: Unit get() { if (hidden == 1) return; show("read-only open") } }
 interface WithPrivate { private inline val own: Unit @Composable get() { show("private of an interface") }; @Composable fun Call() { own } }
 class CallingPrivate(val n: Int) : WithPrivate
 object Single { inline val at: Unit @Composable get() { show("object") } }
@@ -159,6 +171,15 @@ val parts: List<Pair<String, @Composable (Int) -> Unit>> = listOf(
     "annotated" to { n -> println(n); annotated },
     "explicit" to { n -> println(n); explicit },
     "hiddenFromOthers" to { n -> println(n); hiddenFromOthers },
+    "readOnlyEarly" to { n -> println(n); readOnlyEarly },
+    "readOnlyEarlyBefore" to { n -> println(n); readOnlyEarlyBefore },
+    "'s'.readOnlyEarlyExtension" to { n -> println(n); "s".readOnlyEarlyExtension },
+    "println(readOnlyNumber)" to { n -> println(n); println(readOnlyNumber) },
+    "readOnlyRestarting" to { n -> println(n); readOnlyRestarting },
+    "println(readOnlyFunction(n))" to { n -> println(n); println(readOnlyFunction(n)) },
+    "ReadOnlyStill()" to { n -> println(n); ReadOnlyStill() },
+    "ReadOnlyInlined()" to { n -> println(n); ReadOnlyInlined() },
+    "OpenReadOnly(n).early" to { n -> println(n); OpenReadOnly(n).early },
     "println(inlined)" to { n -> println(n); println(inlined) },
     "Member(n).at" to { n -> println(n); Member(n).at },
     "Member(n).getter" to { n -> println(n); Member(n).getter },
@@ -220,7 +241,10 @@ val parts: List<Pair<String, @Composable (Int) -> Unit>> = listOf(
     "LibraryMember(n).delegated" to { n -> println(n); LibraryMember(n).delegated },
     "LibraryMember(n).delegatedPlainly" to { n -> println(n); LibraryMember(n).delegatedPlainly },
     "libraryEarly" to { n -> println(n); libraryEarly },
+    "libraryReadOnlyEarly" to { n -> println(n); libraryReadOnlyEarly },
     "shrinking" to { n -> shrinking; Remembering(90 + n) },
+    "readOnlyShrinking" to { n -> readOnlyShrinking; Remembering(90 + n) },
+    "ReadOnlyShrinking()" to { n -> ReadOnlyShrinking(); Remembering(90 + n) },
     "listOf(1).reifiedShrinking" to { n -> listOf(1).reifiedShrinking; Remembering(90 + n) },
     "delegatedLooping" to { n -> delegatedLooping; Remembering(90 + n) },
     "libraryShrinking" to { n -> libraryShrinking; Remembering(90 + n) },
@@ -280,6 +304,7 @@ inline val libraryInlined: Unit @Composable get() { println("library inlined $li
 val libraryInlineGetter: Unit @Composable inline get() { println("library inline getter $libraryHidden") }
 inline val String.libraryExtension: Unit @Composable get() { println("library extension $libraryHidden") }
 inline val libraryEarly: Unit @Composable get() { if (libraryHidden == 1) return; println("library early") }
+@get:ReadOnlyComposable @get:Composable inline val libraryReadOnlyEarly: Unit get() { if (libraryHidden == 1) return; println("library read-only early") }
 inline val libraryShrinking: Unit @Composable get() { for (i in libraryHidden..1) println("$i remembers ${remember { i }}") }
 @get:Composable val libraryDelegated: Unit by LibraryDelegate("library delegate")
 @get:Composable val libraryDelegatedPlainly: Unit by LibraryPlainly("library plain delegate")

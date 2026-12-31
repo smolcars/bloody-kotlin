@@ -219,6 +219,16 @@ open class OverloadedObject : Overloaded {
 }
 class ByOverloaded(x: Overloaded) : Overloaded by x
 
+interface JvmNamed {
+    @Suppress("INAPPLICABLE_JVM_NAME") @get:JvmName("grab") @get:NonRestartableComposable @get:Composable val got: Unit
+    @Suppress("INAPPLICABLE_JVM_NAME") @get:JvmName("take") @get:Composable val plain: Unit
+}
+open class JvmNamedObject : JvmNamed {
+    @Suppress("INAPPLICABLE_JVM_NAME") @get:JvmName("grab") override val got: Unit @Composable get() { show("grab") }
+    @Suppress("INAPPLICABLE_JVM_NAME") @get:JvmName("take") override val plain: Unit @Composable get() { show("take") }
+}
+class ByJvmNamed(x: JvmNamed) : JvmNamed by x
+
 interface Generic<T> { @NonRestartableComposable @Composable fun Show(k: T): Unit; @get:NonRestartableComposable @get:Composable val got: T; @Composable fun Rest(k: T) }
 open class GenericObject : Generic<Unit> { @Composable override fun Show(k: Unit) { show("generic") }; override val got: Unit @Composable get() { show("generic getter") }; @Composable override fun Rest(k: Unit) { show("generic rest") } }
 class ByGeneric(x: Generic<Unit>) : Generic<Unit> by x
@@ -246,6 +256,52 @@ val expressionPlain = object : Plain by PlainObject() {}
 class Outer { class Nested(x: Marked) : Marked by x; companion object : Marked by MarkedObject() }
 class Overriding(x: Marked) : Marked by x { @Composable override fun Show(k: Int) { show("overriding $k") } }
 
+// The other supertypes of the class count too, in the order in which it names them, but none that declares the member less visible.
+abstract class PlainClass {
+    @Composable abstract fun Show(k: Int)
+    @get:Composable abstract val got: Unit
+    @Composable abstract fun String.Ext(k: Int)
+    @get:Composable abstract val String.ext: Unit
+}
+abstract class MarkedClass {
+    @NonRestartableComposable @Composable abstract fun Show(k: Int)
+    @get:NonRestartableComposable @get:Composable abstract val got: Unit
+    @NonRestartableComposable @Composable abstract fun String.Ext(k: Int)
+    @get:NonRestartableComposable @get:Composable abstract val String.ext: Unit
+}
+abstract class ProtectedClass {
+    @Composable protected abstract fun Show(k: Int)
+    @get:Composable protected abstract val got: Unit
+    @Composable protected abstract fun String.Ext(k: Int)
+    @get:Composable protected abstract val String.ext: Unit
+}
+abstract class InternalClass {
+    @Composable internal abstract fun Show(k: Int)
+    @get:Composable internal abstract val got: Unit
+    @Composable internal abstract fun String.Ext(k: Int)
+    @get:Composable internal abstract val String.ext: Unit
+}
+abstract class BelowPlain : Plain
+class PlainFirst(x: Marked) : Plain, Marked by x
+class PlainLast(x: Marked) : Marked by x, Plain
+class MarkedFirst(x: Plain) : Marked, Plain by x
+class MarkedLast(x: Plain) : Plain by x, Marked
+class PlainBelowFirst(x: Marked) : PlainBelow, Marked by x
+class PlainClassFirst(x: Marked) : PlainClass(), Marked by x
+class PlainClassLast(x: Marked) : Marked by x, PlainClass()
+class MarkedClassFirst(x: Plain) : MarkedClass(), Plain by x, Marked
+class BelowPlainFirst(x: Marked) : BelowPlain(), Marked by x
+class ProtectedFirst(x: Marked) : ProtectedClass(), Marked by x
+class InternalFirst(x: Marked) : InternalClass(), Marked by x
+class DelegatingFirst(x: Marked) : OpenByPlain(PlainObject()), Marked by x
+class LibraryPlainFirst(x: Marked) : LibraryPlain, Marked by x
+val ordered: List<Pair<String, Marked>> = listOf(
+    "PlainFirst" to PlainFirst(MarkedObject()), "PlainLast" to PlainLast(MarkedObject()), "MarkedFirst" to MarkedFirst(PlainObject()), "MarkedLast" to MarkedLast(PlainObject()),
+    "PlainBelowFirst" to PlainBelowFirst(MarkedObject()), "PlainClassFirst" to PlainClassFirst(MarkedObject()), "PlainClassLast" to PlainClassLast(MarkedObject()),
+    "MarkedClassFirst" to MarkedClassFirst(PlainObject()), "BelowPlainFirst" to BelowPlainFirst(MarkedObject()), "ProtectedFirst" to ProtectedFirst(MarkedObject()),
+    "InternalFirst" to InternalFirst(MarkedObject()), "DelegatingFirst" to DelegatingFirst(MarkedObject()), "LibraryPlainFirst" to LibraryPlainFirst(MarkedObject()),
+)
+
 val byPlain = ByPlain(PlainObject())
 val byMarked = ByMarked(MarkedObject())
 val byExplicit = ByExplicit(ExplicitObject())
@@ -271,6 +327,7 @@ val byDiamondBack = ByDiamondBack(DiamondObject())
 val byLibraryFirst = ByLibraryFirst(LibraryMixedObject())
 val byLibraryLast = ByLibraryLast(LibraryMixedObject())
 val byNamed = ByNamed(NamedObject())
+val byJvmNamed = ByJvmNamed(JvmNamedObject())
 val byOverloaded = ByOverloaded(OverloadedObject())
 val byBefore = ByBefore(BeforeObject())
 val byBoth = ByBoth(object : Values2 { @Composable override fun Rest(k: Int) { show("both $k") } }, MarkedObject())
@@ -370,6 +427,8 @@ val parts: List<Pair<String, @Composable (Int) -> Unit>> = listOf(
     "Overloaded.string" to { n -> println(n); context("s") { byOverloaded.x } },
     "Overloaded.int" to { n -> println(n); context(1) { byOverloaded.x } },
     "Overloaded.char" to { n -> println(n); context('c') { byOverloaded.x } },
+    "JvmNamed.got" to { n -> println(n); byJvmNamed.got },
+    "JvmNamed.plain" to { n -> println(n); byJvmNamed.plain },
     "Before.got" to { n -> println(n); byBefore.got },
     "Before.all" to { n -> println(n); byBefore.all },
     "Before.mixed" to { n -> println(n); byBefore.mixed },
@@ -440,6 +499,14 @@ val parts: List<Pair<String, @Composable (Int) -> Unit>> = listOf(
     "Overriding.Show" to { n -> println(n); overriding.Show(1) },
     "Overriding.got" to { n -> println(n); overriding.got },
 )
+val partsOfOrdered = ordered.flatMap { (name, x) ->
+    listOf<Pair<String, @Composable (Int) -> Unit>>(
+        "$name.Show" to { n -> println(n); x.Show(1) },
+        "$name.got" to { n -> println(n); x.got },
+        "$name.Ext" to { n -> println(n); with(x) { "s".Ext(1) } },
+        "$name.ext" to { n -> println(n); with(x) { "s".ext } },
+    )
+}
 
 class Nodes : AbstractApplier<Unit>(Unit) {
     override fun insertTopDown(index: Int, instance: Unit) {}
@@ -458,7 +525,7 @@ fun shape(group: CompositionGroup): String {
 fun main() = runBlocking {
     val clock = BroadcastFrameClock()
     withContext(clock) {
-        for ((name, content) in parts) {
+        for ((name, content) in parts + partsOfOrdered) {
             on.value = 0; inner.value = 0; hidden = 0; Snapshot.sendApplyNotifications()
             val recomposer = Recomposer(coroutineContext)
             val job = launch { recomposer.runRecomposeAndApplyChanges() }

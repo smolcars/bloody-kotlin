@@ -27,7 +27,38 @@ class M { fun <U : Number, T : U> take(p: () -> Int = { 1 }, f: T? = null) = "me
 fun go(take: M.((Int) -> Int) -> String) = M().take { x: Int -> x }
 fun main() = println(go { "value" })
 
+// CASE: number
+class M { fun <T : Int> take(p: () -> Int = { 1 }, f: T) = "member" }
+fun go(take: M.((Int) -> Int) -> String) = M().take { x: Int -> x }
+fun main() = println(go { "value" })
+
 // CASE: fits
 class M { fun <U : (Int) -> Int, T : U> take(p: String = "", f: T) = "member ${f(1)}" }
 fun go(take: M.((Int) -> Int) -> String) = M().take { x: Int -> x }
 fun main() = println(go { "value" })
+
+// CASE: beside another type parameter that the expected type decides
+class M { fun <T : (Int) -> Int, U> take(f: T, g: (U) -> Unit): U? = null }
+fun go(take: M.((Int) -> Int, (Int) -> Unit) -> Int): Int? = M().take({ it }) { }
+fun main() = println(go { _, _ -> 2 })
+
+// CASE: of the class of an unknown receiver
+class M<T : () -> Int> { fun take(f: T) = 1 }
+fun go(m: M<*>, take: M<*>.(() -> Int) -> Int) = m.take { 1 }
+fun main() = println(go(M<() -> Int>()) { 2 })
+
+// CASE: of the class of a known receiver
+class M<T : Function<Int>> { fun take(p: String = "", f: T) = "member" }
+fun go(take: M<(Int, Int) -> Int>.((Int) -> Int) -> String) = M<(Int, Int) -> Int>().take { x: Int -> x }
+fun main() = println(go { "value" })
+
+// CASE: with a bound that a projected receiver gives
+class M<T : (Int, Int) -> Int> { fun <X : T> take(p: String = "", f: X) = "member" }
+fun go(m: M<*>, take: M<*>.((Int) -> Int) -> String) = m.take { x: Int -> x }
+fun main() = println(go(M<(Int, Int) -> Int>()) { "value" })
+
+// CASE: of the class of a receiver that takes functions
+class M<T> { fun take(p: String = "", f: T) = "member" }
+fun none(m: M<in (Int) -> Int>, take: M<in (Int) -> Int>.(() -> Int) -> String) = m.take { 1 }
+fun one(m: M<in (Int) -> Int>, take: M<in (Int) -> Int>.((Int) -> Int) -> String) = m.take { x: Int -> x }
+fun main() { println(none(M()) { "value" }); println(one(M()) { "value" }) }

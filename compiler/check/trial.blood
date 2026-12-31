@@ -116,29 +116,52 @@ priv const ERRORS_OF_CHOSEN: [str; 6] = [
 ]
 
 /// Whether kotlinc looks for another function after the error, which the check of `x` found.
-priv fn rules_out(error: syntax.ErrorPtr, x: syntax.Node) -> bool needs { arena.Memory } { !ERRORS_OF_CHOSEN.any({ name => error.get().name.is(name) }) && !is_about_bound(error, x) }
+priv fn CheckerPtr.rules_out(c: check.CheckerPtr, error: syntax.ErrorPtr, x: syntax.Node) -> bool needs { arena.Memory } { !ERRORS_OF_CHOSEN.any({ name => error.get().name.is(name) }) && !c.is_about_bound(error, x) }
 
 /// Whether the error is about a lambda that the call `x` passes for a type parameter with a function type as its bound, as `take { 1 }` for a `<T : (Int) -> Int> take(f: T)`. kotlinc compares them once it has chosen the function.
-priv fn is_about_bound(error: syntax.ErrorPtr, x: syntax.Node) -> bool needs { arena.Memory } {
-    passes_lambda_for(x, { lambda, t => syntax.start_pos(lambda) == error.get().pos && has_bound(t, { bound => bound.is_func() || bound.kind == .Class && check.is_kfunction(bound.class_symbol()) }) })
+priv fn CheckerPtr.is_about_bound(c: check.CheckerPtr, error: syntax.ErrorPtr, x: syntax.Node) -> bool needs { arena.Memory } {
+    c.passes_lambda_for(x, { passed => syntax.start_pos(passed.l.as_node()) == error.get().pos && passed.has_bound({ bound => is_function(bound) }) })
 }
 
-/// Whether the call `x` passes a lambda for a parameter whose declared type `takes` is true for.
-priv fn passes_lambda_for(x: syntax.Node, takes: (syntax.Node, types.Type) -> bool) -> bool needs { arena.Memory } {
+/// A lambda that a call passes for a type parameter `p` of its function or of the function's class
+@derive(Copy)
+priv struct LambdaForParameter {
+    l: syntax.LambdaPtr
+    p: types.TypeParamSymPtr
+    f: types.FunSymPtr
+    /// The type arguments of the receiver's class
+    given: arena.Table<types.TypeParamSymPtr, types.Arg>
+}
+
+/// Whether the call `x` passes a lambda for a type parameter that `takes` is true for.
+priv fn CheckerPtr.passes_lambda_for(c: check.CheckerPtr, x: syntax.Node, takes: (LambdaForParameter) -> bool) -> bool needs { arena.Memory } {
     let .Call(call) = syntax.node(x) else { return false }
     let f = call.get().sym ?? { return false }
     let callee = check.CalleePtr.new_(check.Callee { f: f, amap: check.map_args(f, call) ?? { return false }, names: call.get().names })
+    let given = if syntax.node(call.get().fun) is .Member(member) { c.member_subst(syntax.node(member.get().receiver()).type(), f.get().owner) } else { arena.Table<types.TypeParamSymPtr, types.Arg> {} }
     let args = call.get().args
-    for i in 0..args.len() { if is_idled(args.at(i)) && takes(args.at(i), callee.arg_type(i, args).flex().non_null()) { return true } }
+    for i in 0..args.len() {
+        let t = callee.arg_type(i, args).flex().non_null()
+        if is_idled(args.at(i)) && t.is_param() && takes(LambdaForParameter { l: syntax.LambdaPtr.expect(args.at(i)), p: t.param(), f, given }) { return true }
+    }
     false
 }
 
-/// Whether `t` is a type parameter with a bound that `is_it` is true for, its own or that of a type parameter that bounds it.
-priv fn has_bound(t: types.Type, is_it: (types.Type) -> bool) -> bool needs { arena.Memory } {
-    t.is_param() && t.param().get().bounds.any_match({ bound =>
+priv fn is_function(t: types.Type) -> bool needs { arena.Memory } { t.is_func() || t.kind == .Class && check.is_kfunction(t.class_symbol()) }
+
+/// Whether the call infers the type parameter, and it has a bound that `is_it` is true for. The bound may be that of a type parameter that bounds it. What a projected receiver gives, as `M<*>`, isn't known.
+priv fn LambdaForParameter.has_bound(passed: LambdaForParameter, is_it: (types.Type) -> bool) -> bool needs { arena.Memory } {
+    passed.f.get().type_params.contains(passed.p) && passed.p.get().bounds.any_match({ bound =>
         let bound = bound.flex().non_null()
-        if bound.is_param() { has_bound(bound, is_it) } else { is_it(bound) }
+        if !bound.is_param() { return is_it(bound) }
+        if passed.given.find(bound.param()) is .Some(known) { return known.variance == .Invariant && !known.t.is_param() && is_it(known.t.flex().non_null()) }
+        LambdaForParameter { p: bound.param(), ..passed }.has_bound(is_it)
     })
+}
+
+/// Whether the lambda is a `() -> Int` as it is written, and the receiver takes one with parameters: `take { 1 }` of an `M<in (Int) -> Int>`. kotlinc gives it no parameter then.
+priv fn LambdaForParameter.lacks_parameters(passed: LambdaForParameter) -> bool needs { arena.Memory } {
+    !passed.l.get().arrow && passed.given.find(passed.p) is .Some(known) && known.variance == .In && known.t.flex().is_func() && known.t.flex().args.len() > 1
 }
 
 /// The errors of `x`, which is part of a trial.
@@ -146,12 +169,12 @@ priv fn CheckerPtr.try_expression(c: check.CheckerPtr, x: syntax.Node) -> check.
     let before = c.get().diagnostics.errs.len()
     let _ = c.value(x, check.NO_WANT)
     let errors = c.get().diagnostics.errs.from(before)
-    if !errors.any_match({ e => rules_out(e, x) }) {
+    if !errors.any_match({ e => c.rules_out(e, x) }) {
         // A type argument that no value has, as the `X` of `take { a: Int, b: String -> 1 }` for a `<X> take(f: (X, X) -> Int)`, is for a function only if no other one fits.
-        if syntax.node(x) is .Call(call) && c.get().warnings.empty_intersections.has(call) { .Fails } else { .Fits }
-    } else if errors.any_match({ e => !e.get().name.is("CANNOT_INFER_PARAMETER_TYPE") && rules_out(e, x) }) {
+        if syntax.node(x) is .Call(call) && c.get().warnings.empty_intersections.has(call) || c.passes_lambda_for(x, { passed => passed.lacks_parameters() }) { .Fails } else { .Fits }
+    } else if errors.any_match({ e => !e.get().name.is("CANNOT_INFER_PARAMETER_TYPE") && c.rules_out(e, x) }) {
         .Fails
-    } else if passes_lambda_for(x, { _, t => has_bound(t, { bound => bound.kind == .Class && !check.is_kfunction(bound.class_symbol()) && !c.subtype(c.get().u.get().library.classes.functions().type(arena.Row<types.Type> {}, types.NOTHING_TYPE), bound) }) }) {
+    } else if c.passes_lambda_for(x, { passed => passed.has_bound({ bound => !is_function(bound) && !c.subtype(c.get().u.get().library.classes.functions().type(arena.Row<types.Type> {}, types.NOTHING_TYPE), bound) }) }) {
         // No function is a `T : Number`.
         .Fails
     } else {
@@ -185,7 +208,7 @@ pub fn CheckerPtr.resolves_on_trial(c: check.CheckerPtr, fs: arena.Row<types.Fun
     idle_lambdas(twin)
     let errors = c.get().diagnostics.errs.len()
     let _ = c.resolve(twin, check.method_callees(fs), want, .None)
-    !c.get().diagnostics.errs.from(errors).any_match({ e => rules_out(e, twin.as_node()) })
+    !c.get().diagnostics.errs.from(errors).any_match({ e => c.rules_out(e, twin.as_node()) })
 }
 
 /// What a trial changes, as it was before.

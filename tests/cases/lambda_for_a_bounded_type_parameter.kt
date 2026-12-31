@@ -73,3 +73,55 @@ fun main() = println(go(M()) { "value" })
 class M<T> { fun <X : T> take(p: Int = 0, f: X) = "member" }
 fun go(m: M<in Int>, take: M<in Int>.(() -> Int) -> String) = m.take { 1 }
 fun main() = println(go(M<Int>()) { "value" })
+
+// CASE: of the class of a receiver that takes references
+import kotlin.reflect.*
+fun one() = 1
+val number = 1
+class M<T> { fun <X : T> take(f: X) = "member" }
+fun function(m: M<in KFunction<Int>>, take: M<*>.(() -> Int) -> String) = m.take(::one)
+fun property(m: M<in KProperty<Int>>, take: M<*>.(() -> Int) -> String) = m.take(::number)
+fun main() { println(function(M()) { "value" }); println(property(M()) { "value" }) }
+
+// CASE: of the class of a receiver that takes functions, with a written type argument
+class M<T> {
+    fun <X : T> take(f: X) = "bounded"
+    fun <X> take(p: Int = 0, f: X) = "other"
+    fun <X : T> only(f: X) = "bounded"
+    fun only(i: Int) = "other"
+}
+fun go(m: M<in () -> Int>) {
+    println(m.take<() -> Int> { 1 })
+    println(m.take<_> { 1 })
+    println(m.only<() -> Int> { 1 })
+}
+fun main() = go(M())
+
+// CASE: of the class of a projected receiver, with another argument of that type
+class Box<X>(val x: X)
+class M<T> {
+    fun <X : T> take(a: X, f: X) = "member"
+    fun <X : T> boxed(a: Box<X>, f: X) = "member"
+    fun <Y, X : T> unlinked(a: Y, p: Int = 0, f: X) = "member"
+    fun <X : T> listed(a: List<X>, p: Int = 0, f: X) = "member"
+}
+fun first(m: M<in () -> Int>, f: () -> Int, take: M<*>.(() -> Int, () -> Int) -> String) = m.take(f) { 1 }
+fun second(m: M<in () -> Int>, f: () -> Int, boxed: M<*>.(Box<() -> Int>, () -> Int) -> String) = m.boxed(Box(f)) { 1 }
+fun third(m: M<in () -> Int>, f: () -> Int, unlinked: M<*>.(() -> Int, () -> Int) -> String) = m.unlinked(f) { 1 }
+fun fourth(m: M<in () -> Int>, listed: M<*>.(List<() -> Int>, () -> Int) -> String) = m.listed(emptyList()) { 1 }
+fun fifth(m: M<out () -> Int>, f: () -> Int, boxed: M<*>.(Box<() -> Int>, () -> Int) -> String) = m.boxed(Box(f)) { 1 }
+fun main() {
+    println(first(M(), { 2 }) { _, _ -> "value" })
+    println(second(M(), { 2 }) { _, _ -> "value" })
+    println(third(M(), { 2 }) { _, _ -> "value" })
+    println(fourth(M()) { _, _ -> "value" })
+    println(fifth(M(), { 2 }) { _, _ -> "value" })
+}
+
+// CASE: of the class of a projected receiver, with another argument that gives the lambda's type
+class M<T> { fun <X : T> take(a: X, f: X) = "member $a".length }
+fun unit(m: M<in () -> Unit>, f: () -> Unit) = m.take(f) { 1 } > 0
+fun long(m: M<in () -> Long>, f: () -> Long) = m.take(f) { 1 } > 0
+fun parameter(m: M<in (Int) -> Int>, f: (Int) -> Int) = m.take(f) { it + 1 } > 0
+fun wider(m: M<in () -> Any>, f: () -> Int) = m.take(f) { "x" } > 0
+fun main() = println(listOf(unit(M()) { }, long(M()) { 1 }, parameter(M()) { it }, wider(M()) { 1 }))

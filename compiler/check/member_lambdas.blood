@@ -19,35 +19,69 @@ pub fn CheckerPtr.lambdas_fit_member(c: check.CheckerPtr, callee: check.Callee, 
     true
 }
 
-/// Whether `callee` can't take a lambda of the call `x` because the type of its receiver is projected. kotlinc captures the type argument, so its function type says nothing of the lambda: `{ 1 }` is a `() -> Int` for an `f: T` of an `M<in (Int) -> Int>`.
-fn CheckerPtr.refuses_lambda(c: check.CheckerPtr, callee: check.Callee, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+/// Whether `callee` takes the lambdas of the call `x` if the type of its receiver is projected. kotlinc captures the type argument, so its function type says nothing of the lambda: `{ 1 }` is a `() -> Int` for an `f: T` of an `M<in (Int) -> Int>`. It's unknown if another argument may give the lambda's type.
+fn CheckerPtr.tries_lambdas(c: check.CheckerPtr, callee: check.Callee, x: syntax.CallPtr) -> check.Trial needs { arena.Memory } {
     let args = x.get().args
-    if callee.recv.len() == 0 || !passes_lambda(args) { return false }
+    if callee.recv.len() == 0 || !passes_lambda(args) { return .Fits }
     let member = check.CalleePtr.new_(callee)
-    let places = check.map_args(callee.f, x) ?? { return false }
+    let places = check.map_args(callee.f, x) ?? { return .Fits }
     member.update { it => it.amap = places }
     member.update { it => it.names = x.get().names }
+    let found = check.Trial.Fits
     for i in 0..args.len() {
         let .Lambda(l) = syntax.node(args.at(i)) else { continue }
         let t = member.arg_type(i, args).flex().non_null()
         if !t.is_param() { continue }
-        let given = callee.recv.find(t.param())
-        if given is .Some(given) {
-            if given.variance == .In && is_idled(args.at(i)) && !l.get().arrow && given.t.flex().is_func() && given.t.flex().args.len() > 1 { return true }
-        } else if c.is_bounded_by_projection(t.param(), callee.recv, is_idled(args.at(i))) { return true }
+        if callee.recv.find(t.param()) is .Some(given) {
+            if given.variance == .In && is_idled(args.at(i)) && !l.get().arrow && given.t.flex().is_func() && given.t.flex().args.len() > 1 { return .Fails }
+        } else if !writes_type_argument(callee.f, x, t.param()) {
+            for known in projected_bounds(t.param(), callee.recv).view() {
+                if known.variance == .In && c.is_above(known.t.flex(), l) { continue }
+                if known.variance != .In || !is_given_by_others(member, x, i, t.param()) { return .Fails }
+                found = .Unknown
+            }
+        }
     }
+    found
+}
+
+/// Whether the function `l` is an `<X : T>` of an `M<in t>`: any is for `Any`, none for `Int`. A lambda isn't for `() -> Int` either, but an anonymous function is. A reference is also a `KFunction`, so only its call tells.
+priv fn CheckerPtr.is_above(c: check.CheckerPtr, t: types.Type, l: syntax.LambdaPtr) -> bool needs { arena.Memory } {
+    l.get().ref.is_some() || if t.is_func() { l.get().anon } else { c.takes_function(t, 0) }
+}
+
+/// Whether the call `x` writes the type argument for the type parameter `p` of `f`.
+priv fn writes_type_argument(f: types.FunSymPtr, x: syntax.CallPtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let written = x.type_arguments()
+    for i in 0..std.num.min(written.len(), f.get().type_params.len()) { if f.get().type_params.at(i) == p { return !written.at(i).get().underscore } }
     false
 }
 
-/// Whether the function's type parameter `p` has a bound of its class for which the receiver has a projection that keeps functions out: `<X : T>` of an `M<*>` or an `M<in Int>`. That of an `M<in Any>` doesn't. `is_lambda` tells whether it is for a lambda, which isn't one of an `M<in () -> Int>` either.
-priv fn CheckerPtr.is_bounded_by_projection(c: check.CheckerPtr, p: types.TypeParamSymPtr, given: arena.Table<types.TypeParamSymPtr, types.Arg>, is_lambda: bool) -> bool needs { arena.Memory } {
-    p.get().bounds.any_match({ bound =>
+/// Whether the receiver or an argument other than the `i`th may give the function's type parameter `p` a type, also through the bound of another one: the first argument of `take(a: X, f: X)`. A lambda doesn't.
+priv fn is_given_by_others(callee: check.CalleePtr, x: syntax.CallPtr, i: i64, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let args = x.get().args
+    for j in 0..args.len() { if j != i && !is_idled(args.at(j)) && is_about(callee, callee.arg_type(j, args), p) { return true } }
+    is_about(callee, callee.get().f.get().recv, p)
+}
+
+/// Whether `t` mentions the function's type parameter `p` or one that a bound may link with it.
+priv fn is_about(callee: check.CalleePtr, t: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    callee.get().f.get().type_params.any_match({ q => check.mentions_param(t, q) && (q == p || is_bounded_by_own(callee, q) || is_bounded_by_own(callee, p)) })
+}
+
+priv fn is_bounded_by_own(callee: check.CalleePtr, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } { p.get().bounds.any_match({ bound => mentions_own(callee.get(), bound) }) }
+
+/// What the receiver gives for the type parameters of its class that bound the function's type parameter `p`, where that is a projection: `in Int` for `<X : T>` of an `M<in Int>`.
+priv fn projected_bounds(p: types.TypeParamSymPtr, given: arena.Table<types.TypeParamSymPtr, types.Arg>) -> arena.Row<types.Arg> needs { arena.Memory } {
+    let found = arena.Row<types.Arg> {}
+    for bound in p.get().bounds.view() {
         let bound = bound.flex().non_null()
-        if !bound.is_param() { return false }
-        let known = given.find(bound.param()) ?? { return c.is_bounded_by_projection(bound.param(), given, is_lambda) }
-        let t = known.t.flex()
-        known.variance != .Invariant && !(known.variance == .In && if t.is_func() { !is_lambda } else { c.takes_function(t, 0) })
-    })
+        if !bound.is_param() { continue }
+        if given.find(bound.param()) is .Some(known) {
+            if known.variance != .Invariant { found.push(known) }
+        } else { for known in projected_bounds(bound.param(), given).view() { found.push(known) } }
+    }
+    found
 }
 
 /// What the receiver gives for `t`, a type parameter of the member's class. None if it isn't known.

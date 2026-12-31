@@ -134,3 +134,49 @@ val P.x: () -> Int get() = { 3 }
 import api.R
 import api.x as f
 fun main() { with(R()) { println(f()) }; println(R().f.invoke()) }
+// CASE: an ambiguous call cannot become an ordinary read
+// UNSUPPORTED: overload resolution ambiguity: x
+// FILE: lib/Lib.kt
+package api
+open class P
+interface I
+class R : P(), I
+val R.x: () -> String get() = { "library" }
+// FILE: Main.kt
+package api
+val P.x: () -> Unit get() = { println("P effect") }
+val I.x: () -> String get() = { "source I" }
+fun main() { R().x(); println("end") }
+// CASE: a safe call keeps its ambiguous callee
+// UNSUPPORTED: overload resolution ambiguity: x
+// UNSUPPORTED: cannot infer type for type parameter 'R'. Specify it explicitly.
+// FILE: lib/Lib.kt
+package api
+open class P
+interface I
+class R : P(), I
+val R.x: () -> String get() = { "library" }
+// FILE: Main.kt
+package api
+val P.x: () -> Int get() = { 2 }
+val I.x: () -> String get() = { "source I" }
+fun f(r: R?) { println(r?.x()) }
+fun main() { f(R()); f(null) }
+// CASE: reading the same property before invoking its value
+// FILE: lib/Lib.kt
+package api
+open class P
+interface I
+class R : P(), I
+val R.x: () -> String get() = { "library" }
+// FILE: Main.kt
+package api
+val P.x: () -> Int get() = { 2 }
+val I.x: () -> String get() = { "source I" }
+fun main() {
+    val r = R()
+    val read = r.x
+    println(read())
+    println(r.x.invoke())
+    println((r.x)())
+}

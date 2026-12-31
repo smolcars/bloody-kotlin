@@ -148,6 +148,61 @@ pub fn CheckerPtr.unused_join(c: check.CheckerPtr, result: types.Type, bodies: a
     joined
 }
 
+/// Tells the variables of a builder that K2 joins the branches `bodies` of the `if`, `when` or `try` `x` also where nothing takes the value: `if (b) removeAt(0) else "s"` makes the element a String if nothing else says what it is.
+pub fn CheckerPtr.join_stub_branches(c: check.CheckerPtr, x: syntax.Node, bodies: arena.Row<syntax.BlockPtr>, is_value: bool) needs { arena.Memory } {
+    let run = c.shared_run() ?? { return }
+    if is_value { return c.join_stubs_with_null(c.branch_values(bodies, false)) }
+    // Also at the end of a last branch, as in `if (b) try { removeAt(0) } catch (e: Exception) { removeLast() }`
+    let results = c.get().state.lambda_results
+    let is_last = c.pcla_lambda_tail(x) || results.len() > 0 && results.at(results.len() - 1).get().tail_branches.any_match({ b => check.last_expr(.Some(b)) == .Some(x) })
+    // K2 joins no last `when` that isn't exhaustive. Its branches are a Unit if they can (see `stub_branch`).
+    if is_last && c.branching(x) is .None { return }
+    let values = c.branch_values(bodies, is_last && !(syntax.node(x) is .Try(_)))
+    let is_known = values.any_match({ t => !c.has_stub(t) && !(is_last && t.kind == .Nothing) })
+    if !values.any_match({ t => c.has_stub(t) }) || !is_known && !is_last { return }
+    let has_function = values.any_match({ t => t.is_func() })
+    if is_known && !has_function {
+        c.shared_statement(run, x)
+        return
+    }
+    // A Unit is expected of the last branches. If none has another type, the element is one, and a lambda doesn't fit.
+    if is_last && has_function { return }
+    // The solver takes no lambda without the call that it is for, but its type is known here. It says nothing of an element that has a bound: the join of all is a supertype of that.
+    if has_function && values.any_match({ t => c.stub(t.flex()) is .Some(_) && run.has_shared_type(t.param()) }) { return }
+    let joined = if is_last { types.UNIT_TYPE } else { types.NOTHING_TYPE }
+    for t in values.view() { if !t.has_vars() { joined = c.join(joined, t) ?? { return } } }
+    for t in values.view() { if c.has_stub(t) { let _ = run.add(t, joined) } }
+}
+
+/// The types of the values at the ends of the branches `bodies` and of those in them, Nothing for one that jumps. If the branches end a lambda, as `is_last` says, K2 infers a `try` in them alone, and takes a Unit from it.
+priv fn CheckerPtr.branch_values(c: check.CheckerPtr, bodies: arena.Row<syntax.BlockPtr>, is_last: bool) -> arena.Row<types.Type> needs { arena.Memory } {
+    let values = arena.Row<types.Type> {}
+    for b in bodies.view() {
+        if b.get().t.kind == .Nothing {
+            values.push(types.NOTHING_TYPE)
+            continue
+        }
+        let t = types.UNIT_TYPE
+        if check.last_expr(.Some(b)) is .Some(last) {
+            let inner = check.value_bodies(.Some(last))
+            let is_alone = is_last && syntax.node(last) is .Try(_)
+            if inner.len() > 0 && !is_alone {
+                values.push_all(c.branch_values(inner, is_last))
+                continue
+            }
+            if !is_alone && !(syntax.node(last) is .If(_) | .When(_)) { t = syntax.node(last).type() }
+        }
+        if t.kind != .Invalid { values.push(t) }
+    }
+    values
+}
+
+/// Tells the run that `values` are joined, of which one is a null or jumps. `join` doesn't, and at most makes the other nullable, but it is one that the element of a list can be: `add(if (b) removeAt(0) else null)`.
+pub fn CheckerPtr.join_stubs_with_null(c: check.CheckerPtr, values: arena.Row<types.Type>) needs { arena.Memory } {
+    let run = c.shared_run() ?? { return }
+    if values.any_match({ t => t.kind is .Null | .Nothing }) && values.any_match({ t => c.has_stub(t) }) { run.update { it => it.has_joined = true } }
+}
+
 /// The type that the values of an `if` or `when` that isn't used have together. An invalid type unless each branch jumps or ends with an expression that isn't Unit.
 pub fn CheckerPtr.statement_join(c: check.CheckerPtr, bodies: arena.Row<syntax.BlockPtr>) -> types.Type needs { arena.Memory } {
     let joined = types.NOTHING_TYPE
@@ -312,8 +367,17 @@ pub fn CheckerPtr.ref_lambda_branches(c: check.CheckerPtr, pending: arena.Row<ch
 
 /// Takes back that the call at the end of each branch is checked for null, which `complete_branches` says, if the values of the branches aren't used and have the type `t` together.
 fn CheckerPtr.uncheck_tails(c: check.CheckerPtr, bodies: arena.Row<syntax.BlockPtr>, t: types.Type) needs { arena.Memory } {
-    if t.kind != .Unit && !types.may_be_null(t) { return }
+    if t.kind != .Unit && !types.may_be_null(t) { return type_elvis_tails(bodies, t) }
     for b in bodies.view() { c.uncheck_tail(b, false) }
+}
+
+/// Notes that each elvis at the end of the branches is needed as a `t`, if that isn't its type (see `is_typed`).
+priv fn type_elvis_tails(bodies: arena.Row<syntax.BlockPtr>, t: types.Type) needs { arena.Memory } {
+    for b in bodies.view() {
+        let last = check.last_expr(.Some(b)) ?? { continue }
+        if syntax.node(last) is .Binary(x) && x.get().op == syntax.ELVIS && !types.Type.same(x.get().expr_base.t, t) { x.update { it => it.is_typed = true } }
+        type_elvis_tails(check.value_bodies(.Some(last)), t)
+    }
 }
 
 /// Does so for the branches of the `if`, `when` or `try` that ends `b`: K2 infers them with what `b` is for, and a call whose type they give isn't checked for null where that is a Unit, as in a lambda that returns one.
@@ -339,6 +403,8 @@ fn CheckerPtr.uncheck_tail(c: check.CheckerPtr, b: syntax.BlockPtr, every: bool)
         syntax.node(last).set_type(t.platform())
         b.update { it => it.t = t.platform() }
     }
+    // Nothing checks the value of an `if` or a `when` that nothing takes, but its branches still cast theirs.
+    if is_every && bodies.len() > 0 && !(b.get().t.kind is .Invalid | .Unit | .Nothing | .Null) && !b.get().t.is_platform { b.update { it => it.t = b.get().t.nullable() } }
 }
 
 /// Gives a block the type of the call that ends it again, which isn't checked for null. Returns whether that changed something.

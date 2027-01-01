@@ -24,6 +24,12 @@ At the end `best_candidates` has the result. K2 runs each search as coroutines t
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 
+Values that are called aren't searched yet. K2 starts a second search beside each of these,
+for a property of the name that has an `invoke`, so with a local `val f = { … }` and a
+top-level `fun f()` the call `f()` means the variable, and this package alone answers the
+function. That step changes the interface: a question and `may_contain_name` are tied to
+the one name of the call, and that search also looks for `invoke`.
+
 ## Which K2 file each part follows
 
 The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls`.

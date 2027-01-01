@@ -194,9 +194,10 @@ pub struct StageAnswer {
     /// `CheckExtensionReceiver`, which the package ends itself.
     pub yielded: bool = false
     /// K2's `system.hasContradiction` as it is after the stage. False while the
-    /// constraint system of the candidate isn't initialized. The package keeps a
-    /// contradiction once an answer gave it, so a check that doesn't touch the system
-    /// needn't repeat it.
+    /// constraint system of the candidate isn't initialized. It includes the forks of
+    /// the system: with ConsiderForkPointsWhenCheckingContradictions K2 tries them at
+    /// each `hasContradiction`. The package keeps a contradiction once an answer gave
+    /// it, so a check that doesn't touch the system needn't repeat it.
     pub has_contradiction: bool = false
     /// K2's `numDefaults`, if the stage set it: `CheckCallableReferenceExpectedType`
     /// takes it from the adaptation of the reference.
@@ -347,25 +348,27 @@ fn ResolutionStageRunner.process_candidate(mut r: ResolutionStageRunner, call: C
             .ProcessDynamicExtensionAnnotation | .LowerPriorityIfDynamic => {}
             // Kotlin 2.5.0 has InferThrowableTypeParameterToUpperBound off, so K2's check returns at once.
             .InferThrowableTypeParameterToUpperBound => {}
+            // Kotlin 2.5.0 has ConsiderForkPointsWhenCheckingContradictions on, so every `hasContradiction` of K2 looks at the forks, and K2's check has nothing left to report.
+            .ConstraintSystemForks => {}
+            // Kotlin 2.5.0 has CollectionLiterals and CollectionLiteralsBasedAnnotationResolution off, so K2 postpones no collection literal.
+            .EagerResolveOfCollectionLiteral => {}
+            // Kotlin 2.5.0 has ContextSensitiveResolutionUsingExpectedType off, so K2 postpones no simple name.
+            .EagerResolveOfContextSensitiveSimpleName => {}
             // K2's `CreateFreshTypeVariableSubstitutorStage` returns at once for a declaration
             // without type parameters: the candidate has the empty substitutor and no fresh
             // variable. `CollectTypeVariableUsagesInfo` only goes over the fresh variables.
             .CreateFreshTypeVariableSubstitutorStage | .CollectTypeVariableUsagesInfo if r.declaration.type_parameters == 0 => {}
             // K2 makes the postponed atoms of a candidate from the arguments of the call.
-            // Without one the three eager resolves return at once, and the check of the
-            // lambdas goes over no atom.
-            .EagerResolveOfCallableReferences | .EagerResolveOfCollectionLiteral | .EagerResolveOfContextSensitiveSimpleName | .CheckLambdaAgainstTypeVariableContradiction if call.arguments.is_empty() => {}
+            // Without one the eager resolve of callable references returns at once, and
+            // the check of the lambdas goes over no atom.
+            .EagerResolveOfCallableReferences | .CheckLambdaAgainstTypeVariableContradiction if call.arguments.is_empty() => {}
             // K2's `CheckCallableReferenceExpectedType` returns at once for a candidate that
             // isn't a callable: an object that the name of a reference finds.
             .CheckCallableReferenceExpectedType if !r.declaration.kind.is_callable() => {}
-            _ => {
-                // K2's `ConstraintSystemForks` and `CheckLambdaAgainstTypeVariableContradiction`
-                // return at once for a system with a contradiction.
-                let returns_for_contradiction = next_stage == .ConstraintSystemForks || next_stage == .CheckLambdaAgainstTypeVariableContradiction
-                if !returns_for_contradiction || !r.candidate.has_contradiction {
-                    return .Some(Question.Stage { candidate: r.candidate.candidate, stage: next_stage })
-                }
-            }
+            // K2's `CheckLambdaAgainstTypeVariableContradiction` returns at once for a system
+            // with a contradiction.
+            .CheckLambdaAgainstTypeVariableContradiction if r.candidate.has_contradiction => {}
+            _ => return .Some(Question.Stage { candidate: r.candidate.candidate, stage: next_stage })
         }
     }
     .None
@@ -433,6 +436,8 @@ priv fn ResolutionStageRunner.check_visibility(mut r: ResolutionStageRunner) -> 
                 r.candidate.add_diagnostic(.HiddenCandidate)
                 r.yield_if_need()
                 if r.yielded {
+                    // K2 counts a check before it runs: a second run goes on after this one.
+                    r.passed_stages += 1
                     return .None
                 }
             }
@@ -601,11 +606,13 @@ priv fn ResolutionStageRunner.is_dispatch_receiver_nullable(r: ResolutionStageRu
         return .Some(with_smart_cast)
     }
     if candidate.is_from_original_type_in_presence_of_smart_cast {
-        return .Some(smart_cast.original_can_be_null)
+        return .Some(smart_cast.original_is_nullable)
     }
-    // K2's `removeSmartCastTypeForAttemptToFitVisibility` keeps what the cast says of null.
+    // K2's `removeSmartCastTypeForAttemptToFitVisibility`: the type before the cast, made
+    // not null if it can be null and the type after the cast can't.
     if r.candidate.dispatch_receiver_lost_smart_cast {
-        return .Some(smart_cast.original_can_be_null && with_smart_cast)
+        let is_made_not_null = smart_cast.original_can_be_null && !smart_cast.type_can_be_null
+        return .Some(!is_made_not_null && smart_cast.original_is_nullable)
     }
     .Some(with_smart_cast)
 }
@@ -736,7 +743,9 @@ priv fn implicits_grouped_by_scope(place: Place) -> Vec<Vec<SymbolId>> {
 /// off, so the mapper gives no context parameter an argument by its name.
 /// shortcut: no context parameters of an `invoke` on a function type, add them with the search for `invoke` (step 5 of #1374)
 priv fn ResolutionStageRunner.check_context_arguments(mut r: ResolutionStageRunner, place: Place) -> Option<Question> {
-    let groups = implicits_grouped_by_scope(place)
+    // K2's `isSubtypeConstraintCompatible` is false for every value once the system has a
+    // contradiction, so no group has a value that fits.
+    let groups: Vec<Vec<SymbolId>> = if r.candidate.has_contradiction { [] } else { implicits_grouped_by_scope(place) }
     while r.context_search.context_parameter < r.declaration.context_parameters {
         let context_parameter = r.context_search.context_parameter
         // K2's `findClosestMatchingContextArguments`: the closest group with a value that fits.
@@ -756,10 +765,12 @@ priv fn ResolutionStageRunner.check_context_arguments(mut r: ResolutionStageRunn
         let potential_context_arguments = std.mem.take(mut r.context_search.current_result)
         if potential_context_arguments.is_empty() {
             r.candidate.add_diagnostic(.NoContextArgument(context_parameter))
+            r.candidate.context_arguments.push(.None)
         } else if potential_context_arguments.len() == 1 {
-            r.candidate.context_arguments.push(potential_context_arguments[0])
+            r.candidate.context_arguments.push(.Some(potential_context_arguments[0]))
         } else {
             r.candidate.add_diagnostic(.AmbiguousContextArgument(context_parameter))
+            r.candidate.context_arguments.push(.None)
         }
         r.context_search = ContextSearch { context_parameter: context_parameter + 1 }
     }
@@ -817,13 +828,15 @@ priv fn closer_or_on_the_same_level_implicit_values(place: Place, bound_symbol_o
 }
 
 /// K2's `CheckDslScopeViolation`: another value among the closer ones has a DSL marker
-/// of the checked one. K2 reads the markers of the checked value from the type of its
-/// expression, which is the type of the implicit value.
-priv fn is_dsl_scope_violation(place: Place, bound_symbol_of_receiver_to_check: SymbolId) -> bool {
+/// of the checked one. K2 reads the markers of the checked value from the type of the
+/// expression that the candidate has for it: with `is_without_smart_cast` the type
+/// before its smart cast, and else the type of the implicit value. Those of the other
+/// values are always of that type.
+priv fn is_dsl_scope_violation(place: Place, bound_symbol_of_receiver_to_check: SymbolId, is_without_smart_cast: bool) -> bool {
     let dsl_markers: Vec<SymbolId> = []
     for value in place.implicit_values {
         if value.symbol == bound_symbol_of_receiver_to_check {
-            dsl_markers = value.dsl_markers.clone()
+            dsl_markers = if is_without_smart_cast { value.dsl_markers_of_original_type.clone() } else { value.dsl_markers.clone() }
         }
     }
     for value in closer_or_on_the_same_level_implicit_values(place, bound_symbol_of_receiver_to_check) {
@@ -848,8 +861,11 @@ priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRun
     while r.shadow_search.receiver < 2 {
         let is_dispatch_receiver = r.shadow_search.receiver == 0
         let receiver_value_to_check = if is_dispatch_receiver { r.candidate.candidate.dispatch_receiver } else { r.candidate.chosen_extension_receiver }
+        // A candidate from the type before a smart cast, and one that lost the cast for
+        // its visibility, have the dispatch receiver without the cast.
+        let is_without_smart_cast = is_dispatch_receiver && (r.candidate.candidate.is_from_original_type_in_presence_of_smart_cast || r.candidate.dispatch_receiver_lost_smart_cast)
         if implicitly_referenced_symbol(place, receiver_value_to_check) is .Some(bound_symbol_of_receiver_to_check) {
-            if r.shadow_search.context_parameter == 0 && is_dsl_scope_violation(place, bound_symbol_of_receiver_to_check) {
+            if r.shadow_search.context_parameter == 0 && is_dsl_scope_violation(place, bound_symbol_of_receiver_to_check, is_without_smart_cast) {
                 r.candidate.add_diagnostic(.DslScopeViolation)
             }
             // K2's `CheckReceiverShadowedByContextParameter`. A candidate with such a
@@ -860,7 +876,9 @@ priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRun
                     closer_or_on_the_same_level_context_parameters.push(value.symbol)
                 }
             }
-            if r.shadow_search.context_parameter < closer_or_on_the_same_level_context_parameters.len() {
+            // K2's `isSubtypeConstraintCompatible` is false for each of them once the system
+            // has a contradiction.
+            if !r.candidate.has_contradiction && r.shadow_search.context_parameter < closer_or_on_the_same_level_context_parameters.len() {
                 let context_parameter = closer_or_on_the_same_level_context_parameters[r.shadow_search.context_parameter]
                 return .Some(Question.ReceiverShadowedByContextParameter { candidate: r.candidate.candidate, is_dispatch_receiver, context_parameter })
             }
@@ -870,9 +888,13 @@ priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRun
         }
         r.shadow_search = ShadowSearch { receiver: r.shadow_search.receiver + 1 }
     }
-    for context_argument in r.candidate.context_arguments {
-        if is_dsl_scope_violation(place, context_argument) {
-            r.candidate.add_diagnostic(.DslScopeViolation)
+    // K2's `contextArguments` is null after an error of `CheckContextArguments`: none is
+    // checked then.
+    if !r.candidate.context_arguments.contains(.None) {
+        for context_argument in r.candidate.context_arguments {
+            if context_argument is .Some(value) && is_dsl_scope_violation(place, value, false) {
+                r.candidate.add_diagnostic(.DslScopeViolation)
+            }
         }
     }
     r.passed_stages += 1
@@ -924,11 +946,9 @@ fn ResolutionStageRunner.checked(mut r: ResolutionStageRunner, answer: StageAnsw
         r.candidate.add_diagnostic(diagnostic)
     }
     match stage {
-        // The end of K2's `resolveExtensionReceiver`.
-        .CheckExtensionReceiver => {
-            r.candidate.chosen_extension_receiver = r.candidate.candidate.given_extension_receiver
-            r.yield_if_need()
-        }
+        // The end of K2's `resolveExtensionReceiver`. The receiver that it chooses is the
+        // given one, which the candidate has from its start.
+        .CheckExtensionReceiver => r.yield_if_need()
         _ => {
             if answer.yielded {
                 r.yield_if_need()

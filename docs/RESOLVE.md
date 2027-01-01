@@ -25,6 +25,7 @@ next one, until there is none:
 | Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |
 | What does the type work of this check of K2 give for this candidate? | `checked`, with a `StageAnswer`. [The checks with types](#the-checks-with-types) says what each check asks. |
 | Can this implicit value of the place be the argument of this context parameter of this candidate? | `compatible` |
+| Does the type of this context parameter of the place fit the type of the dispatch receiver, or of the receiver parameter, of this candidate? | `compatible` |
 
 The package runs the checks that read no type: whether the declaration is hidden or
 visible, the mapping of the arguments and of the type arguments, the modifiers of the
@@ -62,7 +63,7 @@ and the context arguments that are chosen, and whether its system has a contradi
 | `ConstraintSystemForks`, `CheckLambdaAgainstTypeVariableContradiction` | Neither is asked for a system with a contradiction. | `Question.Stage`: the whole check of K2. The first reports the errors that the forks of the system give. The second reports an `ArgumentTypeMismatch` for a lambda whose type variable no function type fits. |
 | `CreateFreshTypeVariableSubstitutorStage` | Nothing yet. | `Question.Stage`: K2 makes the type variables of the candidate with their bounds and the type arguments of the call. It gives `InapplicableCandidate` or an `InferenceError` for each error of the system, and yields. |
 | `CollectTypeVariableUsagesInfo` | Nothing. | `Question.Stage`: K2 notes where each type variable is used. It reports nothing. |
-| `CheckShadowedImplicits` | Nothing yet. | `Question.Stage`: K2 gives `DslScopeViolation` for a receiver behind a nearer one with the same DSL marker, and `ReceiverShadowedByContextParameter`. |
+| `CheckShadowedImplicits` | For an implicit dispatch receiver, the chosen extension receiver if it is implicit, and each context argument: the implicit values of the place that can be used, from the first one of the declaration that has the checked value. `DslScopeViolation` if another one of them has a DSL marker of the checked value. For the two receivers also `ReceiverShadowedByContextParameter` if a context parameter among them fits. It reports and never yields. | The DSL markers of each implicit value, as the fact `ImplicitValue.dsl_markers`: K2's `getDslMarkersOfImplicitValue`. `Question.ReceiverShadowedByContextParameter`, for one receiver and one context parameter: K2's `isSubtypeConstraintCompatible` of the type of the context parameter and K2's `starProjectedReceiverType` of the candidate. |
 | `EagerResolveOfCallableReferences`, `EagerResolveOfCollectionLiteral`, `EagerResolveOfContextSensitiveSimpleName` | Nothing yet. | `Question.Stage`: K2 resolves the postponed arguments of that kind. A reference that can't be resolved gives `UnsuccessfulCallableReferenceArgument` and a yield. |
 | `CheckIncompatibleTypeVariableUpperBounds` | Nothing. | `Question.Stage`: K2 gives `InferredEmptyIntersectionDiagnostic` and a yield for a type variable whose upper bounds have nothing in common. |
 | `CheckCallableReferenceExpectedType` | Nothing yet. `map_arguments` maps the fake arguments of an adapted reference. | `Question.Stage`: K2 checks the type of the reference against the expected type, and gives the number of defaults of its adaptation. |
@@ -98,8 +99,8 @@ each of these kinds of call, and no way to run it from outside:
 
 They come with the constructors, in step 5 of the issue.
 
-Of the checks with types, `CheckShadowedImplicits` and the guards of the checks that the
-table above marks with "nothing yet" still stay with the caller as a whole.
+Of the checks with types, the guards of the checks that the table above marks with
+"nothing yet" still stay with the caller as a whole.
 
 ## Which K2 file each part follows
 

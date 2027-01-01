@@ -234,6 +234,21 @@ struct ResolutionStageRunner {
     visibility: VisibilityStep = .Start
     /// Where `CheckContextArguments` stands.
     context_search: ContextSearch = ContextSearch {}
+    /// Where `CheckShadowedImplicits` stands.
+    shadow_search: ShadowSearch = ShadowSearch {}
+}
+
+/// Where K2's `CheckShadowedImplicits` stands.
+@derive(Copy)
+priv struct ShadowSearch {
+    /// The receiver that is checked: 0 for the dispatch receiver, 1 for the chosen
+    /// extension receiver.
+    receiver: u64 = 0
+    /// The closer context parameter that the caller is asked about next.
+    context_parameter: u64 = 0
+    /// One of them fits the type of the receiver: K2's `compatibleContextParameters`
+    /// isn't empty.
+    is_shadowed: bool = false
 }
 
 /// Where the search of K2's `mapContextArgumentsOrNull` stands.
@@ -280,6 +295,12 @@ fn ResolutionStageRunner.process_candidate(mut r: ResolutionStageRunner, call: C
         }
         if next_stage == .CheckContextArguments {
             if r.check_context_arguments(place) is .Some(question) {
+                return .Some(question)
+            }
+            continue
+        }
+        if next_stage == .CheckShadowedImplicits {
+            if r.check_shadowed_implicits(place) is .Some(question) {
                 return .Some(question)
             }
             continue
@@ -735,12 +756,116 @@ priv fn ResolutionStageRunner.check_context_arguments(mut r: ResolutionStageRunn
     .None
 }
 
-/// Takes the answer to a `Question.ContextArgument`.
+/// Takes the answer to a `Question.ContextArgument` or a
+/// `Question.ReceiverShadowedByContextParameter`.
 fn ResolutionStageRunner.compatible(mut r: ResolutionStageRunner, is_compatible: bool) {
+    if r.passed_stages < r.resolution_sequence.len() && r.resolution_sequence[r.passed_stages] == .CheckShadowedImplicits {
+        r.shadow_search.is_shadowed = r.shadow_search.is_shadowed || is_compatible
+        r.shadow_search.context_parameter += 1
+        return
+    }
     if is_compatible && r.context_search.asked is .Some(value) {
         r.context_search.current_result.push(value)
     }
     r.context_search.value += 1
+}
+
+/// K2's `implicitlyReferencedSymbolOrNull` of a receiver: the bound symbol of an implicit
+/// `this`. A class as a qualifier that isn't written is no `this`.
+priv fn implicitly_referenced_symbol(place: Place, receiver: Option<Receiver>) -> Option<SymbolId> {
+    let .Some(.Implicit(id)) = receiver else {
+        return .None
+    }
+    for value in place.implicit_values {
+        if value.receiver is .Some(receiver_id) && receiver_id == id {
+            return .Some(value.symbol)
+        }
+    }
+    .None
+}
+
+/// K2's `closerOrOnTheSameLevelImplicitValues`: the implicit values that can be used, from
+/// the first one of the declaration that has the checked value.
+priv fn closer_or_on_the_same_level_implicit_values(place: Place, bound_symbol_of_receiver_to_check: SymbolId) -> Vec<ImplicitValue> {
+    let closer: Vec<ImplicitValue> = []
+    for checked in place.implicit_values {
+        if checked.symbol != bound_symbol_of_receiver_to_check {
+            continue
+        }
+        for value in place.implicit_values {
+            if value.is_inaccessible {
+                continue
+            }
+            if !closer.is_empty() || value.containing_declaration == checked.containing_declaration {
+                closer.push(value.clone())
+            }
+        }
+        return closer
+    }
+    closer
+}
+
+/// K2's `CheckDslScopeViolation`: another value among the closer ones has a DSL marker
+/// of the checked one. K2 reads the markers of the checked value from the type of its
+/// expression, which is the type of the implicit value.
+priv fn is_dsl_scope_violation(place: Place, bound_symbol_of_receiver_to_check: SymbolId) -> bool {
+    let dsl_markers: Vec<SymbolId> = []
+    for value in place.implicit_values {
+        if value.symbol == bound_symbol_of_receiver_to_check {
+            dsl_markers = value.dsl_markers.clone()
+        }
+    }
+    for value in closer_or_on_the_same_level_implicit_values(place, bound_symbol_of_receiver_to_check) {
+        // K2's `isSameImplicitReceiverInstance`.
+        if value.symbol == bound_symbol_of_receiver_to_check {
+            continue
+        }
+        for dsl_marker in value.dsl_markers {
+            if dsl_markers.contains(dsl_marker) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// K2's `CheckShadowedImplicits` up to its next question: whether a context parameter
+/// fits the type of a receiver. None when the check is over. It reports and never yields.
+/// shortcut: the arguments of an implicit `invoke` aren't checked, add them with the search for `invoke` (step 5 of #1374)
+/// shortcut: ReceiverShadowedByContextParameter doesn't say which context parameters shadow the receiver, add them when a caller writes its message (#1374)
+priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRunner, place: Place) -> Option<Question> {
+    while r.shadow_search.receiver < 2 {
+        let is_dispatch_receiver = r.shadow_search.receiver == 0
+        let receiver_value_to_check = if is_dispatch_receiver { r.candidate.candidate.dispatch_receiver } else { r.candidate.chosen_extension_receiver }
+        if implicitly_referenced_symbol(place, receiver_value_to_check) is .Some(bound_symbol_of_receiver_to_check) {
+            if r.shadow_search.context_parameter == 0 && is_dsl_scope_violation(place, bound_symbol_of_receiver_to_check) {
+                r.candidate.add_diagnostic(.DslScopeViolation)
+            }
+            // K2's `CheckReceiverShadowedByContextParameter`. A candidate with such a
+            // receiver has a type for it, so K2's `starProjectedReceiverType` isn't null.
+            let closer_or_on_the_same_level_context_parameters: Vec<SymbolId> = []
+            for value in closer_or_on_the_same_level_implicit_values(place, bound_symbol_of_receiver_to_check) {
+                if value.receiver.is_none() {
+                    closer_or_on_the_same_level_context_parameters.push(value.symbol)
+                }
+            }
+            if r.shadow_search.context_parameter < closer_or_on_the_same_level_context_parameters.len() {
+                let context_parameter = closer_or_on_the_same_level_context_parameters[r.shadow_search.context_parameter]
+                return .Some(Question.ReceiverShadowedByContextParameter { candidate: r.candidate.candidate, is_dispatch_receiver, context_parameter })
+            }
+            if r.shadow_search.is_shadowed {
+                r.candidate.add_diagnostic(.ReceiverShadowedByContextParameter)
+            }
+        }
+        r.shadow_search = ShadowSearch { receiver: r.shadow_search.receiver + 1 }
+    }
+    for context_argument in r.candidate.context_arguments {
+        if is_dsl_scope_violation(place, context_argument) {
+            r.candidate.add_diagnostic(.DslScopeViolation)
+        }
+    }
+    r.passed_stages += 1
+    .None
 }
 
 /// K2's `shouldHaveLowPriorityDueToSAM`: a function that isn't from Java takes an argument

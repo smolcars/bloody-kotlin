@@ -117,3 +117,56 @@ fun main() { runBuilder { B().f(it) } }
 // CASE: reject pr725 invalid add branch beside bound
 class B { fun f(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; add(if (b) listOf(1) else removeLast()) } }
 fun main() { println("accepted") }
+
+// CASE: run writes beside a hidden setter
+open class Parent
+class Child : Parent()
+var Parent.hue: String
+    @JvmName("parentHue") get() = "parent"
+    @JvmName("parentHue") set(value) { println("parent $value") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.hue: String
+    @JvmName("childHue") get() = "child"
+    @JvmName("childHue") set(value) { println("child $value") }
+fun main() {
+    val r = Child()
+    with(r) { hue = "1"; println(hue) }
+    r.hue = "2"
+    println(r.hue)
+}
+
+// CASE: reject writes with only a hidden setter
+class Child
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.hue: String get() = "child"; set(value) { println("child $value") }
+fun main() { with(Child()) { hue = "1" } }
+
+// CASE: reject an update that reads the one with a hidden setter
+open class Parent
+class Child : Parent()
+var Parent.size: Int
+    @JvmName("parentSize") get() = 1
+    @JvmName("parentSize") set(value) { println("parent $value") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.size: Int
+    @JvmName("childSize") get() = 2
+    @JvmName("childSize") set(value) { println("child $value") }
+fun main() { Child().size += 1 }
+
+// CASE: run a global property behind members of a receiver that may be null
+class Child
+class Scope { var Child.size: Int get() = 1; set(value) { println("member $value") } }
+var size: Int = 5
+fun main() {
+    with(null as Scope?) { with(Child()) { size = 7; println(size); size += 1; println(size) } }
+    with(Scope()) { with(Child()) { size = 9; println(size) } }
+}
+
+// CASE: reject a reference to one of two equally specific properties
+open class Parent
+var Parent.size: Int get() = 1; set(value) {}
+@get:JvmName("anySize") @set:JvmName("anySize") var <T : Parent> T.size: Int get() = 2; set(value) {}
+fun main() {
+    val size = Parent()::size
+    println(size.get())
+}

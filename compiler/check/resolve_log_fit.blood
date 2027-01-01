@@ -28,6 +28,8 @@ struct FoundAt {
     level: u64
     /// Whether it is a member of the type that this receiver had before a smart cast, which the level lists apart
     is_before_cast: bool = false
+    /// Whether it is a member of the type after the cast too, with the same types, and K2's scopes tell if it is a second candidate there
+    is_on_both: bool = false
     /// The level of the receiver that it extends, 0 for the one that is written before the name. None if it extends nothing, or if an
     /// implicit receiver is meant and the levels don't say which: then it is the innermost that it fits.
     extends: Option<u64> = .None
@@ -374,19 +376,27 @@ priv fn FitCall.listed_as(call: FitCall, f: types.FunSymPtr, identity: str, foun
 
 /// Where the function `f` of the level `i` is found, until the search says it: an extension is for the receiver before the name, and a
 /// member is taken on the type of its receiver that K2 takes it on (`MemberScopeTowerLevel.processMembers` in `TowerLevels.kt`), which is
-/// the type before a smart cast if that has it, unless it can be null and the type after has it too. That holds for a member that is one
-/// symbol in the scopes of both types. A member of a class with type parameters is a symbol of its own for each type
-/// (`FirClassSubstitutionScope.kt`), so K2 has a candidate on each: the `put` of an `A<String>` that is found to be an `A<Any>`.
-priv fn FitCall.taken_at(call: FitCall, i: u64, f: types.FunSymPtr, identity: str) -> Vec<FoundAt> needs { arena.Memory } {
+/// the type before a smart cast if that has it, unless it can be null and the type after has it too: then only the one of the type
+/// after can be called. That holds for a member that is one symbol in the scopes of both types. A member of a class with type
+/// parameters is a symbol of its own for each type (`FirClassSubstitutionScope.kt`), so K2 has a candidate on each if the type arguments
+/// of its class differ: the `put` of an `A<String>` that is found to be an `A<Any>`.
+// shortcut: with the same type arguments on both types K2 has it once if the type after keeps the scope of the type before, as an
+// `A<Int>` that is found to be an `I`, and twice if it is a class with a scope of its own, as a `C : A<Int>`. The levels don't tell
+// that, so it is judged once and marked, and `most_specific` leaves the choice open, list it by K2's scopes when such a call counts
+priv fn FitCall.taken_at(call: FitCall, c: CheckerPtr, i: u64, f: types.FunSymPtr, identity: str) -> Vec<FoundAt> needs { arena.Memory } {
     let extends: Option<u64> = if call.receiver.is_some() { .Some(0) } else { .None }
     let .Some(cast) = call.levels[i].smart_cast else { return [FoundAt { level: i, extends }] }
     let is_before = call.levels[i].before.any({ listed => logged_identity(listed.f) == identity })
     let is_after = call.levels[i].callables.any({ listed => logged_identity(listed.f) == identity })
-    if is_before && is_after && f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 {
-        return [FoundAt { level: i, is_before_cast: true, extends }, FoundAt { level: i, extends }]
-    }
     // Departs from the hook's `SmartCast.original_can_be_null`, which takes a type parameter whose bound can be null for one that can't.
     let can_be_null = types.may_be_null(call.levels[i].type_before) || cast.is_nullable_nothing
+    if is_before && is_after && !can_be_null && f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 {
+        let (before, after) = (c.as_super(call.levels[i].type_before, .Some(owner)), c.as_super(call.levels[i].t, .Some(owner)))
+        if before is .Some(one) && after is .Some(other) && c.subtype(one, other) && c.subtype(other, one) {
+            return [FoundAt { level: i, is_before_cast: true, is_on_both: true, extends }]
+        }
+        return [FoundAt { level: i, is_before_cast: true, extends }, FoundAt { level: i, extends }]
+    }
     [FoundAt { level: i, is_before_cast: is_before && !(is_after && can_be_null), extends }]
 }
 
@@ -559,6 +569,11 @@ priv fn CheckerPtr.unsure_receiver(c: CheckerPtr, f: types.FunSymPtr, this: type
     let .Some(owner) = d.owner else { return "" }
     let parameters = owner.get().type_params
     if parameters.len() == 0 { return "" }
+    // shortcut: K2 has a private member in the scope of another class as it is declared, with the type parameters of its class and
+    // a receiver of that class (`skipPrivateMembers` in `FirKotlinScopeProvider.kt`): `s.put("s")` on a `Sub : A<String>` isn't the
+    // private `put(x: T)` of `A`. Only a receiver of the class itself has it with its type arguments, so on every other one it is
+    // unknown, judge it as it is declared when such a call counts
+    if d.private && !(this.kind == .Class && this.class == .Some(owner)) { return "private-member" }
     let .Some(instance) = c.as_super(this, .Some(owner)) else { return "" }
     if instance.args.len() < parameters.len() { return if d.type_params.len() > 0 { "raw-receiver" } else { "" } }
     let projected = [parameters.at(i) for i in 0..parameters.len() if instance.args.at(i).variance != .Invariant]
@@ -657,7 +672,7 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
     // K2 gives a function with `@LowPriorityInOverloadResolution` a lower applicability, so it loses to every other one that fits.
     let has_others = false
     for f in functions { if !f.get().low_priority { has_others = true } }
-    let (is_before_cast, is_after_cast, is_converted) = (false, false, false)
+    let (is_before_cast, is_after_cast, is_converted, is_on_both) = (false, false, false, false)
     for i in 0..functions.len() {
         let identity = logged_identity(functions[i])
         let f = call.listed_as(functions[i], identity, found[i])
@@ -674,6 +689,7 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
         kept.push(i)
         if call.levels[found[i].level].smart_cast.is_some() {
             if found[i].is_before_cast { is_before_cast = true } else { is_after_cast = true }
+            if found[i].is_on_both { is_on_both = true }
             if c.converts_lambda(call, f, places) { is_converted = true }
         }
     }
@@ -681,6 +697,8 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
     // cast, and only then compares the functional interfaces themselves (`ConeOverloadConflictResolver.kt`). `choose` compares the
     // interfaces at once, so the choice between both sides of a cast is unknown if a lambda is converted, ask `infer` when it has that order
     if is_before_cast && is_after_cast && is_converted { call.undecided = "converted-lambda" }
+    // A member that K2 may have on the type after the cast too is there one of those that a tie prefers (see `taken_at`).
+    if is_on_both && kept.len() > 1 { call.undecided = "cast-scope" }
     // shortcut: K2 compares the functions as they are declared. Here each has the types that are written beside a `_` in place of its
     // type parameters, which makes a `B : Num` and a `B : Any` the same, so the choice between several is unknown then, give `choose`
     // a written argument that is left open when such a call counts
@@ -760,7 +778,7 @@ fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [Logg
     let is_found = false
     for i in homes {
         if homes.len() < 2 || is_found { continue }
-        for place in call.taken_at(i, old, chosen) {
+        for place in call.taken_at(c, i, old, chosen) {
             if !is_found && call.fits(c, old, place).fit == .Yes {
                 home = i
                 is_found = true
@@ -785,7 +803,7 @@ fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [Logg
             let is_old = i == home && identity == chosen
             // A member that K2 has on both types of a smart cast is judged on each, and counts once.
             let (is_judged, is_fitting, is_unknown) = (false, false, false)
-            for place in call.taken_at(i, listed.f, identity) {
+            for place in call.taken_at(c, i, listed.f, identity) {
                 let judged = call.fits(c, listed.f, place)
                 if judged.is_unmapped && !is_judged { unmapped += 1 }
                 if judged.fit == .Unknown {

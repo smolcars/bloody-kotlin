@@ -22,7 +22,7 @@ next one, until there is none:
 | What are the constructors of this class? A level that looks for functions first asks its scope or type for the classes of the name, chooses one as K2 does, and asks this before it asks for the functions. | `found`, with the declared constructors and then the SAM constructor |
 | What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
 | Which functions does this candidate override? Only asked for a named argument of a function that can take its parameter names from there. | `overridden`, with their parameter names |
-| Does K2's visibility checker let the place of the call see this candidate, or the type alias of its constructor, with this dispatch receiver? | `visible` |
+| Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |
 | What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names and whether the check yielded |
 
 The package runs the checks that read no type: whether the declaration is hidden or

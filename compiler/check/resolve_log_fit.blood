@@ -157,8 +157,6 @@ priv fn CheckerPtr.declare_read_values(c: CheckerPtr, mut call: FitCall, a: synt
 
 /// Reads the types that the call writes in `<>` as the old rules resolved them, which they keep for the warnings. False if they kept none,
 /// or one is a projection or an error, which is no type there. If one is a `_`, the others are kept for `with_written`.
-// shortcut: beside a `_` the bounds of the type parameters whose types are written aren't checked, as `choose` takes a type for each type
-// parameter or none, give `infer` a written argument that is left open when a call differs by such a bound
 priv fn CheckerPtr.read_type_args(c: CheckerPtr, mut call: FitCall) -> bool needs { arena.Memory } {
     let written = call.x.type_arguments()
     let .Some(resolved) = c.get().warnings.type_arguments.find(call.x) else { return false }
@@ -183,6 +181,8 @@ priv fn written_value(a: syntax.Node) -> syntax.Node needs { arena.Memory } {
             value = spread.get().x
         } else if syntax.node(value) is .Checked(checked) {
             value = checked.get().x
+        } else if suspend_converted_value(value) is .Some(function) {
+            value = function
         } else {
             is_wrapped = false
         }
@@ -190,10 +190,48 @@ priv fn written_value(a: syntax.Node) -> syntax.Node needs { arena.Memory } {
     value
 }
 
+/// The function value that the old rules' `suspend_converted` put into a call of `let` with a suspending lambda, which has the place of
+/// the call, when they passed it for a suspending function type. None if `a` isn't such a call.
+priv fn suspend_converted_value(a: syntax.Node) -> Option<syntax.Node> needs { arena.Memory } {
+    let .Call(call) = syntax.node(a) else { return .None }
+    let .Member(scope_function) = syntax.node(call.get().fun) else { return .None }
+    if !scope_function.get().name.is("let") || call.get().args.len() != 1 { return .None }
+    let .Lambda(l) = syntax.node(call.get().args.at(0)) else { return .None }
+    let is_made = l.get().params.len() == 1 && l.get().params.at(0).get().name.is("$$f") && syntax.Pos.same(l.get().expr_base.p, call.get().expr_base.p)
+    if is_made { scope_function.get().x } else { .None }
+}
+
+/// Whether K2 converts the argument `value` for a parameter of the type `p`: a function value that doesn't suspend, for a suspending
+/// function type or for a functional interface whose function suspends.
+priv fn CheckerPtr.is_suspend_converted(c: CheckerPtr, value: syntax.Node, p: types.Type) -> bool needs { arena.Memory } {
+    if syntax.node(value) is .Lambda(_) { return false }
+    let given = syntax.node(value).type().non_null()
+    if !given.is_func() || given.class_symbol().get().suspend { return false }
+    let target = p.non_null()
+    if target.is_suspend_func() { return true }
+    let (method, _) = c.sam_target(target)
+    method is .Some(suspending) && suspending.get().suspend
+}
+
+/// Whether `value` is an `if`, a `when`, a `try` or an `?:`. K2 resolves them as calls with a type variable for what they give, so an
+/// integer literal in a branch is still open where the function is chosen.
+priv fn is_branching(value: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(value) {
+        .If(_) => true
+        .When(_) => true
+        .Try(_) => true
+        .Binary(b) => b.get().op == syntax.ELVIS
+        _ => false
+    }
+}
+
 /// The operand for the argument `a` as K2 has it before the function is chosen: a lambda by what is written of it, an integer literal still
 /// open, and anything else by its final type.
-// shortcut: a call with type variables is passed by its final type, which has lost them, and only a call that is the argument itself is
-// marked, pass it as an open call when the hook sees the arguments before the old rules solve them
+// shortcut: a call with type variables is passed by its final type, which has lost them, and so is an `if`, a `when`, a `try` or an `?:`,
+// whose branches K2 leaves open. Only one that is the argument itself is marked, pass it as an open call when the hook sees the
+// arguments before the old rules solve them
+// shortcut: an array literal like `[1]` is an array of what the parameter takes, which differs for each function, so it has no operand,
+// pass it as K2's call of `arrayOf` when a logged call differs by one
 priv fn CheckerPtr.fit_operand(c: CheckerPtr, mut call: FitCall, a: syntax.Node, mut odd: bool) -> infer.Operand needs { arena.Memory } {
     let value = written_value(a)
     if syntax.node(value) is .Lambda(l) {
@@ -208,7 +246,8 @@ priv fn CheckerPtr.fit_operand(c: CheckerPtr, mut call: FitCall, a: syntax.Node,
         return .Lambda { lambda }
     }
     call.finals.push(.None)
-    if syntax.node(value) is .Call(inner) && is_passed_open(inner) { call.is_approx = true }
+    if syntax.node(value) is .Call(inner) && inner.get().literal && call.unknown.is_empty() { call.unknown = "collection-literal" }
+    if syntax.node(value) is .Call(inner) && is_passed_open(inner) || is_branching(value) { call.is_approx = true }
     .Value { ty: branch_leaf(mut call.v.system.types, value, mut odd) }
 }
 
@@ -241,11 +280,16 @@ priv fn CheckerPtr.written_shape(c: CheckerPtr, mut call: FitCall, l: syntax.Lam
         }
         params = .Some(listed)
     }
-    let result: Option<infer.TypeId> = if d.anon_ret.is_some() { .Some(to_infer(mut call.v.system.types, d.ret, mut odd)) } else if d.anon_unit { .Some(to_infer(mut call.v.system.types, types.UNIT_TYPE, mut odd)) } else { .None }
-    if !is_known || d.anon_ret.is_some() && d.ret.kind == .Invalid {
+    // The result type that is written. The old rules keep in `d.ret` what the function that they chose expects.
+    // shortcut: it is resolved again when the file is checked, without what that reports, where the names of the code around it are gone:
+    // a type parameter of the function around is an error then, and the lambda is unknown, keep the type that the old rules resolved
+    // first when such a lambda counts
+    let written_result = if d.anon_ret is .Some(written) { c.quietly({ => c.resolve_type(written) }) } else { types.UNIT_TYPE }
+    if !is_known || written_result.kind == .Invalid {
         if call.unknown.is_empty() { call.unknown = "lambda-type" }
         return .None
     }
+    let result: Option<infer.TypeId> = if d.anon_ret.is_some() || d.anon_unit { .Some(to_infer(mut call.v.system.types, written_result, mut odd)) } else { .None }
     let receivers = infer.Receivers { contexts: contexts.len().to_u8(), extension: d.anon_recv.is_some() }
     let count = d.params.len() + contexts.len() + if d.anon_recv.is_some() { 1 } else { 0 }
     .Some(infer.LambdaShape { params, result, is_anonymous: d.anon, receivers, class: infer_class(c.function_class_of(l, count)), with_it: infer_class(c.function_class_of(l, 1)) })
@@ -383,6 +427,16 @@ fn FitCall.fits(mut call: FitCall, c: CheckerPtr, f: types.FunSymPtr, found: Fou
         let place = syntax.place_in(places, i)
         if place < 0 || place >= d.params.len() { return unknown_fit("places") }
     }
+    // shortcut: K2 converts a function value for a suspending function type and prefers a function that needs no conversion, and
+    // `infer` has neither, so a function that needs one is unknown, give `choose` the conversion when such calls count
+    for i in 0..call.x.get().args.len() {
+        if c.is_suspend_converted(written_value(call.x.get().args.at(i)), mapped_param(function, places, i).get().type) { return unknown_fit("suspend-conversion") }
+    }
+    if !call.partly.is_empty() {
+        let within = c.written_within_bounds(call, function, this)
+        if within == .No { return Judged { fit: .No } }
+        if within == .Unknown { return unknown_fit("written-bound") }
+    }
     // K2's `CheckDispatchReceiver`: a member, also one that extends another receiver, isn't called on a receiver that may be null, which
     // `infer` never sees.
     if (kind == "receiver" || kind == "implicit") && types.may_be_null(this) && !this.is_platform { return Judged { fit: .No } }
@@ -456,6 +510,31 @@ priv fn FitCall.with_written(call: FitCall, given: arena.Table<types.TypeParamSy
     all.set_all(given)
     for i in 0..params.len() { if call.partly[i.to_u64()] is .Some(t) { all.set(params.at(i), types.Arg { t }) } }
     all
+}
+
+/// Whether the types that the call writes beside a `_` are within the bounds of the type parameters of `f`, which has as many. K2 makes
+/// a written type what its type variable is, with the bounds that are declared for it.
+// shortcut: a bound that names a type parameter whose type is a `_` would help to infer that one, which `choose` can't be told, so the
+// fit is unknown then, give `infer` a written argument that is left open when such a call counts
+priv fn CheckerPtr.written_within_bounds(c: CheckerPtr, call: FitCall, f: types.FunSymPtr, this: types.Type) -> Fit needs { arena.Memory } {
+    let d = f.get()
+    let is_member = d.owner.is_some() && !d.static && this.kind != .Invalid
+    let given = call.with_written(if is_member { c.member_subst(this, d.owner) } else { arena.Table<types.TypeParamSymPtr, types.Arg> {} }, d.type_params)
+    let open = [d.type_params.at(i) for i in 0..d.type_params.len() if call.partly[i.to_u64()].is_none()]
+    let fit = Fit.Yes
+    for i in 0..d.type_params.len() {
+        let .Some(written) = call.partly[i.to_u64()] else { continue }
+        for bound in d.type_params.at(i).get().bounds.view() {
+            let above = types.subst_apply(given, bound)
+            // Both types are written, so the old rules' `subtype` answers: `choose` takes no bound without its function.
+            if names_any(above, open) {
+                fit = .Unknown
+            } else if !c.subtype(written, above) {
+                return .No
+            }
+        }
+    }
+    fit
 }
 
 /// Why the type arguments of a receiver of the type `this` don't tell what its member `f` takes, or nothing if they do.
@@ -544,8 +623,8 @@ priv fn CheckerPtr.fit_candidate(c: CheckerPtr, mut call: FitCall, f: types.FunS
         // shortcut: the old rules' `overridden` reads the supertypes of the function's class and keeps the methods that it found for the
         // class, ask the package when it has the overrides of a member
         is_java: is_of_java(f) || d.owner is .Some(class) && c.overridden(class, f).any_match({ above => is_of_java(above) })
-        // As for the old rules, every function of a library may have the mark.
-        by_lambda_result: may_be_marked(f)
+        // A function of a library has the mark if its class file has the annotation.
+        by_lambda_result: has_result_mark(f)
     }
 }
 
@@ -592,6 +671,10 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
     // cast, and only then compares the functional interfaces themselves (`ConeOverloadConflictResolver.kt`). `choose` compares the
     // interfaces at once, so the choice between both sides of a cast is unknown if a lambda is converted, ask `infer` when it has that order
     if is_before_cast && is_after_cast && is_converted { call.undecided = "converted-lambda" }
+    // shortcut: K2 compares the functions as they are declared. Here each has the types that are written beside a `_` in place of its
+    // type parameters, which makes a `B : Num` and a `B : Any` the same, so the choice between several is unknown then, give `choose`
+    // a written argument that is left open when such a call counts
+    if !call.partly.is_empty() && kept.len() > 1 { call.undecided = "written-types" }
     let chosen: Vec<u64> = []
     if call.undecided.is_empty() {
         let operands = call.operands_after(extended, mut reason)

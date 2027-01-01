@@ -10,7 +10,6 @@ fun main() {
     r.x = r.x
     r.own()
     val n: R? = r
-    n?.x = "4"
     n?.apply { x = "5" }
     (r as R?)?.let { it.x = "6" }
     val f: (String) -> Unit = { v -> r.x = v }
@@ -28,7 +27,6 @@ var P.x: Int get() = 1; set(v) { println("P $v") }
 import lib.*
 fun main() {
     val n: R? = R()
-    n?.x = 1
     n?.apply { x = 2; this.x = 3 }
     listOf(R()).forEach { it.x = it.x + 1 }
     (R() as R?)?.let { it.x = 5 }
@@ -62,7 +60,7 @@ fun main() {
     r::x.set(1)
     R::x.set(r, 2)
     println(R::x.get(r))
-    with(r) { x = 3; ::x.set(4) }
+    with(r) { ::x.set(4) }
     var d by r::x
     d = 5
 }
@@ -455,3 +453,170 @@ class R : P()
 @set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
 var Any.x: Int get() = 3; set(v) { println("Any $v") }
 fun main() { R().x = 3 }
+// CASE: a safe call
+// UNSUPPORTED: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val n: R? = R(); n?.x = 1 }
+// CASE: a safe call after a label
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val n: R? = R(); l@ n?.x = 1 }
+// CASE: a safe call after an annotation
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val n: R? = R(); @Suppress("UNCHECKED_CAST") n?.x = 1 }
+// CASE: type arguments of the property
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { R().x<Int> = 1 }
+// CASE: type arguments of the property in an update
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { R().x = 1; P().x<Int> += 1 }
+// CASE: a marker of the hidden property, which is read
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+@RequiresOptIn annotation class E
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@E @set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val r = R(); r.x = 1; println(r.x) }
+// CASE: a marker of the property with the value
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+@RequiresOptIn annotation class E
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+@E val P.r: R by lazy { R() }
+fun main() { P().r.x = 1 }
+// CASE: a marker in a local class
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+@RequiresOptIn annotation class E
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val o = object { @E val P.r: R get() = R() }; with(o) { P().r.x = 1 } }
+// CASE: a property of a newer version
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+@SinceKotlin("9.9") val P.w: Int get() = 1
+fun main() { R().x = P().w }
+// CASE: another property that is invalid
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+const val P.w: Int get() = 1; fun main() { R().x = 1 }
+// CASE: a setter with an invalid parameter
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+var P.w: () -> Int get() = { 1 }; set(crossinline v) {}; fun main() { R().x = 1 }
+// CASE: an update where all errors are suppressed
+class R
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+@Suppress("errors") fun main() { with(R()) { x += 1; x++ } }
+// CASE: an ambiguous reference to the property
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun R.x(): Int = 3
+fun take(f: () -> Int) { println(f()) }
+fun main() { val r = R(); r.x = 1; take(r::x) }
+// CASE: a reference to the property
+// UNSUPPORTED: the setter of this property is hidden, and kc isn't sure which other property is assigned
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val r = R(); with(r) { x = 3; ::x.set(4) } }
+// CASE: a reference to the property in another file
+// UNSUPPORTED: the setter of this property is hidden, and kc isn't sure which other property is assigned
+// FILE: a.kt
+fun get(r: R): Int = (r::x).get()
+// FILE: b.kt
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val r = R(); r.x = 1; println(get(r)) }
+// CASE: a reference to the property by another name
+// UNSUPPORTED: the setter of this property is hidden, and kc isn't sure which other property is assigned
+// FILE: a.kt
+package a
+import b.R
+import b.x as y
+fun of(r: R) = (r::y).get()
+// FILE: b.kt
+package b
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val r = R(); r.x = 1; println(a.of(r)) }
+// CASE: an ambiguous reference to the property in another file
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+// OTHER LINES: we miss the error of the reference
+// FILE: a.kt
+fun take(f: () -> Int) { println(f()) }
+fun of(r: R) = take(r::x)
+// FILE: b.kt
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun R.x(): Int = 3
+fun main() { val r = R(); r.x = 1; of(r) }
+// CASE: type arguments of the property in another file
+// REJECT: the setter of this property is hidden, and kc isn't sure which other property is assigned
+// OTHER LINES: we miss the error of the type arguments
+// FILE: a.kt
+fun add(p: P) { p.x<Int> += 1 }
+// FILE: b.kt
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { val r = R(); r.x = 1; add(r) }
+// CASE: an error in another file that its @Suppress leaves out
+// UNSUPPORTED: the setter of this property is hidden, and kc isn't sure which other property is assigned
+// FILE: a.kt
+@Suppress("UNSAFE_CALL") fun length(s: String?): Int = s.length
+// FILE: b.kt
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+fun main() { R().x = 1 }
+// CASE: a reference to another property
+open class P
+class R : P()
+var P.x: Int get() = 1; set(v) { println("P $v") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN) var R.x: Int get() = 2; set(v) { println("R $v") }
+val R.y: Int get() = 3
+fun main() { val r = R(); r.x = 1; println((r::y).get()) }

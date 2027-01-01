@@ -35,7 +35,8 @@ the caller for the rest. The type work stays with the caller.
 At the end `best_candidates` has the result, each candidate with its diagnostics and with
 what each parameter gets: an argument, the arguments of a vararg, or its default.
 `best_group` is the group that they were found in, and `TowerGroup.text` names its
-kinds for a log. K2 runs each search as coroutines that wait
+kinds for a log. `best_candidate(index)` is one of them, `call_info(0)` the call of the
+caller, and `met_inapplicable_candidate` K2's flag of that name. K2 runs each search as coroutines that wait
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 

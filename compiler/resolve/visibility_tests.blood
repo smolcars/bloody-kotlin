@@ -1,0 +1,824 @@
+namespace resolve
+
+// The tests of the visibility rule, and the helpers that they share.
+//
+// A test describes the program in its comment the way a caller does: the classes by a
+// number, who is a subclass of whom, the place of the use and the declaration that is used.
+// The sources are module 1 and file 1. `Code.answer` answers the checker's questions.
+
+priv struct Known {
+    symbol: SymbolId
+    declaration: MemberDeclaration
+}
+
+@derive(Copy, Eq)
+priv struct Subclass {
+    class: SymbolId
+    of: SymbolId
+}
+
+/// What a caller knows of the program of a test.
+priv struct Code {
+    session: Session = Session { module_data: ModuleId { raw: 1 } }
+    declarations: Vec<Known> = []
+    /// Each class with each of its supertypes, at any depth.
+    subclasses: Vec<Subclass> = []
+    /// The classes that the type of the dispatch receiver is made of: one for a class type,
+    /// more for an intersection. If empty, it is the class of `DispatchReceiver.lookup_tag`.
+    receiver_type: Vec<SymbolId> = []
+    /// The class of the `this` that a `super` receiver stands for.
+    this_of_super: Option<SymbolId> = .None
+}
+
+/// A public top-level class of the sources.
+priv fn class_() -> MemberDeclaration {
+    MemberDeclaration { kind: .Class, visibility: .Public, module_data: ModuleId { raw: 1 }, containing_file: .Some(FileId { raw: 1 }) }
+}
+
+/// A public class that is nested in `outer`.
+priv fn nested_in(outer: SymbolId) -> MemberDeclaration {
+    MemberDeclaration { outer_class_id: .Some(outer), ..class_() }
+}
+
+priv fn known(symbol: SymbolId, move declaration: MemberDeclaration) -> Known {
+    Known { symbol, declaration }
+}
+
+priv fn subclass(class: SymbolId, of: SymbolId) -> Subclass {
+    Subclass { class, of }
+}
+
+/// A member function of `class` in the sources.
+priv fn function_of(class: SymbolId, visibility: Visibility) -> MemberDeclaration {
+    MemberDeclaration { kind: .NamedFunction, visibility, module_data: ModuleId { raw: 1 }, containing_file: .Some(FileId { raw: 1 }), dispatch_receiver_class: .Some(class) }
+}
+
+/// A member property of `class` in the sources.
+priv fn property_of(class: SymbolId, visibility: Visibility) -> MemberDeclaration {
+    MemberDeclaration { kind: .Variable, ..function_of(class, visibility) }
+}
+
+/// A constructor of `class` in the sources.
+priv fn constructor_of(class: SymbolId, visibility: Visibility) -> MemberDeclaration {
+    MemberDeclaration { kind: .Constructor, visibility, module_data: ModuleId { raw: 1 }, containing_file: .Some(FileId { raw: 1 }), containing_class_for_static_member: .Some(class) }
+}
+
+/// The companion object of `outer`.
+priv fn companion_of(outer: SymbolId) -> MemberDeclaration {
+    MemberDeclaration { is_companion: true, ..nested_in(outer) }
+}
+
+/// A top-level function of the sources, in `file`.
+priv fn top_level(file: u32, visibility: Visibility) -> MemberDeclaration {
+    MemberDeclaration { kind: .NamedFunction, visibility, module_data: ModuleId { raw: 1 }, containing_file: .Some(FileId { raw: file }) }
+}
+
+/// A use in file 1, inside `classes` from the outermost on.
+priv fn inside(classes: [SymbolId]) -> UseSite {
+    let containing_declarations: Vec<ContainingDeclaration> = [.File]
+    for class in classes {
+        containing_declarations.push(.Class(class))
+    }
+    UseSite { file: FileId { raw: 1 }, containing_declarations }
+}
+
+/// A receiver whose type is `class`.
+priv fn of_type(class: SymbolId) -> Option<DispatchReceiver> {
+    .Some(DispatchReceiver { lookup_tag: .Some(class) })
+}
+
+/// A `this` of `class`.
+priv fn this_of(class: SymbolId) -> Option<DispatchReceiver> {
+    .Some(DispatchReceiver { lookup_tag: .Some(class), this_bound_symbol: .Some(class) })
+}
+
+priv fn Code.is_subclass(code: Code, class: SymbolId, of: SymbolId) -> bool {
+    class == of || code.subclasses.contains(Subclass { class, of })
+}
+
+/// The answer of a caller. `findClassRepresentation` and the subtype check are done as K2
+/// does them for class types and for intersections of them.
+priv fn Code.answer(code: Code, access: Access, question: VisibilityQuestion) -> VisibilityAnswer {
+    let receiver_type = code.receiver_type.clone()
+    if receiver_type.is_empty() && access.dispatch_receiver is .Some(receiver) && receiver.lookup_tag is .Some(class) {
+        receiver_type.push(class)
+    }
+    match question {
+        .Declaration(symbol) => {
+            for known in code.declarations {
+                if known.symbol == symbol {
+                    return .Described(.Some(known.declaration.clone()))
+                }
+            }
+            .Described(.None)
+        }
+        .IsSubclassOf { class, owner } => .Decided(code.is_subclass(class, owner))
+        .ClassRepresentation(parameter_type) => {
+            if receiver_type.len() == 1 {
+                return .Represented(.Some(receiver_type[0]))
+            }
+            let parameter_class: Option<SymbolId> = match parameter_type {
+                .StarProjected(class) => .Some(class)
+                .OfDeclaration => access.declaration.dispatch_receiver_class
+            }
+            for part in receiver_type {
+                if parameter_class is .Some(class) && code.is_subclass(part, class) {
+                    return .Represented(.Some(part))
+                }
+            }
+            .Represented(.None)
+        }
+        .IsSubtypeOf { class, of_this_of_super } => {
+            if of_this_of_super {
+                return .Decided(code.this_of_super is .Some(this_class) && code.is_subclass(this_class, class))
+            }
+            for part in receiver_type {
+                if code.is_subclass(part, class) {
+                    return .Decided(true)
+                }
+            }
+            .Decided(false)
+        }
+    }
+}
+
+priv fn visibility_question_text(question: VisibilityQuestion) -> str {
+    match question {
+        .Declaration(symbol) => "fir ${symbol.raw}"
+        .IsSubclassOf { class, owner } => "${class.raw} subclass of ${owner.raw}"
+        .ClassRepresentation(parameter_type) => match parameter_type {
+            .StarProjected(class) => "class of receiver for ${class.raw}<*>?"
+            .OfDeclaration => "class of receiver for the declaration"
+        }
+        .IsSubtypeOf { class, of_this_of_super } => if of_this_of_super { "this of super <: ${class.raw}<*>" } else { "receiver <: ${class.raw}<*>" }
+    }
+}
+
+priv struct Checked {
+    visible: bool
+    asked: Vec<str>
+}
+
+/// Runs K2's `isVisible` for a use, with the answers of `code`.
+priv fn checked(code: Code, use_site: UseSite, access: Access) -> Checked {
+    let checker = VisibilityChecker.is_visible(code.session.clone(), use_site.clone(), access.clone())
+    let asked: Vec<str> = []
+    while checker.question() is .Some(question) {
+        asked.push(visibility_question_text(question))
+        checker.answered(code.answer(access, question))
+    }
+    Checked { visible: checker.visible(), asked }
+}
+
+priv fn sees(code: Code, use_site: UseSite, access: Access) -> bool {
+    checked(code, use_site, access).visible
+}
+
+/// ```kotlin
+/// class Outer {
+///     private val secret = "secret"
+///     private fun hidden() = "hidden"
+///
+///     class Nested {
+///         fun read(o: Outer) = o.secret + " " + o.hidden()
+///     }
+///
+///     inner class Inner {
+///         fun read() = secret
+///     }
+/// }
+///
+/// fun main() {
+///     println(Outer.Nested().read(Outer()))
+///     println(Outer().Inner().read())
+/// }
+/// ```
+/// prints `secret hidden` and `secret`.
+test "a private member is visible in the classes inside its class" {
+    let outer = sym(1)
+    let nested = sym(2)
+    let code = Code { declarations: [known(outer, class_()), known(nested, nested_in(outer))] }
+    let hidden = Access { declaration: function_of(outer, .Private), dispatch_receiver: of_type(outer) }
+    assert sees(code, inside([outer, nested]), hidden)
+    assert sees(code, inside([outer]), hidden)
+    let asked = checked(code, inside([outer, nested]), hidden).asked
+    assert asked == ["fir 1", "class of receiver for 1<*>?", "class of receiver for the declaration"]
+}
+
+/// ```kotlin
+/// class A {
+///     private fun f() = 1
+/// }
+///
+/// fun main() {
+///     println(A().f())
+/// }
+/// ```
+/// `error: cannot access 'fun f(): Int': it is private in 'A'.`
+test "a private member isn't visible outside its class" {
+    let a = sym(1)
+    let code = Code { declarations: [known(a, class_())] }
+    assert !sees(code, inside([]), Access { declaration: function_of(a, .Private), dispatch_receiver: of_type(a) })
+}
+
+/// ```kotlin
+/// open class Base {
+///     private fun hidden() = "hidden"
+/// }
+///
+/// class Derived : Base() {
+///     fun read() = hidden()
+/// }
+///
+/// fun main() {
+///     println(Derived().read())
+/// }
+/// ```
+/// `error: cannot access 'fun hidden(): String': it is private in 'Base'.`
+test "a private member isn't visible in a subclass" {
+    let base = sym(1)
+    let derived = sym(2)
+    let code = Code { declarations: [known(base, class_()), known(derived, class_())], subclasses: [subclass(derived, base)] }
+    assert !sees(code, inside([derived]), Access { declaration: function_of(base, .Private), dispatch_receiver: this_of(derived) })
+}
+
+/// ```kotlin
+/// open class A {
+///     private fun foo() = "A.foo"
+///
+///     fun test(b: B) = b.foo()
+/// }
+///
+/// class B : A()
+///
+/// fun main() {
+///     println(A().test(B()))
+/// }
+/// ```
+/// `error: cannot access 'fun foo(): String': it is private in 'A'.` JetBrains'
+/// `visibility/invisiblePrivateThroughSubClass.kt` has the same as `INVISIBLE_REFERENCE`.
+/// With `fun test(a: A) = if (a is B) a.foo() else "not a B"` the program prints `A.foo`:
+/// K2 finds `foo` invisible for the receiver as a `B`, and then asks for it as an `A`.
+test "a private member isn't visible through a receiver of a subclass" {
+    let a = sym(1)
+    let b = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(b, class_())], subclasses: [subclass(b, a)] }
+    assert !sees(code, inside([a]), Access { declaration: function_of(a, .Private), dispatch_receiver: of_type(b) })
+    assert sees(code, inside([a]), Access { declaration: function_of(a, .Private), dispatch_receiver: of_type(a) })
+}
+
+/// ```kotlin
+/// interface I
+///
+/// open class A {
+///     private fun f() = "A.f"
+///
+///     fun test(a: A) = if (a is I) a.f() else "not an I"
+/// }
+///
+/// class B : A(), I
+///
+/// fun main() {
+///     println(A().test(B()))
+/// }
+/// ```
+/// prints `A.f`. The receiver is an `A & I`, and `A` stands for it.
+test "the class of a member stands for a receiver that is an intersection" {
+    let a = sym(1)
+    let i = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(i, class_())], receiver_type: [i, a] }
+    let f = Access { declaration: function_of(a, .Private), dispatch_receiver: .Some(DispatchReceiver {}) }
+    let found = checked(code, inside([a]), f)
+    assert found.visible
+    assert found.asked == ["fir 1", "class of receiver for 1<*>?", "class of receiver for the declaration"]
+    // from K2's code, not run: no part of the receiver's type is of the member's class.
+    let unrelated = Code { declarations: [known(a, class_()), known(i, class_())], receiver_type: [i, i] }
+    assert !sees(unrelated, inside([a]), f)
+}
+
+/// ```kotlin
+/// // a.kt
+/// private fun hidden() = 1
+///
+/// private val secret = 2
+///
+/// private class Hidden
+///
+/// // main.kt
+/// fun main() {
+///     println(hidden())
+///     println(secret)
+///     println(Hidden())
+/// }
+/// ```
+/// `error: cannot access 'fun hidden(): Int': it is private in file.`, and the same for
+/// `'val secret: Int'` and `'class Hidden : Any'`. In one file
+/// ```kotlin
+/// private fun hidden() = 1
+///
+/// private val secret = 2
+///
+/// private class Hidden {
+///     fun f() = 3
+/// }
+///
+/// fun main() {
+///     println(hidden() + secret + Hidden().f())
+/// }
+/// ```
+/// prints `6`.
+test "a private top-level declaration is visible in its file" {
+    let hidden_class = sym(1)
+    let other_file = MemberDeclaration { visibility: .Private, containing_file: .Some(FileId { raw: 2 }), ..class_() }
+    let code = Code { declarations: [known(hidden_class, other_file)] }
+    assert !sees(code, inside([]), Access { declaration: top_level(2, .Private) })
+    assert sees(code, inside([]), Access { declaration: top_level(1, .Private) })
+    // `Hidden()` is a public constructor of a class that isn't visible.
+    assert !sees(code, inside([]), Access { declaration: constructor_of(hidden_class, .Public) })
+    let same_file = Code { declarations: [known(hidden_class, MemberDeclaration { visibility: .Private, ..class_() })] }
+    assert sees(same_file, inside([]), Access { declaration: constructor_of(hidden_class, .Public) })
+    assert sees(same_file, inside([]), Access { declaration: function_of(hidden_class, .Public), dispatch_receiver: of_type(hidden_class) })
+    // from K2's code, not run: a declaration whose file K2 doesn't know, and a private alias.
+    assert !sees(code, inside([]), Access { declaration: MemberDeclaration { containing_file: .None, ..top_level(1, .Private) } })
+    assert !sees(code, inside([]), Access { declaration: MemberDeclaration { kind: .TypeAlias, ..top_level(2, .Private) } })
+}
+
+/// ```kotlin
+/// // a.kt
+/// private class P {
+///     class N {
+///         fun f() = 1
+///     }
+/// }
+///
+/// // main.kt
+/// fun main() {
+///     println(P.N().f())
+/// }
+/// ```
+/// `error: cannot access 'class P : Any': it is private in file.`, for `P`, `N` and `f`.
+test "a declaration is visible only if each class around it is" {
+    let p = sym(1)
+    let n = sym(2)
+    let code = Code { declarations: [known(p, MemberDeclaration { visibility: .Private, containing_file: .Some(FileId { raw: 2 }), ..class_() }), known(n, nested_in(p))] }
+    let f = function_of(n, .Public)
+    let found = checked(code, inside([]), Access { declaration: f.clone(), dispatch_receiver: of_type(n) })
+    assert !found.visible
+    assert found.asked == ["class of receiver for the declaration", "fir 2", "fir 1"]
+    assert !sees(code, inside([]), Access { declaration: constructor_of(n, .Public) })
+    // K2 asks like this to find out that `f` itself is visible, and then names `P` in the error.
+    assert sees(code, inside([]), Access { declaration: f, dispatch_receiver: of_type(n), skip_check_for_containing_class_visibility: true })
+}
+
+/// ```kotlin
+/// class Outer {
+///     private class Hidden {
+///         fun f() = 1
+///     }
+/// }
+///
+/// fun main() {
+///     println(Outer.Hidden().f())
+/// }
+/// ```
+/// `error: cannot access 'class Hidden : Any': it is private in 'Outer'.`, for `Hidden` and `f`.
+test "a member of a private nested class isn't visible outside the outer class" {
+    let outer = sym(1)
+    let hidden = sym(2)
+    let code = Code { declarations: [known(outer, class_()), known(hidden, MemberDeclaration { visibility: .Private, ..nested_in(outer) })] }
+    assert !sees(code, inside([]), Access { declaration: constructor_of(hidden, .Public) })
+    assert !sees(code, inside([]), Access { declaration: function_of(hidden, .Public), dispatch_receiver: of_type(hidden) })
+    assert sees(code, inside([outer]), Access { declaration: function_of(hidden, .Public), dispatch_receiver: of_type(hidden) })
+}
+
+/// ```kotlin
+/// class A {
+///     class N {
+///         private fun f() = 1
+///     }
+///
+///     fun g(n: N) = n.f()
+/// }
+///
+/// fun main() {
+///     println(A().g(A.N()))
+/// }
+/// ```
+/// `error: cannot access 'fun f(): Int': it is private in 'A.N'.`
+test "a private member of a nested class isn't visible in the outer class" {
+    let a = sym(1)
+    let n = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(n, nested_in(a))] }
+    assert !sees(code, inside([a]), Access { declaration: function_of(n, .Private), dispatch_receiver: of_type(n) })
+    assert sees(code, inside([a, n]), Access { declaration: function_of(n, .Private), dispatch_receiver: of_type(n) })
+}
+
+/// ```kotlin
+/// class A private constructor(val x: Int) {
+///     companion object {
+///         fun make() = A(1)
+///     }
+///
+///     fun next() = A(x + 1)
+/// }
+///
+/// fun main() {
+///     println(A.make().next().x)
+/// }
+/// ```
+/// prints `2`. With `println(A(2).x)` in `main`:
+/// `error: cannot access 'constructor(x: Int): A': it is private in 'A'.`
+test "a private constructor is visible in its class and in the companion" {
+    let a = sym(1)
+    let companion = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(companion, companion_of(a))] }
+    assert sees(code, inside([a]), Access { declaration: constructor_of(a, .Private) })
+    assert sees(code, inside([a, companion]), Access { declaration: constructor_of(a, .Private) })
+    assert !sees(code, inside([]), Access { declaration: constructor_of(a, .Private) })
+}
+
+/// ```kotlin
+/// class A {
+///     var x = 1
+///         private set
+///
+///     fun bump() {
+///         x += 1
+///     }
+/// }
+///
+/// fun main() {
+///     val a = A()
+///     a.bump()
+///     println(a.x)
+/// }
+/// ```
+/// prints `2`. With `a.x = 5` in `main`: `error: cannot access 'x': it is private in 'A'.`
+/// K2 finds the property, which is visible, and then asks for its setter
+/// (`FirReassignmentAndInvisibleSetterChecker`).
+test "a private setter is visible in its class" {
+    let a = sym(1)
+    let code = Code { declarations: [known(a, class_())] }
+    let setter = MemberDeclaration { kind: .PropertyAccessor, ..function_of(a, .Private) }
+    assert sees(code, inside([a]), Access { declaration: setter.clone(), dispatch_receiver: this_of(a) })
+    assert !sees(code, inside([]), Access { declaration: setter, dispatch_receiver: of_type(a) })
+    assert sees(code, inside([]), Access { declaration: property_of(a, .Public), dispatch_receiver: of_type(a) })
+}
+
+/// ```kotlin
+/// class A {
+///     private val inA = "a"
+///
+///     companion object {
+///         private val inCompanion = "c"
+///
+///         fun read(a: A) = a.inA
+///     }
+///
+///     fun read() = inCompanion
+///
+///     class N {
+///         fun read() = inCompanion
+///     }
+/// }
+///
+/// fun main() {
+///     println(A.read(A()) + A().read() + A.N().read())
+/// }
+/// ```
+/// prints `acc`. With `println(A.inCompanion)` in `main`:
+/// `error: cannot access 'val inCompanion: String': it is private in 'A.Companion'.`
+test "a private member of a companion is visible in the class of the companion" {
+    let a = sym(1)
+    let companion = sym(2)
+    let n = sym(3)
+    let code = Code { declarations: [known(a, class_()), known(companion, companion_of(a)), known(n, nested_in(a))] }
+    let in_companion = Access { declaration: property_of(companion, .Private), dispatch_receiver: of_type(companion) }
+    assert sees(code, inside([a]), in_companion)
+    assert sees(code, inside([a, n]), in_companion)
+    assert !sees(code, inside([]), in_companion)
+    assert sees(code, inside([a, companion]), Access { declaration: property_of(a, .Private), dispatch_receiver: of_type(a) })
+    // from K2's code, not run: the companion of a local class doesn't pass it on.
+    let local_companion = Code { declarations: [known(a, class_()), known(companion, MemberDeclaration { is_local: true, ..companion_of(a) })] }
+    assert !sees(local_companion, inside([a]), in_companion)
+}
+
+// from K2's code, not run
+test "a member that is private to this is only visible through this of its class" {
+    let a = sym(1)
+    let b = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(b, class_())] }
+    let to_this = function_of(a, .PrivateToThis)
+    assert sees(code, inside([a]), Access { declaration: to_this.clone(), dispatch_receiver: this_of(a) })
+    assert !sees(code, inside([a]), Access { declaration: to_this.clone(), dispatch_receiver: of_type(a) })
+    let this_of_another = DispatchReceiver { lookup_tag: .Some(a), this_bound_symbol: .Some(b) }
+    assert !sees(code, inside([a]), Access { declaration: to_this.clone(), dispatch_receiver: .Some(this_of_another) })
+    assert !sees(code, inside([]), Access { declaration: to_this, dispatch_receiver: this_of(a) })
+}
+
+// from K2's code, not run
+test "a private declaration of another module is only visible if it is a monitor function" {
+    let a = sym(1)
+    let code = Code { declarations: [known(a, class_())] }
+    let elsewhere = MemberDeclaration { module_data: ModuleId { raw: 2 }, ..function_of(a, .Private) }
+    assert !sees(code, inside([a]), Access { declaration: elsewhere, dispatch_receiver: this_of(a) })
+    let enter = MemberDeclaration { kind: .NamedFunction, visibility: .Private, module_data: ModuleId { raw: 2 }, package_fq_name: "kotlin.jvm.internal.unsafe", name: "monitorEnter", is_from_library: true }
+    assert sees(code, inside([]), Access { declaration: enter.clone() })
+    assert sees(code, inside([]), Access { declaration: MemberDeclaration { name: "monitorExit", ..enter.clone() } })
+    assert !sees(code, inside([]), Access { declaration: MemberDeclaration { name: "monitorWait", ..enter.clone() } })
+    assert !sees(code, inside([]), Access { declaration: MemberDeclaration { package_fq_name: "kotlin.jvm.internal", ..enter.clone() } })
+    assert !sees(code, inside([]), Access { declaration: MemberDeclaration { is_from_library: false, ..enter.clone() } })
+    assert !sees(code, inside([]), Access { declaration: MemberDeclaration { kind: .Variable, ..enter } })
+}
+
+/// JetBrains' `scopes/inheritance/statics/hidePrivateByPublic.kt`: `A.foo()` is
+/// `INVISIBLE_REFERENCE` for a `private static void foo()` of a Java class `A`. A static
+/// member has no class of a dispatch receiver, which would make it visible with a receiver.
+test "a private static member isn't visible through a qualifier" {
+    let a = sym(1)
+    let code = Code { declarations: [known(a, class_())] }
+    let foo = MemberDeclaration { kind: .NamedFunction, visibility: .Private, module_data: ModuleId { raw: 1 }, is_static: true, containing_class_for_static_member: .Some(a) }
+    assert !sees(code, inside([]), Access { declaration: foo.clone(), dispatch_receiver: .Some(DispatchReceiver {}), static_qualifier_class_for_callable: .Some(a) })
+    // from K2's code, not run: a member that isn't static and has no such class is visible.
+    assert sees(code, inside([]), Access { declaration: MemberDeclaration { is_static: false, ..foo }, dispatch_receiver: .Some(DispatchReceiver {}), skip_check_for_containing_class_visibility: true })
+}
+
+/// ```kotlin
+/// open class A {
+///     protected fun p() = "A.p"
+/// }
+///
+/// class B : A() {
+///     fun viaThis() = this.p()
+///
+///     fun viaSuper() = super.p()
+///
+///     inner class I {
+///         fun f() = p()
+///     }
+///
+///     class N {
+///         fun f(b: B) = b.p()
+///     }
+/// }
+///
+/// fun main() {
+///     println(B().viaThis())
+///     println(B().viaSuper())
+///     println(B().I().f())
+///     println(B.N().f(B()))
+/// }
+/// ```
+/// prints `A.p` four times.
+test "a protected member is visible in a subclass through this, super and a value of the subclass" {
+    let a = sym(1)
+    let b = sym(2)
+    let i = sym(3)
+    let n = sym(4)
+    let code = Code { declarations: [known(a, class_()), known(b, class_()), known(i, nested_in(b)), known(n, nested_in(b))], subclasses: [subclass(b, a)], this_of_super: .Some(b) }
+    let p = function_of(a, .Protected)
+    let via_this = checked(code, inside([b]), Access { declaration: p.clone(), dispatch_receiver: this_of(b) })
+    assert via_this.visible
+    assert via_this.asked == ["fir 1", "class of receiver for 1<*>?", "fir 2", "2 subclass of 1", "receiver <: 2<*>", "class of receiver for the declaration"]
+    let super_receiver = DispatchReceiver { lookup_tag: .Some(a), is_super: true }
+    let via_super = checked(code, inside([b]), Access { declaration: p.clone(), dispatch_receiver: .Some(super_receiver) })
+    assert via_super.visible
+    assert via_super.asked == ["fir 1", "class of receiver for 1<*>?", "2 subclass of 1", "this of super <: 2<*>", "class of receiver for the declaration"]
+    assert sees(code, inside([b, i]), Access { declaration: p.clone(), dispatch_receiver: this_of(b) })
+    assert sees(code, inside([b, n]), Access { declaration: p, dispatch_receiver: of_type(b) })
+}
+
+/// ```kotlin
+/// open class A {
+///     protected fun p() = "A.p"
+/// }
+///
+/// class B : A() {
+///     fun f(a: A) = a.p()
+/// }
+///
+/// fun main() {
+///     println(B().f(A()))
+/// }
+/// ```
+/// `error: cannot access 'fun p(): String': it is protected in 'A'.` With
+/// `fun f(a: A) = if (a is B) a.p() else "not a B"` the program prints `A.p` for a `B()`,
+/// and so does `fun f(other: B) = other.p()`, also for a `C()` of a `class C : B()`.
+test "a protected member is visible through a value of the class of the use and of its subclasses" {
+    let a = sym(1)
+    let b = sym(2)
+    let c = sym(3)
+    let code = Code { declarations: [known(a, class_()), known(b, class_()), known(c, class_())], subclasses: [subclass(b, a), subclass(c, b), subclass(c, a)] }
+    let p = function_of(a, .Protected)
+    assert !sees(code, inside([b]), Access { declaration: p.clone(), dispatch_receiver: of_type(a) })
+    assert sees(code, inside([b]), Access { declaration: p.clone(), dispatch_receiver: of_type(b) })
+    assert sees(code, inside([b]), Access { declaration: p, dispatch_receiver: of_type(c) })
+}
+
+/// ```kotlin
+/// open class A {
+///     protected open fun bar() = "A.bar"
+///
+///     fun test(a: A) = if (a is B) a.bar() else "not a B"
+/// }
+///
+/// class B : A() {
+///     override fun bar() = "B.bar"
+/// }
+///
+/// fun main() {
+///     println(A().test(B()))
+/// }
+/// ```
+/// prints `B.bar`. The `bar` of `B` isn't visible in `A`, so K2 asks for the one of `A`
+/// with the receiver as an `A`.
+test "a protected override isn't visible in the class that it overrides" {
+    let a = sym(1)
+    let b = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(b, class_())], subclasses: [subclass(b, a)] }
+    assert !sees(code, inside([a]), Access { declaration: function_of(b, .Protected), dispatch_receiver: of_type(b) })
+    assert sees(code, inside([a]), Access { declaration: function_of(a, .Protected), dispatch_receiver: of_type(a) })
+}
+
+/// ```kotlin
+/// open class A {
+///     protected fun p() = "A.p"
+/// }
+///
+/// fun main() {
+///     println(A().p())
+/// }
+/// ```
+/// `error: cannot access 'fun p(): String': it is protected in 'A'.`
+test "a protected member isn't visible outside the class and its subclasses" {
+    let a = sym(1)
+    let unrelated = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(unrelated, class_())] }
+    assert !sees(code, inside([]), Access { declaration: function_of(a, .Protected), dispatch_receiver: of_type(a) })
+    assert !sees(code, inside([unrelated]), Access { declaration: function_of(a, .Protected), dispatch_receiver: of_type(a) })
+    // from K2's code, not run: a protected declaration without a class.
+    assert !sees(code, inside([a]), Access { declaration: top_level(1, .Protected) })
+}
+
+/// ```kotlin
+/// open class A {
+///     companion object {
+///         @JvmStatic
+///         protected fun p() = "companion p"
+///     }
+/// }
+///
+/// class B : A() {
+///     fun f() = p()
+/// }
+///
+/// fun main() {
+///     println(B().f())
+/// }
+/// ```
+/// prints `companion p`. JetBrains' `visibility/protectedInCompanion.kt` has no visibility
+/// error for a protected `val` of the companion either: another checker refuses that one
+/// with `SUBCLASS_CANT_CALL_COMPANION_PROTECTED_NON_STATIC`.
+test "a protected member of a companion is visible in the subclasses of the companion's class" {
+    let a = sym(1)
+    let b = sym(2)
+    let companion = sym(3)
+    let unrelated = sym(4)
+    let code = Code { declarations: [known(a, class_()), known(b, class_()), known(companion, companion_of(a)), known(unrelated, class_())], subclasses: [subclass(b, a)] }
+    let p = Access { declaration: function_of(companion, .Protected), dispatch_receiver: of_type(companion) }
+    let found = checked(code, inside([b]), p)
+    assert found.visible
+    assert found.asked == ["fir 3", "fir 1", "class of receiver for 3<*>?", "2 subclass of 1", "class of receiver for the declaration"]
+    assert sees(code, inside([a]), p)
+    assert !sees(code, inside([unrelated]), p)
+}
+
+/// ```kotlin
+/// open class A protected constructor()
+///
+/// fun main() {
+///     println(A())
+/// }
+/// ```
+/// `error: cannot access 'constructor(): A': it is protected in 'A'.` In a
+/// `class B : A() { fun make() = A() }` the constructor is visible, and another checker
+/// refuses it: `error: protected constructor 'constructor(): A' from other classes can only
+/// be used in super-call.`
+test "a protected constructor is visible in a subclass" {
+    let a = sym(1)
+    let b = sym(2)
+    let code = Code { declarations: [known(a, class_()), known(b, class_())], subclasses: [subclass(b, a)] }
+    assert !sees(code, inside([]), Access { declaration: constructor_of(a, .Protected) })
+    assert sees(code, inside([b]), Access { declaration: constructor_of(a, .Protected) })
+    assert sees(code, inside([a]), Access { declaration: constructor_of(a, .Protected) })
+    // from K2's code, not run: the receiver only has to fit for a variable or a named
+    // function. The constructor of an inner class has the outer class as its receiver.
+    let outer = sym(3)
+    let inner = MemberDeclaration { dispatch_receiver_class: .Some(outer), ..constructor_of(a, .Protected) }
+    assert sees(code, inside([b]), Access { declaration: inner.clone(), dispatch_receiver: of_type(outer) })
+    assert !sees(code, inside([b]), Access { declaration: MemberDeclaration { kind: .NamedFunction, ..inner }, dispatch_receiver: of_type(outer) })
+}
+
+/// ```kotlin
+/// // m1/lib.kt, compiled first
+/// package lib
+///
+/// internal class Info {
+///     val status = "OK"
+/// }
+///
+/// // m2/main.kt, compiled with `-cp m1`
+/// import lib.*
+///
+/// fun main() {
+///     println(Info().status)
+/// }
+/// ```
+/// `error: cannot access 'class Info : Any': it is internal in file.`, for `Info` and for
+/// `status`. With `-Xfriend-paths=m1` the program prints `OK`.
+test "an internal declaration is visible in its module and in the modules that have it as a friend" {
+    let info = sym(1)
+    let library = MemberDeclaration { kind: .Class, visibility: .Internal, module_data: ModuleId { raw: 2 }, package_fq_name: "lib" }
+    let code = Code { declarations: [known(info, library.clone())] }
+    let status = MemberDeclaration { kind: .Variable, visibility: .Public, module_data: ModuleId { raw: 2 }, package_fq_name: "lib", dispatch_receiver_class: .Some(info) }
+    assert !sees(code, inside([]), Access { declaration: library.clone() })
+    assert !sees(code, inside([]), Access { declaration: status.clone(), dispatch_receiver: of_type(info) })
+    assert sees(code, inside([]), Access { declaration: status.clone(), dispatch_receiver: of_type(info), skip_check_for_containing_class_visibility: true })
+    let session = Session { module_data: ModuleId { raw: 1 }, modules: [ModuleData { id: ModuleId { raw: 1 }, friend_dependencies: [ModuleId { raw: 2 }] }] }
+    let friends = Code { session, declarations: [known(info, library.clone())] }
+    assert sees(friends, inside([]), Access { declaration: library })
+    assert sees(friends, inside([]), Access { declaration: status, dispatch_receiver: of_type(info) })
+    assert sees(code, inside([]), Access { declaration: top_level(2, .Internal) })
+}
+
+/// ```kotlin
+/// // m1/lib.kt, compiled first
+/// package lib
+///
+/// open class Lib<T> {
+///     internal fun f(): T? = null
+/// }
+///
+/// // m2/main.kt, compiled with `-cp m1`
+/// import lib.Lib
+///
+/// class Mine : Lib<String>()
+///
+/// fun main() {
+///     println(Mine().f())
+/// }
+/// ```
+/// `error: cannot access 'fun f(): String?': it is internal in 'Mine'.` The `f` of `Mine`
+/// is a copy in the module of `Mine`, and K2 checks the one that it is a copy of.
+test "an override that K2 makes for a subclass is as visible as its original" {
+    let lib = sym(1)
+    let mine = sym(2)
+    let f = sym(10)
+    let original = MemberDeclaration { kind: .NamedFunction, visibility: .Internal, module_data: ModuleId { raw: 2 }, package_fq_name: "lib", dispatch_receiver_class: .Some(lib) }
+    let code = Code { declarations: [known(lib, MemberDeclaration { kind: .Class, visibility: .Public, module_data: ModuleId { raw: 2 }, package_fq_name: "lib" }), known(mine, class_()), known(f, original)], subclasses: [subclass(mine, lib)] }
+    let copy = MemberDeclaration { original: .Some(f), ..function_of(mine, .Internal) }
+    let found = checked(code, inside([]), Access { declaration: copy.clone(), dispatch_receiver: of_type(mine) })
+    assert !found.visible
+    assert found.asked == ["fir 10"]
+    // The class around it is still the one of the receiver.
+    let public_original = Code { declarations: [known(mine, MemberDeclaration { visibility: .Private, containing_file: .Some(FileId { raw: 2 }), ..class_() }), known(f, MemberDeclaration { visibility: .Public, ..function_of(lib, .Public) })] }
+    assert !sees(public_original, inside([]), Access { declaration: copy, dispatch_receiver: of_type(mine) })
+}
+
+/// ```kotlin
+/// fun main() {
+///     class L {
+///         fun f() = "local class"
+///     }
+///
+///     fun lf() = "local fun"
+///     val v = "local val"
+///     println(L().f() + ", " + lf() + ", " + v)
+/// }
+/// ```
+/// prints `local class, local fun, local val`.
+test "a local declaration is visible, and a local class has no class around it" {
+    let outer = sym(1)
+    let l = sym(2)
+    let local_class = MemberDeclaration { kind: .Class, visibility: .Local, module_data: ModuleId { raw: 1 }, is_local: true, outer_class_id: .Some(outer) }
+    let code = Code { declarations: [known(outer, MemberDeclaration { visibility: .Private, containing_file: .Some(FileId { raw: 2 }), ..class_() }), known(l, local_class.clone())] }
+    assert sees(code, inside([]), Access { declaration: local_class })
+    assert sees(code, inside([]), Access { declaration: MemberDeclaration { kind: .NamedFunction, visibility: .Local, module_data: ModuleId { raw: 1 } } })
+    assert sees(code, inside([]), Access { declaration: constructor_of(l, .Public) })
+    assert sees(code, inside([]), Access { declaration: function_of(l, .Public), dispatch_receiver: of_type(l) })
+    // from K2's code, not run: a private member of a local class has the class that K2
+    // noted for it as its owner, and the class is visible where it is local.
+    let in_local = MemberDeclaration { visibility: .Private, is_local: true, containing_class_for_local: .Some(l), ..class_() }
+    assert sees(code, inside([l]), Access { declaration: in_local.clone() })
+    assert !sees(code, inside([]), Access { declaration: in_local })
+}
+
+// from K2's code, not run
+test "a class that isn't there hides nothing" {
+    let missing = sym(9)
+    let code = Code { receiver_type: [missing] }
+    assert sees(code, inside([]), Access { declaration: function_of(missing, .Public), dispatch_receiver: of_type(missing) })
+    assert sees(code, inside([]), Access { declaration: constructor_of(missing, .Public) })
+    assert sees(code, inside([]), Access { declaration: top_level(1, .Public), static_qualifier_class_for_callable: .Some(missing) })
+    assert sees(code, inside([]), Access { declaration: top_level(2, .Public) })
+}

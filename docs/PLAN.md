@@ -322,15 +322,32 @@ above](#what-counts) and compare each test with that new reference and the
 
 ## Resources and delivery
 
-Use at most **four sub-agents** at once for writing and testing, and one or two
-reviewers beside them. Allow one heavy build or suite at a time on the 24 GiB
-host, and two on a host with 32 GiB. Use four Blood build workers.
-Give editing agents separate worktrees in private work directories.
+Use at most **four sub-agents** at once for writing and testing, and up to
+three reviewers beside them. Allow one heavy build or suite at a time on the
+24 GiB host, and two on a host with 32 GiB. Use four Blood build workers.
+Give editing agents separate worktrees in private work directories. Run
+reviewers' programs, long comparisons and suites on another machine when there
+is one, so that they don't slow down the writers.
 
 Work goes through small pull requests. Follow [AGENTS.md](../AGENTS.md)
 for publication and [Review rounds and handoffs](REVIEWS.md) for the limits of
 the review loop. Give each shared compiler rule one writer at a time. Keep
 each finding and its whole reproducer across rounds.
+
+Many rounds went to programs that the writer didn't think of, and to changes
+that did more than their issue asks. So:
+
+- **Random programs first.** Before a change to a rule that programs combine in
+  many ways, add a family for it to
+  [`proof compare-generated`](INDEPENDENCE.md#program-and-class-reports) if none
+  covers it. Before each review the writer runs it on new seeds against `main`,
+  with no new or changed differences.
+- **One rule for each change.** The brief names the rule and a limit for the
+  lines of compiler code. The writer stops and asks at that limit. What the
+  issue doesn't ask for stays as on `main`.
+- **Small commits that can merge alone.** Each reviewer gives a verdict for each
+  commit. One approved by all reviewers gets its pull request once the round
+  ends and doesn't wait for the others.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the tests of the tools on every pull request and on `main`. It

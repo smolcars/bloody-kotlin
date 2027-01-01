@@ -19,6 +19,7 @@ next one, until there is none:
 | --- | --- |
 | What does this scope have under the name? | `found`, with a list of `Found` |
 | What do the members of this receiver's type have under the name? | `found` |
+| What are the constructors of this class? A level that looks for functions first asks its scope or type for the classes of the name, chooses one as K2 does, and asks this before it asks for the functions. | `found`, with the declared constructors and then the SAM constructor |
 | What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
 | Which functions does this candidate override? Only asked for a named argument of a function that can take its parameter names from there. | `overridden`, with their parameter names |
 | Does K2's visibility checker let the place of the call see this candidate, or the type alias of its constructor, with this dispatch receiver? | `visible` |
@@ -46,6 +47,7 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | --- | --- |
 | [groups](../compiler/resolve/groups.blood) | `tower/TowerGroup.kt` |
 | [levels](../compiler/resolve/levels.blood) | `tower/TowerLevels.kt`, `tower/TowerLevelHandler.kt` |
+| [constructors](../compiler/resolve/constructors.blood) | `ConstructorProcessing.kt`, and what it uses of `FirTypeCandidateCollector.kt` in `../providers/impl` |
 | [collector](../compiler/resolve/collector.blood) | `candidate/CandidateCollector.kt`, `CandidateApplicability.kt` in `compiler/resolution.common` |
 | [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |

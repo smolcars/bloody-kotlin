@@ -1,0 +1,284 @@
+/// The log for `$KC_RESOLVE_LOG`: where each call is, as K2's tower sees the place, and which declaration the old rules chose for it. It only
+/// reads. The order of the levels follows `FirTowerResolveTask.kt` (`TowerDataElementsForName`, `enumerateTowerLevels`), the elements
+/// `ImplicitReceiverUtils.kt` (`FirTowerDataContext`) and `BodyResolveContext.kt`, and the scopes of a file `ImportingScopes.kt`.
+namespace check
+
+/// Whether `$KC_RESOLVE_LOG` is set. When off, `CheckerPtr.call`, `errors_of` and `start_checker` pay this check and nothing else of the log runs.
+@inline(always)
+fn resolve_log_on() -> bool needs { arena.Memory } { !check.RESOLVE_LOG.get().is_empty() }
+
+/// A local scope that has the name of a call, as it was when the call was reached: the scope itself gets more names later.
+@derive(Copy)
+struct LocalNames {
+    functions: arena.Row<types.FunSymPtr>
+    variable: Option<types.VarSymPtr> = .None
+}
+
+/// Where a call is: what is gone or changed when the file is checked.
+@derive(Copy)
+struct PlaceOfCall {
+    name: arena.Bytes
+    /// Whether the name is written after a receiver, `r.f()`, and after `?.`.
+    has_receiver: bool
+    is_safe: bool
+    /// The local scopes that have the name, from the innermost.
+    locals: arena.Row<LocalNames>
+    /// The implicit receivers with their smart casts and the static scopes of the classes around, from the innermost.
+    around: arena.Row<NameLevel>
+}
+
+/// Notes where the call `x` is, on its way into `CheckerPtr.call` and before anything is looked up. The last note of a call counts. A trial
+/// checks a copy, which the file's tree never has, so `flush_resolve_log` doesn't find the note of one.
+/// shortcut: the notes stay until the process ends, remove those of a file after its flush when a server that lives long writes the log
+fn CheckerPtr.note_call_place(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let callee = syntax.node(x.get().fun)
+    let (name, has_receiver, is_safe) = if callee is .Ident(written) { (written.get().name, false, false) }
+        // One that isn't written is a name that the old rules put on an implicit receiver, before they check the call again: its place is noted.
+        else if callee is .Member(member) && member.get().written { (member.get().name, true, member.get().safe) }
+        else { return }
+    let locals = arena.Row<LocalNames> {}
+    let scope = c.get().state.r#scope
+    while !scope.is_empty() {
+        let functions = scope.own_functions(name)
+        let variables = scope.vars()
+        let variable: Option<types.VarSymPtr> = .None
+        for i in 0..variables.len() { if variables.at(i).get().name.eq(name) { variable = .Some(variables.at(i)) } }
+        if functions.len() > 0 || variable.is_some() { locals.push(LocalNames { functions, variable }) }
+        scope = scope.parent()
+    }
+    let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, locals, around: arena.Row.of<NameLevel>(c.name_levels()) })
+    let lock = check.RESOLVE_LOG_MU
+    lock.lock()
+    defer { lock.unlock() }
+    check.RESOLVE_LOG_PLACES.get().set(x, place.handle())
+}
+
+/// One level of the tower for a name: what kind of scope it is and the callables of the name that it has, each as `logged_signature` writes it.
+struct LoggedLevel {
+    /// `receiver`, `local`, `implicit`, `object`, `static`, `import`, `package`, `star` or `default`
+    kind: str
+    /// The type of the receiver or the class of the static scope
+    of: str
+    /// ` partial` if the level may have more than is listed, ` raw` if it lists what the classes declare and not what the old rules saw
+    lacks: str
+    callables: Vec<str>
+}
+
+/// Writes a line for each call in the code of the file to `$KC_RESOLVE_LOG`, when the file is checked. The columns are separated by tabs:
+/// `call`, the file, the line, the column, the form, the name, what the old rules chose (`none` if nothing), where that was declared, whether
+/// a level has it (`yes`, `no`, or `-` if the form has no levels), the kind of the first level that has it, and the levels from the nearest,
+/// separated by ` | `. A level is its kind, what it is of and what it lacks, then `: ` and its callables, separated by ` ;; `.
+pub fn CheckerPtr.flush_resolve_log(c: CheckerPtr) needs { arena.Memory } {
+    let out = std.bytes.Bytes.new()
+    let seen = arena.Table.new<syntax.CallPtr, bool>()
+    walk_code(c.get().file.get().decls, { node =>
+        if syntax.node(node) is .Call(x) && !seen.has(x) {
+            seen.set(x, true)
+            c.log_call(x, mut out)
+        }
+        true
+    })
+    if out.is_empty() { return }
+    let lock = check.RESOLVE_LOG_MU
+    lock.lock()
+    defer { lock.unlock() }
+    disk.append(check.RESOLVE_LOG.get().view(), out.view_of()) catch { e => disk.print(.Errors, e.message()) }
+}
+
+priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes.Bytes) needs { arena.Memory } {
+    let call = x.get()
+    let noted: Option<arena.Ref<PlaceOfCall>> = if check.RESOLVE_LOG_PLACES.get().find(x) is .Some(h) { arena.Ref.of_handle<PlaceOfCall>(h) } else { .None }
+    let place: Option<PlaceOfCall> = if noted is .Some(known) { .Some(known.get()) } else { .None }
+    let receiver: Option<syntax.Node> = if syntax.node(call.fun) is .Member(member) && member.get().written { member.get().x } else { .None }
+    let form = form_of(call, place, receiver)
+    // The name and where it is written, or the place of the call itself if it has none.
+    let (called, at_name) = if syntax.node(call.fun) is .Member(member) { (member.get().name.to_str(), member.get().expr_base.p) }
+        else if syntax.node(call.fun) is .Ident(written) { (written.get().name.to_str(), written.get().expr_base.p) }
+        else { ("-", call.expr_base.p) }
+    // The name that is written: the old rules put `.invoke` after the name of a value that they call.
+    let name = if place is .Some(p) { p.name.to_str() } else { called }
+    let (chosen, declared) = if call.sym is .Some(f) { (logged_signature(f), declared_where(f)) }
+        else if call.builtin != .None { ("builtin:${call.builtin.index()}", "builtin") }
+        else { ("none", "-") }
+    let levels: Vec<LoggedLevel> = []
+    if place is .Some(p) && (form == "name" || form == "member" || form == "safe") {
+        if receiver is .Some(r) {
+            let t = syntax.node(r).type()
+            let (members, lacks) = c.logged_members(t, p.name)
+            levels.push(LoggedLevel { kind: "receiver", of: t.string().to_str(), lacks, callables: signatures_of(members) })
+        }
+        c.add_levels_around(p, mut levels)
+    }
+    let has = if levels.is_empty() || chosen == "none" { "-" } else { "no" }
+    let at = "-"
+    for i in 0..levels.len() {
+        if has == "no" && levels[i].callables.contains(chosen) {
+            has = "yes"
+            at = levels[i].kind.clone()
+        }
+    }
+    let p = if at_name.line > 0 { at_name } else { call.expr_base.p }
+    out.push_str("call\t${c.get().file.get().path.to_str()}\t${p.line}\t${p.col}\t$form\t$name\t$chosen\t$declared\t$has\t$at\t")
+    for i in 0..levels.len() {
+        if i > 0 { out.push_str(" | ") }
+        out.push_str("${levels[i].kind} ${levels[i].of}${levels[i].lacks}: ${std.text.join(levels[i].callables, " ;; ")}")
+    }
+    out.push_str("\n")
+}
+
+/// The form of a call, by what the old rules made of it: `name` for `f()`, `member` for `r.f()` and `safe` for `r?.f()` on a value, or one of the
+/// forms that the log has no levels for yet.
+priv fn form_of(call: syntax.Call, place: Option<PlaceOfCall>, receiver: Option<syntax.Node>) -> str needs { arena.Memory } {
+    if call.ctor.is_some() { return "constructor" }
+    if call.from_ref { return "reference" }
+    if call.operator { return "operator" }
+    if call.literal || call.cl { return "literal" }
+    if call.invoke { return "invoke" }
+    let noted = place ?? { return "other" }
+    // A value or an object that the old rules call by putting `.invoke` after its name.
+    if syntax.node(call.fun) is .Member(member) && !member.get().name.eq(noted.name) { return "invoke" }
+    if !noted.has_receiver { return "name" }
+    let before = receiver ?? { return "other" }
+    if syntax.node(before) is .Super(_) { return "super" }
+    // A class or a package before the dot has no type.
+    if syntax.node(before).type().kind == .Invalid { return "qualifier" }
+    if noted.is_safe { "safe" } else { "member" }
+}
+
+/// Adds the levels that a name without a receiver has, and a name after a receiver has for its extensions: the local scopes, then each implicit
+/// receiver and static scope from the innermost, then the scopes of the file.
+priv fn CheckerPtr.add_levels_around(c: CheckerPtr, place: PlaceOfCall, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
+    for i in 0..place.locals.len() {
+        let local = place.locals.at(i)
+        let callables = signatures_of(local.functions)
+        if local.variable is .Some(v) { callables.push("var ${v.get().name.to_str()}: ${v.get().type.string().to_str()}") }
+        levels.push(LoggedLevel { kind: "local", of: "$i", lacks: "", callables })
+    }
+    for level in place.around.view() {
+        if level.static is .Some(class) {
+            let functions = if is_java_class(class) { java_statics(class, place.name) } else { class.get().statics.get(place.name) }
+            levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: signatures_of(functions) })
+            continue
+        }
+        let (members, lacks) = c.logged_members(level.t, place.name)
+        levels.push(LoggedLevel { kind: if level.is_object { "object" } else { "implicit" }, of: level.t.string().to_str(), lacks, callables: signatures_of(members) })
+    }
+    c.add_levels_of_file(place.name, mut levels)
+}
+
+/// Adds the scopes of the file in K2's order, the nearest first: what is imported by name, the package, the imports with a star and those that
+/// every file has. K2's default imports by name have no functions.
+priv fn CheckerPtr.add_levels_of_file(c: CheckerPtr, name: arena.Bytes, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
+    let imports = c.get().imports
+    let imported = arena.Row.joined<types.FunSymPtr>([imports.functions.get(name), imports.library_functions.get(name)])
+    let of_package = c.funs_of(c.get().pkg, name).duplicate()
+    let of_stars = arena.Row<types.FunSymPtr> {}
+    let of_defaults = arena.Row<types.FunSymPtr> {}
+    // What the list of an imported class's members lacks
+    let (lacks_imported, lacks_stars) = ("", "")
+    for member in c.member_imports_of(name).view() {
+        let (methods, lacks) = c.logged_methods(member.owner, name)
+        let functions = if member.owner.get().object { java_statics(member.owner, name).with_all(methods) } else { java_statics(member.owner, name) }
+        if member.star {
+            of_stars.push_all(functions)
+            if member.owner.get().object && !lacks.is_empty() { lacks_stars = lacks }
+        } else {
+            imported = imported.with_all(functions)
+            if member.owner.get().object && !lacks.is_empty() { lacks_imported = lacks }
+        }
+    }
+    for i in 0..imports.program_packages.len() { of_stars.push_all(c.funs_of(imports.program_packages.at(i), name)) }
+    let library = c.get().u.get().library.classes
+    if library.has_kotlin() {
+        // The only lookup of the log that reads a library: it makes the symbols of the functions of the name in these packages, as a call of the name does.
+        for package in c.star_pkgs().view() {
+            if c.renamed_away(package.get().name, name) { continue }
+            let functions = library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any)
+            if package.get().name.eq(c.get().file.get().package) { of_package.push_all(functions) } else { of_stars.push_all(functions) }
+        }
+        for package in library.default_refs().view() { if !c.renamed_away(package.get().name, name) { of_defaults.push_all(library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any)) } }
+    }
+    levels.push(LoggedLevel { kind: "import", of: "-", lacks: lacks_imported, callables: signatures_of(imported) })
+    levels.push(LoggedLevel { kind: "package", of: c.get().file.get().package.to_str(), lacks: "", callables: signatures_of(of_package) })
+    levels.push(LoggedLevel { kind: "star", of: "-", lacks: lacks_stars, callables: signatures_of(of_stars) })
+    levels.push(LoggedLevel { kind: "default", of: "-", lacks: "", callables: signatures_of(of_defaults) })
+}
+
+/// The functions of a name that a value of the type `t` has as members, and what the list lacks. The members of numbers, strings and the like
+/// are no declarations here.
+priv fn CheckerPtr.logged_members(c: CheckerPtr, t: types.Type, name: arena.Bytes) -> (arena.Row<types.FunSymPtr>, str) needs { arena.Memory } {
+    let found = arena.Row<types.FunSymPtr> {}
+    let lacks = ""
+    let whole = t.non_null()
+    let parts = if whole.is_intersection() { whole.param().get().bounds } else { arena.Row.of<types.Type>([whole]) }
+    for part in parts.view() {
+        let class = c.class_of_type(part.non_null()) ?? {
+            lacks = " partial"
+            continue
+        }
+        let (methods, lacks_here) = c.logged_methods(class, name)
+        found.push_all(methods)
+        if !lacks_here.is_empty() { lacks = lacks_here }
+    }
+    (found, lacks)
+}
+
+/// The methods of a name that a class has with those of its supertypes: what the old rules kept of them if they asked, as `java_methods` does,
+/// which isn't called, because it changes the methods it finds. Else what the classes declare, and nothing for a class that isn't loaded.
+/// The extensions that the classes have as members come after them, as declared: `member_ext_methods` changes them too.
+priv fn CheckerPtr.logged_methods(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> (arena.Row<types.FunSymPtr>, str) needs { arena.Memory } {
+    if !is_loaded(class) { return (arena.Row<types.FunSymPtr> {}, " partial") }
+    let is_program = !class.get().external && !class.get().global
+    let kept = (if is_program { c.get().u.get().caches } else { c.get().u.get().library.classes.caches() }).methods
+    let (methods, lacks) = if kept.find((class, name)) is .Some(known) { (known, "") } else { (methods_of_name(class, name), " raw") }
+    let extensions = arena.Row<types.FunSymPtr> {}
+    class.supertypes({ above =>
+        extensions.push_all(above.get().ext_methods.get(name))
+        true
+    })
+    (methods.with_all(extensions), if extensions.len() == 0 { lacks } else { " raw" })
+}
+
+/// Whether the members of a class are read, without reading them as `ClassSymPtr.ensure` does.
+priv fn is_loaded(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    if class.get().load == .None { return true }
+    let gate = rt.Ptr<parallel.Gate> { h: class.part { it => rt.place(mut it.once) } }
+    (rt.shared.Flag { h: gate.part { it => rt.place(mut it.complete) } }).read()
+}
+
+priv fn signatures_of(functions: arena.Row<types.FunSymPtr>) -> Vec<str> needs { arena.Memory } {
+    let signatures: Vec<str> = []
+    for f in functions.view() {
+        let signature = logged_signature(f)
+        if !signatures.contains(signature) { signatures.push(signature) }
+    }
+    signatures
+}
+
+/// What tells a function from every other: the class, the facade of its file or the place of a local one, then its name, the type of its
+/// extension receiver before a `;` and the types of its parameters. It is the same text for a choice and in a level.
+fn logged_signature(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    let d = f.get()
+    let out = if d.owner is .Some(class) { class.get().name.to_str() } else if !d.facade.is_empty() { d.facade.to_str() } else if syntax.node(d.decl) is .LocalFun(local) {
+        let at = local.get().decl.get().p
+        "local@${at.line}:${at.col}"
+    } else { "?" }
+    out.push("#${d.name.to_str()}(")
+    if d.ext { out.push("${d.recv.string().to_str()};") }
+    for i in 0..d.params.len() {
+        if i > 0 { out.push(",") }
+        out.push(d.params.at(i).get().type.string().to_str())
+    }
+    out.push(")")
+    out
+}
+
+/// Where a function is declared, `src`, `java`, `lib` or `made` for one that the compiler makes, and as what. One without a class, a file
+/// and a declaration is a function that the old rules know by themselves, as `arrayOf`.
+priv fn declared_where(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    let d = f.get()
+    if d.owner.is_none() && d.facade.is_empty() && d.decl.is_none() { return "made-known" }
+    let origin = if d.decl.is_some() { "src" } else if d.owner is .Some(class) && is_java_class(class) { "java" } else if d.lib.is_some() || !d.desc.is_empty() { "lib" } else { "made" }
+    let shape = if d.owner.is_some() { if d.ext { "memberext" } else if d.static { "static" } else { "member" } } else if d.facade.is_empty() { "local" } else if d.ext { "ext" } else { "top" }
+    "$origin-$shape"
+}

@@ -124,3 +124,37 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 `blood test compiler/resolve` runs the package's tests. Where a test has a Kotlin program in
 its comment, kotlinc 2.5.0 printed what the comment says. An expectation that comes only
 from K2's code is marked `from K2's code, not run`.
+
+## A whole call
+
+K2's `collectCandidates` joins the search and the choice. The tower runs. Then
+`reduceCandidates` runs the checks of the best candidates to their end if none of them
+fits, and chooses among them. For a call, the step for
+`@OverloadResolutionByLambdaReturnType` follows. The result is K2's `ResolutionResult`: the
+call, the applicability, the candidates that stay and `met_inapplicable_candidate`. It is
+ported as one entry. Nothing calls it yet.
+
+The caller starts `CallResolver.collect_candidates` with the place and the call, answers
+each `question()` with `answered` and reads `result()`. The entry hands on the questions of
+its parts and asks one of its own:
+
+| Question | What it is |
+| --- | --- |
+| `Search` | A `Question` of the search, or of the checks that go on after it |
+| `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know, as `ChoiceFacts`. Asked after the search for each of two best candidates or more |
+| `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` |
+
+The choice reads a candidate as the `Kept` of the search, the `Declaration` that the caller
+gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to each
+`Question.Declaration`.
+
+Three limits are marked `shortcut:` in the code:
+
+- `forwarded_diagnostics` is always empty. K2 forwards a diagnostic only from its search
+  for `invoke`, which is step 5 of the issue.
+- The choice gets no candidates for the receivers of `invoke`, for the same reason.
+- `ChoiceFacts` is a question of the entry. It goes when `Declaration` has those facts.
+
+| Part | K2 source |
+| --- | --- |
+| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, and the start of `reduceCandidates`, in `FirCallResolver.kt` |

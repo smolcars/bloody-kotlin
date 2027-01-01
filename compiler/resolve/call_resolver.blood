@@ -1,0 +1,199 @@
+// Follows K2's FirCallResolver.kt: `collectCandidates` with its `ResolutionResult`, and
+// the start of `reduceCandidates`. K2 runs the tower, the checks that go on after a search
+// without success and the choice in one go. Here each of them asks its caller, so the
+// entry hands their questions on and the answers back.
+namespace resolve
+
+/// K2's `ResolutionResult`.
+pub struct ResolutionResult {
+    /// The call as the caller gave it. K2 makes its `CallInfo` in `collectCandidates`.
+    pub info: Call
+    pub applicability: CandidateApplicability
+    /// The candidates that stay, as the search kept them: one is the call, more are an
+    /// ambiguity, and none means that nothing was found. The caller runs K2's analysis of
+    /// the lambda for `@OverloadResolutionByLambdaReturnType`, so it knows what that
+    /// changed of a candidate, and this doesn't.
+    pub candidates: Vec<Kept>
+    /// shortcut: always empty, K2 forwards a diagnostic only from its search for `invoke`, fill it with that search (step 5 of #1374)
+    pub forwarded_diagnostics: Vec<ResolutionDiagnostic> = []
+    pub met_inapplicable_candidate: bool
+}
+
+/// What a `CallResolver` asks its caller.
+@derive(Eq)
+pub enum CallQuestion {
+    /// A question of the search, or of the checks that go on after it.
+    Search { question: Question }
+    /// What the choice reads of a best candidate and the search doesn't know: K2 reads
+    /// it of `symbol` and `symbol.fir`. Asked after the search, for each of two best
+    /// candidates or more, in the order of `best_candidates`.
+    /// shortcut: a question of its own, drop it when `Declaration` has the facts of `ChoiceFacts` (#1374)
+    ChoiceFacts { candidate: Candidate }
+    /// A question of the choice. It names a candidate by its index in `best_candidates`.
+    Choice { question: ChoiceQuestion }
+}
+
+/// The answer to a `CallQuestion`.
+pub enum CallAnswer {
+    /// To a `Question.Scope` or a `Question.Members`.
+    Found { found: Vec<Found> }
+    /// To a `Question.Declaration`.
+    Declared { declaration: Declaration }
+    /// To a `Question.OverriddenFunctions`.
+    Overridden { overridden_functions: Vec<Overridden> }
+    /// To a `Question.Visible`.
+    Visible { is_visible: bool }
+    /// To a `Question.Stage`.
+    Checked { answer: StageAnswer }
+    /// To a `Question.ContextArgument` or a `Question.ReceiverShadowedByContextParameter`.
+    Compatible { is_compatible: bool }
+    ChoiceFacts { facts: ChoiceFacts }
+    Choice { answer: ChoiceAnswer }
+}
+
+/// K2's `collectCandidates` for one call: the search, the checks of its best candidates
+/// to their end if none of them fits, and the choice among them. The caller takes
+/// `question` until there is none, answers each one with `answered`, and then reads
+/// `result`.
+pub struct CallResolver {
+    resolver: TowerResolver
+    /// K2's `symbol.fir` of each candidate: what the caller answered to its
+    /// `Question.Declaration`, the latest answer last.
+    declarations: Vec<SymbolFir> = []
+    /// K2's `reduceCandidates` has begun: the search is over.
+    is_reducing: bool = false
+    /// The answers to `CallQuestion.ChoiceFacts` so far, in the order of the best candidates.
+    facts: Vec<ChoiceFacts> = []
+    choice: Option<Choice> = .None
+    open: Option<CallQuestion> = .None
+}
+
+priv struct SymbolFir {
+    candidate: Candidate
+    declaration: Declaration
+}
+
+/// K2's `collectCandidates`, up to its first question. The caller gives the kind of the
+/// call, which K2 chooses there.
+pub fn CallResolver.collect_candidates(move place: Place, move call: Call, features: Features) -> CallResolver {
+    let r = CallResolver { resolver: TowerResolver.run_resolver(place, call, features) }
+    r.run()
+    r
+}
+
+/// What the call asks now, or none if it is over.
+pub fn CallResolver.question(r: CallResolver) -> Option<CallQuestion> {
+    r.open.clone()
+}
+
+/// Answers the question of `question`.
+pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
+    let .Some(question) = std.mem.take(mut r.open) else {
+        return
+    }
+    assert match question {
+        .Search(_) => !(answer is .ChoiceFacts(_)) && !(answer is .Choice(_))
+        .ChoiceFacts(_) => answer is .ChoiceFacts(_)
+        .Choice(_) => answer is .Choice(_)
+    }
+    match answer {
+        .Found(found) => r.resolver.found(found)
+        .Declared(declaration) => {
+            if question is .Search(asked) && asked is .Declaration(candidate) {
+                r.declarations.push(SymbolFir { candidate, declaration: declaration.clone() })
+            }
+            r.resolver.declared(declaration)
+        }
+        .Overridden(overridden_functions) => r.resolver.overridden(overridden_functions)
+        .Visible(is_visible) => r.resolver.visible(is_visible)
+        .Checked(of_stage) => r.resolver.checked(of_stage)
+        .Compatible(is_compatible) => r.resolver.compatible(is_compatible)
+        .ChoiceFacts(facts) => r.facts.push(facts)
+        .Choice(of_choice) => {
+            if std.mem.take(mut r.choice) is .Some(choice) {
+                choice.answered(of_choice)
+                r.choice = .Some(choice)
+            }
+        }
+    }
+    r.run()
+}
+
+/// The candidate whose checks run, with what they wrote down so far: `TowerResolver.candidate`.
+pub fn CallResolver.candidate(r: CallResolver) -> Option<Kept> {
+    r.resolver.candidate()
+}
+
+/// `TowerResolver.stops_on_first_error`: false while the checks of the best candidates
+/// go on after a search without success.
+pub fn CallResolver.stops_on_first_error(r: CallResolver) -> bool {
+    r.resolver.stops_on_first_error()
+}
+
+/// K2's `bestCandidates()` of the search.
+pub fn CallResolver.best_candidates(r: CallResolver) -> Vec<Kept> {
+    r.resolver.best_candidates()
+}
+
+/// K2's `ResolutionResult`. It has no candidates while a question is open.
+pub fn CallResolver.result(r: CallResolver) -> ResolutionResult {
+    let reduced = if r.choice is .Some(choice) { choice.result() } else { ChoiceResult {} }
+    let candidates: Vec<Kept> = [r.resolver.collector.candidates[candidate].clone() for candidate in reduced.candidates]
+    if reduced.chosen_using_overload_resolution_by_lambda_annotation {
+        // K2's FirOverloadByLambdaReturnTypeResolver adds it to the one candidate that stays.
+        candidates[0].add_diagnostic(.CandidateChosenUsingOverloadResolutionByLambdaAnnotation)
+    }
+    ResolutionResult { info: r.resolver.call.clone(), applicability: reduced.applicability, candidates, met_inapplicable_candidate: r.resolver.collector.met_inapplicable_candidate }
+}
+
+/// Goes on up to the next question or the end of the call.
+priv fn CallResolver.run(mut r: CallResolver) {
+    if r.choice.is_none() {
+        if r.resolver.question().is_none() && !r.is_reducing {
+            // K2's `reduceCandidates` begins. It runs `fullyProcessCandidate` for a best
+            // candidate while it groups them. Here the search runs the checks of all of
+            // them to their end before the choice groups them, in the same order.
+            r.is_reducing = true
+            r.resolver.fully_process_candidates()
+        }
+        if r.resolver.question() is .Some(question) {
+            r.open = .Some(.Search(question))
+            return
+        }
+        let best_candidates = r.resolver.collector.candidates.len()
+        // K2's `chooseMostSpecific` returns a single candidate before it reads anything of it.
+        if best_candidates > 1 && r.facts.len() < best_candidates {
+            r.open = .Some(.ChoiceFacts(r.resolver.collector.candidates[r.facts.len()].candidate))
+            return
+        }
+        // shortcut: no candidates for the receivers of `invoke`, pass them when the search for `invoke` makes them (step 5 of #1374)
+        r.choice = .Some(Choice.collect_candidates(r.choice_candidates(), [], r.resolver.current_applicability()))
+    }
+    if r.choice is .Some(choice) && choice.question() is .Some(question) {
+        r.open = .Some(.Choice(question))
+    }
+}
+
+/// The best candidates as the choice reads them.
+priv fn CallResolver.choice_candidates(r: CallResolver) -> Vec<ChoiceCandidate> {
+    let candidates: Vec<ChoiceCandidate> = []
+    for index in 0..r.resolver.collector.candidates.len() {
+        let kept = r.resolver.collector.candidates[index].clone()
+        // A single candidate has no facts, and nothing reads them.
+        let facts = if index < r.facts.len() { r.facts[index].clone() } else { ChoiceFacts { containing_class_lookup_tag: .None } }
+        candidates.push(ChoiceCandidate { declaration: r.fir(kept.candidate), kept, facts })
+    }
+    candidates
+}
+
+/// K2's `symbol.fir` of a candidate that the search kept.
+priv fn CallResolver.fir(r: CallResolver, candidate: Candidate) -> Declaration {
+    let latest = r.declarations.len()
+    for index in 0..r.declarations.len() {
+        if r.declarations[index].candidate == candidate {
+            latest = index
+        }
+    }
+    // The checks of every kept candidate began with its declaration, so there is one.
+    r.declarations[latest].declaration.clone()
+}

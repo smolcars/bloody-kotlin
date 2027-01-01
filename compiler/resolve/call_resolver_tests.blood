@@ -1,0 +1,467 @@
+// Tests of whole calls through `CallResolver`: K2's `collectCandidates`. A doc comment has
+// the Kotlin program that shows the rule and what kotlinc 2.5.0 did with it. A world is
+// one of the tests of the search, and the answers to the choice are those of its tests.
+namespace resolve
+
+/// What a world answers to a question of the search.
+priv fn call_answer(world: World, question: Question) -> CallAnswer {
+    match question {
+        .Scope { .. } | .Members { .. } => .Found(answer_to(world, question))
+        .Declaration(candidate) => .Declared(declaration_of(world, candidate.symbol))
+        .OverriddenFunctions(_) => .Overridden(world.overridden.clone())
+        .Visible { .. } => .Visible(is_visible_in(world, question))
+        .ContextArgument { value, .. } => .Compatible(!world.unfit.contains(value))
+        .ReceiverShadowedByContextParameter { context_parameter, .. } => .Compatible(world.shadowing.contains(context_parameter))
+        .Stage { candidate, stage } => .Checked(stage_answer(world, candidate, stage))
+    }
+}
+
+/// What the choice reads of a symbol beside its declaration.
+priv struct SymbolFacts {
+    symbol: SymbolId
+    facts: ChoiceFacts
+}
+
+/// The symbol is a member of `class`.
+priv fn member_of(symbol: u32, class: u32) -> SymbolFacts {
+    SymbolFacts { symbol: sym(symbol), facts: ChoiceFacts { containing_class_lookup_tag: .Some(sym(class)), unwrapped_containing_class_lookup_tag: .Some(sym(class)) } }
+}
+
+/// The symbol is a top-level function with `@OverloadResolutionByLambdaReturnType`.
+priv fn annotated(symbol: u32) -> SymbolFacts {
+    SymbolFacts { symbol: sym(symbol), facts: ChoiceFacts { containing_class_lookup_tag: .None, has_overload_resolution_by_lambda_return_type: true } }
+}
+
+/// What a whole call gave and what it asked for it, in the order of its questions: `> 10`
+/// for the declaration of symbol 10 before its checks, `facts 10` for what the choice
+/// reads of it, and a question of the choice as its tests write it.
+priv struct CallRan {
+    result: ResolutionResult
+    /// The symbols of the candidates of the result.
+    candidates: Vec<u32>
+    /// The symbols of the best candidates of the search.
+    best: Vec<u32>
+    /// A check was asked while K2's `stopOnFirstError` was false.
+    went_on: bool
+    asked: Vec<str>
+}
+
+/// Runs a call to its end. A symbol without `facts` is a top-level callable of the sources.
+priv fn call_run(world: World, facts: Vec<SymbolFacts>, said: Vec<ChoiceSaid>, move place: Place, move call: Call) -> CallRan {
+    let resolver = CallResolver.collect_candidates(place, call, Features {})
+    let asked: Vec<str> = []
+    let went_on = false
+    while resolver.question() is .Some(question) {
+        match question {
+            .Search(of_search) => {
+                if of_search is .Declaration(candidate) {
+                    asked.push("> ${candidate.symbol.raw}")
+                }
+                if of_search is .Stage { candidate, .. } {
+                    // The caller of a check reads its candidate from the entry.
+                    let checked: Option<Candidate> = if resolver.candidate() is .Some(kept) { .Some(kept.candidate) } else { .None }
+                    assert checked == .Some(candidate)
+                    went_on = went_on || !resolver.stops_on_first_error()
+                }
+                resolver.answered(call_answer(world, of_search))
+            }
+            .ChoiceFacts(candidate) => {
+                asked.push("facts ${candidate.symbol.raw}")
+                let of_symbol: Vec<ChoiceFacts> = [f.facts.clone() for f in facts if f.symbol == candidate.symbol]
+                resolver.answered(.ChoiceFacts(of_symbol.get_cloned(0) ?? ChoiceFacts { containing_class_lookup_tag: .None }))
+            }
+            .Choice(of_choice) => {
+                asked.push(choice_question_text(of_choice))
+                let answers: Vec<ChoiceAnswer> = [s.answer.clone() for s in said if s.question == of_choice]
+                let .Some(answer) = answers.get_cloned(0) else {
+                    asked.push("has no answer")
+                    break
+                }
+                resolver.answered(.Choice(answer))
+            }
+        }
+    }
+    let result = resolver.result()
+    CallRan { candidates: [kept.candidate.symbol.raw for kept in result.candidates], best: [kept.candidate.symbol.raw for kept in resolver.best_candidates()], result, went_on, asked }
+}
+
+/// The package of a small file has the functions 50 and 51 of one parameter, and the
+/// call is `f(a)`.
+priv fn two_functions(move said: Vec<Said>, move choice: Vec<ChoiceSaid>) -> CallRan {
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("a")])), describe(51, function([param("a")]))], said }
+    call_run(world, [], choice, place_in(small_file(), [], []), Call { name: "f", call_kind: .Function, arguments: [pos()] })
+}
+
+/// ```kotlin
+/// fun f(a: Any) = "any"
+///
+/// fun f(a: String) = "string"
+///
+/// fun main() {
+///     println(f("s"))
+/// }
+/// ```
+/// prints `string`.
+test "the more specific of two functions that fit is the call" {
+    let ran = two_functions([], [choice_specific([0, 1], .Some(1))])
+    assert ran.candidates == [51]
+    assert ran.result.applicability == .Resolved
+    // The questions of the search come first, then the facts for the choice and its questions.
+    assert ran.asked == ["> 50", "> 51", "facts 50", "facts 51", "specific 0,1"]
+    assert ran.best == [50, 51] && !ran.went_on
+    assert ran.result.info.name == "f" && ran.result.info.arguments.len() == 1
+    assert ran.result.forwarded_diagnostics.is_empty()
+    assert !ran.result.met_inapplicable_candidate
+}
+
+/// ```kotlin
+/// fun f(a: Int, b: Any) = 1
+///
+/// fun f(a: Any, b: Int) = 2
+///
+/// fun main() {
+///     println(f(1, 1))
+/// }
+/// ```
+/// is refused: `overload resolution ambiguity between candidates`, with both functions.
+test "two functions that fit and that no rule separates are an ambiguity" {
+    let ran = two_functions([], choice_no_winner([0, 1]))
+    assert ran.candidates == [50, 51]
+    assert ran.result.applicability == .Resolved
+    assert ran.asked == ["> 50", "> 51", "facts 50", "facts 51", "specific 0,1", "specific 0,1 generics"]
+}
+
+/// ```kotlin
+/// fun f(a: String) {}
+///
+/// fun f(a: Int) {}
+///
+/// fun g(s: String?) {
+///     f(s)
+/// }
+/// ```
+/// is refused with one error, for the first function: `argument type mismatch: actual type
+/// is 'String?', but 'String' was expected.`
+test "if no candidate fits, those with the least bad error stay" {
+    let nullable = Said { stage: .CheckArguments, symbol: .Some(sym(50)), argument_diagnostics: [[.ArgumentTypeMismatch(true)]] }
+    let other_type = Said { stage: .CheckArguments, symbol: .Some(sym(51)), argument_diagnostics: [[.ArgumentTypeMismatch(false)]] }
+    let ran = two_functions([nullable, other_type], [])
+    assert ran.candidates == [50]
+    assert ran.result.applicability == .UnsafeCall
+    assert ran.result.candidates[0].diagnostics == [.ArgumentTypeMismatch(true)]
+    assert ran.result.met_inapplicable_candidate
+    // An argument that doesn't fit ends no checks, so none go on after the search. The
+    // choice asks nothing for the one candidate of the least bad group.
+    assert ran.asked == ["> 50", "> 51", "facts 50", "facts 51"]
+}
+
+/// ```kotlin
+/// class A {
+///     private fun f(a: Int) = 1
+///
+///     private fun f(a: String) = 2
+/// }
+///
+/// fun test(a: A) = a.f("s")
+/// ```
+/// is refused with one error: `cannot access 'fun f(a: String): Int': it is private in
+/// 'A'.` With the first function alone the one error is `argument type mismatch: actual
+/// type is 'String', but 'Int' was expected.`
+test "the checks of the best candidates go on to their end before the least bad ones are chosen" {
+    let one = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.None), arguments: [pos()] }
+    let mismatch = Said { stage: .CheckArguments, symbol: .Some(sym(10)), argument_diagnostics: [[.ArgumentTypeMismatch(false)]] }
+    let world = World { declared: [at("x fun", 10), at("x fun", 11)], described: [describe(10, member([param("a")])), describe(11, member([param("a")]))], unseen: [Unseen { symbol: sym(10) }, Unseen { symbol: sym(11) }], said: [mismatch.clone()] }
+    let ran = call_run(world, [member_of(10, 20), member_of(11, 20)], [], place_in(small_file(), [], []), one.clone())
+    // The checks of both ended at the visibility. The rest of them finds the mismatch.
+    assert ran.candidates == [11]
+    assert ran.result.applicability == .K2VisibilityError
+    assert ran.result.candidates[0].diagnostics == [.VisibilityError]
+    assert ran.asked == ["> 10", "> 11", "> 10", "> 11", "facts 10", "facts 11"]
+    assert ran.best == [10, 11] && ran.went_on
+    // K2 reads it of the search, where no candidate was inapplicable yet.
+    assert !ran.result.met_inapplicable_candidate
+
+    let alone = World { declared: [at("x fun", 10)], described: [describe(10, member([param("a")]))], unseen: [Unseen { symbol: sym(10) }], said: [mismatch] }
+    let ran = call_run(alone, [], [], place_in(small_file(), [], []), one)
+    assert ran.candidates == [10]
+    assert ran.result.applicability == .Inapplicable
+    assert ran.result.candidates[0].diagnostics == [.VisibilityError, .ArgumentTypeMismatch(false)]
+    assert ran.asked == ["> 10", "> 10"]
+}
+
+// from K2's code, not run
+test "a name that nothing has gives no candidate, and a single one is the call without a question" {
+    let none = call_run(World {}, [], [], place_in(small_file(), [], []), call("f", .Function))
+    assert none.candidates == []
+    assert none.result.applicability == .Hidden
+    assert none.asked == []
+    let one = call_run(World { declared: [at("s95 fun", 50)] }, [], [], place_in(small_file(), [], []), call("f", .Function))
+    assert one.candidates == [50]
+    assert one.result.applicability == .Resolved
+    assert one.asked == ["> 50"]
+    // A question that is open has no result yet.
+    let open = CallResolver.collect_candidates(place_in(small_file(), [], []), call("f", .Function), Features {})
+    assert open.question().is_some()
+    assert open.result().candidates.is_empty() && open.result().applicability == .Hidden
+}
+
+/// ```kotlin
+/// fun main() {
+///     Exception().addSuppressed(1)
+/// }
+/// ```
+/// is refused: `none of the following candidates is applicable`, with the member
+/// `fun addSuppressed(p0: Throwable!): Unit` and then, once, the extension
+/// `fun Throwable.addSuppressed(exception: Throwable): Unit`. That the extension has a
+/// `@HidesMembers` and that the member counts as one of the sources are from K2's code.
+test "a function that the search kept twice is one candidate of the choice" {
+    let hiding = Declared { at: "s91 fun", found: Found { id: sym(12), has_extension_receiver: true, hides_members: true } }
+    let mismatch = Said { stage: .CheckArguments, argument_diagnostics: [[.ArgumentTypeMismatch(false)]] }
+    let world = World { declared: [at("x fun", 10), hiding], described: [describe(10, member([param("p0")])), describe(12, function([param("exception")]))], said: [mismatch] }
+    let one = Call { name: "addSuppressed", call_kind: .Function, explicit_receiver: .Expression(.None), arguments: [pos()] }
+    // The extension is one of a library. K2 copies the member of the mapped class
+    // `Throwable` with the session of the call.
+    let library = SymbolFacts { symbol: sym(12), facts: ChoiceFacts { containing_class_lookup_tag: .None, is_from_source: false, module_data: 1 } }
+    let said: Vec<ChoiceSaid> = [choice_overrides(1, []), choice_specific([1, 0], .None), choice_generic([1, 0], .None)]
+    let ran = call_run(world, [member_of(10, 20), library], said, place_in(whole_file(), [], []), one)
+    // The search kept the extension at the level of those that hide members, the member,
+    // and the extension again. The choice has the member of the sources first.
+    assert ran.best == [12, 10, 12]
+    assert ran.candidates == [10, 12]
+    assert ran.result.applicability == .Inapplicable
+    assert ran.result.met_inapplicable_candidate
+    assert ran.asked == ["> 12", "> 10", "> 12", "facts 12", "facts 10", "facts 12", "overridden 1", "specific 1,0", "specific 1,0 generics"]
+}
+
+/// ```kotlin
+/// open class A {
+///     open fun f() = "A"
+/// }
+///
+/// class B : A() {
+///     override fun f() = "B"
+/// }
+///
+/// fun g(a: A) {
+///     if (a is B) {
+///         println(a.f())
+///     }
+/// }
+///
+/// fun main() {
+///     g(B())
+/// }
+/// ```
+/// prints `B`.
+test "of a member of the type before a smart cast and one that overrides it, the second is the call" {
+    let world = World { declared: [at("x original fun", 10), at("x fun", 11)], described: [describe(10, member([])), describe(11, member([]))] }
+    let one = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.Some(SmartCast {})) }
+    let ran = call_run(world, [member_of(10, 20), member_of(11, 21)], [choice_overrides(1, [10])], place_in(small_file(), [], []), one)
+    assert ran.candidates == [11]
+    assert ran.result.applicability == .Resolved
+    assert ran.result.candidates[0].candidate.is_from_original_type_in_presence_of_smart_cast == false
+    assert ran.asked == ["> 10", "> 11", "facts 10", "facts 11", "overridden 1"]
+}
+
+/// ```kotlin
+/// open class A {
+///     private fun f() = "A"
+/// }
+///
+/// class B : A()
+///
+/// fun g(a: A) {
+///     if (a is B) {
+///         println(a.f())
+///     }
+/// }
+/// ```
+/// is refused with one error: `cannot access 'fun f(): String': it is private in 'A'.`
+test "a member that is invisible before and after a smart cast is one candidate" {
+    let world = World { declared: [at("x original fun", 10), at("x fun", 10)], described: [describe(10, member([]))], unseen: [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), receiver: .WithoutSmartCast }] }
+    let one = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.Some(SmartCast {})) }
+    let ran = call_run(world, [member_of(10, 20)], [], place_in(small_file(), [], []), one)
+    assert ran.candidates == [10]
+    assert ran.result.applicability == .K2VisibilityError
+    // K2 tries the member with the type before the cast and then with the one after it.
+    assert ran.result.candidates[0].candidate.is_from_original_type_in_presence_of_smart_cast
+    assert ran.asked == ["> 10", "> 10", "> 10", "> 10", "facts 10", "facts 10"]
+}
+
+/// ```kotlin
+/// fun <T> f(a: T, b: String) = "generic"
+///
+/// fun f(a: String, b: Any) = "plain"
+///
+/// fun main() {
+///     println(f("a", "b"))
+/// }
+/// ```
+/// prints `plain`.
+test "a function without type parameters wins over a generic one that is as specific" {
+    let generic = Declaration { type_parameters: 1, ..function([param("a"), param("b")]) }
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, generic), describe(51, function([param("a"), param("b")]))] }
+    let two = Call { name: "f", call_kind: .Function, arguments: [pos(), pos()] }
+    let said: Vec<ChoiceSaid> = [choice_specific([0, 1], .None), choice_generic([0, 1], .Some(1))]
+    let ran = call_run(world, [], said, place_in(small_file(), [], []), two)
+    assert ran.candidates == [51]
+    assert ran.asked == ["> 50", "> 51", "facts 50", "facts 51", "specific 0,1", "specific 0,1 generics"]
+}
+
+/// ```kotlin
+/// import kotlin.experimental.ExperimentalTypeInference
+///
+/// @OptIn(ExperimentalTypeInference::class)
+/// @OverloadResolutionByLambdaReturnType
+/// @JvmName("gAnnotated")
+/// fun g(f: () -> Comparable<Int>) = "annotated"
+///
+/// fun g(f: () -> Number) = "plain"
+///
+/// fun main() {
+///     println(g { 1 })
+/// }
+/// ```
+/// prints `plain`. With the first function alone and `() -> Int` it prints its result.
+test "the lambda of a call chooses among two candidates, and is not asked for one" {
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("f")])), describe(51, function([param("f")]))] }
+    let one = Call { name: "g", call_kind: .Function, arguments: [lambda()] }
+    let said: Vec<ChoiceSaid> = [choice_specific([0, 1], .None), choice_generic([0, 1], .None), choice_lambda([0, 1], .Some([0, 1]))]
+    let ran = call_run(world, [annotated(50)], said, place_in(small_file(), [], []), one.clone())
+    assert ran.candidates == [51]
+    assert ran.result.applicability == .Resolved
+    // K2 marks the candidate that the annotation of the other one chose.
+    assert ran.result.candidates[0].diagnostics == [.CandidateChosenUsingOverloadResolutionByLambdaAnnotation]
+    assert ran.asked == ["> 50", "> 51", "facts 50", "facts 51", "specific 0,1", "specific 0,1 generics", "lambda 0,1", "specific 0,1", "specific 0,1 generics"]
+
+    let alone = World { declared: [at("s95 fun", 50)], described: [describe(50, function([param("f")]))] }
+    let ran = call_run(alone, [annotated(50)], [], place_in(small_file(), [], []), one)
+    assert ran.candidates == [50]
+    assert ran.result.candidates[0].diagnostics.is_empty()
+    assert ran.asked == ["> 50"]
+}
+
+/// ```kotlin
+/// // A.java
+/// public class A {
+///     public String name = "field";
+/// }
+///
+/// // main.kt
+/// class B : A() {
+///     val name = "property"
+/// }
+///
+/// fun main() {
+///     println(B().name)
+/// }
+/// ```
+/// prints `property`.
+test "the choice reads the kind of each best candidate from what the caller declared for its checks" {
+    let property = Declaration { kind: .Property, name: "name", has_dispatch_receiver_type: true }
+    let field = Declaration { kind: .Field, name: "name", has_dispatch_receiver_type: true, is_java_or_enhancement: true }
+    let world = World { declared: [at("x val", 1), at("x val", 2)], described: [describe(1, property), describe(2, field)] }
+    let read = Call { name: "name", call_kind: .VariableAccess, explicit_receiver: .Expression(.None) }
+    let ran = call_run(world, [member_of(1, 20), member_of(2, 10)], [choice_derived(20, 10, true)], place_in(small_file(), [], []), read)
+    assert ran.candidates == [1]
+    assert ran.asked == ["> 1", "> 2", "facts 1", "facts 2", "derived 20 10"]
+}
+
+/// A parameter whose type is a SAM interface of Java.
+priv fn java_sam(name: str) -> Parameter {
+    Parameter { has_java_sam_type: true, ..param(name) }
+}
+
+/// The argument of the call is converted to a SAM interface for symbol 1.
+priv fn converted_for_first() -> Said {
+    Said { stage: .CheckArguments, symbol: .Some(sym(1)), uses_sam_conversion: true }
+}
+
+/// ```kotlin
+/// // J.java
+/// public class J {
+///     public static String f(Runnable r) {
+///         return "runnable";
+///     }
+///
+///     public static String f(Object o) {
+///         return "object";
+///     }
+/// }
+///
+/// // main.kt
+/// fun main() {
+///     println(J.f { })
+/// }
+/// ```
+/// prints `runnable`.
+test "a function of Java has no low priority for a SAM conversion" {
+    let runnable = Declaration { is_java_or_enhancement: true, ..function([java_sam("r")]) }
+    let object = Declaration { is_java_or_enhancement: true, ..function([param("o")]) }
+    let world = World { declared: [at("s30 fun", 1), at("s30 fun", 2)], described: [describe(1, runnable), describe(2, object)], said: [converted_for_first()] }
+    let one = Call { name: "f", call_kind: .Function, explicit_receiver: .Qualifier(class_qualifier()), arguments: [lambda()] }
+    let ran = call_run(world, [member_of(1, 20), member_of(2, 20)], [choice_specific([0, 1], .Some(0))], place_in(small_file(), [], []), one)
+    assert ran.candidates == [1]
+    assert ran.asked == ["> 1", "> 2", "facts 1", "facts 2", "specific 0,1"]
+}
+
+/// ```kotlin
+/// // J.java
+/// public class J {
+///     public String f(Runnable r) {
+///         return "J";
+///     }
+/// }
+///
+/// // main.kt
+/// class K : J() {
+///     override fun f(r: Runnable) = "runnable"
+///
+///     fun f(o: Any) = "any"
+/// }
+///
+/// fun main() {
+///     println(K().f { })
+/// }
+/// ```
+/// prints `runnable`.
+test "a function that overrides one of Java has no low priority for a SAM conversion" {
+    let one = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.None), arguments: [lambda()] }
+    let overrides_java = Declaration { overrides_java_function: true, ..member([java_sam("r")]) }
+    let world = World { declared: [at("x fun", 1), at("x fun", 2)], described: [describe(1, overrides_java), describe(2, member([param("o")]))], said: [converted_for_first()] }
+    let said: Vec<ChoiceSaid> = [choice_overrides(0, [30]), choice_overrides(1, []), choice_specific([0, 1], .Some(0))]
+    let ran = call_run(world, [member_of(1, 20), member_of(2, 20)], said, place_in(small_file(), [], []), one.clone())
+    assert ran.candidates == [1]
+    assert ran.asked == ["> 1", "> 2", "facts 1", "facts 2", "overridden 1", "overridden 0", "specific 0,1"]
+
+    // from K2's code, not run: one that overrides only Kotlin functions has low priority.
+    let world = World { declared: [at("x fun", 1), at("x fun", 2)], described: [describe(1, member([java_sam("r")])), describe(2, member([param("o")]))], said: [converted_for_first()] }
+    let said: Vec<ChoiceSaid> = [choice_overrides(0, [30]), choice_overrides(1, [])]
+    let ran = call_run(world, [member_of(1, 20), member_of(2, 20)], said, place_in(small_file(), [], []), one)
+    assert ran.candidates == [2]
+    assert ran.asked == ["> 1", "> 2", "facts 1", "facts 2", "overridden 1", "overridden 0"]
+}
+
+/// ```kotlin
+/// fun interface KRunnable {
+///     fun run()
+/// }
+///
+/// fun f(a: KRunnable, r: Runnable = Runnable { }) = "sam parameter"
+///
+/// fun f(a: Any) = "any"
+///
+/// fun main() {
+///     println(f({ }))
+/// }
+/// ```
+/// prints `sam parameter`.
+test "a SAM interface of Java at a parameter without an argument gives no low priority" {
+    let with_default = Parameter { declares_default_value: true, ..java_sam("r") }
+    let world = World { declared: [at("s95 fun", 1), at("s95 fun", 2)], described: [describe(1, function([param("a"), with_default])), describe(2, function([param("a")]))], said: [converted_for_first()] }
+    let one = Call { name: "f", call_kind: .Function, arguments: [pos()] }
+    let ran = call_run(world, [], [choice_specific([0, 1], .Some(0))], place_in(small_file(), [], []), one)
+    assert ran.candidates == [1]
+    assert !ran.result.candidates[0].should_have_low_priority_due_to_sam
+    assert ran.asked == ["> 1", "> 2", "facts 1", "facts 2", "specific 0,1"]
+}

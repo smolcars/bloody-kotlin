@@ -143,7 +143,9 @@ For code going to `main`, the gate requires `check`, `build`, all five
 `programs` jobs and `record`. Missing results, failed or
 skipped jobs and incomplete records block the change. CI runs the checks
 above except `proof check-gradle`. A frozen report that improves still needs
-an update. Inspect each changed row with Kotlin before updating anything.
+an update. So does one with a row that changes in one of the
+[two cases that don't block](../AGENTS.md#prove-it). Inspect each changed row
+with Kotlin before updating anything.
 
 The differential run compares each input with Kotlin 2.5.0 and a build of
 the first parent. A new difference or a different wrong result fails even

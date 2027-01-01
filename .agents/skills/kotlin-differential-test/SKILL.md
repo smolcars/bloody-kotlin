@@ -35,7 +35,7 @@ Other families include `--calls`, `--nulls`, `--casts`, `--reads`, `--removes`, 
 
 - Candidate agrees with Kotlin — fixed or still correct.
 - Candidate repeats the exact base mismatch — record the existing gap. If it is the requested fix, the task remains incomplete.
-- Base and candidate both refuse a program that Kotlin accepts, or the candidate refuses one that Kotlin refuses and neither reports Kotlin's error — record the existing gap, even when the errors they report differ.
+- Base and candidate both refuse a program that Kotlin accepts, or the candidate refuses one that Kotlin refuses and neither base nor candidate reports Kotlin's error — record the existing gap, even when their errors differ or the base accepted it.
 - Candidate introduces a difference or changes an existing wrong result in any other way — block. Improvements elsewhere cannot cancel it.
 - Missing input, skipped required check, stale build, runtime hang or inconsistent repeat — withhold a passing verdict and isolate the cause. A replay can prove a crash or compiler timeout fixed when only the base fails that way and the candidate agrees with Kotlin.
 

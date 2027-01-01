@@ -315,6 +315,24 @@ proof compare-generated --base OLD_COMPILER 'remove: UInt collection keep pair i
 Give a single name from the report to replay just that input. It names the element type, hierarchy, override, initial list and call.
 [`removals`](../tools/proof/generated.blood) lists the choices. The native test keeps examples of both bugs and their controls in seed 1.
 
+And it writes lambdas that return by label, combining paired-type forms with randomly nested lambdas. The returns carry values,
+generic calls, `if`, `when`, `try`, `?:`, builders and calls that pass lambdas, beside a last expression of another type, past
+an inline lambda to an outer label, as an argument, or as an operand such as `run { ... } in 0..2`, with valid and invalid pairs
+of types including nulls and numbers. Each program prints the inferred return type alongside its runtime values, just as the builders
+do, so a wrong inferred type shows as well as a wrong acceptance or refusal. Kotlin accepts about half of them. #740 made
+four invalid nested returns compile that Kotlin and the version before it refuse, which no generated program showed then.
+For a change to labeled returns:
+
+```sh
+proof compare-generated --count 0 --trees 0 --returns 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --returns 1200 --seed 2 --base OLD_COMPILER
+proof compare-generated --base OLD_COMPILER 'return: make { if (b) return@make Cell(s); Cell<Int>(i) }'
+```
+
+For another form or operand, add a line to `RET_FORMS` or `RET_OPERANDS` in [generated](../tools/proof/generated.blood).
+The native test keeps seed 1 examples that catch #740's wrong acceptances along with valid and invalid controls. Replace one that is
+gone with another of its kind.
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

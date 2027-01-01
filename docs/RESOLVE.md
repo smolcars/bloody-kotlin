@@ -6,9 +6,10 @@ has the steps.
 
 ## Design
 
-The package has the order of K2's search and nothing else: which levels are asked for a
-name, in which order, which candidates are kept and where the search stops. It knows no
-types and no declarations, and depends on no other package.
+The package has the order of K2's search: which levels are asked for a name, in which
+order, which candidates are kept and where the search stops. It also has K2's list of
+checks for a candidate of each kind of call, and runs it. It knows no types, and depends
+on no other package.
 
 It never calls back. The caller describes the place of the call and the call itself, and
 starts a `TowerResolver`. Then it takes the resolver's question, answers it and takes the
@@ -18,9 +19,10 @@ next one, until there is none:
 | --- | --- |
 | What does this scope have under the name? | `found`, with a list of `Found` |
 | What do the members of this receiver's type have under the name? | `found` |
-| How applicable is this candidate? | `judged`, with a `CandidateApplicability` |
+| What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names and whether the check yielded |
 
-At the end `best_candidates` has the result. K2 runs each search as coroutines that wait
+A check that needs types is such a question until the step that connects the inference.
+At the end `best_candidates` has the result, each candidate with its diagnostics. K2 runs each search as coroutines that wait
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 
@@ -42,6 +44,8 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |
 | [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
+| [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, and `ResolutionDiagnostic.kt` in `compiler/fir/semantics` |
+| [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt` |
 | [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |
 
 ## Tests

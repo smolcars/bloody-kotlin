@@ -1,15 +1,16 @@
 #!/bin/bash
 # What earlier runs of CI left as artifacts. Any run can read them, unlike the caches of a pull request.
 #   key FOLDER       print the name of everything that the compiler of a clean checkout is built from
-#   get NAME FOLDER  unpack the newest artifact with this name there, or fail if there is none
+#   get NAME FOLDER [RUN]  unpack the newest artifact with this name there, only from this run if it is given, or fail if there is none
 #   wait JOB         wait until this job of the same run has passed, or fail once it didn't or after half an hour
 #   passed NAME      print the number of a run of CI with this artifact in which every job passed, if there is one
 set -euo pipefail
 
 # The artifacts with a name that this repository made, newest first, and their runs. A fork's could claim anything, except to its own run.
+# With a run, GitHub is asked only for that one's, as its first page may have only newer ones.
 find_stored() {
   [ -n "$1" ] || { echo "No name" >&2; return 1; } # GitHub would answer with all artifacts.
-  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1&per_page=100" --jq ".artifacts
+  gh api "repos/$GITHUB_REPOSITORY/actions/${2:+runs/$2/}artifacts?name=$1&per_page=100" --jq ".artifacts
     | map(select((.expired | not) and .workflow_run and (.workflow_run.id == $GITHUB_RUN_ID or .workflow_run.head_repository_id == .workflow_run.repository_id)))
     | sort_by(.created_at, .id) | reverse | .[] | \"\(.id) \(.workflow_run.id)\""
 }
@@ -21,7 +22,7 @@ case ${1:-} in
       git ls-files -s workspace.blood compiler rt tools/proof/build.blood tools/apps/use-kc.init.gradle.kts
     } | sha256sum | sed "s/^/$RUNNER_ARCH-/; s/ .*//" ;;
   get)
-    found=$(find_stored "$2")
+    found=$(find_stored "$2" "${4:-}")
     [ -n "$found" ] || { echo "No artifact $2" >&2; exit 1; }
     read -r id run <<< "$found"
     zip=$(mktemp "${TMPDIR:-/tmp}/stored.XXXXXX")

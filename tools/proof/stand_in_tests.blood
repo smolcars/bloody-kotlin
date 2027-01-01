@@ -7,6 +7,7 @@ compile() {
   case $$word in
     crash) echo 'panic: a' >&2; exit 3;;
     kill) kill -9 $$$$;;
+    hang) exec sleep 60;;
     noise) printf 'a\\377b' >&2;;
     refuse) said=\"$$2:1:1: no\"; code=1; return;;
   esac
@@ -25,20 +26,24 @@ done
 case $$word in fail) exit 2;; late) echo late >&2;; esac
 "
 
-/// What a stand-in passed on, and the rows of its record without what the compiles cost.
-priv struct Seen { code: u8, out: str, err: Vec<u8>, record: records.Record, rows: str }
+/// What a stand-in passed on, and the rows of its record without what the compiles cost. `base` is the record of the base build, if there is one.
+priv struct Seen { code: u8, out: str, err: Vec<u8>, record: records.Record, rows: str, base: records.Record }
 
-/// Compiles sources in new folders with a stand-in, each by itself or all in a server. One in `every` is repeated.
-priv fn seen(sources: Vec<str>, is_server: bool, every: u64 = 0) -> Seen needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, work.Refused, std.Malformed } {
+/// Compiles sources in new folders with a stand-in, each by itself or all in a server. One in `every` is repeated. `base` is another build's program.
+priv fn seen(sources: Vec<str>, is_server: bool, every: u64 = 0, base: str = "") -> Seen needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, work.Refused, std.Malformed } {
     let scratch = std.test.TempDir.with_prefix("stand-in")?
     defer std.test.TempDir.close_quiet(move scratch)
     let (compiler, folder, tmp) = (scratch.join("compiler")?, scratch.join("record")?, scratch.join("tmp")?)
     std.sys.write_text(compiler, COMPILER)?
+    let (older, older_folder) = (scratch.join("older")?, scratch.join("older-record")?)
+    std.sys.write_text(older, base)?
     let command = std.sys.command("chmod")
-    command.args = ["+x", compiler.clone()]
+    command.args = ["+x", compiler.clone(), older.clone()]
     assert std.sys.Process.run_status(command)?.status is .Code(0)
     std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.make_dir_all(older_folder)?
     let start: Vec<str> = [compiler.clone(), folder.clone(), "box", "/checkout", tmp.clone(), "$every"]
+    start.append_move(if base.is_empty() { ["", ""] } else { [older, older_folder.clone()] })
     let requests: Vec<Vec<str>> = []
     for i in 0..sources.len() {
         // The end of the name is as random as that of a temporary folder.
@@ -61,13 +66,14 @@ priv fn seen(sources: Vec<str>, is_server: bool, every: u64 = 0) -> Seen needs {
             }
         }
         std.sys.write_text(std.path.join(folder, "box.done"), "")?
+        std.sys.write_text(std.path.join(older_folder, "box.done"), "")?
         let rows = ""
         for entry in std.sys.Fs.list(folder)? {
             if entry.name.ends_with(".jsonl") { rows.push(std.sys.Fs.read_text(std.path.join(folder, entry.name))?) }
         }
         // Nothing stays behind.
         assert std.sys.Fs.list(tmp)?.len() == sources.len()
-        Seen { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_bytes(), record: records.Record.read(folder)?, rows }
+        Seen { code, out: Places { root: "/checkout", tmp }.clean(std.sys.Stdio.Capture.stdout_text()?), err: std.sys.Stdio.Capture.stderr_bytes(), record: records.Record.read(folder)?, rows, base: records.Record.read(older_folder)? }
     }
 }
 
@@ -134,6 +140,76 @@ test "a server that ends, leaves or talks nonsense" {
         let noisy = seen(["noise", "a"], true)?
         assert noisy.err == b"a\xFFb"
         assert noisy.record.rows.map { row => row.err.clone() }.contains("\"a\\udcffb\"")
+    }
+}
+
+/// The exit codes in a record.
+priv fn codes(record: records.Record) -> Vec<str> { record.rows.map { row => row.code.clone() } }
+
+/// The programs of a record with what came out.
+priv fn results(record: records.Record) -> Vec<(str, str)> { record.rows.map { row => (row.program.clone(), row.result.clone()) } }
+
+test "the base build gets the same compiles and changes nothing for the runner" {
+    provide { std.sys.Host } {
+        for (sources, is_server) in [
+            (["a", "refuse", "noise", "a"].to_vec(), false), (["a", "refuse", "noise", "nonsense", "a"].to_vec(), true), (["crash"].to_vec(), false), (["kill"].to_vec(), false)
+            (["a", "crash"].to_vec(), true), (["leave"].to_vec(), true)
+        ] {
+            let (alone, both) = (seen(sources, is_server)?, seen(sources, is_server, 0, COMPILER)?)
+            assert alone.base.rows.is_empty() && both.base.rows.len() == sources.len()
+            assert both.code == alone.code && both.out == alone.out && both.record.rows.len() == alone.record.rows.len()
+            assert results(both.base) == results(both.record) && results(both.record) == results(alone.record)
+        }
+        // Repeats are only for the build that is checked.
+        assert results(seen(["a", "refuse"], true, 1, COMPILER)?.base) == results(seen(["a", "refuse"], true)?.record)
+    }
+}
+
+test "what only the base build does stays in its record" {
+    provide { std.sys.Host } {
+        for is_server in [false, true] {
+            // It refuses what the other accepts, and the other way round.
+            let older = COMPILER.replace("refuse) said=", "a) said=")
+            let both = seen(["a", "refuse"], is_server, 0, older)?
+            assert codes(both.base) != codes(both.record) && both.base.rows.map { row => row.program.clone() } == both.record.rows.map { row => row.program.clone() }
+            // It crashes, and the next compile gets a new server.
+            let broken = seen(["a", "a"], is_server, 0, COMPILER.replace("crash)", "a)"))?
+            assert broken.code == 0 && broken.err.is_empty() && broken.record.rows.all { row => row.code == "0" }
+            assert broken.base.rows.len() == 2 && broken.base.rows.all { row => row.code == (if is_server { "\"server ended with 3\"" } else { "3" }) && row.err == "\"panic: a\\n\"" }
+        }
+        // It ends within an answer, which isn't the fault of the next compile.
+        let partial = seen(["nonsense", "a"], true, 0, COMPILER.replace("echo nonsense;;", "printf '{'; exit 3;;"))?
+        let given = codes(partial.base)
+        given.sort()
+        assert given == ["\"no valid answer\"", "0"]
+    }
+}
+
+test "a base build that hangs has no result, and the next compile gets a new one" {
+    provide { std.sys.Host } {
+        let scratch = std.test.TempDir.with_prefix("hang")?
+        defer std.test.TempDir.close_quiet(move scratch)
+        let (compiler, record) = (scratch.join("compiler")?, scratch.join("record")?)
+        std.sys.write_text(compiler, COMPILER)?
+        let _ = work.run(scratch.path(), "chmod", ["+x", "compiler"])?
+        std.sys.Fs.make_dir_all(record)?
+        for name in ["hang", "a"] { std.sys.write_text(scratch.join("$name.kt")?, "$name\n")? }
+        for is_served in [false, true] {
+            let base = Base { compiler: compiler.clone(), writer: .Some(Writer.new(record, "box", Places { root: "/checkout", tmp: scratch.path() })?), limit: 1_000_000_000, running: .None }
+            {
+                errdefer Base.stop(move base)
+                for name in ["hang", "a"] {
+                    let args: Vec<str> = ["-d", scratch.join("out")?, scratch.join("$name.kt")?]
+                    base.compile(args, "{\"suite\": \"box\", \"name\": \"$name\", \"id\": \"$name $is_served\"", is_served)?
+                }
+            }
+            Base.stop(move base)
+        }
+        std.sys.write_text("$record/box.done", "")?
+        let found = records.Record.read(record)?.rows.map { row => (row.name.clone(), row.code.clone()) }
+        found.sort_by { a, b => a.0.cmp(b.0) }
+        assert found == [("a", "0"), ("a", "0"), ("hang", records.UNFINISHED), ("hang", records.UNFINISHED)]
+        assert !std.sys.Fs.exists(scratch.join("out")?)?
     }
 }
 

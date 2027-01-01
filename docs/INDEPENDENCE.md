@@ -140,7 +140,7 @@ report the required name. After retargeting, reopen the PR or push to run
 the checks against the new base. Mark drafts ready to start the checks.
 
 For code going to `main`, the gate requires `check`, `build`, all five
-`programs` jobs, `main-record` and `record`. Missing results, failed or
+`programs` jobs and `record`. Missing results, failed or
 skipped jobs and incomplete records block the change. CI runs the checks
 above except `proof check-gradle`. A frozen report that improves still needs
 an update. Inspect each changed row with Kotlin before updating anything.
@@ -173,8 +173,10 @@ share `tests/cases` with `--part 1/2` and `--part 2/2`. A new suite goes into th
 
 CI also answers whether a change alters the output. These jobs record
 the exit code, messages and class files of about 24,000 compiles in the
-program suites and compares them with those of the commit of main that the pull
-request is merged into. The summary of the job `record` says `identical` or lists what differs, and
+program suites. They give each compile to the compiler of the commit of main that the pull
+request is merged into as well, and the job `record` compares the two. Both get the same files: a program with a
+library that ours compiled gets the library of the pull request's compiler from both, and the library's own compile shows
+what changed in it. If both compilers are built from the same files, CI doesn't record or compare main's. The summary of `record` says `identical` or lists what differs, and
 the artifact `output-differences` has the messages and disassembled classes in
 full. A difference doesn't fail the check, because some changes are meant to
 make one. The same works for any two commits that are on GitHub:
@@ -184,8 +186,12 @@ gh workflow run outputs.yml -f old=main -f new=BRANCH
 ```
 
 The report comes from `proof compare-records OLD NEW`, one of the [tools in Blood](#tools-in-blood).
-A record is kept for 14 days under the name of the compiler's sources, so a
-commit is only built and run once.
+A record is kept for 14 days under the name of the compiler's sources, so that
+workflow builds and runs a commit only once.
+
+What JetBrains' compiler made for the programs is kept too, by the content of all that it read. A pull request starts
+with what main has and compiles only what is new. When it's merged, main takes that over from
+the run that tested the same files, so the next pull request doesn't compile it again.
 
 [proof compare-programs](../tools/proof/compare_programs.blood) compiles the programs in
 [testdata](../tests/fixtures/testdata), of which kotlinc made the outputs once:
@@ -340,8 +346,7 @@ apps left there instead. JetBrains' suites need `KOTLIN_SOURCE`.
 
 ```sh
 results=${BLOODY_KOTLIN_WORK:?}/results
-"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/old" --compiler OLD_COMPILER --any-result
-"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/new" --compiler NEW_COMPILER --any-result
+"$BLOODY_KOTLIN_WORK/bin/proof" record-outputs "$results/new" --compiler NEW_COMPILER --base OLD_COMPILER --base-record "$results/old" --any-result
 "$BLOODY_KOTLIN_WORK/bin/proof" compare-records "$results/old" "$results/new"
 ```
 

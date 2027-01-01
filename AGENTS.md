@@ -68,10 +68,10 @@ when the user approves each one.
   outcomes, including subtests. Keep the complete reproducer when reducing
   it. A new or changed disagreement on one program blocks the change, even
   if other programs improve. Two cases don't block: Kotlin accepts a program
-  and both the base and the change refuse it, or Kotlin refuses it and both
-  refuse it without Kotlin's error. The errors they report instead may
-  differ. Add such a program to the issue that fits. Preserve interaction
-  cases in the
+  and both the base and the change refuse it, or Kotlin refuses it, the
+  change refuses it too, and neither the base nor the change reports
+  Kotlin's error. The errors they report instead may differ. Add such a
+  program to the issue that fits. Preserve interaction cases in the
   [regression suite](docs/INDEPENDENCE.md#compiler-regression-gate).
 - Use `proof build`, `proof compare-cases`, `proof compare-kotlin`,
   `proof record-outputs`, `proof compare-records` and `proof check-server`

@@ -103,3 +103,29 @@ rule asks:
 | [visibility](../compiler/resolve/visibility.blood) | `FirVisibilityChecker.kt` in `compiler/fir/providers`, with the helpers that it calls in `ClassMembers.kt` of `compiler/fir/tree` |
 | [visibility_java](../compiler/resolve/visibility_java.blood) | `FirJavaVisibilityChecker.kt` in `compiler/fir/fir-jvm` |
 | [visibility_facts](../compiler/resolve/visibility_facts.blood) | What the caller describes: `Visibilities.kt` in `core/compiler.common`, `JavaVisibilities.kt` in `core/compiler.common.jvm`, `canSeeInternalsOf` in `FirModuleData.kt`, and what the two checkers read of a declaration, of the place of a use and of its dispatch receiver |
+
+## The choice between overloads
+
+When K2 has the best candidates of a call, `reduceCandidates` chooses among them. For a call,
+the step for `@OverloadResolutionByLambdaReturnType` follows. Both are ported as a part of
+their own. Nothing calls it yet.
+
+The caller gives the best candidates as plain values. It starts `Choice.collect_candidates`
+for a call, or `Choice.reduce_candidates` for a callable reference or a delegating
+constructor call. It answers each `question()` with `answered` and reads `result()`. Where
+K2 compares types or walks its scopes, the choice asks:
+
+| Question | What K2 does |
+| --- | --- |
+| `OverrideEachOther` | The comparison of two signatures in `areEquivalentTopLevelCallables` |
+| `StrictlyDerivedFrom` | `strictlyDerivedFrom` of `JvmPlatformOverloadsConflictResolver.kt` |
+| `Overridden` | `processOverriddenFunctions` or `processOverriddenProperties` of the scope that a candidate comes from |
+| `MaximallySpecificCall` | `findMaximallySpecificCall` for two candidates or more |
+| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType` |
+
+| Part | K2 source |
+| --- | --- |
+| [choice](../compiler/resolve/choice.blood) | `reduceCandidates` and the end of `collectCandidates` in `FirCallResolver.kt`, `ConeCallConflictResolver.kt`, `ConeCompositeConflictResolver.kt` and `FirOverloadByLambdaReturnTypeResolver.kt` in `overloads`, and `JvmCallConflictResolverFactory.kt` in `compiler/fir/fir-jvm` |
+| [choice_resolvers](../compiler/resolve/choice_resolvers.blood) | `ConeEquivalentCallConflictResolver.kt` and `ConeIntegerOperatorConflictResolver.kt` in `overloads`, and `JvmPlatformOverloadsConflictResolver.kt` in `compiler/fir/fir-jvm` |
+| [choice_overload](../compiler/resolve/choice_overload.blood) | `ConeOverloadConflictResolver.kt` in `overloads` up to `findMaximallySpecificCall`, with `shouldHaveLowPriorityDueToSAM` of `stages/ResolutionStages.kt` and `overrides` of `FirOverrideUtils.kt` in `compiler/fir/providers` |
+| [choice_facts](../compiler/resolve/choice_facts.blood) | What the caller describes: what those files read of a `Candidate` |

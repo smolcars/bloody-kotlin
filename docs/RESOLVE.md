@@ -208,13 +208,31 @@ primary constructor of the annotation class. The candidate has no scope and no
 receivers. It asks for the declaration and then what the checks ask. At the end the
 candidate is the one best candidate, and `current_applicability` is its applicability.
 
+`TowerResolver.run_resolver_for_delegating_constructor` is K2's
+`runResolverForDelegatingConstructor`: the `this(..)` or `super(..)` of a constructor.
+The caller gives a `ConstructedType`: whether the constructed type has an outer type,
+which an inner class has, and whether it has a regular class.
+
+1. `Question.DelegatingConstructors` asks for the declared constructors of the
+   constructed type. Each one is a candidate in the group of a member.
+2. For a type with an outer type, `Question.OuterTypeReceiver` asks whether the type of
+   an implicit receiver is a subtype of that outer type. It is asked for the receivers of
+   the place from the innermost, without the innermost, which is the class that is
+   constructed. The first one that is becomes the dispatch receiver of every candidate.
+   It may be one that can't be used there: the check of the receiver says so. Without
+   one, each candidate gets `MissingInnerClassConstructorReceiver`, or
+   `InapplicableCandidate` where the type has no regular class.
+3. The checks of each candidate run, and the collector gets it.
+
+K2 looks for the receiver before it goes over the constructors. Here the constructors
+are asked first, so a type without one asks nothing more. At the end the caller reads
+what it reads of a search.
+
 ## Open
 
 The package has the list of checks of each of these kinds of call, and no way to run
 it from outside:
 
-- A delegating constructor call: K2 takes the constructors of the constructed class
-  itself. A search of this kind finds nothing here.
 - The calls that K2 makes up for `if`, `when`, `try`, `?:` and `!!`, and for a callable
   reference that is an argument: K2 makes the one candidate itself.
 - The additional checks of a collection literal, which are listed and never run.
@@ -238,7 +256,7 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, `ResolutionDiagnostic.kt` in `compiler/fir/semantics`, and what the checks use of `ArgumentUtils.kt` and of `declarations/deprecationUtils.kt` in `compiler/fir/providers` |
 | [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks of `stages/ResolutionStages.kt` and `stages/CheckArguments.kt` without their type work, `stages/TypeArgumentMapping.kt`, what `VisibilityUtils.kt` decides around the visibility checker, and `fullyProcessCandidate` of `candidate/errorCandidateUtils.kt` with its use in `FirCallResolver.kt` |
 | [mapper](../compiler/resolve/mapper.blood) | `stages/FirArgumentsToParametersMapper.kt` |
-| [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |
+| [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt`. For a delegating constructor call also `receiversAsReversed` of `ImplicitValueStorage.kt` in `compiler/fir/semantics` and what `outerType` of `types/TypeUtils.kt` in `compiler/fir/providers` gives |
 
 ## Tests
 

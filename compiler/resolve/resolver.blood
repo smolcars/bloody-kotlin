@@ -51,6 +51,13 @@ pub struct TowerResolver {
     given: Vec<Candidate> = []
     /// The one of them whose checks run, or are next.
     given_at: u64 = 0
+    /// For a delegating constructor call: what K2 reads of the constructed type.
+    constructed_type: Option<ConstructedType> = .None
+    /// The constructors of that call, K2's `processDeclaredConstructors`.
+    declared_constructors: Vec<Found> = []
+    /// K2's `receiversAsReversed().drop(1)` for that call, and the one that is asked about.
+    outer_receivers: Vec<ReceiverId> = []
+    outer_receiver_at: u64 = 0
 }
 
 /// K2's `runResolver`, up to its first question.
@@ -72,6 +79,36 @@ pub fn TowerResolver.run_resolution_for_given_symbol(move place: Place, move cal
     let r = TowerResolver { place, call: call.clone(), infos: [call], features, given: [Candidate { symbol, explicit_receiver_kind: .NoExplicitReceiver }] }
     r.run_tasks()
     r
+}
+
+/// K2's `runResolverForDelegatingConstructor`, up to its first question: a `this(..)` or
+/// `super(..)` of a constructor, which has no search. Each declared constructor of the
+/// constructed type is a candidate in the group of a member, and a constructor of an
+/// inner class gets the first implicit receiver that fits its outer type as its dispatch
+/// receiver. At the end the caller reads what it reads of `run_resolver`.
+/// K2 looks for that receiver before it goes over the constructors. Here the
+/// constructors come first, so that a type without a constructor asks nothing more.
+pub fn TowerResolver.run_resolver_for_delegating_constructor(move place: Place, move call: Call, constructed_type: ConstructedType, features: Features) -> TowerResolver {
+    assert call.call_kind == .DelegatingConstructorCall
+    TowerResolver { place, call: call.clone(), infos: [call], features, constructed_type: .Some(constructed_type), open: .Some(Question.DelegatingConstructors) }
+}
+
+/// K2's `firstOrNull` over the implicit receivers, up to its next question. Without a
+/// receiver left the constructors have no dispatch receiver.
+priv fn TowerResolver.ask_outer_receiver(mut r: TowerResolver) {
+    if r.outer_receiver_at < r.outer_receivers.len() {
+        r.open = .Some(Question.OuterTypeReceiver { receiver: r.outer_receivers[r.outer_receiver_at] })
+        return
+    }
+    r.process_declared_constructors(.None)
+}
+
+/// K2's `scope.processDeclaredConstructors` there: each constructor is a candidate with
+/// that dispatch receiver, whose checks run before the collector gets it.
+priv fn TowerResolver.process_declared_constructors(mut r: TowerResolver, dispatch_receiver: Option<Receiver>) {
+    r.open = .None
+    r.given = [Candidate { symbol: found.id, explicit_receiver_kind: .NoExplicitReceiver, dispatch_receiver } for found in r.declared_constructors]
+    r.run_tasks()
 }
 
 /// Goes on with the candidates that K2 checks without a level, up to the next question
@@ -157,8 +194,19 @@ pub fn TowerResolver.question(r: TowerResolver) -> Option<Question> {
 }
 
 /// Answers a `Question.Scope` or a `Question.Members` with what is there under the name
-/// of the call, in the order of the scope.
+/// of the call, in the order of the scope, or a `Question.DelegatingConstructors` with
+/// the constructors.
 pub fn TowerResolver.found(mut r: TowerResolver, move found: Vec<Found>) {
+    if r.open is .Some(question) && question is .DelegatingConstructors {
+        r.declared_constructors = found
+        if r.constructed_type is .Some(constructed_type) && constructed_type.has_outer_type && !r.declared_constructors.is_empty() {
+            // K2's `drop(1)`: the innermost receiver is the class that is constructed.
+            let receivers = r.place.receivers_as_reversed()
+            r.outer_receivers = [receivers[i] for i in 1..receivers.len()]
+        }
+        r.ask_outer_receiver()
+        return
+    }
     let .Some(handler) = std.mem.take(mut r.handler) else {
         return
     }
@@ -176,6 +224,11 @@ pub fn TowerResolver.declared(mut r: TowerResolver, move declaration: Declaratio
             r.runner = .Some(ResolutionStageRunner { candidate: r.collector.candidates[index].clone(), declaration, resolution_sequence: resolution_sequence(call_kind), passed_stages: r.collector.passed_stages[index], stop_on_first_error: false })
         } else {
             let created = create_candidate(candidate, declaration, r.infos[candidate.call_info], r.place, r.invoke_receivers)
+            // K2's `runResolverForDelegatingConstructor` adds it to the new candidate
+            // (tower/FirTowerResolver.kt:128-135).
+            if r.constructed_type is .Some(constructed_type) && constructed_type.has_outer_type && candidate.dispatch_receiver.is_none() {
+                created.add_diagnostic(if constructed_type.is_regular_class { ResolutionDiagnostic.MissingInnerClassConstructorReceiver } else { ResolutionDiagnostic.InapplicableCandidate })
+            }
             r.runner = .Some(ResolutionStageRunner { candidate: created, declaration, resolution_sequence: resolution_sequence(call_kind) })
         }
         r.run_tasks()
@@ -272,8 +325,18 @@ pub fn TowerResolver.visible(mut r: TowerResolver, is_visible: bool) {
     r.run_tasks()
 }
 
-/// Answers a `Question.ContextArgument` or a `Question.ReceiverShadowedByContextParameter`.
+/// Answers a `Question.ContextArgument`, a `Question.ReceiverShadowedByContextParameter`
+/// or a `Question.OuterTypeReceiver`.
 pub fn TowerResolver.compatible(mut r: TowerResolver, is_compatible: bool) {
+    if r.open is .Some(question) && question is .OuterTypeReceiver { receiver } {
+        if is_compatible {
+            r.process_declared_constructors(.Some(.Implicit(receiver)))
+        } else {
+            r.outer_receiver_at += 1
+            r.ask_outer_receiver()
+        }
+        return
+    }
     let .Some(runner) = std.mem.take(mut r.runner) else {
         return
     }

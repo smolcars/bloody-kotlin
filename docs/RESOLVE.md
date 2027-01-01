@@ -51,17 +51,36 @@ The caller answers it for the name and the kind of that call. A local scope says
 `may_contain_invoke` whether it can have an `invoke`.
 
 After a level that found values, the search asks `Question.InvokeReceiver` for each best
-one that passed its checks. `TowerResolver.invoke_receiver(value)` is its candidate. K2
-builds an expression from it there and reads its type. The caller answers with an
-`InvokeReceiver`:
+one that passed its checks. `TowerResolver.invoke_receiver(value)` is its candidate. The
+caller answers with an `InvokeReceiver`. It has two parts, as K2 reads them in
+`enqueueResolverTasksForInvokeReceiverCandidates`
+(`tower/FirInvokeResolveTowerExtension.kt:169-197`).
+
+The first part is what K2 reads of the declaration:
+
+| Fact | What K2 reads | When |
+| --- | --- | --- |
+| `is_extension_function_type` | `isExtensionFunctionType` of the return type of the declaration (`:171-175`). Such a value is also called with a receiver as the first argument: `x.f()` and, with an implicit receiver, `f()`. | For every callable. Not for a class (`:176-178`): leave it false. |
+| `has_implicit_type_in_loop` | What `checkImplicitPropertyTypeMakesBehaviorOrderDependant` reads of a property (`:227-257`). It gives a diagnostic of the call, in `forwarded_diagnostics`. | Only if the caller's call, `call_info(0)`, has an explicit receiver (`:245`), and not for a class. Leave it false otherwise. |
+
+The second part, `expression`, is what K2 reads of the expression that it builds from the
+candidate (`:193-198`): the access to the value, completed, with its smart cast, or the
+qualifier of a class.
 
 | Fact | What K2 reads |
 | --- | --- |
-| `is_extension_function_type` | `isExtensionFunctionType` of the return type of the declaration. Such a value is also called with a receiver as the first argument: `x.f()` and, with an implicit receiver, `f()`. |
-| `has_implicit_type_in_loop` | What `checkImplicitPropertyTypeMakesBehaviorOrderDependant` reads of a property. For a call with an explicit receiver it gives a diagnostic of the call, in `forwarded_diagnostics`. |
 | `is_error_type` | The type of the expression is an error type. K2 then looks for no `invoke`. |
 | `explicit_receiver` | The expression as the receiver of `invoke`: an expression with its stable smart cast, or the qualifier of a class or an object. |
 | `explicit_receiver_can_be_null`, `unstable_smart_cast`, `explicit_receiver_is_type_variable` | What a `Call` says of its explicit receiver under these names. |
+
+K2 doesn't always build that expression. Where the question has
+`invoke_builtin_extension_mode`, the call is `x.f()` and the value `f` was found without
+`x`. Only a value of an extension function type is called then. For another one K2 goes
+on to the next value before it builds anything (`:184-186`): it completes no access and
+reads no smart cast, so it reports nothing from there. The caller gives no `expression`
+exactly then, and doesn't build it. The search stops with a failed assertion on an answer
+that has an expression where K2 builds none, or none where K2 builds one. A class that
+was found in that mode isn't asked about at all.
 
 A call of `invoke` has an `implicit_invoke_mode`. With `ReceiverAsArgument` its first
 argument is a receiver: the explicit receiver of the caller's call, or the implicit

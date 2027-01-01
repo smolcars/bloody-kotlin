@@ -148,7 +148,7 @@ test "an explicit receiver whose type is a type variable is reported, but not fo
     assert search(World { declared: [at("x fun", 10)] }, place_in(small_file(), [], []), on_expression("f", .Function), Features {}).candidates[0].diagnostics.is_empty()
 }
 
-// from K2's code, not run, but for the platform type before a cast, which has its program
+// from K2's code, not run, but for the three cases that have their program
 test "the dispatch receiver of a candidate can be null as the type says that the candidate takes it with" {
     // An implicit receiver: `fun A?.t() = f()`.
     let nullable_this = Element { implicit_receiver: .Some(ImplicitReceiver { id: ReceiverId { raw: 1 }, can_be_null: true }) }
@@ -180,8 +180,14 @@ test "the dispatch receiver of a candidate can be null as the type says that the
     let platform = search(World { declared: [at("x original fun", 10)] }, place_in(small_file(), [], []), Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(from_platform) }, Features {})
     assert platform.candidates[0].candidate.is_from_original_type_in_presence_of_smart_cast
     assert platform.applicability == .Resolved
-    // One that lost the cast for visibility keeps what the cast says of null.
-    let lost = [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }]
+    // One that lost the cast for visibility keeps what the cast says of null. With
+    // `class B : A()` and
+    //     open class A {
+    //         private fun foo() = "A.foo"
+    //         fun t(a: A?): String { if (a is B) return a.foo(); return "no" }
+    //     }
+    // `A().t(B())` prints `A.foo`.
+    let lost =[Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }]
     let kept_not_null = on_member(member([]), lost, Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(from_nullable) }, .None)
     assert kept_not_null.candidates[0].dispatch_receiver_lost_smart_cast
     assert kept_not_null.applicability == .Resolved
@@ -191,7 +197,10 @@ test "the dispatch receiver of a candidate can be null as the type says that the
     assert still_nullable.applicability == .UnsafeCall
     // K2 asks `canBeNull()` of the type after the cast there (VisibilityUtils.kt:162). A
     // cast to a platform type can be null, so the receiver is the one before the cast,
-    // although the receiver with the cast is a subtype of Any.
+    // although the receiver with the cast is a subtype of Any. With a Java `J.makeB()`
+    // that returns a `B`, the class above with
+    //     fun t(a: A?): String { val b = J.makeB(); if (a === b) return a.foo(); return "no" }
+    // gives UNSAFE_CALL on the receiver of type `A?`.
     let to_platform = on_member(member([]), lost, Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(to_nullable) }, .None)
     assert to_platform.candidates[0].dispatch_receiver_lost_smart_cast
     assert to_platform.applicability == .UnsafeCall
@@ -258,6 +267,85 @@ test "only an extension with a given receiver is asked whether the receiver fits
     assert !without.stages.contains(.CheckExtensionReceiver)
     assert without.candidates[0].chosen_extension_receiver.is_none()
     assert without.applicability == .Resolved
+}
+
+/// ```kotlin
+/// fun <T : Number> String.p() {}
+/// fun <T : CharSequence> String.p(x: Int) {}
+/// fun t() { "".p<String>() }
+/// ```
+/// kotlinc reports only NO_VALUE_FOR_PARAMETER for `x`. With the first function alone it
+/// reports UNRESOLVED_REFERENCE_WRONG_RECEIVER: "inapplicable because of a receiver type
+/// mismatch. Actual receiver type is 'String'". Without receivers, as `p(s: String)` and
+/// `p(s: String, x: Int)` called with `p<String>("")`, it reports INAPPLICABLE_CANDIDATE
+/// for the first function and UPPER_BOUND_VIOLATED.
+test "once an answer reported a contradiction, no extension receiver is taken, without a question" {
+    let of_number = Declaration { type_parameters: 1, ..extension() }
+    let with_x = Declaration { type_parameters: 1, has_receiver_parameter: true, ..function([param("x")]) }
+    // The type argument isn't within the bound of the first function.
+    let violated = Said { stage: .CreateFreshTypeVariableSubstitutorStage, symbol: .Some(sym(50)), diagnostics: [.InferenceError(.Inapplicable)], yielded: true, has_contradiction: true }
+    let world = World { declared: [ext("s95 fun", 50), ext("s95 fun", 51)], described: [describe(50, of_number), describe(51, with_x)], said: [violated], fully: true }
+    let found = search(world, place_in(small_file(), [], []), Call { type_arguments: 1, ..on_expression("f", .Function) }, Features {})
+    // K2 takes no constraint for such a system, so the receiver is a wrong one although
+    // its type fits (ConstraintSystemBuilder.kt:109-122, ArgumentCheckingProcessor.kt:325-364).
+    assert found.candidates[0].diagnostics == [.InferenceError(.Inapplicable), .InapplicableWrongReceiver]
+    assert found.candidates[0].applicability == .InapplicableWrongReceiver
+    // The second function is the less bad one. Only its receiver is asked.
+    assert found.candidates[1].diagnostics == [.NoValueForParameter(0)]
+    assert found.candidates[1].applicability == .InapplicableArgumentsMappingError
+    assert [stage for stage in found.stages if stage == .CheckExtensionReceiver].len() == 1
+}
+
+/// ```kotlin
+/// class A { fun p() {} }
+/// fun A.p(x: Int) {}
+/// fun <T : Number, R> id(x: Any): R = TODO()
+/// fun t() { A().p(id<String, _>("")) }
+/// ```
+/// For `p`, kotlinc reports only TOO_MANY_ARGUMENTS: "Too many arguments for 'fun p():
+/// Unit'", beside INAPPLICABLE_CANDIDATE, UPPER_BOUND_VIOLATED and
+/// CANNOT_INFER_PARAMETER_TYPE for `id`. K2 puts the system of the argument, which has the
+/// contradiction, into the system of each candidate (candidate/CandidateFactory.kt:46-52).
+/// The package knows of none, so it asks, and the answers are K2's on that system. What
+/// the second run adds to each candidate is from K2's code.
+test "a contradiction from an argument of the call refuses the extension receiver in the answer" {
+    let with_x = Declaration { has_receiver_parameter: true, ..function([param("x")]) }
+    let said: Vec<Said> = [
+        Said { stage: .CheckExtensionReceiver, diagnostics: [.InapplicableWrongReceiver], has_contradiction: true },
+        // The member has no parameter for the argument, so K2 checks no type of it.
+        Said { stage: .CheckArguments, symbol: .Some(sym(10)), has_contradiction: true },
+        Said { stage: .CheckArguments, symbol: .Some(sym(50)), argument_diagnostics: [[.ArgumentTypeMismatch(false)]], has_contradiction: true },
+    ]
+    let world = World { declared: [at("x fun", 10), ext("s95 fun", 50)], described: [describe(10, member([])), describe(50, with_x)], said, fully: true }
+    let found = search(world, place_in(small_file(), [], []), Call { arguments: [pos()], ..on_expression("f", .Function) }, Features {})
+    assert found.best == [10, 50]
+    assert found.candidates[0].diagnostics == [.TooManyArguments(0), .InapplicableCandidate]
+    assert found.candidates[0].applicability == .InapplicableArgumentsMappingError
+    assert found.candidates[1].diagnostics == [.InapplicableWrongReceiver, .ArgumentTypeMismatch(false), .InapplicableCandidate]
+    assert found.candidates[1].applicability == .InapplicableWrongReceiver
+    // The member is the least bad candidate.
+    assert found.candidates[0].applicability > found.candidates[1].applicability
+    // The receiver is asked: no answer had reported the contradiction before.
+    assert [stage for stage in found.stages if stage == .CheckExtensionReceiver].len() == 1
+}
+
+/// ```kotlin
+/// fun String.p(x: Int) {}
+/// fun <T : Number, R> id(x: Any): R = TODO()
+/// fun t() { "".p(id<String, _>("")) }
+/// ```
+/// For `p`, kotlinc reports UNRESOLVED_REFERENCE_WRONG_RECEIVER: "Candidate 'fun
+/// String.p(x: Int): Unit' is inapplicable because of a receiver type mismatch. Actual
+/// receiver type is 'String'".
+test "a receiver whose type fits is a wrong one for a contradiction from an argument" {
+    let with_x = Declaration { has_receiver_parameter: true, ..function([param("x")]) }
+    let wrong = Said { stage: .CheckExtensionReceiver, diagnostics: [.InapplicableWrongReceiver], has_contradiction: true }
+    let world = World { declared: [ext("s95 fun", 50)], described: [describe(50, with_x)], said: [wrong] }
+    let found = search(world, place_in(small_file(), [], []), Call { arguments: [pos()], ..on_expression("f", .Function) }, Features {})
+    assert found.candidates[0].diagnostics == [.InapplicableWrongReceiver]
+    assert found.applicability == .InapplicableWrongReceiver
+    assert found.candidates[0].has_contradiction
+    assert last_of(found.stages) == .CheckExtensionReceiver
 }
 
 // from K2's code, not run: Kotlin 2.5.0 has CompanionExtensions off.

@@ -1,0 +1,400 @@
+// Follows K2's FirVisibilityChecker.kt (compiler/fir/providers), with the helpers that it
+// calls in fir/tree's ClassMembers.kt. K2 reads the declarations, the supertypes and the
+// types while it checks. Here each such read is a question to the caller: a check fails with
+// the question, and starts again from the top once it has the answer.
+namespace resolve
+
+/// A question that has no answer yet.
+@derive(Copy)
+struct Unanswered {
+    question: VisibilityQuestion
+}
+
+struct VisibilityAnswered {
+    question: VisibilityQuestion
+    answer: VisibilityAnswer
+}
+
+/// One `isVisible` of K2's `FirVisibilityChecker`. The caller takes `question` until there is
+/// none, answers each one with `answered`, and then reads `visible`.
+pub struct VisibilityChecker {
+    session: Session
+    use_site: UseSite
+    access: Access
+    answers: Vec<VisibilityAnswered> = []
+    open: Option<VisibilityQuestion> = .None
+    result: bool = false
+}
+
+/// K2's `isVisible`, up to its first question. K2's `supertypeSupplier` is left out: it only
+/// differs from the default while K2 resolves the supertypes.
+pub fn VisibilityChecker.is_visible(move session: Session, move use_site: UseSite, move access: Access) -> VisibilityChecker {
+    let c = VisibilityChecker { session, use_site, access }
+    c.run()
+    c
+}
+
+/// What the check asks now, or none if it is over.
+pub fn VisibilityChecker.question(c: VisibilityChecker) -> Option<VisibilityQuestion> {
+    c.open
+}
+
+/// Answers the question of `question`.
+pub fn VisibilityChecker.answered(mut c: VisibilityChecker, move answer: VisibilityAnswer) {
+    let .Some(question) = c.open else {
+        return
+    }
+    assert match question {
+        .Declaration(_) => answer is .Described(_)
+        .ClassRepresentation(_) => answer is .Represented(_)
+        _ => answer is .Decided(_)
+    }
+    c.answers.push(VisibilityAnswered { question, answer })
+    c.run()
+}
+
+/// What K2's `isVisible` returns. False while a question is open.
+pub fn VisibilityChecker.visible(c: VisibilityChecker) -> bool {
+    c.result
+}
+
+priv fn VisibilityChecker.run(mut c: VisibilityChecker) {
+    let open: Option<VisibilityQuestion> = .None
+    let result = c.check() catch {
+        Unanswered { question } => {
+            open = .Some(question)
+            false
+        }
+    }
+    c.open = open
+    c.result = result
+}
+
+/// The `fir` of a symbol. None if there is no such class, where K2's `toSymbol` gives null.
+fn VisibilityChecker.fir(c: VisibilityChecker, symbol: SymbolId) -> Option<MemberDeclaration> fails { Unanswered } {
+    let question = VisibilityQuestion.Declaration(symbol)
+    for answered in c.answers {
+        if answered.question == question && answered.answer is .Described(declaration) {
+            return declaration.clone()
+        }
+    }
+    fail Unanswered { question }
+}
+
+priv fn VisibilityChecker.decided(c: VisibilityChecker, question: VisibilityQuestion) -> bool fails { Unanswered } {
+    for answered in c.answers {
+        if answered.question == question && answered.answer is .Decided(yes) {
+            return yes
+        }
+    }
+    fail Unanswered { question }
+}
+
+/// K2's `findClassRepresentation` for the type of the dispatch receiver.
+priv fn VisibilityChecker.find_class_representation(c: VisibilityChecker, parameter_type: DispatchReceiverParameterType) -> Option<SymbolId> fails { Unanswered } {
+    let question = VisibilityQuestion.ClassRepresentation(parameter_type)
+    for answered in c.answers {
+        if answered.question == question && answered.answer is .Represented(class) {
+            return class
+        }
+    }
+    fail Unanswered { question }
+}
+
+/// K2's `FirClass.isSubclassOf` with `isStrict = false`.
+fn VisibilityChecker.is_subclass_of(c: VisibilityChecker, class: SymbolId, owner_lookup_tag: SymbolId) -> bool fails { Unanswered } {
+    if class == owner_lookup_tag {
+        return true
+    }
+    c.decided(.IsSubclassOf { class, owner: owner_lookup_tag })?
+}
+
+/// The package of a class is `package_fq_name`: K2's `classId.packageFqName`. False if there
+/// is no such class: K2 has the id without the class, and the caller only has the class.
+fn VisibilityChecker.class_is_in_package(c: VisibilityChecker, class: SymbolId, package_fq_name: str) -> bool fails { Unanswered } {
+    let .Some(declaration) = c.fir(class)? else {
+        return false
+    }
+    declaration.package_fq_name == package_fq_name
+}
+
+/// K2's `FirModuleVisibilityChecker.Standard.isInFriendModule`.
+priv fn Session.is_in_friend_module(s: Session, declaration: MemberDeclaration) -> bool {
+    s.can_see_internals_of(declaration.module_data)
+}
+
+/// K2's `isVisible`.
+priv fn VisibilityChecker.check(c: VisibilityChecker) -> bool fails { Unanswered } {
+    // K2's `originalOrSelf()` for a callable. The caller followed it to its end.
+    let specific = if c.access.declaration.original is .Some(original) {
+        c.fir(original)? ?? c.access.declaration.clone()
+    } else {
+        c.access.declaration.clone()
+    }
+    if !c.is_specific_declaration_visible(specific, c.access.dispatch_receiver)? {
+        return false
+    }
+    if c.access.skip_check_for_containing_class_visibility {
+        return true
+    }
+    if c.access.static_qualifier_class_for_callable is .Some(class) {
+        // K2 has the class itself here, so there is one.
+        let .Some(qualifier) = c.fir(class)? else {
+            return true
+        }
+        return c.is_specific_declaration_visible(qualifier, .None)?
+    }
+    // K2's `parentDeclarationSequence`, all of which have to be visible.
+    loop (parent: Option<MemberDeclaration> = c.containing_non_local_class_of_member(c.access.declaration)?) {
+        let .Some(class) = parent else {
+            break true
+        }
+        if !c.is_specific_declaration_visible(class, .None)? {
+            break false
+        }
+        continue(c.containing_non_local_class(class)?)
+    }
+}
+
+// K2's `isVisibleForOverriding` and `isSpecificDeclarationVisibleForOverriding` aren't here:
+// only K2's scopes and checkers call them, and no call is resolved with them.
+
+/// K2's `isSpecificDeclarationVisible`. K2 passes `isCallToPropertySetter` on, which is
+/// `c.access.is_call_to_property_setter` here.
+priv fn VisibilityChecker.is_specific_declaration_visible(c: VisibilityChecker, declaration: MemberDeclaration, dispatch_receiver: Option<DispatchReceiver>) -> bool fails { Unanswered } {
+    match declaration.visibility {
+        .Internal => declaration.module_data == c.session.module_data || c.session.is_in_friend_module(declaration)
+        .Private | .PrivateToThis => {
+            if c.session.can_see_private_declarations_of_module(declaration.module_data) {
+                let .Some(owner_lookup_tag) = get_owner_lookup_tag(declaration) else {
+                    // Top-level: visible in file
+                    return c.can_see_private_top_level_declaration_from_file(declaration)
+                }
+                // Member: visible inside parent class, including all its member classes
+                c.can_see_private_member_of(declaration, owner_lookup_tag, dispatch_receiver)?
+            } else {
+                declaration.kind == .NamedFunction && is_allowed_to_be_accessed_from_outside(declaration)
+            }
+        }
+        .Protected => {
+            let .Some(owner_id) = get_owner_lookup_tag(declaration) else {
+                return false
+            }
+            c.can_see_protected_member_of(declaration, dispatch_receiver, owner_id)?
+        }
+        _ => c.platform_visibility_check(declaration, dispatch_receiver)?
+    }
+}
+
+/// K2's `canSeePrivateMemberOf`, without the `isVariableOrNamedFunction` that it never reads.
+priv fn VisibilityChecker.can_see_private_member_of(c: VisibilityChecker, symbol: MemberDeclaration, owner_lookup_tag: SymbolId, dispatch_receiver: Option<DispatchReceiver>) -> bool fails { Unanswered } {
+    if c.owner_if_companion(owner_lookup_tag)? is .Some(companion_owner_lookup_tag) {
+        return c.can_see_private_member_of(symbol, companion_owner_lookup_tag, dispatch_receiver)?
+    }
+    // Note: private static symbols aren't accessible by use-site dispatch receiver
+    if dispatch_receiver is .Some(receiver) && !symbol.is_static {
+        // K2's `propertyIfAccessor.propertyIfBackingField`: the class of the property.
+        let of_property = if symbol.dispatch_receiver_class_of_property.is_some() { symbol.dispatch_receiver_class_of_property } else { symbol.dispatch_receiver_class }
+        // K2 also returns true if there is no class for this lookup tag. A member that was
+        // found has its class, so that isn't asked.
+        let .Some(dispatch_receiver_parameter_class) = of_property else {
+            return true
+        }
+        let dispatch_receiver_value_owner_lookup_tag = c.find_class_representation(.StarProjected(dispatch_receiver_parameter_class))?
+        if dispatch_receiver_value_owner_lookup_tag != .Some(dispatch_receiver_parameter_class) {
+            return false
+        }
+        // Only a `this` of that class.
+        if symbol.visibility == .PrivateToThis && receiver.this_bound_symbol != .Some(dispatch_receiver_parameter_class) {
+            return false
+        }
+    }
+    for declaration in c.use_site.containing_declarations {
+        if declaration is .Class(bound_symbol) && bound_symbol == owner_lookup_tag {
+            return true
+        }
+    }
+    false
+}
+
+/// K2's `ConeClassLikeLookupTag.ownerIfCompanion`. K2 reads the outer class from the id of
+/// the class. Here the class has to be there for that.
+priv fn VisibilityChecker.owner_if_companion(c: VisibilityChecker, lookup_tag: SymbolId) -> Option<SymbolId> fails { Unanswered } {
+    let .Some(owner_symbol) = c.fir(lookup_tag)? else {
+        return .None
+    }
+    let .Some(outer_class_id) = owner_symbol.outer_class_id else {
+        return .None
+    }
+    if owner_symbol.is_local {
+        return .None
+    }
+    if owner_symbol.kind == .Class && owner_symbol.is_companion {
+        return .Some(outer_class_id)
+    }
+    .None
+}
+
+/// K2's private `canSeeProtectedMemberOf`, for one class around the use. Blood has no
+/// overloads, so it has a name of its own.
+priv fn VisibilityChecker.use_site_class_can_see_protected_member_of(c: VisibilityChecker, containing_use_site_class: SymbolId, dispatch_receiver: Option<DispatchReceiver>, owner_lookup_tag: SymbolId, is_variable_or_named_function: bool, is_synthetic_property: bool) -> bool fails { Unanswered } {
+    // K2's `FirExpression?.ownerIfCompanion`.
+    if dispatch_receiver is .Some(receiver) && receiver.lookup_tag is .Some(lookup_tag) {
+        if c.owner_if_companion(lookup_tag)? is .Some(companion_owner_lookup_tag) {
+            if c.is_subclass_of(containing_use_site_class, companion_owner_lookup_tag)? {
+                return true
+            }
+        }
+    }
+    if !c.is_subclass_of(containing_use_site_class, owner_lookup_tag)? {
+        return false
+    }
+    if is_variable_or_named_function {
+        return c.does_receiver_fit_for_protected_visibility(dispatch_receiver, containing_use_site_class, owner_lookup_tag, is_synthetic_property)?
+    }
+    true
+}
+
+/// K2's `doesReceiverFitForProtectedVisibility`.
+priv fn VisibilityChecker.does_receiver_fit_for_protected_visibility(c: VisibilityChecker, dispatch_receiver: Option<DispatchReceiver>, containing_use_site_class: SymbolId, owner_lookup_tag: SymbolId, is_synthetic_property: bool) -> bool fails { Unanswered } {
+    let .Some(receiver) = dispatch_receiver else {
+        return true
+    }
+    // Special 'super' case: type of this, not of super, should be taken for the check below
+    if c.decided(.IsSubtypeOf { class: containing_use_site_class, of_this_of_super: receiver.is_super })? {
+        return true
+    }
+    if is_synthetic_property {
+        let .Some(use_site_class) = c.fir(containing_use_site_class)? else {
+            return false
+        }
+        return c.class_is_in_package(owner_lookup_tag, use_site_class.package_fq_name)?
+    }
+    false
+}
+
+/// K2's `isAllowedToBeAccessedFromOutside`: monitorEnter/monitorExit are the only functions
+/// which are accessed "illegally" (see kotlin/util/Synchronized.kt).
+priv fn is_allowed_to_be_accessed_from_outside(declaration: MemberDeclaration) -> bool {
+    if !declaration.is_from_library {
+        return false
+    }
+    declaration.package_fq_name == "kotlin.jvm.internal.unsafe" && (declaration.name == "monitorEnter" || declaration.name == "monitorExit")
+}
+
+/// K2's protected `canSeeProtectedMemberOf`.
+fn VisibilityChecker.can_see_protected_member_of(c: VisibilityChecker, used_symbol: MemberDeclaration, dispatch_receiver: Option<DispatchReceiver>, owner_lookup_tag: SymbolId) -> bool fails { Unanswered } {
+    // Note: dispatch receiver isn't relevant for protected static
+    let receiver: Option<DispatchReceiver> = if used_symbol.is_static { .None } else { dispatch_receiver }
+    let is_variable_or_named_function = used_symbol.is_variable_or_named_function()
+    let is_synthetic_property = used_symbol.kind == .SyntheticPropertyAccessor
+    if c.can_see_private_member_of(used_symbol, owner_lookup_tag, receiver)? {
+        return true
+    }
+    for containing_declaration in c.use_site.containing_declarations {
+        match containing_declaration {
+            .Class(bound_symbol) => {
+                if c.use_site_class_can_see_protected_member_of(bound_symbol, receiver, owner_lookup_tag, is_variable_or_named_function, is_synthetic_property)? {
+                    return true
+                }
+            }
+            .File => {
+                if is_synthetic_property && c.class_is_in_package(owner_lookup_tag, c.use_site.package_fq_name)? {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// K2's `canSeePrivateDeclarationsOfModule`. kotlinc has no
+/// `FirPrivateVisibleFromDifferentModuleExtension`, so only the module of the use counts.
+priv fn Session.can_see_private_declarations_of_module(s: Session, other_module_data: ModuleId) -> bool {
+    s.module_data == other_module_data
+}
+
+/// K2's `canSeePrivateTopLevelDeclarationFromFile`, without that extension.
+priv fn VisibilityChecker.can_see_private_top_level_declaration_from_file(c: VisibilityChecker, declaration: MemberDeclaration) -> bool {
+    let .Some(declaration_containing_file) = declaration.containing_file else {
+        return false
+    }
+    c.use_site.file == declaration_containing_file
+}
+
+/// K2's `getOwnerLookupTag`. A backing field has the facts of its property. K2 answers
+/// none for a script and a code fragment, which are no member declarations.
+fn get_owner_lookup_tag(declaration: MemberDeclaration) -> Option<SymbolId> {
+    match declaration.kind {
+        .Class | .TypeAlias => get_containing_class_lookup_tag(declaration)
+        _ => containing_class_lookup_tag(declaration)
+    }
+}
+
+/// K2's `FirClassLikeSymbol.getContainingClassLookupTag` (ClassMembers.kt).
+priv fn get_containing_class_lookup_tag(declaration: MemberDeclaration) -> Option<SymbolId> {
+    if declaration.is_local {
+        declaration.containing_class_for_local
+    } else {
+        declaration.outer_class_id
+    }
+}
+
+/// K2's `FirCallableDeclaration.containingClassLookupTag` (ClassMembers.kt).
+fn containing_class_lookup_tag(declaration: MemberDeclaration) -> Option<SymbolId> {
+    if declaration.containing_class_for_static_member.is_some() {
+        declaration.containing_class_for_static_member
+    } else {
+        declaration.dispatch_receiver_class
+    }
+}
+
+/// K2's `isVariableOrNamedFunction`.
+priv fn MemberDeclaration.is_variable_or_named_function(declaration: MemberDeclaration) -> bool {
+    match declaration.kind {
+        .Variable | .SyntheticProperty | .BackingField | .NamedFunction | .PropertyAccessor | .SyntheticPropertyAccessor => true
+        .Class | .TypeAlias | .Constructor => false
+    }
+}
+
+/// K2's `FirMemberDeclaration.containingNonLocalClass`, the first of its
+/// `parentDeclarationSequence`.
+priv fn VisibilityChecker.containing_non_local_class_of_member(c: VisibilityChecker, declaration: MemberDeclaration) -> Option<MemberDeclaration> fails { Unanswered } {
+    if declaration.kind == .Class || declaration.kind == .TypeAlias {
+        return c.containing_non_local_class(declaration)?
+    }
+    if c.access.dispatch_receiver.is_some() && declaration.dispatch_receiver_class.is_some() {
+        if c.find_class_representation(.OfDeclaration)? is .Some(class) {
+            if c.fir(class)? is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    let .Some(containing_lookup_tag) = containing_class_lookup_tag(declaration) else {
+        return .None
+    }
+    let containing_class = c.fir(containing_lookup_tag)?
+    if declaration.is_static && containing_class.is_some() {
+        for it in c.use_site.containing_declarations {
+            if it is .Class(class) && c.is_subclass_of(class, containing_lookup_tag)? {
+                // K2 has the class itself here, so there is one.
+                return c.fir(class)?
+            }
+        }
+    }
+    containing_class
+}
+
+/// K2's `FirClassLikeDeclaration.containingNonLocalClass`.
+priv fn VisibilityChecker.containing_non_local_class(c: VisibilityChecker, declaration: MemberDeclaration) -> Option<MemberDeclaration> fails { Unanswered } {
+    // Currently, type aliases are only top-level
+    if declaration.kind == .TypeAlias || declaration.is_local {
+        return .None
+    }
+    let .Some(outer_class_id) = declaration.outer_class_id else {
+        return .None
+    }
+    c.fir(outer_class_id)?
+}
+
+// K2's `isVisibleInClass` isn't here: only K2's scopes call it.

@@ -25,6 +25,7 @@ next one, until there is none:
 | Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |
 | What does the type work of this check of K2 give for this candidate? | `checked`, with a `StageAnswer`. [The checks with types](#the-checks-with-types) says what each check asks. |
 | Can this implicit value of the place be the argument of this context parameter of this candidate? | `compatible` |
+| What is this value, which the search found for a call, as the receiver of its `invoke`? | `described`, with an `InvokeReceiver`. [Values that are called](#values-that-are-called) says what it has. |
 | Does the type of this context parameter of the place fit the type of the dispatch receiver, or of the receiver parameter, of this candidate? | `compatible` |
 
 The package runs the checks that read no type: whether the declaration is hidden or
@@ -38,11 +39,56 @@ kinds for a log. K2 runs each search as coroutines that wait
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 
-Values that are called aren't searched yet. K2 starts a second search beside each of these,
-for a property of the name that has an `invoke`, so with a local `val f = { … }` and a
-top-level `fun f()` the call `f()` means the variable, and this package alone answers the
-function. That step changes the interface: a question and `may_contain_name` are tied to
-the one name of the call, and that search also looks for `invoke`.
+## Values that are called
+
+With a local `val f = { … }` and a top-level `fun f()` the call `f()` means the variable.
+Beside the search for a function, K2 searches for a value of the name, and for each one
+that it finds for an `invoke` on it. A search therefore has several calls, K2's
+`CallInfo`s. `TowerResolver.call_info(n)` gives one: 0 is the call of the caller, another
+one is the name read as a value, or the call of `invoke` on a value that was found. Each
+candidate, and each question for a scope or for the members of a type, has its `call_info`.
+The caller answers it for the name and the kind of that call. A local scope says with
+`may_contain_invoke` whether it can have an `invoke`.
+
+After a level that found values, the search asks `Question.InvokeReceiver` for each best
+one that passed its checks. `TowerResolver.invoke_receiver(value)` is its candidate. K2
+builds an expression from it there and reads its type. The caller answers with an
+`InvokeReceiver`:
+
+| Fact | What K2 reads |
+| --- | --- |
+| `is_extension_function_type` | `isExtensionFunctionType` of the return type of the declaration. Such a value is also called with a receiver as the first argument: `x.f()` and, with an implicit receiver, `f()`. |
+| `has_implicit_type_in_loop` | What `checkImplicitPropertyTypeMakesBehaviorOrderDependant` reads of a property. For a call with an explicit receiver it gives a diagnostic of the call, in `forwarded_diagnostics`. |
+| `is_error_type` | The type of the expression is an error type. K2 then looks for no `invoke`. |
+| `explicit_receiver` | The expression as the receiver of `invoke`: an expression with its stable smart cast, or the qualifier of a class or an object. |
+| `explicit_receiver_can_be_null`, `unstable_smart_cast`, `explicit_receiver_is_type_variable` | What a `Call` says of its explicit receiver under these names. |
+
+A call of `invoke` has an `implicit_invoke_mode`. With `ReceiverAsArgument` its first
+argument is a receiver: the explicit receiver of the caller's call, or the implicit
+receiver that the argument names with `implicit_receiver`. `invoke_receiver` is its value,
+and `candidate_for_common_invoke_receiver` the same for the choice, which compares the
+values of two candidates. K2 has none there for a receiver that is an argument.
+
+A caller that has the value already, as in `(f)()` and `x.(f)()`, gives a call named
+`invoke` with the value as its explicit receiver, its `implicit_invoke_mode`, and for the
+second form `x` as the first argument and `is_call_with_explicit_receiver`.
+
+What the checks read of a call of `invoke`:
+
+- `Declaration.dispatch_receiver_is_extension_function_type`: the first argument is then
+  the receiver of the `invoke`. Without it a call with `is_call_with_explicit_receiver`
+  gets `NoReceiverAllowed`.
+- `Declaration.dispatch_receiver_context_parameters`: the `invoke` of a function type with
+  context parameters takes them as its first parameters. With an argument for every
+  parameter they are all taken as written. Else `Kept.expected_context_parameter_count_for_invoke`
+  says how many are found as context arguments, and the mapping counts the arguments of
+  the call behind them. Behind a receiver they can't be written:
+  `UnsupportedContextualDeclarationCall`.
+- For `CheckArguments` the caller skips those first parameters. An argument is the
+  receiver, for K2's `isReceiver`, if it is the first argument of the call, the dispatch
+  receiver has an extension function type and no context argument stands before it.
+- The `invoke` must be an operator, and an implicit receiver that is an argument is
+  checked for its DSL markers.
 
 ## The checks with types
 
@@ -142,7 +188,8 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [constructors](../compiler/resolve/constructors.blood) | `ConstructorProcessing.kt`, and what it uses of `FirTypeCandidateCollector.kt` in `../providers/impl` |
 | [collector](../compiler/resolve/collector.blood) | `candidate/CandidateCollector.kt`, `CandidateApplicability.kt` in `compiler/resolution.common` |
 | [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
-| [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |
+| [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt`, and the runs of `InvokeFunctionResolveTask` in `tower/FirInvokeResolveTowerExtension.kt` |
+| [invoke](../compiler/resolve/invoke.blood) | `tower/FirInvokeResolveTowerExtension.kt`: the entries that `FirTowerResolver` calls, and the tasks for each value that was found |
 | [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
 | [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, `ResolutionDiagnostic.kt` in `compiler/fir/semantics`, and what the checks use of `ArgumentUtils.kt` and of `declarations/deprecationUtils.kt` in `compiler/fir/providers` |
 | [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks of `stages/ResolutionStages.kt` and `stages/CheckArguments.kt` without their type work, `stages/TypeArgumentMapping.kt`, what `VisibilityUtils.kt` decides around the visibility checker, and `fullyProcessCandidate` of `candidate/errorCandidateUtils.kt` with its use in `FirCallResolver.kt` |

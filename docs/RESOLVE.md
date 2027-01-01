@@ -66,7 +66,7 @@ and the context arguments that are chosen, and whether its system has a contradi
 | `CheckShadowedImplicits` | For an implicit dispatch receiver, the chosen extension receiver if it is implicit, and each context argument: the implicit values of the place that can be used, from the first one of the declaration that has the checked value. `DslScopeViolation` if another one of them has a DSL marker of the checked value. For the two receivers also `ReceiverShadowedByContextParameter` if a context parameter among them fits. It reports and never yields. | The DSL markers of each implicit value, as the fact `ImplicitValue.dsl_markers`: K2's `getDslMarkersOfImplicitValue`. `Question.ReceiverShadowedByContextParameter`, for one receiver and one context parameter: K2's `isSubtypeConstraintCompatible` of the type of the context parameter and K2's `starProjectedReceiverType` of the candidate. |
 | `EagerResolveOfCallableReferences`, `EagerResolveOfCollectionLiteral`, `EagerResolveOfContextSensitiveSimpleName` | Nothing yet. | `Question.Stage`: K2 resolves the postponed arguments of that kind. A reference that can't be resolved gives `UnsuccessfulCallableReferenceArgument` and a yield. |
 | `CheckIncompatibleTypeVariableUpperBounds` | Nothing. | `Question.Stage`: K2 gives `InferredEmptyIntersectionDiagnostic` and a yield for a type variable whose upper bounds have nothing in common. |
-| `CheckCallableReferenceExpectedType` | Nothing yet. `map_arguments` maps the fake arguments of an adapted reference. | `Question.Stage`: K2 checks the type of the reference against the expected type, and gives the number of defaults of its adaptation. |
+| `CheckCallableReferenceExpectedType` | It isn't asked for a candidate that isn't a callable. `map_arguments` maps the fake arguments of an adapted reference. | `Question.Stage`: K2 checks the type of the reference against the expected type, and gives the number of defaults of its adaptation. |
 
 For a `Question.Stage` that the table doesn't mark otherwise, the answer is as in step 2:
 the diagnostics up to the first place where K2 yields and the candidate isn't successful,
@@ -99,8 +99,12 @@ each of these kinds of call, and no way to run it from outside:
 
 They come with the constructors, in step 5 of the issue.
 
-Of the checks with types, the guards of the checks that the table above marks with
-"nothing yet" still stay with the caller as a whole.
+Two guards of K2 that read no type still stay with the caller, in the checks that the
+table above marks with "nothing yet". `CreateFreshTypeVariableSubstitutorStage` and
+`CollectTypeVariableUsagesInfo` return at once for a declaration without type parameters.
+The three eager resolves and `CheckLambdaAgainstTypeVariableContradiction` return at once
+for a candidate without postponed atoms, which K2 only makes from the arguments of a call.
+The caller is still asked in both cases, and answers with nothing.
 
 ## Which K2 file each part follows
 

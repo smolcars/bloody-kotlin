@@ -117,3 +117,38 @@ fun main() { runBuilder { B().f(it) } }
 // CASE: reject pr725 invalid add branch beside bound
 class B { fun f(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; add(if (b) listOf(1) else removeLast()) } }
 fun main() { println("accepted") }
+
+// CASE: run writes beside a hidden setter with values that need its type
+open class Parent
+class Child : Parent()
+var Parent.change: (Int) -> Any
+    @JvmName("parentChange") get() = { it }
+    @JvmName("parentChange") set(value) { println("parent ${value(1)}") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.change: (String) -> Any
+    @JvmName("childChange") get() = { it.length }
+    @JvmName("childChange") set(value) { println("child ${value("")}") }
+fun main() {
+    val child = Child()
+    child.change = { it + 1 }
+    with(child) { change = { v -> buildList { add(v); add(change("abc")) } } }
+    child.change = if (child.change("") == 0) { v -> listOf(v) } else { v -> v }
+}
+
+// CASE: reject writes with only a hidden setter
+class Child
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.hue: String get() = "child"; set(value) { println("child $value") }
+fun main() { with(Child()) { hue = "1" } }
+
+// CASE: reject an update that reads the one with a hidden setter
+open class Parent
+class Child : Parent()
+var Parent.size: Int
+    @JvmName("parentSize") get() = 1
+    @JvmName("parentSize") set(value) { println("parent $value") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.size: Int
+    @JvmName("childSize") get() = 2
+    @JvmName("childSize") set(value) { println("child $value") }
+fun main() { with(Child()) { size += 1 } }

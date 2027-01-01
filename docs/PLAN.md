@@ -34,6 +34,10 @@ this order:
      Replaying #725 against its parent found five new and ten changed
      differences in 430 programs. Replaying #740 found four new invalid
      acceptances in six programs. Both parents passed against themselves.
+   - [x] See GitHub block a bad change. [#1357](https://github.com/smolcars/bloody-kotlin/pull/1357)
+     first put the bug of #743 back. 20 cases of its test failed in CI, the
+     required check failed, and GitHub let nobody merge it, admins included.
+   - [x] [Limit the review rounds](REVIEWS.md) of a task and keep their record for the next agent.
 2. [ ] **Native inference on K2's design.** Rebuild type inference in native
    Blood, following JetBrains' K2: `if`, `when`, `try` and `?:` are ordinary
    calls, number types stay open until the end and a failed attempt is undone

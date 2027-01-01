@@ -5,7 +5,7 @@ description: Independently review a bloody-kotlin compiler change for semantic r
 
 # Review the behavior of one revision
 
-Read AGENTS.md, the issue, the base and head revisions, prior findings and the review record in the issue. Say which of the task's four rounds this is, counted as in docs/REVIEWS.md. If none is left and the record doesn't say that the user allowed another attempt, don't review. Report that the task has to be handed off. Follow the storage rules. Stay read-only in the author's checkout. Do not publish or merge from this skill.
+Read AGENTS.md, the issue, the base and head revisions, prior findings and the review record in the issue. Say which of the task's four rounds this is, counted as in docs/REVIEWS.md. If none is left and the record doesn't say that the user allowed this round, don't review. Report that the task has to be handed off. Follow the storage rules. Stay read-only in the author's checkout. Do not publish or merge from this skill.
 
 ## Initial review
 

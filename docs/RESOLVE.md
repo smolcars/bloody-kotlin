@@ -301,8 +301,11 @@ These limits are marked `shortcut:` in the code:
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
 - A single candidate of a search with success that isn't successful keeps the checks that
   it has. K2 runs them to their end for the error reference.
-- An access to an explicit backing field reads `Declaration.has_explicit_backing_field`,
-  which looks behind a fake override. K2 reads the symbol itself there.
+
+An access to an explicit backing field reads `Declaration.has_explicit_backing_field`,
+which looks behind the substitution overrides, where K2 reads the symbol itself. That is
+no limit: a substitution override has the explicit field of its base as a copy, and an
+intersection override is read itself in both.
 
 | Part | K2 source |
 | --- | --- |

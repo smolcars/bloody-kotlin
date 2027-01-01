@@ -70,8 +70,8 @@ and `candidate_for_common_invoke_receiver` the same for the choice, which compar
 values of two candidates. K2 has none there for a receiver that is an argument.
 
 A caller that has the value already, as in `(f)()` and `x.(f)()`, gives a call named
-`invoke` with the value as its explicit receiver, its `implicit_invoke_mode`, and for the
-second form `x` as the first argument and `is_call_with_explicit_receiver`.
+`invoke` with the value as its explicit receiver and the `implicit_invoke_mode` `Regular`,
+and for the second form `x` as the first argument and `is_call_with_explicit_receiver`.
 
 What the checks read of a call of `invoke`:
 

@@ -1,0 +1,76 @@
+/// Tests for `$KC_INFER_STATS` fallback logging and solved counting.
+namespace check
+
+priv fn stats_temp_file(name: str) -> arena.Bytes needs { arena.Memory } {
+    let given = disk.variable("TMPDIR")
+    let dir = if given.is_empty() { b"/tmp".to_vec() } else { given }
+    arena.Bytes.of(disk.within(dir, "$name-${rt.random() & 0xffff_ffff}.tsv"))
+}
+
+priv fn check_source_for_stats(source: str, stats_path: arena.Bytes, features: u32) -> (arena.Row<syntax.ErrorPtr>, str) needs { arena.Memory } {
+    check.INFER_STATS.set(stats_path)
+    defer { check.INFER_STATS.set(arena.Bytes {}) }
+    let (file, syntax_errors) = lower.parse(arena.text("Main.kt"), arena.Bytes.of(source))
+    assert syntax_errors.len() == 0 && file.get().errors.len() == 0
+    let errors = check.errors_of(arena.Row.of<syntax.FilePtr>([file]), check.new_library(classpath.Path {}), 1, check.Options { features })
+    let logged = if !stats_path.is_empty() && disk.exists(stats_path.view()) {
+        std.text.from_utf8_lossy((try disk.read(stats_path.view())).ok() ?? [])
+    } else {
+        ""
+    }
+    (errors, logged)
+}
+
+priv fn fallback_lines(text: str) -> Vec<str> { [line.clone() for line in text.lines() if line.starts_with("fallback\t")] }
+
+test "infer_stats logs fallbacks sorted by place and removes solved nodes" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+
+            // 1. Reified intersection hits take_all ("the checker can't take what is found").
+            let p1 = stats_temp_file("infer-stats-reified")
+            defer { let _ = try disk.remove(p1.view()) }
+            let (_, log1) = check_source_for_stats("interface A\ninterface B\nclass C : A, B\nclass D : A, B\ninline fun <reified T> pick(x: T, y: T): T = x\nfun f(c: C, d: D) = pick(c, d)\n", p1, 0)
+            let fb1 = fallback_lines(log1)
+            assert fb1.len() == 1 && fb1[0] == "fallback\tMain.kt:6\tthe checker can't take what is found"
+            assert log1.contains("summary\tMain.kt\terrors=1\tsolved=0\tleft=1")
+
+            // 2. waits_for_older fallback (`c == id(RED)`).
+            let csr = langfeat.set_with(0, langfeat.ContextSensitiveResolutionUsingExpectedType, true)
+            let p2 = stats_temp_file("infer-stats-waits")
+            defer { let _ = try disk.remove(p2.view()) }
+            let (errs2, log2) = check_source_for_stats("enum class Color { RED }\nfun <T> id(x: T): T = x\nfun f(c: Color) = c == id(RED)\n", p2, csr)
+            assert errs2.len() == 1
+            let fb2 = fallback_lines(log2)
+            assert fb2.len() == 1 && fb2[0] == "fallback\tMain.kt:3\twaits for older"
+
+            // 3. Clean generic call with a branching argument solves both and logs zero fallbacks.
+            let p3 = stats_temp_file("infer-stats-clean")
+            defer { let _ = try disk.remove(p3.view()) }
+            let (errs3, log3) = check_source_for_stats("fun <T> id(x: T): T = x\nfun f(c: Boolean) = id(if (c) 1 else 2)\n", p3, 0)
+            assert errs3.len() == 0 && fallback_lines(log3).is_empty()
+            assert log3.contains("summary\tMain.kt\terrors=0\tsolved=1\tleft=0")
+
+            // 4. Plain code without generic calls or branches logs nothing; unset flag logs nothing.
+            let p4 = stats_temp_file("infer-stats-plain")
+            defer { let _ = try disk.remove(p4.view()) }
+            let (errs4, log4) = check_source_for_stats("fun f(x: Int) = x + 1\n", p4, 0)
+            assert errs4.len() == 0 && log4.is_empty()
+            let (errs5, log5) = check_source_for_stats("fun <T> empty(): T = null!!\nfun f() { empty() }\n", arena.Bytes {}, 0)
+            assert errs5.len() > 0 && log5.is_empty()
+
+            // 5. Fault includes fault kinds; SAM arg logs "something odd"; retries that succeed remove fallback.
+            let p6 = stats_temp_file("infer-stats-faults")
+            defer { let _ = try disk.remove(p6.view()) }
+            let src6 = "fun <T> empty(): T = null!!\nfun <T> id(x: T): T = x\nfun interface F<T> { fun run(x: T) }\nfun <T> take(x: T, f: F<T>): T = x\nfun a(x: Long) = x + id(1L)\nfun b(h: (Int) -> Unit) = take(1, h)\nfun c() { empty() }\n"
+            let (errs6, log6) = check_source_for_stats(src6, p6, 0)
+            assert errs6.len() > 0
+            let fb6 = fallback_lines(log6)
+            assert fb6.len() == 2
+            assert fb6[0] == "fallback\tMain.kt:6\tsomething odd"
+            assert fb6[1] == "fallback\tMain.kt:7\tit is wrong: Unknown"
+        }
+    }
+}

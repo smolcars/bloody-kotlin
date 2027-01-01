@@ -1,0 +1,159 @@
+/// Counts where `infer/` solves a call or tree and where it leaves one to the older rules, for `$KC_INFER_STATS`.
+namespace check
+
+/// Whether `$KC_INFER_STATS` is set. When off, callers pay one check of this flag and allocate nothing.
+@inline(always)
+fn infer_stats_on() -> bool needs { arena.Memory } { !check.INFER_STATS.get().is_empty() }
+
+/// Per-file fallback and solved tables for `$KC_INFER_STATS`, allocated only when the flag is set.
+@derive(Copy)
+struct InferStats {
+    failed: arena.Table<syntax.Node, arena.Bytes>
+    solved: arena.Table<syntax.Node, bool>
+    trials: u32 = 0
+    lost_why: arena.Bytes = arena.Bytes {}
+}
+
+fn CheckerPtr.infer_stats(c: CheckerPtr) -> arena.Ref<InferStats> needs { arena.Memory } {
+    let notes = c.call_notes()
+    arena.Ref.of_handle<InferStats>(notes.get().stats) ?? {
+        let made = arena.Ref.new(InferStats { failed: arena.Table.new(), solved: arena.Table.new() })
+        notes.update({ mut n => n.stats = made.handle() })
+        made
+    }
+}
+
+fn CheckerPtr.enter_infer_trial(c: CheckerPtr) needs { arena.Memory } { c.infer_stats().update({ mut s => s.trials += 1 }) }
+fn CheckerPtr.leave_infer_trial(c: CheckerPtr) needs { arena.Memory } { c.infer_stats().update({ mut s => if s.trials > 0 { s.trials -= 1 } }) }
+priv fn CheckerPtr.stats_active(c: CheckerPtr) -> bool needs { arena.Memory } { infer_stats_on() && c.get().quiet == 0 && c.infer_stats().get().trials == 0 }
+
+/// Sets or overwrites the fallback reason for `x`.
+fn CheckerPtr.note_fallback(c: CheckerPtr, x: syntax.Node, why: str) needs { arena.Memory } {
+    if !c.stats_active() { return }
+    let node = check.uncheck(x)
+    let stats = c.infer_stats().get()
+    stats.solved.remove(node)
+    stats.failed.set(node, arena.Bytes.of(why))
+}
+
+/// Marks `x` solved and removes any earlier fallback for it.
+fn CheckerPtr.note_solved(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
+    if !c.stats_active() { return }
+    let node = check.uncheck(x)
+    let stats = c.infer_stats().get()
+    stats.failed.remove(node)
+    stats.solved.set(node, true)
+}
+
+/// Marks a call `x` solved, keeping an earlier overload-choice fallback on `x` because the older rules chose its candidate.
+fn CheckerPtr.note_call_solved(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
+    if !c.stats_active() { return }
+    let node = check.uncheck(x)
+    let stats = c.infer_stats().get()
+    if stats.failed.find(node) is .Some(prev) && prev.to_str().starts_with("overload") { return }
+    stats.failed.remove(node)
+    stats.solved.set(node, true)
+}
+
+/// Removes an inner deferred branch from `failed` once an enclosing call or tree solved it.
+fn CheckerPtr.clear_fallback(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
+    if !c.stats_active() { return }
+    let node = check.uncheck(x)
+    let failed = c.infer_stats().get().failed
+    if failed.find(node) is .Some(prev) && prev.to_str().starts_with("branch ") { failed.remove(node) }
+}
+
+fn CheckerPtr.clear_parts(c: CheckerPtr, parts: [BranchPart]) needs { arena.Memory } {
+    for part in parts { c.clear_fallback(part.tree()) }
+}
+
+fn CheckerPtr.note_lost_reason(c: CheckerPtr, why: str) needs { arena.Memory } {
+    let short = if why.starts_with("a call that the inference didn't take") { "a call that the inference didn't take" }
+        else if why.starts_with("a wrong receiver") { "a wrong receiver" }
+        else if why.contains(" <: ") { "a constraint doesn't fit" }
+        else { why }
+    c.infer_stats().update({ mut s => s.lost_why = arena.Bytes.of(short) })
+}
+
+fn CheckerPtr.note_builder_lost(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
+    let why = c.infer_stats().get().lost_why.to_str()
+    c.note_fallback(x, if why.is_empty() { "builder lost" } else { "builder lost: $why" })
+}
+
+/// Deduplicated comma-separated fault kinds for `$KC_INFER_STATS`.
+fn fault_kinds(faults: [infer.Fault]) -> str {
+    let names: Vec<str> = []
+    for fault in faults {
+        let name = match fault {
+            .Mismatch { .. } => "Mismatch", .BrokenType { .. } => "BrokenType", .EscapingCapture { .. } => "EscapingCapture",
+            .Unknown { .. } => "Unknown", .LambdaShape { .. } => "LambdaShape", .Reference { .. } => "Reference",
+            .OutOfBound { .. } => "OutOfBound", .NoInput { .. } => "NoInput",
+        }
+        if !names.contains(name) { names.push(name) }
+    }
+    std.text.join(names, ",")
+}
+
+/// Notes why `solve_call`'s first condition returned None. "Nothing left to solve" is not a fallback.
+fn CheckerPtr.note_solve_call_skip(c: CheckerPtr, x: syntax.CallPtr, cd: check.CandidatePtr, sys: check.SystemPtr, want: types.Type, waits: bool) needs { arena.Memory } {
+    let is_choice = c.is_inferred_choice(x, cd)
+    if !sys.unfixed() && !is_choice && !sys.has_postponed() { return }
+    let why = if waits { "waits for older" }
+        else if c.in_older_builder() { "in older builder" }
+        else if c.get().checking.nothing_tail && c.passes_builder(sys) { "nothing tail" }
+        else if want.has_vars() && !(c.shared_run().is_some() && c.only_stubs(want)) { "want has vars" }
+        else if c.may_give_long(x, sys) { "may give long" }
+        else if !sys.unfixed() && !is_choice && !(c.shared_run().is_some() && sys.has_postponed()) { return }
+        else { "hinted" }
+    c.note_fallback(x.as_node(), why)
+}
+
+/// Notes why an overloaded call with open arguments skipped `inferred_overloads`.
+fn Resolution.note_overload_skip(call: Resolution, found: CheckedArguments) needs { arena.Memory } {
+    let Resolution { c, x, .. } = call
+    if c.call_notes().get().undecided.has(x) || c.was_closed(x.as_node()) { return }
+    let args = x.get().args
+    if found.lambdas.len() + found.names.len() + found.literals.len() + found.branches.len() == 0 && !call.has_open_arguments(found) && !args.any_match({ a => has_open_arg(a) }) { return }
+    let why = if args.any_match({ a => let ends: Vec<syntax.Node> = []; collect_ends(a, mut ends); ends.any({ e => syntax.node(e) is .Lambda(_) }) }) { "overload skip: lambda" }
+        else if args.any_match({ a => has_literal_arg(a) }) { "overload skip: literal" }
+        else if c.in_builder() { "overload skip: in builder" }
+        else if x.type_arguments().len() > 0 { "overload skip: explicit type args" }
+        else { "overload skip: other" }
+    c.note_fallback(x.as_node(), why)
+}
+
+priv fn has_literal_arg(x: syntax.Node) -> bool needs { arena.Memory } {
+    let node = check.uncheck(x)
+    if syntax.node(node) is .Call(call) { call.get().cl || call.get().literal || call.get().args.any_match({ a => has_literal_arg(a) }) } else { operands_of(node).any({ op => has_literal_arg(op) }) }
+}
+
+priv fn has_open_arg(x: syntax.Node) -> bool needs { arena.Memory } {
+    let node = check.uncheck(x)
+    match syntax.node(node) {
+        .Call(call) => call.get().cl || call.get().literal || call.type_arguments().len() == 0 && (call.get().ctor is .Some(k) && k.get().type_params.len() > 0 || call.get().sym is .Some(s) && s.get().type_params.len() > 0 && s.get().ret.has_params() || call.get().args.any_match({ a => has_open_arg(a) }))
+        .Lambda(_) | .CallableRef(_) => true
+        _ => operands_of(node).any({ op => has_open_arg(op) })
+    }
+}
+
+/// Flushes this file's remaining fallbacks (sorted by place) and summary line to `$KC_INFER_STATS`.
+pub fn CheckerPtr.flush_infer_stats(c: CheckerPtr) needs { arena.Memory } {
+    if !infer_stats_on() { return }
+    let .Some(notes) = arena.Ref.of_handle<CallNotes>(c.get().checking.call_notes) else { return }
+    let .Some(stats_ptr) = arena.Ref.of_handle<InferStats>(notes.get().stats) else { return }
+    let stats = stats_ptr.get()
+    let (left, solved) = (stats.failed.len(), stats.solved.len())
+    if left == 0 && solved == 0 { return }
+    let entries = arena.Row<(syntax.Pos, arena.Bytes)> {}
+    let walk = stats.failed.walk()
+    while walk.next() is .Some((node, why)) { entries.push((syntax.node(node).pos(), why)) }
+    entries.sort_by({ a, b => a.0.line < b.0.line || a.0.line == b.0.line && (a.0.col < b.0.col || a.0.col == b.0.col && a.1.to_str() < b.1.to_str()) })
+    let path = c.get().file.get().path.to_str()
+    let out = std.bytes.Bytes.new()
+    for (pos, why) in entries.view() { out.push_str("fallback\t$path:${pos.line}\t${why.to_str()}\n") }
+    out.push_str("summary\t$path\terrors=${c.get().diagnostics.errs.len()}\tsolved=$solved\tleft=$left\n")
+    let lock = check.INFER_STATS_MU
+    lock.lock()
+    defer { lock.unlock() }
+    disk.append(check.INFER_STATS.get().view(), out.view_of()) catch { e => disk.print(.Errors, e.message()) }
+}

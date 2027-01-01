@@ -322,8 +322,9 @@ above](#what-counts) and compare each test with that new reference and the
 
 ## Resources and delivery
 
-Use at most **two sub-agents** at once, including reviewers. Allow one heavy
-build or suite at a time on the 24 GiB host. Use four Blood build workers.
+Use at most **four sub-agents** at once for writing and testing, and one or two
+reviewers beside them. Allow one heavy build or suite at a time on the 24 GiB
+host, and two on a host with 32 GiB. Use four Blood build workers.
 Give editing agents separate worktrees in private work directories.
 
 Work goes through small pull requests. Follow [AGENTS.md](../AGENTS.md)

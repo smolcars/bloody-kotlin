@@ -60,3 +60,35 @@ inline fun <reified T> element(noinline build: () -> List<T>) {
     print("<${kotlin.reflect.typeOf<T>().toString().substringBefore(" (")}>")
     made(build)
 }
+
+// For lambdas that return by label: invariant cells, helpers and printing the inferred type alongside the result.
+class Cell<T>(val v: T) { override fun toString() = "Cell(${show(v)})" }
+class Hold<T>(val v: T) { override fun toString() = "Hold(${show(v)})" }
+open class An { override fun toString() = "An" }
+class Dog : An() { override fun toString() = "Dog" }
+fun interface Go { fun go() }
+class GoImpl : Go { override fun go() {}; override fun toString() = "Go" }
+fun <T> cell(x: T) = Cell(x)
+fun <T> make(f: () -> Cell<T>): Cell<T> = f()
+fun <T> makeL(f: () -> List<T>): List<T> = f()
+fun <T> two(a: () -> Cell<T>, b: () -> Cell<T>): Cell<T> { a(); return b() }
+fun <T> overn(n: Int, f: () -> Cell<T>): Cell<T> = f()
+fun <T> overn(n: Long, f: () -> Cell<T>): Cell<T> = f()
+fun <T> maybe(f: () -> T): T? = if (on) f() else null
+inline fun <R> inner(f: () -> R): R = f()
+fun <A, R> given(x: A, f: (A) -> R): R = f(x)
+fun nul(): Nothing? = null
+val an0 = An()
+val dog0 = Dog()
+val go0: Go = GoImpl()
+val holdNum: Hold<out Number> = Hold(1)
+val holdStar: Hold<*> = Hold("a")
+val fn0: () -> Unit = {}
+val fi0: (Int) -> Int = { it }
+val ls0 = listOf("s")
+val la0 = listOf<Any?>("a")
+fun <T> ran(call: () -> T) = p(try { call() } catch (x: Throwable) { x.javaClass.simpleName })
+inline fun <reified T> typed(noinline call: () -> T) {
+    print("<${kotlin.reflect.typeOf<T>().toString().substringBefore(" (")}>")
+    ran(call)
+}

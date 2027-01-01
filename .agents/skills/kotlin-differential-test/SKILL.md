@@ -29,7 +29,7 @@ proof compare-generated --base "$BASE" --seed 1 --count 0 --trees 0 --builders 4
 proof compare-generated --base "$BASE" 'builder: if (b) { removeAt(0) } else { 1 }'
 ```
 
-Other families include `--calls`, `--nulls`, `--casts`, `--reads` and `--removes`. Reads do not exercise assignments. Use `proof compare-broken` for eligible invalid mutations. Run `proof compare-generated --replay --base "$BASE"` for complete interaction cases in `tests/generated/Regressions.kt`. Preserve the whole reproducer as a new `// CASE: run NAME` or `// CASE: reject NAME` section with its own `fun main()`. Generated refusal alone does not prove diagnostic parity.
+Other families include `--calls`, `--nulls`, `--casts`, `--reads`, `--removes` and `--returns`. Reads do not exercise assignments. Use `proof compare-broken` for eligible invalid mutations. Run `proof compare-generated --replay --base "$BASE"` for complete interaction cases in `tests/generated/Regressions.kt`. Preserve the whole reproducer as a new `// CASE: run NAME` or `// CASE: reject NAME` section with its own `fun main()`. Generated refusal alone does not prove diagnostic parity.
 
 ## Judge each input
 

@@ -16,6 +16,10 @@ fun <T> two(a: () -> C<T>, b: () -> C<T>): C<T> { a(); return b() }
 fun <T> overn(n: Int, f: () -> C<T>): C<T> = f()
 fun <T> overn(n: Long, f: () -> C<T>): C<T> = f()
 fun show(f: () -> Unit) { try { f() } catch (e: Exception) { println(e.javaClass.name) } }
+inline fun <reified T> runBuilder(noinline f: (Boolean) -> List<T>) {
+    println(kotlin.reflect.typeOf<T>().toString().substringBefore(" ("))
+    for (b in listOf(false, true)) println(try { f(b) } catch (e: Throwable) { e.javaClass.simpleName })
+}
 
 // CASE: reject nested returns seed 2 483
 fun f483(b: Boolean, s: String, ns: String?, i: Int, l: Long, nlg: Long?, an: An, dog: Dog, na: Any?) = if (b) overn(i) a4065@{ return@a4065 given(nlg) a4066@{ x -> if (!b) return@a4066 C<Int>(1); if (!b) return@a4066 C(an); later a4067@{ if (!b) return@a4067 C(dog); C(null) } } } else overn(l) a4068@{ given(nlg) a4069@{ x -> if (!b) return@a4069 C(i); if (!b) return@a4069 cell(2L); later a4070@{ if (b) return@a4070 cell(an); id(C(l)) } } }
@@ -48,3 +52,68 @@ fun main() {
     println(test(false))
     println(test(true))
 }
+
+// Builder regressions introduced by #725 (a7ddedbc9), grouped by cause (parent 6e174a70e agreed with Kotlin 2.5.0).
+
+// Cause 1: unused nested branches (try/when/if) infer the wrong element type, refuse a nested builder, or fail verification.
+// CASE: run pr725 unused try branch wrong type
+class B { fun f(b: Boolean) = buildList { try { removeFirst() } catch (e: Exception) { if (b) { listOf(1) } else { removeAt(0) } }; println() } }
+fun main() { runBuilder { B().f(it) } }
+
+// CASE: run pr725 unused nested builder refused
+class B { fun f(b: Boolean) = buildList { if (b) { buildList { get(0); add(1) } } else { if (b) { "s" } else { removeLast() } }; println() } }
+fun main() { runBuilder { B().f(it) } }
+
+// CASE: run pr725 unused try branch verify error
+class B { fun f(b: Boolean) = buildList { if (b) { try { if (b) { listOf(1) } else { removeLast() } } catch (e: Exception) { 2L } }; println() } }
+fun main() { runBuilder { B().f(it) } }
+
+// Cause 2: unused branches with unconstrained elements are wrongly accepted.
+// CASE: reject pr725 unconstrained try branches
+class B { fun f(b: Boolean) = buildList { try { if (b) { removeLast() } else { removeFirst() } } catch (e: Exception) { removeFirst() }; println() } }
+fun main() { println("accepted") }
+
+// Cause 3: elvis of two builder elements loses its solver variable (refused, widens element type, or fails verification).
+// CASE: run pr725 elvis of elements refused
+class B { fun f(b: Boolean) = buildList { val x = removeAt(0) ?: removeLast(); val z: String? = x } }
+fun main() { runBuilder { B().f(it) } }
+
+// CASE: run pr725 elvis of elements widens to any
+class B { fun f(b: Boolean) = buildList { add(1); val y = get(0) ?: removeLast(); add(y ?: 2L) } }
+fun main() { runBuilder { B().f(it) } }
+
+// CASE: run pr725 elvis with return verify error
+class B { fun f(b: Boolean) = buildList { add(1); val y = get(0) ?: (if (b) get(0) else return@buildList); if (y is Int) add(y) } }
+fun main() { runBuilder { B().f(it) } }
+
+// Cause 4: member or overloaded call on an unfixed joined builder element is wrongly accepted.
+// CASE: reject pr725 member call on joined element
+class B { fun f(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; val x = if (b) { removeAt(0) } else { removeFirst() }; x?.length } }
+fun main() { println("accepted") }
+
+// CASE: reject pr725 println overload on elvis element
+class B { fun f(b: Boolean) = buildList { if (b) { val x: Any = removeAt(0) }; val y = removeAt(0) ?: removeLast(); println(y) } }
+fun main() { println("accepted") }
+
+// Cause 5: impossible `is` check or `==` comparison on a joined builder element is wrongly accepted.
+// CASE: reject pr725 impossible is on elvis element
+class B { fun f(b: Boolean) = buildList { add(1); val y = get(0) ?: removeLast(); if (y is String) println(y.length) } }
+fun main() { println("accepted") }
+
+// CASE: reject pr725 impossible eq on elvis element
+class B { fun f(b: Boolean) = buildList { add("a"); val y = get(0) ?: removeLast(); if (y == 1) println(y) } }
+fun main() { println("accepted") }
+
+// Cause 6: value-used branch in `try` or `var` reassignment after element join is wrongly refused.
+// CASE: run pr725 value try with numeric literals
+class B { fun f(b: Boolean) = buildList { val x = try { if (b) { removeLast() } else { 2L } } catch (e: Exception) { 1 }; println() } }
+fun main() { runBuilder { B().f(it) } }
+
+// CASE: run pr725 var reassigned after element join
+class B { fun f(b: Boolean) = buildList { val s: String = get(0); var y = if (b) get(0) else removeLast(); if (b) y = get(0); if (y != null) add(y) } }
+fun main() { runBuilder { B().f(it) } }
+
+// Cause 7: invalid `add` of a branch incompatible with an earlier bound is wrongly accepted.
+// CASE: reject pr725 invalid add branch beside bound
+class B { fun f(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; add(if (b) listOf(1) else removeLast()) } }
+fun main() { println("accepted") }

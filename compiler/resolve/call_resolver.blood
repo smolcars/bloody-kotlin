@@ -1,8 +1,8 @@
 // Follows K2's FirCallResolver.kt: `collectCandidates` with its `ResolutionResult`, the
-// start of `reduceCandidates`, and `resolveCallAndSelectCandidate`. K2 runs the tower, the
-// checks that go on after a search without success, the choice and the outcome in one go.
-// Here each of them asks its caller, so an entry hands their questions on and the answers
-// back.
+// start of `reduceCandidates`, `resolveCallAndSelectCandidate` and
+// `resolveVariableAccessAndSelectCandidate`. K2 runs the tower, the checks that go on
+// after a search without success, the choice and the outcome in one go. Here each of them
+// asks its caller, so an entry hands their questions on and the answers back.
 namespace resolve
 
 /// K2's `ResolutionResult`.
@@ -20,7 +20,24 @@ pub struct ResolutionResult {
     pub met_inapplicable_candidate: bool
 }
 
-/// What a `CallResolver` or a `FunctionCall` asks its caller.
+/// K2's `isSuccess`.
+pub fn ResolutionResult.is_success(r: ResolutionResult) -> bool {
+    r.applicability.is_success()
+}
+
+/// K2's two steps of QualifiedNameResolution.kt for a name that can be a part of a
+/// qualified name. The caller has the name, the access and its receiver.
+@derive(Copy, Eq)
+pub enum QualifierStep {
+    /// `continueQualifier` of the explicit receiver, which is a qualifier: the package
+    /// or the nested class of the name in it.
+    ContinueQualifier
+    /// `resolveRootPartOfQualifier`: the class of the name in the scopes of the place,
+    /// and else the package or the class of the name in the root package.
+    RootPartOfQualifier
+}
+
+/// What a `CallResolver`, a `FunctionCall` or a `VariableAccess` asks its caller.
 @derive(Eq)
 pub enum CallQuestion {
     /// A question of the search, or of the checks that go on after it.
@@ -35,8 +52,10 @@ pub enum CallQuestion {
     ChoiceFacts { candidate: Candidate }
     /// A question of the choice. It names a candidate by its index in `best_candidates`.
     Choice { question: ChoiceQuestion }
-    /// A question of the outcome. Only a `FunctionCall` asks it.
+    /// A question of the outcome. A `CallResolver` doesn't ask it.
     Outcome { question: OutcomeQuestion }
+    /// A step of K2 for a part of a qualified name. Only a `VariableAccess` asks it.
+    Qualifier { step: QualifierStep }
 }
 
 /// The answer to a `CallQuestion`.
@@ -56,6 +75,9 @@ pub enum CallAnswer {
     ChoiceFacts { facts: ChoiceFacts }
     Choice { answer: ChoiceAnswer }
     Outcome { answer: OutcomeAnswer }
+    /// To a `CallQuestion.Qualifier`: the applicability of K2's `QualifierResolutionResult`,
+    /// or none where K2 has null. The caller keeps the qualifier.
+    Qualifier { applicability: Option<CandidateApplicability> }
 }
 
 /// K2's `collectCandidates` for one call: the search, the checks of its best candidates
@@ -112,7 +134,7 @@ pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
         }
         .ChoiceFacts(_) => answer is .ChoiceFacts(_)
         .Choice(_) => answer is .Choice(_)
-        .Outcome(_) => false
+        .Outcome(_) | .Qualifier(_) => false
     }
     match answer {
         .Found(found) => r.resolver.found(found)
@@ -133,7 +155,7 @@ pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
                 r.choice = .Some(choice)
             }
         }
-        .Outcome(_) => {}
+        .Outcome(_) | .Qualifier(_) => {}
     }
     r.run()
 }
@@ -321,14 +343,18 @@ pub fn FunctionCall.call_kind(r: FunctionCall) -> CallKind {
 pub fn FunctionCall.resolved(r: FunctionCall) -> Option<ResolvedFunctionCall> {
     if r.outcome is .Some(outcome) && outcome.reference() is .Some(name_reference) && r.result is .Some(result) {
         let resolved = ResolvedFunctionCall { result: result.clone(), name_reference, expected_candidates: r.expected_candidates.clone() }
-        // K2's outcome changes the candidate whose visibility error it explains. It does
-        // so for an expected candidate too, which nothing reads afterwards.
-        for kept in mut resolved.result.candidates {
-            kept.dispatch_receiver_lost_smart_cast = kept.dispatch_receiver_lost_smart_cast || outcome.lost_smart_cast(kept.candidate)
-        }
+        // K2 does so for an expected candidate too, which nothing reads afterwards.
+        note_lost_smart_casts(outcome, mut resolved.result)
         return .Some(resolved)
     }
     .None
+}
+
+/// K2's outcome changes the candidate whose visibility error it explains.
+priv fn note_lost_smart_casts(outcome: Outcome, mut result: ResolutionResult) {
+    for kept in mut result.candidates {
+        kept.dispatch_receiver_lost_smart_cast = kept.dispatch_receiver_lost_smart_cast || outcome.lost_smart_cast(kept.candidate)
+    }
 }
 
 /// Goes on up to the next question or the end of the call.
@@ -358,4 +384,310 @@ priv fn FunctionCall.run(mut r: FunctionCall) {
     let expected_candidates: Vec<OutcomeCandidate> = if r.expected_candidates.is_empty() { [] } else { r.collecting.outcome_candidates() }
     let expected_call_kind: Option<CallKind> = if expected_candidates.is_empty() { .None } else { .Some(.VariableAccess) }
     r.outcome = .Some(Outcome.create_resolved_named_reference(OutcomeOf { info: result.info.clone(), place: r.place.clone(), candidates: std.mem.take(mut r.candidates), applicability: result.applicability, explicit_receiver: result.info.explicit_receiver, site: r.site, expected_call_kind, expected_candidates }))
+}
+
+/// What K2's `resolveVariableAccessAndSelectCandidate` reads of the access that its
+/// `Call` doesn't say.
+@derive(Copy, Eq)
+pub struct AccessSite {
+    /// K2's `isUsedAsReceiver`: the access is the explicit receiver of the next name, or
+    /// stands before `::class`.
+    pub is_used_as_receiver: bool = false
+    /// The explicit receiver is a `FirResolvedQualifier` behind a smart cast. The search
+    /// takes it as an expression, and K2 continues it as a qualifier
+    /// (`unwrapSmartcastExpression`, FirCallResolver.kt:429).
+    pub explicit_receiver_is_qualifier_behind_smart_cast: bool = false
+    /// The source of the access is a `DesugaredNameBasedDestructuring` (:474).
+    pub is_desugared_name_based_destructuring: bool = false
+    /// What the outcome reads.
+    pub site: CallSite = CallSite {}
+}
+
+/// The expression that K2's `resolveVariableAccessAndSelectCandidate` returns.
+@derive(Copy, Eq)
+pub enum AccessExpression {
+    /// The qualifier of the caller's answer to `ContinueQualifier`. K2 marks the receiver
+    /// with `markNotUsedAsExpression` (:439), which the caller does.
+    ContinuedQualifier
+    /// The qualifier of the caller's answer to `RootPartOfQualifier`.
+    RootPartOfQualifier
+    /// K2's `buildResolvedQualifierForClass` for the class or the type alias of the
+    /// reference, with the diagnostic of the reference. Without one the caller gives it
+    /// K2's `extractNestedClassAccessDiagnostic`. With
+    /// `overrides_other_to_preserve_compatibility` it has K2's
+    /// `ConeResolutionResultOverridesOtherToPreserveCompatibility` (:524-527).
+    ResolvedQualifierForClass { overrides_other_to_preserve_compatibility: bool }
+    /// K2's `buildResolvedReifiedParameterReference`.
+    ResolvedReifiedParameterReference
+    /// The access itself, with the reference as its callee.
+    QualifiedAccess
+}
+
+/// What K2's `resolveVariableAccessAndSelectCandidate` knows at its end.
+pub struct ResolvedVariableAccess {
+    pub expression: AccessExpression
+    /// K2's `result`: that of the search for a value, or of the search for a function
+    /// where that found something. None for a qualifier of the caller, which K2 returns
+    /// before it makes a reference.
+    pub result: Option<ResolutionResult> = .None
+    /// K2's `nameReference`. None like `result`.
+    pub name_reference: Option<NamedReference> = .None
+}
+
+/// K2's `resolveVariableAccessAndSelectCandidate` for one name that is read: its two
+/// steps for a part of a qualified name, `collectCandidates`, the same for the name as a
+/// function if that finds nothing, and `createResolvedNamedReference`. The caller takes
+/// `question` until there is none, answers each one with `answered`, and then reads
+/// `resolved`. K2 takes any qualified access whose callee is a simple name and resolves
+/// its receiver first. Here the caller does both, and the access is no function call, as
+/// for every caller of K2's.
+/// shortcut: no mark on a qualifier that is the receiver of the access that K2 returns (`markNotUsedAsExpressionIf`, :516-520), add it with the caller that has the qualifier (#1374)
+/// Three steps of K2 are the caller's, which has the sources and the types: the
+/// diagnostics of the qualifiers that it makes, the receivers of the single candidate
+/// (:556-567), and the type of the access (`storeTypeFromCallee`, :568).
+pub struct VariableAccess {
+    place: Place
+    /// The access as the caller gave it, with the type arguments that are written.
+    call: Call
+    site: AccessSite
+    features: Features
+    /// K2's `collectCandidates` that runs, and then the last one that ran. None before
+    /// K2 reads its lazy `basicResult`.
+    collecting: Option<CallResolver> = .None
+    /// K2's `basicResult`, once the search for a value is over.
+    basic_result: Option<Collected> = .None
+    /// `collecting` is the search for the name as a function.
+    is_function_call: bool = false
+    /// K2's `newResult`, once the search for a function is over.
+    new_result: Option<Collected> = .None
+    /// The answers to the steps for a qualifier so far.
+    qualifiers: Vec<QualifierAnswered> = []
+    /// The step that asks.
+    step: Option<QualifierStep> = .None
+    outcome: Option<Outcome> = .None
+    resolved: Option<ResolvedVariableAccess> = .None
+}
+
+/// A `ResolutionResult` with K2's `symbol.fir` of its candidates.
+priv struct Collected {
+    result: ResolutionResult
+    candidates: Vec<OutcomeCandidate>
+}
+
+@derive(Copy)
+priv struct QualifierAnswered {
+    step: QualifierStep
+    applicability: Option<CandidateApplicability>
+}
+
+/// The access needs an answer before K2's function can go on.
+@derive(Copy)
+priv struct AccessAsks {}
+
+/// K2's `FirClassLikeSymbol`.
+fn DeclarationKind.is_class_like(k: DeclarationKind) -> bool {
+    k == .Class || k == .TypeAlias
+}
+
+/// K2's `resolveVariableAccessAndSelectCandidate`, up to its first question. The kind of
+/// the access is `VariableAccess`.
+pub fn VariableAccess.resolve_variable_access_and_select_candidate(move place: Place, move call: Call, site: AccessSite, features: Features) -> VariableAccess {
+    assert call.call_kind == .VariableAccess
+    let r = VariableAccess { place, call, site, features }
+    r.run()
+    r
+}
+
+/// What the access asks now, or none if it is over.
+pub fn VariableAccess.question(r: VariableAccess) -> Option<CallQuestion> {
+    if r.outcome is .Some(outcome) {
+        return if outcome.question() is .Some(question) { .Some(.Outcome(question)) } else { .None }
+    }
+    if r.step is .Some(step) {
+        return .Some(.Qualifier(step))
+    }
+    if r.collecting is .Some(collecting) { collecting.question() } else { .None }
+}
+
+/// Answers the question of `question`.
+pub fn VariableAccess.answered(mut r: VariableAccess, move answer: CallAnswer) {
+    let .Some(question) = r.question() else {
+        return
+    }
+    match question {
+        .Outcome(_) => {
+            // An answer of another kind is refused, as by the search.
+            assert answer is .Outcome(_)
+            if answer is .Outcome(of_outcome) && std.mem.take(mut r.outcome) is .Some(outcome) {
+                outcome.answered(of_outcome)
+                r.outcome = .Some(outcome)
+            }
+        }
+        .Qualifier(step) => {
+            assert answer is .Qualifier(_)
+            if answer is .Qualifier(applicability) {
+                r.qualifiers.push(QualifierAnswered { step, applicability })
+            }
+        }
+        _ => {
+            // The search refuses an answer to the outcome or to a step for a qualifier.
+            if std.mem.take(mut r.collecting) is .Some(collecting) {
+                collecting.answered(answer)
+                r.collecting = .Some(collecting)
+            }
+        }
+    }
+    r.run()
+}
+
+/// `CallResolver.candidate` of the search that runs.
+pub fn VariableAccess.candidate(r: VariableAccess) -> Option<Kept> {
+    if r.collecting is .Some(collecting) { collecting.candidate() } else { .None }
+}
+
+/// `CallResolver.stops_on_first_error` of the search that runs.
+pub fn VariableAccess.stops_on_first_error(r: VariableAccess) -> bool {
+    if r.collecting is .Some(collecting) { collecting.stops_on_first_error() } else { true }
+}
+
+/// `CallResolver.best_candidates` of the search that runs: a question of the choice
+/// names a candidate by its index in them.
+pub fn VariableAccess.best_candidates(r: VariableAccess) -> Vec<Kept> {
+    if r.collecting is .Some(collecting) { collecting.best_candidates() } else { [] }
+}
+
+/// K2's `callInfo.callKind` of the candidates that the questions are about:
+/// `VariableAccess` in a search without the type arguments of the access, and `Function`
+/// in the second search, which has them.
+pub fn VariableAccess.call_kind(r: VariableAccess) -> CallKind {
+    if r.is_function_call { .Function } else { .VariableAccess }
+}
+
+/// What K2's function knows at its end. None while a question is open.
+pub fn VariableAccess.resolved(r: VariableAccess) -> Option<ResolvedVariableAccess> {
+    r.resolved.clone()
+}
+
+/// Goes on up to the next question or the end of the access.
+priv fn VariableAccess.run(mut r: VariableAccess) {
+    r.step = .None
+    r.resolved = try {
+        .Some(r.select()?)
+    } catch {
+        AccessAsks { .. } => .None
+    }
+}
+
+/// K2's `resolveVariableAccessAndSelectCandidate`. It fails where it needs an answer, and
+/// starts again from the top once it has one.
+priv fn VariableAccess.select(mut r: VariableAccess) -> ResolvedVariableAccess fails { AccessAsks } {
+    // K2's `explicitReceiver?.unwrapSmartcastExpression() as? FirResolvedQualifier`.
+    let receiver_is_qualifier = r.call.explicit_receiver is .Qualifier(_) || r.site.explicit_receiver_is_qualifier_behind_smart_cast
+    // K2's `basicResult` is lazy: the search begins where K2 first reads it.
+    if r.site.is_used_as_receiver || !r.basic()?.result.is_success() {
+        if receiver_is_qualifier && r.qualifier(.ContinueQualifier)? is .Some(applicability) && (applicability == .Resolved || !r.basic()?.result.is_success()) {
+            return ResolvedVariableAccess { expression: .ContinuedQualifier }
+        }
+    }
+    let result = r.basic()?
+    if r.call.explicit_receiver == .None {
+        // A name that finds an object or a companion can still be the first class of a
+        // qualified name.
+        let not_class_like: Vec<SymbolId> = [c.kept.candidate.symbol for c in result.candidates if !c.declaration.kind.is_class_like()]
+        if !result.result.is_success() || (r.site.is_used_as_receiver && not_class_like.is_empty()) {
+            if r.qualifier(.RootPartOfQualifier)? is .Some(applicability) && (applicability == .Resolved || !result.result.is_success()) {
+                return ResolvedVariableAccess { expression: .RootPartOfQualifier }
+            }
+        }
+    }
+    // K2 tries the name as a function call, and expects one if that finds any.
+    let function_call_expected = false
+    if result.result.candidates.is_empty() && !r.site.is_desugared_name_based_destructuring {
+        let new_result = r.as_function()?
+        if !new_result.result.candidates.is_empty() {
+            result = new_result
+            function_call_expected = true
+        }
+    }
+    if r.outcome.is_none() {
+        let expected_call_kind: Option<CallKind> = if function_call_expected { .Some(.Function) } else { .None }
+        r.outcome = .Some(Outcome.create_resolved_named_reference(OutcomeOf { info: result.result.info.clone(), place: r.place.clone(), candidates: result.candidates.clone(), applicability: result.result.applicability, explicit_receiver: r.call.explicit_receiver, site: r.site.site, expected_call_kind }))
+    }
+    let .Some(outcome) = r.outcome else {
+        fail AccessAsks {}
+    }
+    let .Some(name_reference) = outcome.reference() else {
+        fail AccessAsks {}
+    }
+    let expression = access_expression(name_reference, result.candidates)
+    note_lost_smart_casts(outcome, mut result.result)
+    ResolvedVariableAccess { expression, result: .Some(result.result), name_reference: .Some(name_reference) }
+}
+
+/// K2's `when (referencedSymbol)` (:522-548): the expression that a reference becomes.
+/// `candidates` are those of the result.
+priv fn access_expression(name_reference: NamedReference, candidates: Vec<OutcomeCandidate>) -> AccessExpression {
+    // K2's `referencedSymbol` is that of the single candidate. An error reference without
+    // its candidate has a symbol of its own, which is no class and no type parameter.
+    if name_reference is .ErrorReferenceWithCandidate { candidate, .. } && candidate.is_none() {
+        return .QualifiedAccess
+    }
+    let referenced = candidates[0]
+    if referenced.declaration.kind.is_class_like() {
+        return .ResolvedQualifierForClass(referenced.kept.diagnostics.contains(.ResolutionResultOverridesOtherToPreserveCompatibility))
+    }
+    // K2's `diagnostic == null`.
+    if referenced.declaration.kind == .TypeParameter && referenced.declaration.is_reified && !(name_reference is .ErrorReferenceWithCandidate { .. }) {
+        return .ResolvedReifiedParameterReference
+    }
+    .QualifiedAccess
+}
+
+/// K2's lazy `basicResult`: `collectCandidates` for the name as a value. An access that
+/// is no function call gives this search no type arguments (:298-300).
+priv fn VariableAccess.basic(mut r: VariableAccess) -> Collected fails { AccessAsks } {
+    if r.basic_result is .Some(result) {
+        return result.clone()
+    }
+    if r.collecting.is_none() {
+        r.collecting = .Some(CallResolver.collect_candidates(r.place.clone(), Call { type_arguments: 0, ..r.call.clone() }, r.features))
+    }
+    let result = r.collected()?
+    r.basic_result = .Some(result.clone())
+    result
+}
+
+/// K2's `newResult`: `collectCandidates` for the name as a function. It has the type
+/// arguments of the access, and K2 doesn't tell it that the name stands before `::class`
+/// (:480-484).
+priv fn VariableAccess.as_function(mut r: VariableAccess) -> Collected fails { AccessAsks } {
+    if r.new_result is .Some(result) {
+        return result.clone()
+    }
+    if !r.is_function_call {
+        r.is_function_call = true
+        r.collecting = .Some(CallResolver.collect_candidates(r.place.clone(), Call { call_kind: .Function, is_used_as_get_class_receiver: false, ..r.call.clone() }, r.features))
+    }
+    let result = r.collected()?
+    r.new_result = .Some(result.clone())
+    result
+}
+
+/// The result of the search that runs, once it asks nothing more.
+priv fn VariableAccess.collected(r: VariableAccess) -> Collected fails { AccessAsks } {
+    if r.collecting is .Some(collecting) && collecting.question().is_none() {
+        return Collected { result: collecting.result(), candidates: collecting.outcome_candidates() }
+    }
+    fail AccessAsks {}
+}
+
+/// The answer to a step for a qualifier: the applicability of what the caller found.
+priv fn VariableAccess.qualifier(mut r: VariableAccess, step: QualifierStep) -> Option<CandidateApplicability> fails { AccessAsks } {
+    for answered in r.qualifiers {
+        if answered.step == step {
+            return answered.applicability
+        }
+    }
+    r.step = .Some(step)
+    fail AccessAsks {}
 }

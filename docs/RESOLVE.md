@@ -151,7 +151,16 @@ K2's choice among the best candidates reads facts of a candidate. `Kept` has the
 `uses_coercion_to_unit_in_lambda`, `has_postponed_atom_with_adaptation`,
 `should_have_low_priority_due_to_sam`, `num_defaults`, `argument_mapping_initialized`, and
 `is_from_original_type_in_presence_of_smart_cast` on its `candidate`. Any answer can set
-the first five, and each stays.
+the first five, and each stays. So does `used_outer_cs`, K2's `usedOuterCs`: the system
+of the candidate started from an outer one. K2 reads it of a variable that is read, to
+decide whether the reference keeps its candidate. The answer to the check of the upper
+bounds can always say it, because that check reads the system of every candidate.
+
+The choice also reads the symbol of a candidate and its declaration. `Declaration` has
+those facts behind the ones of the checks, from `containing_class_lookup_tag` on. The
+search keeps what the caller declared: `TowerResolver.declaration(index)` for the best
+candidate at that index, and `invoke_receiver_declaration(value)` for a value that is
+called.
 
 After a search without success K2 runs the checks of every best candidate to their end.
 The caller starts that with `fully_process_candidates` once the search asks nothing more,

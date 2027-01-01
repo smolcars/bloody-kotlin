@@ -23,8 +23,21 @@ struct PlaceOfCall {
     is_safe: bool
     /// The local scopes that have the name, from the innermost.
     locals: arena.Row<LocalNames>
-    /// The implicit receivers with their smart casts and the static scopes of the classes around, from the innermost.
-    around: arena.Row<NameLevel>
+    /// The implicit receivers and the static scopes of the classes around, from the innermost.
+    around: arena.Row<Around>
+}
+
+/// An element of K2's tower between the local scopes and the file: an implicit receiver, or the static scope of a class.
+@derive(Copy)
+struct Around {
+    /// The type of an implicit receiver. No type for a static scope.
+    t: types.Type = types.Type {}
+    /// Whether the receiver is an object or a companion, which the code is in without its being `this`
+    is_object: bool = false
+    /// The class of a static scope
+    static: Option<types.ClassSymPtr> = .None
+    /// Whether the static scope is the one of a superclass of a class around the code
+    is_of_superclass: bool = false
 }
 
 /// Notes where the call `x` is, on its way into `CheckerPtr.call` and before anything is looked up. The last note of a call counts. A trial
@@ -46,13 +59,69 @@ fn CheckerPtr.note_call_place(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Me
         if functions.len() > 0 || variable.is_some() { locals.push(LocalNames { functions, variable }) }
         scope = scope.parent()
     }
-    // shortcut: `name_levels` reads the classes around the call, which can load a supertype of a library before the old rules do, take
-    // them from what is loaded when the outputs with and without the log differ
-    let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, locals, around: arena.Row.of<NameLevel>(c.name_levels()) })
+    let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, locals, around: arena.Row.of<Around>(c.elements_around()) })
     let lock = check.RESOLVE_LOG_MU
     lock.lock()
     defer { lock.unlock() }
     check.RESOLVE_LOG_PLACES.get().set(x, place.handle())
+}
+
+/// The elements between the local scopes and the file, the nearest first: the receivers of the functions and lambdas around the call, and
+/// between them what K2's `withScopesForClass` adds for each class around it (`BodyResolveContext.kt`). Which receiver is of which class is
+/// told as the old rules tell it for `::name`.
+priv fn CheckerPtr.elements_around(c: CheckerPtr) -> Vec<Around> needs { arena.Memory } {
+    let elements: Vec<Around> = []
+    let around = c.enclosing_classes()
+    // K2 has a companion that the code can't see too: what is found in it doesn't fit.
+    let objects = c.scope_objects().duplicate().remove_matching({ object => c.get().state.class == .Some(object) })
+    // How many of these classes are done
+    let count = 0i64
+    let i = c.get().state.receivers.len() - 1
+    while i >= 0 && !c.get().state.receivers.at(i).outer {
+        elements.push(Around { t: c.get().state.r#scope.narrowed(c.get().state.receivers.at(i).sym) })
+        i -= 1
+    }
+    if c.get().state.class is .Some(own) { elements.push(Around { t: c.narrowed_this() ?? own.this() }) }
+    if around.len() > 0 {
+        c.add_class_elements(around.at(0), objects, mut elements)
+        count = 1
+    }
+    while i >= 0 {
+        let receiver = c.get().state.receivers.at(i)
+        let t = c.get().state.r#scope.narrowed(receiver.sym)
+        let place: Option<i64> = .None
+        if receiver.class && c.class_of_type(t.non_null()) is .Some(class) { place = around.from(count).find_index({ other => other == class }) }
+        let end = if place is .Some(place) { count + place } else { count }
+        for k in count..end { c.add_class_elements(around.at(k), objects, mut elements) }
+        count = end
+        elements.push(Around { t })
+        if place.is_some() {
+            c.add_class_elements(around.at(count), objects, mut elements)
+            count += 1
+        }
+        i -= 1
+    }
+    for k in count..around.len() { c.add_class_elements(around.at(k), objects, mut elements) }
+    elements
+}
+
+/// Adds what K2's `collectTowerDataElementsForClass` has of a class around the code besides its receiver, the nearest first
+/// (`ImplicitReceiverUtils.kt`): its static scope and its companion, then the static scope and the companion of each superclass. An object
+/// around the code that isn't `this` comes before them: K2 keeps its receiver for the classes in it.
+/// shortcut: a receiver that K2 keeps only to report its use, of the class around a nested class or in the header of a class, is left out:
+/// what is found on one doesn't fit (`CandidateFactory.kt`), so it only moves the depth. Add them when the depth is compared. The same
+/// for a superclass without anything static, which has an element here and none in K2.
+/// shortcut: `ensure` can load a superclass of a library before the old rules do, take the superclasses from what is loaded when the outputs
+/// with and without the log differ
+priv fn CheckerPtr.add_class_elements(c: CheckerPtr, class: types.ClassSymPtr, objects: arena.Row<types.ClassSymPtr>, mut elements: Vec<Around>) needs { arena.Memory } {
+    if class.get().object && objects.any_match({ object => object == class }) { elements.push(Around { t: class.this(), is_object: true }) }
+    let next: Option<types.ClassSymPtr> = .Some(class)
+    while next is .Some(current) {
+        current.ensure()
+        elements.push(Around { static: .Some(current), is_of_superclass: current != class })
+        if current.get().companion is .Some(companion) && objects.any_match({ object => object == companion }) { elements.push(Around { t: companion.this(), is_object: true }) }
+        next = current.get().super
+    }
 }
 
 /// A function of a level, and the object or class that an import of its name takes it from.
@@ -77,6 +146,8 @@ struct LoggedLevel {
     t: types.Type = types.Type {}
     /// The class of a `static` level
     class: Option<types.ClassSymPtr> = .None
+    /// Whether that is a superclass of a class around the call
+    is_of_superclass: bool = false
 }
 
 /// The callables of a level as the line has them, each as `logged_signature` writes it and once.
@@ -187,7 +258,7 @@ priv fn CheckerPtr.add_levels_around(c: CheckerPtr, place: PlaceOfCall, mut leve
     for level in place.around.view() {
         if level.static is .Some(class) {
             let functions = if is_java_class(class) { java_statics(class, place.name) } else { class.get().statics.get(place.name) }
-            levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: listed(functions), class: .Some(class) })
+            levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: listed(functions), class: .Some(class), is_of_superclass: level.is_of_superclass })
             continue
         }
         let (members, lacks) = c.logged_members(level.t, place.name)

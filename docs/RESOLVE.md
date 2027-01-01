@@ -4,6 +4,26 @@
 Nothing in the compiler calls it yet. [Issue 1374](https://github.com/smolcars/bloody-kotlin/issues/1374)
 has the steps.
 
+## Design
+
+The package has the order of K2's search and nothing else: which levels are asked for a
+name, in which order, which candidates are kept and where the search stops. It knows no
+types and no declarations, and depends on no other package.
+
+It never calls back. The caller describes the place of the call and the call itself, and
+starts a `TowerResolver`. Then it takes the resolver's question, answers it and takes the
+next one, until there is none:
+
+| Question | Answer |
+| --- | --- |
+| What does this scope have under the name? | `found`, with a list of `Found` |
+| What do the members of this receiver's type have under the name? | `found` |
+| How applicable is this candidate? | `judged`, with a `CandidateApplicability` |
+
+At the end `best_candidates` has the result. K2 runs each search as coroutines that wait
+in a queue for their group. Here a task is a list of the functions it is in, each with the
+step it stands at, and the queue is the same heap.
+
 ## Which K2 file each part follows
 
 The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls`.
@@ -13,6 +33,9 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [groups](../compiler/resolve/groups.blood) | `tower/TowerGroup.kt` |
 | [levels](../compiler/resolve/levels.blood) | `tower/TowerLevels.kt`, `tower/TowerLevelHandler.kt` |
 | [collector](../compiler/resolve/collector.blood) | `candidate/CandidateCollector.kt`, `CandidateApplicability.kt` in `compiler/resolution.common` |
+| [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
+| [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |
+| [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
 | [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |
 
 ## Tests

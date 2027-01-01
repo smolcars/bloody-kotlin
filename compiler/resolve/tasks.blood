@@ -1,0 +1,311 @@
+// Follows K2's tower/FirTowerResolveTask.kt. A `suspend fun` of K2's task is a `Run` here,
+// and the runs that are under way stand for its coroutine. A run names its next
+// `processLevel` as a `Request`, and goes on from its step once that level is handled.
+namespace resolve
+
+/// A call of K2's `processLevel`.
+struct Request {
+    level: TowerLevel
+    group: TowerGroup
+    explicit_receiver_kind: ExplicitReceiverKind = .NoExplicitReceiver
+    /// A stable smart cast of the dispatch receiver of the level.
+    smart_cast: Option<SmartCast> = .None
+    /// K2's `onEmptyLevel`: an empty level puts its scope, or its implicit receiver, into
+    /// the task's set of empty ones.
+    on_empty_level: bool = false
+    /// K2's `onNoCompanionExtensions`, for the scope of the level.
+    on_no_companion_extensions: bool = false
+}
+
+/// One stop of K2's `enumerateTowerLevels`: its call of `onScope`,
+/// `onImplicitCompanionExtensionReceiver` or `onImplicitReceiver`.
+@derive(Copy)
+enum Spot {
+    Scope { scope: Scope, static_scope_owner_symbol: Option<StaticScopeOwner>, group: TowerGroup }
+    CompanionExtensionReceiver { static_scope_owner_symbol: StaticScopeOwner, group: TowerGroup }
+    ImplicitReceiver { receiver: ImplicitReceiver, group: TowerGroup }
+}
+
+/// A function of K2's task, with its arguments.
+@derive(Copy)
+enum Run {
+    QualifierReceiver { qualifier: Qualifier }
+    ExpressionReceiver { receiver: Receiver, parent_group: TowerGroup }
+    NoReceiver { skip_synthetics: bool }
+    SuperReceiver
+    ExtensionsThatHideMembers { receiver_value: Receiver, parent_group: TowerGroup, explicit_receiver_kind: ExplicitReceiverKind }
+    CandidatesWithGivenImplicitReceiverAsValue { receiver: ImplicitReceiver, parent_group: TowerGroup, skip_synthetics: bool }
+    /// K2's `enumerateTowerLevelsForCompanionExtensions`, for a class that is no object.
+    /// `has_sets` says that K2 passes the sets of `runResolverForNoReceiver`.
+    TowerLevelsForCompanionExtensions { receiver: Receiver, parent_group: TowerGroup, explicit_receiver_kind: ExplicitReceiverKind, has_sets: bool }
+}
+
+struct Frame {
+    run: Run
+    /// How often the run was gone on with. It counts its statements up to its loop.
+    step: u64 = 0
+    /// Where its loop stands.
+    at: u64 = 0
+}
+
+/// K2's `FirTowerResolveTask` in one of its coroutines.
+struct Task {
+    /// The runs that are under way, the innermost last.
+    frames: Vec<Frame>
+    /// The `processLevel` that the task is in: it waits for its group, or is handled.
+    level: Option<Request> = .None
+    // The sets of K2's `runResolverForNoReceiver`.
+    empty_scopes: Vec<ScopeId> = []
+    scopes_without_companion_extensions: Vec<ScopeId> = []
+    implicit_receiver_values_with_empty_scopes: Vec<ReceiverId> = []
+}
+
+/// Runs the task up to its next `processLevel`, which `level` then holds, and gives the
+/// group of that. None at the end of the task.
+fn Task.advance(mut t: Task, place: Place, call: Call, features: Features) -> Option<TowerGroup> {
+    while !t.frames.is_empty() && t.level.is_none() {
+        let top = t.frames.len() - 1
+        let run = t.frames[top].run
+        let step = t.frames[top].step
+        let at = t.frames[top].at
+        t.frames[top].step += 1
+        t.level = match run {
+            .QualifierReceiver(qualifier) => t.run_resolver_for_qualifier_receiver(step, qualifier, call, features)
+            .ExpressionReceiver { receiver, parent_group } => t.run_resolver_for_expression_receiver(top, step, receiver, parent_group, place, call)
+            .NoReceiver(skip_synthetics) => t.run_resolver_for_no_receiver(top, skip_synthetics, place, call, features)
+            .SuperReceiver => t.run_resolver_for_super_receiver(step)
+            .ExtensionsThatHideMembers { receiver_value, parent_group, explicit_receiver_kind } => t.process_extensions_that_hide_members(top, at, receiver_value, parent_group, explicit_receiver_kind, place, call)
+            .CandidatesWithGivenImplicitReceiverAsValue { receiver, parent_group, skip_synthetics } => t.process_candidates_with_given_implicit_receiver_as_value(top, step, receiver, parent_group, skip_synthetics, place)
+            .TowerLevelsForCompanionExtensions { receiver, parent_group, explicit_receiver_kind, has_sets } => t.enumerate_tower_levels_for_companion_extensions(top, at, receiver, parent_group, explicit_receiver_kind, has_sets, place)
+        }
+    }
+    if t.level is .Some(request) {
+        return .Some(request.group)
+    }
+    .None
+}
+
+/// The end of K2's `processLevel`, with its `onEmptyLevel` and `onNoCompanionExtensions`.
+fn Task.level_done(mut t: Task, result: ProcessResult, has_found_companion_extensions: bool) {
+    let .Some(request) = std.mem.take(mut t.level) else {
+        return
+    }
+    let is_empty = result == .ScopeEmpty
+    match request.level {
+        .ScopeBased { scope, .. } => {
+            if is_empty && request.on_empty_level {
+                t.empty_scopes.push(scope.id)
+            } else if !is_empty && !has_found_companion_extensions && request.on_no_companion_extensions {
+                t.scopes_without_companion_extensions.push(scope.id)
+            }
+        }
+        .DispatchReceiverMemberScope { dispatch_receiver, .. } => {
+            if dispatch_receiver is .Implicit(id) && is_empty && request.on_empty_level {
+                t.implicit_receiver_values_with_empty_scopes.push(id)
+            }
+        }
+    }
+}
+
+/// The run on top is over.
+priv fn Task.end(mut t: Task) {
+    t.frames.truncate(t.frames.len() - 1)
+}
+
+priv fn Task.run_resolver_for_qualifier_receiver(mut t: Task, step: u64, qualifier: Qualifier, call: Call, features: Features) -> Option<Request> {
+    // K2's `ClassQualifierReceiver`. A package has a `PackageQualifierReceiver`.
+    let is_class = qualifier.kind == .Class || qualifier.kind == .Object
+    if step == 0 {
+        // K2's `processCallableScope`.
+        if qualifier.callable_scope is .Some(scope) {
+            let dispatch_receiver_for_statics: Option<Receiver> = if is_class { .Some(.Explicit) } else { .None }
+            return .Some(Request { level: TowerLevel.ScopeBased { scope, constructor_filter: .OnlyNested, dispatch_receiver_for_statics }, group: TowerGroup.qualifier_or_classifier() })
+        }
+    } else if step == 1 {
+        // K2's `processClassifierScope`: only a reference finds a nested class through a type alias.
+        if qualifier.classifier_scope is .Some(scope) && (call.call_kind == .CallableReference || !qualifier.is_alias) {
+            return .Some(Request { level: TowerLevel.ScopeBased { scope, constructor_filter: .OnlyNested }, group: TowerGroup.qualifier_or_classifier() })
+        }
+    } else if step == 2 {
+        // K2 skips these levels for speed while the feature is off. A collection literal
+        // never means a companion extension.
+        if features.companion_extensions && !call.is_non_trivial_collection_literal_call && qualifier.kind == .Class {
+            t.frames.push(Frame { run: .TowerLevelsForCompanionExtensions { receiver: .Explicit, parent_group: TowerGroup.qualifier_or_classifier(), explicit_receiver_kind: .ExtensionReceiver, has_sets: false } })
+        }
+    } else if step == 3 {
+        // The type on the left of `::` gives its members to a reference.
+        if qualifier.kind != .Package && qualifier.lhs_as_type {
+            t.frames.push(Frame { run: .ExpressionReceiver { receiver: .LhsType, parent_group: TowerGroup.qualifier_value() } })
+        }
+    } else if step == 4 {
+        // The qualifier as a value: an object, or the companion of a class.
+        if qualifier.kind != .Package && qualifier.is_value {
+            t.frames.push(Frame { run: .ExpressionReceiver { receiver: .Explicit, parent_group: TowerGroup.qualifier_value() } })
+        }
+    } else {
+        t.end()
+    }
+    .None
+}
+
+priv fn Task.run_resolver_for_expression_receiver(mut t: Task, top: u64, step: u64, receiver: Receiver, parent_group: TowerGroup, place: Place, call: Call) -> Option<Request> {
+    if step == 0 {
+        t.frames.push(Frame { run: .ExtensionsThatHideMembers { receiver_value: receiver, parent_group, explicit_receiver_kind: .ExtensionReceiver } })
+        return .None
+    }
+    if step == 1 {
+        // The members of the receiver.
+        let smart_cast: Option<SmartCast> = if call.explicit_receiver is .Expression(cast) && receiver == .Explicit { cast } else { .None }
+        return .Some(Request { level: TowerLevel.DispatchReceiverMemberScope { dispatch_receiver: receiver }, group: parent_group.member(), explicit_receiver_kind: .DispatchReceiver, smart_cast })
+    }
+    if call.is_non_trivial_collection_literal_call {
+        t.end()
+        return .None
+    }
+    let .Some(spot) = t.enumerate_tower_levels(top, place, parent_group) else {
+        t.end()
+        return .None
+    }
+    match spot {
+        .Scope { scope, group, .. } => .Some(Request { level: TowerLevel.ScopeBased { scope, given_extension_receiver: .Some(receiver), constructor_filter: .Both }, group, explicit_receiver_kind: .ExtensionReceiver })
+        .CompanionExtensionReceiver { .. } => .None
+        // The member extensions of an implicit receiver.
+        .ImplicitReceiver { receiver: implicit_receiver_value, group } => .Some(Request { level: TowerLevel.DispatchReceiverMemberScope { dispatch_receiver: .Implicit(implicit_receiver_value.id), given_extension_receiver: .Some(receiver) }, group: group.member(), explicit_receiver_kind: .ExtensionReceiver, smart_cast: implicit_receiver_value.smart_cast })
+    }
+}
+
+priv fn Task.run_resolver_for_no_receiver(mut t: Task, top: u64, skip_synthetics: bool, place: Place, call: Call, features: Features) -> Option<Request> {
+    let .Some(spot) = t.enumerate_tower_levels(top, place, TowerGroup.empty_root()) else {
+        t.end()
+        return .None
+    }
+    match spot {
+        .Scope { scope, static_scope_owner_symbol, group } => {
+            // A name that is read asks an empty scope again: with an extension receiver
+            // the scope wasn't asked for objects.
+            if call.call_kind != .VariableAccess && t.empty_scopes.contains(scope.id) {
+                return .None
+            }
+            // K2's `toScopeBasedTowerLevelForStaticWithImplicitDispatchReceiver`.
+            let dispatch_receiver_for_statics: Option<Receiver> = if static_scope_owner_symbol is .Some(owner) { .Some(.Class(owner.class)) } else { .None }
+            .Some(Request { level: TowerLevel.ScopeBased { scope, constructor_filter: .OnlyNested, dispatch_receiver_for_statics }, group, on_empty_level: true, on_no_companion_extensions: true })
+        }
+        .CompanionExtensionReceiver { static_scope_owner_symbol, group } => {
+            // K2 skips these levels for speed while the feature is off.
+            if features.companion_extensions && !static_scope_owner_symbol.is_object {
+                t.frames.push(Frame { run: .TowerLevelsForCompanionExtensions { receiver: .Class(static_scope_owner_symbol.class), parent_group: group, explicit_receiver_kind: .NoExplicitReceiver, has_sets: true } })
+            }
+            .None
+        }
+        .ImplicitReceiver { receiver, group } => {
+            t.frames.push(Frame { run: .CandidatesWithGivenImplicitReceiverAsValue { receiver, parent_group: group, skip_synthetics } })
+            .None
+        }
+    }
+}
+
+priv fn Task.run_resolver_for_super_receiver(mut t: Task, step: u64) -> Option<Request> {
+    if step == 0 {
+        return .Some(Request { level: TowerLevel.DispatchReceiverMemberScope { dispatch_receiver: .Explicit }, group: TowerGroup.empty_root().member(), explicit_receiver_kind: .DispatchReceiver })
+    }
+    t.end()
+    .None
+}
+
+priv fn Task.process_extensions_that_hide_members(mut t: Task, top: u64, index: u64, receiver_value: Receiver, parent_group: TowerGroup, explicit_receiver_kind: ExplicitReceiverKind, place: Place, call: Call) -> Option<Request> {
+    let importing_scopes = place.file_imports_scope.len()
+    // `@HidesMembers` only counts for a call of a function with a name of K2's
+    // `HIDES_MEMBERS_NAME_LIST`.
+    if call.call_kind != .Function || (call.name != "forEach" && call.name != "addSuppressed") || index == importing_scopes {
+        t.end()
+        return .None
+    }
+    t.frames[top].at += 1
+    // K2's `processHideMembersLevel`, from the innermost scope of the file.
+    let top_level_scope = place.file_imports_scope[importing_scopes - 1 - index]
+    .Some(Request { level: TowerLevel.ScopeBased { scope: top_level_scope, given_extension_receiver: .Some(receiver_value), with_hide_members_only: true, constructor_filter: .Both }, group: parent_group.top_prioritized(index), explicit_receiver_kind })
+}
+
+priv fn Task.process_candidates_with_given_implicit_receiver_as_value(mut t: Task, top: u64, step: u64, receiver: ImplicitReceiver, parent_group: TowerGroup, skip_synthetics: bool, place: Place) -> Option<Request> {
+    let value = Receiver.Implicit(receiver.id)
+    if step == 0 {
+        t.frames.push(Frame { run: .ExtensionsThatHideMembers { receiver_value: value, parent_group, explicit_receiver_kind: .NoExplicitReceiver } })
+        return .None
+    }
+    if step == 1 {
+        return .Some(Request { level: TowerLevel.DispatchReceiverMemberScope { dispatch_receiver: value, skip_synthetics }, group: parent_group.member(), smart_cast: receiver.smart_cast, on_empty_level: true })
+    }
+    let .Some(spot) = t.enumerate_tower_levels(top, place, parent_group) else {
+        t.end()
+        return .None
+    }
+    match spot {
+        .Scope { scope, group, .. } => {
+            if t.empty_scopes.contains(scope.id) {
+                return .None
+            }
+            .Some(Request { level: TowerLevel.ScopeBased { scope, given_extension_receiver: .Some(value), constructor_filter: .Both }, group, on_empty_level: true, on_no_companion_extensions: true })
+        }
+        .CompanionExtensionReceiver { .. } => .None
+        .ImplicitReceiver { receiver: implicit_receiver_value, group } => {
+            if t.implicit_receiver_values_with_empty_scopes.contains(implicit_receiver_value.id) {
+                return .None
+            }
+            .Some(Request { level: TowerLevel.DispatchReceiverMemberScope { dispatch_receiver: .Implicit(implicit_receiver_value.id), given_extension_receiver: .Some(value) }, group, smart_cast: implicit_receiver_value.smart_cast })
+        }
+    }
+}
+
+priv fn Task.enumerate_tower_levels_for_companion_extensions(mut t: Task, top: u64, depth: u64, receiver: Receiver, parent_group: TowerGroup, explicit_receiver_kind: ExplicitReceiverKind, has_sets: bool, place: Place) -> Option<Request> {
+    let elements = place.non_local_tower_data_elements.len()
+    if depth == elements {
+        t.end()
+        return .None
+    }
+    t.frames[top].at += 1
+    // Companion extensions can only be top-level: K2's `canContainCompanionExtensions`.
+    let .Some(scope) = place.non_local_tower_data_elements[elements - 1 - depth].scope else {
+        return .None
+    }
+    if scope.kind != .Package && scope.kind != .Importing {
+        return .None
+    }
+    if has_sets && (t.empty_scopes.contains(scope.id) || t.scopes_without_companion_extensions.contains(scope.id)) {
+        return .None
+    }
+    // K2's `processScopeForExplicitReceiver`.
+    .Some(Request { level: TowerLevel.ScopeBased { scope, given_extension_receiver: .Some(receiver), constructor_filter: .Both, companion_extension_policy: .OnlyCompanionExtensions }, group: parent_group.non_local(depth), explicit_receiver_kind, on_empty_level: has_sets })
+}
+
+/// K2's `enumerateTowerLevels`, from where the loop of the run at `top` stands: the local
+/// scopes, then what each other element has, all from the innermost.
+priv fn Task.enumerate_tower_levels(mut t: Task, top: u64, place: Place, parent_group: TowerGroup) -> Option<Spot> {
+    let locals = place.local_scopes.len()
+    let elements = place.non_local_tower_data_elements.len()
+    while t.frames[top].at < locals + 3 * elements {
+        let at = t.frames[top].at
+        t.frames[top].at += 1
+        if at < locals {
+            // K2's `reversedFilteredLocalScopes`. A scope that is left out keeps its index.
+            let local_scope = place.local_scopes[locals - 1 - at]
+            if local_scope.may_contain_name {
+                return .Some(Spot.Scope { scope: Scope { id: local_scope.id }, static_scope_owner_symbol: .None, group: parent_group.local(at) })
+            }
+        } else {
+            let depth = (at - locals) / 3
+            let part = (at - locals) % 3
+            let lexical = place.non_local_tower_data_elements[elements - 1 - depth]
+            if lexical.scope is .Some(scope) && part == 0 {
+                return .Some(Spot.Scope { scope, static_scope_owner_symbol: lexical.static_scope_owner_symbol, group: parent_group.non_local(depth) })
+            }
+            // A subclass doesn't find the companion extensions of a supertype without a qualifier.
+            if lexical.static_scope_owner_symbol is .Some(static_scope_owner_symbol) && part == 1 && lexical.is_allowed_as_companion_extension_receiver {
+                return .Some(Spot.CompanionExtensionReceiver { static_scope_owner_symbol, group: parent_group.non_local(depth) })
+            }
+            if lexical.implicit_receiver is .Some(receiver) && part == 2 {
+                return .Some(Spot.ImplicitReceiver { receiver, group: parent_group.implicit(depth) })
+            }
+        }
+    }
+    .None
+}

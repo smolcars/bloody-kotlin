@@ -238,7 +238,8 @@ it again for the name as a value: the same call with the kind `VariableAccess`, 
 follows. The caller reads `resolved()`: the `ResolutionResult` of the first search, the
 reference, and the expected candidates. While a question is open it reads `candidate()`,
 `stops_on_first_error()` and `best_candidates()` of the search that runs, as of a
-`CallResolver`.
+`CallResolver`. An answer of another kind than the open question is refused here too,
+also while the outcome asks.
 
 ### The outcome
 

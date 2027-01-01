@@ -29,7 +29,9 @@ The package runs the checks that read no type: whether the declaration is hidden
 visible, the mapping of the arguments and of the type arguments, the modifiers of the
 call and the priorities. A check that needs types is such a question until the step that connects the inference.
 At the end `best_candidates` has the result, each candidate with its diagnostics and with
-what each parameter gets: an argument, the arguments of a vararg, or its default. K2 runs each search as coroutines that wait
+what each parameter gets: an argument, the arguments of a vararg, or its default.
+`best_group` is the group that they were found in, and `TowerGroup.text` names its
+kinds for a log. K2 runs each search as coroutines that wait
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 

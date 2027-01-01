@@ -333,6 +333,22 @@ For another form or operand, add a line to `RET_FORMS` or `RET_OPERANDS` in [gen
 The native test keeps two programs of seed 2 that #740 accepted wrongly, and checks that seed 1 has each kind of return. Replace one that is
 gone with another of its kind.
 
+And it writes overloaded calls with lambda arguments. Every seed begins with a short fixed list of deciding programs — one per
+overload-preference rule (generics, extension receivers, defaults, varargs, function types against Kotlin and Java interfaces,
+related interfaces, `suspend`, specificity, return-type resolution, scopes, members against extensions, inherited overloads, and
+`@LowPriorityInOverloadResolution`) — followed by random programs across top-level, member, extension, local, inner/outer,
+constructor, `operator fun invoke`, and library calls (`flatMap`, `sumOf`, `maxOf`, `map`, `Comparator.comparing`, `thenBy`,
+`CompletableFuture`, `Thread`, `submit`). Each candidate prints which one ran alongside the inferred result type, so a silent
+wrong choice shows. Kotlin accepts about half and refuses about a seventh as ambiguous:
+
+```sh
+proof compare-generated --count 0 --trees 0 --overloads 400 --base OLD_COMPILER
+proof compare-generated --count 0 --trees 0 --overloads 1000 --seed 2 --base OLD_COMPILER
+proof compare-generated --base OLD_COMPILER 'overload: listOf(1, 2).sumOf { it }'
+```
+
+Add shapes to `OV_SHAPES` (`arity` is `0`–`2` lambda parameters or `3` for a receiver, `kind` is `"fn"`, `"susp"`, `"null"`, `"any"`, or `""` for interfaces, and `ret` is the fixed return type when `ty` has no `~`), library templates to `OV_LIBS`, or deciding programs to `OV_FIXED` in [generated](../tools/proof/generated.blood). The native test checks the fixed examples and coverage of each kind.
+
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get
 lost, which valid programs can't. It takes the valid programs of `tests/cases` about
 lambdas, calls, overloads, branches and smart casts and breaks each in one place,

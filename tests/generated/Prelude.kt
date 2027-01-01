@@ -1,3 +1,5 @@
+import kotlin.coroutines.startCoroutine
+
 // What the statements of tools/proof/compare_generated.blood call. Each overload says which one it is, and
 // show() names the class of a value, so that a literal of the wrong type is seen.
 fun show(x: Any?): String = when (x) {
@@ -92,3 +94,34 @@ inline fun <reified T> typed(noinline call: () -> T) {
     print("<${kotlin.reflect.typeOf<T>().toString().substringBefore(" (")}>")
     ran(call)
 }
+
+// For overloaded calls with lambda arguments.
+fun interface KRun { fun go() }
+fun interface KInt { fun go(x: Int): Int }
+fun interface KStr { fun go(x: String): Int }
+fun interface KMap { fun go(x: Int, y: String): Int }
+fun interface KProd<T> { fun go(): T }
+fun <T> runSuspend(f: suspend () -> T): T {
+    var out: Result<T>? = null
+    f.startCoroutine(object : kotlin.coroutines.Continuation<T> {
+        override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+        override fun resumeWith(result: Result<T>) { out = result }
+    })
+    return out!!.getOrThrow()
+}
+fun <A, T> runSuspend1(x: A, f: suspend (A) -> T): T = runSuspend { f(x) }
+class DirectExec : java.util.concurrent.AbstractExecutorService() {
+    override fun execute(command: Runnable) = command.run()
+    override fun shutdown() {}
+    override fun shutdownNow(): MutableList<Runnable> = mutableListOf()
+    override fun isShutdown() = false
+    override fun isTerminated() = false
+    override fun awaitTermination(timeout: Long, unit: java.util.concurrent.TimeUnit) = true
+}
+val directExec = DirectExec()
+fun ovPick(f: () -> Int): Int { say("pick0"); return f() }
+@JvmName("ovPickStr") fun ovPick(f: (Int) -> String): String { say("pick1"); return f(4) }
+fun ovPick(f: (Int, String) -> Int): Int { say("pick2"); return f(4, "p") }
+fun takeInt(x: Int): Int = x
+fun takeStr(x: String): String = x
+fun takeAny(x: Any?): Any? = x

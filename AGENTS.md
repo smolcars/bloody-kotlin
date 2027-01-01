@@ -110,11 +110,11 @@ first. Require `compiler-regression-gate` on the current merge candidate.
 Never bypass it.
 
 Each task gets [four review rounds](docs/REVIEWS.md) in total, also across
-threads, branches, agents and models. If a blocker or a bug that users will
-hit is still open after round 3, stop patching and reassess the design in
-writing. After round 4, stop and hand the task off. Update the review record
-in the issue after every round that leaves such a finding open. The next agent
-continues with its count, finding IDs and failing programs.
+threads, branches, agents and models. If a finding still blocks approval after
+round 3, stop patching and reassess the design in writing. After round 4, stop
+and hand the task off. Only the user can allow more rounds. Update the review
+record in the issue after every round that leaves such a finding open. The next
+agent continues with its count, finding IDs and failing programs.
 
 CI time and cost matter. Test locally first. Use GitHub's standard runners
 and ask the user before moving to paid ones. Only the last test of many pull

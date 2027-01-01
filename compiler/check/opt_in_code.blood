@@ -59,6 +59,8 @@ fn UseWalk.visit(mut w: UseWalk, n: syntax.Node) -> bool needs { arena.Memory } 
         }
         .For(loop_) => return w.check_loop(loop_)
         .Assign(x) => {
+            // The call of plusAssign and its like only reads the target.
+            if x.get().op != syntax.ASSIGN && x.get().stmts.len() == 1 && syntax.node(x.get().stmts.at(0)) is .ExprStmt(_) { return true }
             w.written.insert(x.get().target.id(), true)
             if x.get().op != syntax.ASSIGN { w.updated.insert(x.get().target.id(), true) }
         }
@@ -249,8 +251,11 @@ priv fn UseWalk.check_name(mut w: UseWalk, x: syntax.IdentPtr) needs { arena.Mem
     let (is_written, is_updated, at) = (w.written.contains(x.h), w.updated.contains(x.h), x.get().expr_base.p)
     let v = x.get().sym
     if v is .Some(v) {
-        if is_updated { w.check_variable(v, at, false) }
-        w.check_variable(v, at, is_written)
+        if is_updated {
+            w.check_variable(v, at, false, is_updated)
+            w.check_updated_source(v, at)
+        }
+        w.check_variable(v, at, is_written, is_updated)
         if v.get().kind == .Prop && v.get().owner is .Some(owner) && !owner.get().external && w.is_outside(owner) { w.require_class(at, .Some(owner)) }
     } else if !is_written {
         w.check_property_accessor(x.get().name, x.get().getter, .None, at, false)
@@ -263,8 +268,13 @@ priv fn UseWalk.check_name(mut w: UseWalk, x: syntax.IdentPtr) needs { arena.Mem
         // resolves around.
         let p = member.get().prop
         w.skips_hidden = if p is .Some(p) { if p.get().owner is .Some(owner) { !w.c.gives_way(p, owner) } else { true } } else { true }
-        if is_updated { w.check_access(member, false) }
-        w.check_access(member, is_written)
+        if is_updated {
+            w.check_access(member, false, is_updated)
+            w.check_updated_property(member)
+        }
+        // As in `check_member`, an update reports the hidden setter, and so does a plain assignment to an extension.
+        if is_written && (is_updated || member.get().getter is .Some(getter) && getter.get().ext) { w.skips_hidden = false }
+        w.check_access(member, is_written, is_updated)
         w.skips_hidden = false
         // The `x` of `val b: C = x`, of the companion of `C`.
         if x.get().csr && syntax.node(member.get().x) is .Ident(receiver) && receiver.get().implicit && receiver.get().object is .Some(object) { w.check_object(object, at) }
@@ -283,10 +293,14 @@ priv fn UseWalk.check_member(mut w: UseWalk, x: syntax.MemberPtr) needs { arena.
         _ => false
     }
     w.skips_hidden = skips
-    if w.updated.contains(x.h) { w.check_access(x, false) }
-    // kotlinc resolves around a property of an implicit receiver whose setter is hidden, to one at the top level.
-    w.skips_hidden = skips || is_written && syntax.node(x.get().x) is .This(this) && this.get().implicit
-    w.check_access(x, is_written)
+    let is_updated = w.updated.contains(x.h)
+    if is_updated {
+        w.check_access(x, false, is_updated)
+        w.check_updated_property(x)
+    }
+    // kotlinc resolves around a property of an implicit receiver whose setter is hidden, to one at the top level. An update finds it by its getter.
+    w.skips_hidden = skips || is_written && !is_updated && syntax.node(x.get().x) is .This(this) && this.get().implicit && !(x.get().getter is .Some(g) && g.get().ext)
+    w.check_access(x, is_written, is_updated)
     w.skips_hidden = false
     if x.get().object is .Some(object) { w.check_object(object, x.get().expr_base.p) }
     if x.get().static is .Some(static) && x.get().x is .Some(written_x) {
@@ -298,11 +312,33 @@ priv fn UseWalk.check_member(mut w: UseWalk, x: syntax.MemberPtr) needs { arena.
     }
 }
 
-/// Checks a read or, with `is_write`, an assignment of the property or field `x`.
-priv fn UseWalk.check_access(mut w: UseWalk, x: syntax.MemberPtr, is_write: bool) needs { arena.Memory } {
+/// An update checks the property too. If either accessor has no deprecation of its own, its check already reports the property's.
+priv fn UseWalk.check_updated_source(mut w: UseWalk, p: types.VarSymPtr, at: syntax.Pos) needs { arena.Memory } {
+    let .PropDecl(d) = syntax.node(p.get().decl) else { return }
+    let annotations = d.get().modifiers.annotations
+    if !accessor_deprecation(annotations, "get").is_none() && !accessor_deprecation(annotations, "set").is_none() {
+        w.check_deprecation(at, p.get().name, deprecation(annotations, ["property", "all"]))
+    }
+}
+
+priv fn UseWalk.check_updated_property(mut w: UseWalk, x: syntax.MemberPtr) needs { arena.Memory } {
+    let at = x.get().expr_base.p
+    if x.get().prop is .Some(p) { w.check_updated_source(p, at); return }
+    let getter = x.get().getter ?? { return }
+    if getter.get().ext_prop is .Some(p) { w.check_updated_source(p, at); return }
+    let setter = (if getter.get().ext { getter.get().ext_setter } else { x.get().setter }) ?? { return }
+    if getter.get().accessor_deprecation.is_some() && setter.get().accessor_deprecation.is_some() {
+        w.check_deprecation(at, x.get().name, library_deprecation(getter.get().deprecated))
+    }
+}
+
+/// Checks a read or, with `is_write`, an assignment of the property or field `x`. An update is both.
+priv fn UseWalk.check_access(mut w: UseWalk, x: syntax.MemberPtr, is_write: bool, is_update: bool) needs { arena.Memory } {
     let v = if x.get().prop.is_some() { x.get().prop } else { x.get().field }
     w.check_inherited_in_companion(x, is_write)
-    if v is .Some(v) { w.check_variable(v, x.get().expr_base.p, is_write) } else { w.check_property_accessor(x.get().name, x.get().getter, x.get().setter, x.get().expr_base.p, is_write) }
+    // K2 doesn't go on to the hidden getter that an unsafe call finds.
+    if !is_write && x.get().getter is .Some(getter) && getter.get().ext && is_extension_hidden(getter, .Read) && nullable_dispatch(x.as_node()) is .Some(_) { return }
+    if v is .Some(v) { w.check_variable(v, x.get().expr_base.p, is_write, is_update) } else { w.check_property_accessor(x.get().name, x.get().getter, x.get().setter, x.get().expr_base.p, is_write) }
 }
 
 /// Checks the use of an object, or of a companion object by the name of its class, as a value.
@@ -339,7 +375,7 @@ fn UseWalk.sees(w: UseWalk, alias: types.AliasSymPtr) -> bool needs { arena.Memo
 }
 
 /// Checks a read or an assignment of a variable, a property or a field.
-priv fn UseWalk.check_variable(mut w: UseWalk, v: types.VarSymPtr, at: syntax.Pos, is_write: bool) needs { arena.Memory } {
+priv fn UseWalk.check_variable(mut w: UseWalk, v: types.VarSymPtr, at: syntax.Pos, is_write: bool, is_update: bool) needs { arena.Memory } {
     // Only the accessors of a delegated property use its field.
     if syntax.node(v.get().decl) is .PropDecl(d) && d.get().delegate_of.is_some() { return }
     match v.get().kind {
@@ -347,7 +383,9 @@ priv fn UseWalk.check_variable(mut w: UseWalk, v: types.VarSymPtr, at: syntax.Po
             if v.get().kind == .Global && (if is_write { v.get().inline_setter } else { v.get().inline_getter }) { w.check_inline_target(at, if v.get().part.is_empty() { v.get().facade } else { v.get().part }) }
             let markers = w.markers.of_property(v, is_write)
             w.require(at, markers)
-            w.check_deprecated_property(at, v.get().name, if is_write { deprecation_of_write(v) } else { deprecation_of_read(v, w.is_referenced(at)) })
+            let d = if is_write { deprecation_of_write(v) } else { deprecation_of_read(v, w.is_referenced(at)) }
+            // An update finds a property with a hidden setter by its getter.
+            if is_update && is_write && deprecation_of_read(v, false).level != .Hidden { w.check_deprecation(at, v.get().name, move d) } else { w.check_deprecated_property(at, v.get().name, move d) }
             if v.get().kind == .Prop { w.check_in_companion(v.get().owner, v.get().name, at, is_hidden_property(v, is_write)) }
         }
         // The checker makes some variables itself, as for `a[i] += 1`.
@@ -378,13 +416,26 @@ priv fn written_type_of(v: types.VarSymPtr) -> Option<syntax.TypeRefPtr> needs {
 /// Checks a read or an assignment of the property `name` by its accessors: one of the class path, or an extension property of the program.
 priv fn UseWalk.check_property_accessor(mut w: UseWalk, name: arena.Bytes, getter: Option<types.FunSymPtr>, given_setter: Option<types.FunSymPtr>, at: syntax.Pos, is_write: bool) needs { arena.Memory } {
     let setter = if is_write && given_setter.is_none() && getter is .Some(getter) { getter.get().ext_setter } else { given_setter }
+    // On an assignment to a val the getter identifies the property, but the assignment doesn't read it.
     let f = (if is_write && setter is .Some(_) { setter } else { getter }) ?? { return }
     let p = w.markers.program.properties.find(f)
     if p is .Some(p) {
-        w.check_deprecated_property(at, name, if setter == .Some(f) { deprecation_of_write(p) } else { deprecation_of_read(p, w.is_referenced(at)) })
+        let markers = w.markers.of_property(p, is_write)
+        w.require(at, markers)
+        if is_write {
+            // Only a read-modify-write can reach a setter that a plain assignment would skip.
+            let d = deprecation_of_write(p)
+            if d.level != .Hidden || f.get().hidden || f.get().hidden_from == .Writes { w.check_deprecation(at, name, move d) }
+        } else {
+            let is_reference = w.is_referenced(at)
+            let d = deprecation_of_read(p, is_reference)
+            // Only a call finds one whose getter is hidden.
+            if !is_reference && !deprecated_hidden(f) && is_extension_hidden(f, .Read) { w.check_deprecation(at, name, move d) } else { w.check_deprecated_property(at, name, move d) }
+        }
         w.check_in_companion(f.get().owner, name, at, is_hidden_accessor(getter, setter, is_write))
     } else if f.get().decl.is_none() {
-        w.check_function_use(f, name, at, types.Type {})
+        let own: Option<types.DeprecationPtr> = if (!is_write || setter.is_some()) && !w.is_referenced(at) { f.get().accessor_deprecation } else { .None }
+        w.check_function_use(f, name, at, types.Type {}, own)
     } else {
         // The property of an override of a Java getter: `first` of `getFirst()`.
         w.check_deprecation(at, name, w.c.deprecation_as_override(f))

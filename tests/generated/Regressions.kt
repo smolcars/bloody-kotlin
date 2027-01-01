@@ -117,3 +117,104 @@ fun main() { runBuilder { B().f(it) } }
 // CASE: reject pr725 invalid add branch beside bound
 class B { fun f(b: Boolean) = buildList { if (b) { val s: String = removeAt(0) }; add(if (b) listOf(1) else removeLast()) } }
 fun main() { println("accepted") }
+
+// CASE: run writes beside a hidden setter
+open class Parent
+class Child : Parent()
+var Parent.hue: String
+    @JvmName("parentHue") get() = "parent"
+    @JvmName("parentHue") set(value) { println("parent $value") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.hue: String
+    @JvmName("childHue") get() = "child"
+    @JvmName("childHue") set(value) { println("child $value") }
+fun main() {
+    val r = Child()
+    with(r) { hue = "1"; println(hue) }
+    r.hue = "2"
+    println(r.hue)
+}
+
+// CASE: reject writes with only a hidden setter
+class Child
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.hue: String get() = "child"; set(value) { println("child $value") }
+fun main() { with(Child()) { hue = "1" } }
+
+// CASE: reject an update that reads the one with a hidden setter
+open class Parent
+class Child : Parent()
+var Parent.size: Int
+    @JvmName("parentSize") get() = 1
+    @JvmName("parentSize") set(value) { println("parent $value") }
+@set:Deprecated("", level = DeprecationLevel.HIDDEN)
+var Child.size: Int
+    @JvmName("childSize") get() = 2
+    @JvmName("childSize") set(value) { println("child $value") }
+fun main() { Child().size += 1 }
+
+// CASE: run a global property behind members of a receiver that may be null
+class Child
+class Scope { var Child.size: Int get() = 1; set(value) { println("member $value") } }
+var size: Int = 5
+fun main() {
+    with(null as Scope?) { with(Child()) { size = 7; println(size); size += 1; println(size) } }
+    with(Scope()) { with(Child()) { size = 9; println(size) } }
+}
+
+// CASE: run references and calls behind members of a receiver that may be null
+class Child
+class Scope { var Child.size: Int get() = 1; set(value) { println("member $value") }; val Child.area: () -> Int get() = { 2 }; val Child.width: Int get() = 3 }
+var size: Int = 5
+fun area() = 6
+fun Child.width() = 7
+fun main() {
+    with(null as Scope?) {
+        with(Child()) { val p = ::size; p.set(8); println(p.get()); println(area()); println(width()); println(this.width()) }
+        println(Child().width())
+    }
+}
+
+// CASE: reject a call of a value that is no function of a receiver that may be null
+class Child
+class Scope { val Child.size: Int get() = 1 }
+fun main() { with(null as Scope?) { println(Child().size()) } }
+
+// CASE: reject a reference to one of two equally specific properties
+open class Parent
+var Parent.size: Int get() = 1; set(value) {}
+@get:JvmName("anySize") @set:JvmName("anySize") var <T : Parent> T.size: Int get() = 2; set(value) {}
+fun main() {
+    val size = Parent()::size
+    println(size.get())
+}
+
+// CASE: run references to functions behind members of a receiver that may be null
+open class Parent
+class Child : Parent()
+class Scope { val Child.size: Int get() = 1; val Child.area: Int get() = 2; val Child.width: Int get() = 3 }
+fun Child.size(i: Int) = i + 10
+val Parent.area: Int get() = 20
+fun Child.area(i: Int = 21): Int = i
+val Child.width: Int get() = 30
+fun Parent.width(): Int = 31
+fun take(f: () -> Int) = println(f())
+fun main() {
+    with(null as Scope?) {
+        with(Child()) { println(::size.name); println((::size)(1)); take(::area); take(this::width); println(let(Child::area)) }
+    }
+}
+
+// CASE: reject a reference to a function and a property that fit alike behind a receiver that may be null
+class Child
+class Scope { val Child.size: Int get() = 1 }
+val Child.size: Int get() = 2
+fun Child.size(): Int = 3
+fun take(f: () -> Int) = println(f())
+fun main() { with(null as Scope?) { take(Child()::size) } }
+
+// CASE: reject a call of a hidden value beside a function that takes something else
+class Child
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) val Child.size: (Int) -> Int get() = { it }
+fun Child.size(i: String) = 3
+fun main() { val r: Child? = null; println(r.size(2)) }

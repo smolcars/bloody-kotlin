@@ -1,20 +1,37 @@
 /// Uses of extension properties: which one `x.name` is of, and its type.
 namespace check
 
-/// Checks `x.name` as an extension property of a receiver of a type. The program's extension properties come first, in the order of
-/// ext_callees, then the class path's. None if there is none.
+/// A plain assignment looks for a setter. A compound assignment or increment first resolves a read.
+/// A reference names the property independently of either accessor.
+@derive(Copy, Eq)
+enum ExtensionUse { Read, Write, Reference }
+
+/// Checks `x.name` as an extension property of a receiver of a type. None if there is none.
 pub fn CheckerPtr.ext_prop(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type) -> Option<types.Type> needs { arena.Memory } { c.ext_prop_called(x, receiver, .None) }
 
 /// ext_prop for the function of a call, if one is given, which chooses the property whose value it invokes.
 pub fn CheckerPtr.ext_prop_called(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type, call: Option<syntax.CallPtr>) -> Option<types.Type> needs { arena.Memory } {
     let is_written = c.is_being_assigned(x.get().name) || c.get().checking.assigned_member == .Some(x)
-    c.find_ext_prop(x, receiver, call, !is_written && c.get().checking.ref_prop.is_none())
+    c.find_ext_prop(x, receiver, call, if c.get().checking.ref_prop.is_some() { .Reference } else if is_written { .Write } else { .Read })
 }
 
-/// ext_prop_called for a read, or else for a use that also means one with a hidden getter.
-fn CheckerPtr.find_ext_prop(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type, call: Option<syntax.CallPtr>, is_read: bool) -> Option<types.Type> needs { arena.Memory } {
-    let search = PropertySearch { c: c, receiver: receiver, is_read: is_read }
+/// Resolves a use of the property, then checks only the chosen declaration.
+fn CheckerPtr.find_ext_prop(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.Type, call: Option<syntax.CallPtr>, usage: ExtensionUse) -> Option<types.Type> needs { arena.Memory } {
+    // Such a property is the last that a name or a reference can mean.
+    let last = if usage == .Reference { c.get().checking.unsafe_reference } else { c.get().checking.unsafe_name }
+    let is_last = last is .Some(name) && name.eq(x.get().name)
+    let passes_nullable = (usage == .Reference || is_name_alone(x)) && !is_last
+    // A callee stays a call even if the argument check couldn't choose between the getters.
+    let callee = c.get().checking.called_member == .Some(x) && !x.get().grouped
+    let invoking = call.is_some() || callee
+    let search = PropertySearch { c: c, receiver: receiver, usage: usage, invoking: invoking, passes_nullable: passes_nullable, takes_nullable: is_last && usage == .Reference }
     search.look_everywhere(x.get().name)
+    if search.best is .None && invoking && usage == .Read {
+        // As in K2, a call also finds one whose getter is hidden, which is an error.
+        // shortcut: only if there is no other, where K2 takes the one that is declared first. Until #1354.
+        search = PropertySearch { c: c, receiver: receiver, usage: .Reference, invoking: true, passes_nullable: passes_nullable }
+        search.look_everywhere(x.get().name)
+    }
     let best = search.best ?? { return .None }
     let chosen: Option<ExtensionProperty> = .None
     if call is .Some(call) {
@@ -31,7 +48,14 @@ fn CheckerPtr.find_ext_prop(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.
     let used = chosen ?? best
     ensure_fun(used.getter)
     // `this` isn't used for one that the code can't see, which another thing of the name can take the place of.
-    if search.is_of_this && used.is_visible { c.capture_this() }
+    if search.is_of_this && used.is_visible {
+        if c.narrowed_this().is_some() {
+            // Pass the cast to code generation when the dispatch receiver is a subclass of the enclosing class.
+            let this = syntax.ThisPtr.new_(syntax.This { class: true, implicit: true, expr_base: syntax.ExprBase { p: x.get().expr_base.p } })
+            let _ = c.value(this.as_node(), NO_WANT)
+            x.update { it => it.dispatch_this = .Some(this) }
+        } else { c.capture_this() }
+    }
     x.update { it =>
         it.getter = .Some(used.getter)
         it.dispatch = search.dispatch
@@ -39,20 +63,60 @@ fn CheckerPtr.find_ext_prop(c: CheckerPtr, x: syntax.MemberPtr, receiver: types.
     if search.dispatch_receiver is .Some(receiver) {
         let this = recv_this(receiver, x.get().expr_base.p)
         let value = if used.is_visible { c.value(this.as_node(), NO_WANT) } else { c.get().state.r#scope.narrowed(receiver.sym) }
+        // Of a reference, `member_ext_ref` reports it.
+        if used.is_visible && usage != .Reference && types.may_be_null(value) && !value.is_platform { c.refuse_member(x.get().expr_base.p, .OnNullable, [c.shown(value)]) }
         this.update { it => it.expr_base.t = value }
         x.update { it => it.dispatch_this = .Some(this) }
     }
     // An ambiguous one infers no type for a lambda's result either.
-    if chosen is .None && call.is_none() && best.applies && receiver.kind != .Invalid && !receiver.has_vars() && c.is_ambiguous_property(x, best, search.applying) {
+    if chosen is .None && call.is_none() && best.applies && receiver.kind != .Invalid && !receiver.has_vars() && c.is_ambiguous_property(x, best, search.applying, usage) {
         return .Some(types.INVALID_TYPE)
     }
     if !used.is_visible { c.invisible_function(x.get().expr_base.p, x.get().name, used.getter) }
+    // A member extension writes through the dispatch receiver's projections, e.g. P<out T>.
+    // shortcut: not where its own receiver has the class's T too, which K2 compares with the captured type. Until projected receivers are captured here.
+    let is_written_through = usage == .Write && used.getter.get().type_params.len() == 0 && used.getter.get().ext_setter.is_some() && used.args.len() > 0
+    if is_written_through && !used.getter.get().recv.has({ part => part.kind == .TypeParam }) {
+        return .Some(types.subst_apply_in(used.args, used.getter.get().ret))
+    }
     .Some(c.type_of_property(x, receiver, used))
 }
 
+/// The type of the receiver that has the extension property `x` as a member, if that may be null.
+fn nullable_dispatch(x: syntax.Node) -> Option<types.Type> needs { arena.Memory } {
+    let member = match syntax.node(x) {
+        .Member(member) => member
+        .Ident(name) => name.get().member ?? { return .None }
+        _ => return .None
+    }
+    let t = (member.get().dispatch_this ?? { return .None }).get().expr_base.t
+    if types.may_be_null(t) && !t.is_platform { .Some(t) } else { .None }
+}
+
+/// Whether `x` stands for a name without a written receiver.
+fn is_name_alone(x: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    let receiver = x.get().x ?? { return true }
+    match syntax.node(unchecked(receiver)) {
+        .This(this) => this.get().implicit || this.get().class
+        .Ident(object) => object.get().implicit
+        _ => false
+    }
+}
+
+/// Checks the name `x`, which nothing else has, as an extension property that a receiver which may be null has as a member. That is UNSAFE_CALL.
+/// Before, such a receiver is passed over: in `with(null as S?) { with(r) { x } }`, the `val R.x` of `S` gives way to any other `x` in scope.
+fn CheckerPtr.unsafe_property(c: CheckerPtr, x: syntax.IdentPtr) -> Option<types.Type> needs { arena.Memory } {
+    let outer = c.get().checking.unsafe_name
+    c.update { it => it.checking.unsafe_name = .Some(x.get().name) }
+    let found = c.recv_member(x)
+    if found is .None { found = c.check_receiver_property(x) }
+    c.update { it => it.checking.unsafe_name = outer }
+    found
+}
+
 /// The getters of the extension properties of the name that apply to a value of the type `receiver`, in the first scope that has one, each with the type arguments of its class.
-fn CheckerPtr.extension_getters(c: CheckerPtr, name: arena.Bytes, receiver: types.Type, is_read: bool) -> Vec<(types.FunSymPtr, arena.Table<types.TypeParamSymPtr, types.Arg>)> needs { arena.Memory } {
-    let search = PropertySearch { c: c, receiver: receiver, is_read: is_read }
+fn CheckerPtr.extension_getters(c: CheckerPtr, name: arena.Bytes, receiver: types.Type, usage: ExtensionUse) -> Vec<(types.FunSymPtr, arena.Table<types.TypeParamSymPtr, types.Arg>)> needs { arena.Memory } {
+    let search = PropertySearch { c: c, receiver: receiver, usage: usage }
     search.look_everywhere(name)
     [(property.getter, property.args) for property in search.applying]
 }
@@ -61,7 +125,7 @@ fn CheckerPtr.extension_getters(c: CheckerPtr, name: arena.Bytes, receiver: type
 fn CheckerPtr.may_mean_extension(c: CheckerPtr, name: arena.Bytes, receiver: types.Type) -> bool needs { arena.Memory } { c.enum_with_entry(name).is_none() || c.applies_extension(name, receiver) }
 
 /// Whether an extension property of `receiver` applies to the use of the name alone.
-fn CheckerPtr.applies_extension(c: CheckerPtr, name: arena.Bytes, receiver: types.Type) -> bool needs { arena.Memory } { c.extension_getters(name, receiver, !c.is_being_assigned(name)).len() > 0 }
+fn CheckerPtr.applies_extension(c: CheckerPtr, name: arena.Bytes, receiver: types.Type) -> bool needs { arena.Memory } { c.extension_getters(name, receiver, if c.is_being_assigned(name) { .Write } else { .Read }).len() > 0 }
 
 /// An extension property that a receiver fits.
 @derive(Copy)
@@ -84,8 +148,9 @@ priv struct PropertySearch {
     c: CheckerPtr
     // The type of the value that it's read of.
     receiver: types.Type
-    // Whether it's read there, also by `+=` or `++`, and not only assigned or named by a reference.
-    is_read: bool
+    usage: ExtensionUse
+    // Whether a call invokes its value.
+    invoking: bool = false
     best: Option<ExtensionProperty> = .None
     // Those that apply where the first is found.
     applying: Vec<ExtensionProperty> = []
@@ -94,6 +159,10 @@ priv struct PropertySearch {
     dispatch_receiver: Option<ImplicitRecv> = .None
     // Whether it's a member of the class that the code is in.
     is_of_this: bool = false
+    // Whether the members of a receiver that may be null aren't looked at.
+    passes_nullable: bool = false
+    // Whether one of them comes before those further out, which don't fit what is expected of a reference.
+    takes_nullable: bool = false
 }
 
 /// Whether one that applies is found.
@@ -111,7 +180,8 @@ priv fn PropertySearch.look_everywhere(mut s: PropertySearch, name: arena.Bytes)
     s.look_in_receivers(name, false)
     // Then those declared in the class the code is in, then those of the objects in scope, and imported ones of objects.
     if c.get().state.class is .Some(cls) && !s.is_done() {
-        if s.add(member_ext_props(cls, name), .Some(cls.this())) { s.is_of_this = true }
+        if c.narrowed_this() is .Some(dispatch) && s.look_on(dispatch, cls.this(), name) { s.is_of_this = true }
+        if !s.is_done() && s.add(member_ext_props(cls, name), .Some(cls.this())) { s.is_of_this = true }
         let objects = c.scope_objects()
         for i in 0..objects.len() { s.look_in_object(objects.at(i), name) }
     }
@@ -120,19 +190,30 @@ priv fn PropertySearch.look_everywhere(mut s: PropertySearch, name: arena.Bytes)
     for i in 0..members.len() {
         if members.at(i).owner.get().object { s.look_in_object(members.at(i).owner, members.at(i).name) }
     }
-    if !s.is_done() { let _ = s.add(c.get().imports.extension_properties.get(name), .None) }
-    if !s.is_done() { let _ = s.add(c.get().pkg.extension_getters.get(name), .None) }
-    if !s.is_done() {
-        let packages = c.get().imports.program_packages
-        for i in 0..packages.len() { let _ = s.add(packages.at(i).extension_getters.get(name), .None) }
+    if s.is_done() { return }
+    // Property access compares all overloads at the same import level. For calls keep the existing
+    // groups: explicit imports compete together, while a package contributes its source values first.
+    let _ = s.add(c.get().imports.extension_properties.get(name), .None)
+    if !s.invoking { let _ = s.add(c.get().imports.more_extension_properties.get(name), .None) }
+    if s.is_done() { return }
+    let own = c.get().pkg
+    if !c.renamed_away(own.name, name) {
+        let _ = s.add(own.extension_getters.get(name), .None)
+        if !s.invoking && ext.has_kotlin() { let _ = s.add(ext.pkg_ext_props(own.name, name), .None) }
     }
-    if !ext.has_kotlin() { return }
-    if !s.is_done() { s.look_in_library(c.star_pkgs(), name) }
+    if s.is_done() { return }
+    for package in c.get().imports.program_packages.view() {
+        if !c.renamed_away(package.name, name) { let _ = s.add(package.extension_getters.get(name), .None) }
+    }
+    if s.invoking && s.is_done() || !ext.has_kotlin() { return }
+    s.look_in_library(c.star_pkgs(), name)
     if !s.is_done() { s.look_in_library(ext.default_refs(), name) }
 }
 
 priv fn PropertySearch.look_in_library(mut s: PropertySearch, packages: arena.Row<PkgRefPtr>, name: arena.Bytes) needs { arena.Memory } {
-    for i in 0..packages.len() { let _ = s.add(s.c.get().u.get().library.classes.pkg_ext_props_in(packages.at(i), name), .None) }
+    for package in packages.view() {
+        if !s.c.renamed_away(package.get().name, name) { let _ = s.add(s.c.get().u.get().library.classes.pkg_ext_props_in(package, name), .None) }
+    }
 }
 
 priv fn PropertySearch.look_in_object(mut s: PropertySearch, object: types.ClassSymPtr, name: arena.Bytes) needs { arena.Memory } {
@@ -148,14 +229,48 @@ priv fn PropertySearch.look_in_receivers(mut s: PropertySearch, name: arena.Byte
         let receiver = c.get().state.receivers.at(i)
         i -= 1
         if receiver.outer != is_outer { continue }
-        for typ in c.types_of_receiver(receiver) {
-            let class = c.class_of_type(typ)
-            if s.is_done() { continue }
-            let class = class ?? { continue }
-            if !c.may_have_member_exts(class) { continue }
-            if s.add(member_ext_props(class, name), .Some(typ)) { s.dispatch_receiver = .Some(receiver) }
+        let narrowed = c.get().state.r#scope.narrowed(receiver.sym)
+        // A cast to a subclass also proves the dispatch receiver non-null in its original scope.
+        let own = receiver.sym.get().type
+        if !types.may_be_null(narrowed) { own = own.non_null() }
+        if s.look_on(narrowed, own, name) { s.dispatch_receiver = .Some(receiver) }
+        if !s.is_done() && !types.Type.same(own, narrowed) && s.look_on(own, own, name) { s.dispatch_receiver = .Some(receiver) }
+    }
+}
+
+/// The members of one smart cast form a single scope. Merge equivalent signatures before testing the accessor:
+/// a hidden setter of the chosen declaration cannot expose a duplicate from a different bound.
+priv fn PropertySearch.look_on(mut s: PropertySearch, t: types.Type, own: types.Type, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let c = s.c
+    let getters = arena.Row<types.FunSymPtr> {}
+    let found = false
+    for typ in bounds_or_self(t).view() {
+        // The receiver's own scope is searched separately if none of its smart casts applies.
+        if t.is_intersection() && types.Type.same(typ, own) { continue }
+        let class = c.class_of_type(typ) ?? { continue }
+        if !c.may_have_member_exts(class) { continue }
+        let group = member_ext_props(class, name)
+        if !t.is_intersection() {
+            if s.add(group, .Some(typ)) { found = true }
+            if s.is_done() { break }
+            continue
+        }
+        for g in group.view() {
+            let same = false
+            for i in 0..getters.len() {
+                let f = getters.at(i)
+                if f != g && (f.get().owner == g.get().owner || !c.same_params(t, f, g)) { continue }
+                same = true
+                if f == g { break }
+                let a = types.subst_apply(c.member_subst(t, f.get().owner), f.get().ret)
+                let b = types.subst_apply(c.member_subst(t, g.get().owner), g.get().ret)
+                if f.get().ext_setter.is_none() && g.get().ext_setter.is_some() || c.subtype(b, a) && !c.subtype(a, b) { getters.set(i, g) }
+                break
+            }
+            if !same { getters.push(g) }
         }
     }
+    if t.is_intersection() { s.add(getters, .Some(t)) } else { found }
 }
 
 /// Adds the properties of a scope with these getters that the receiver fits, and returns whether the best one is among them. `within` is the
@@ -165,18 +280,25 @@ priv fn PropertySearch.add(mut s: PropertySearch, getters: arena.Row<types.FunSy
     let is_first = s.best is .None
     let has_best = false
     let class: Option<types.ClassSymPtr> = if within is .Some(typ) { c.class_of_type(typ) } else { .None }
+    // Keep a nullable dispatch receiver for the unsafe-call error only if no outer candidate applies.
+    let nullable = within is .Some(t) && types.may_be_null(t) && !t.is_platform
+    if nullable && s.passes_nullable { return false }
     // The members so far that the receiver fits, also those that don't apply.
     let members: Vec<ExtensionProperty> = []
     let hidden: Vec<types.FunSymPtr> = []
     for i in 0..getters.len() {
         let getter = getters.at(i)
         // One deprecated with level HIDDEN is unresolved.
-        if is_extension_hidden(getter, s.is_read) {
+        // shortcut: a call also finds one of a library whose getter alone is hidden if it has a level itself, which `invoked_property` refuses beside another. Until #1354.
+        if is_extension_hidden(getter, if s.invoking && getter.get().decl.is_none() { .Reference } else { s.usage }) {
             hidden.push(getter)
             continue
         }
         // One that it overrides isn't found either.
-        if within.is_some() && hidden.any({ f => c.overrides_getter(f, getter) }) { continue }
+        let assignment = s.usage == .Write
+        if within is .Some(t) && hidden.any({ f =>
+            c.overrides_getter(f, getter) || assignment && f.get().ext_setter.is_some() && getter.get().ext_setter.is_none() && !not_inherited(f, class) && c.same_params(t, f, getter)
+        }) { continue }
         let args = if within is .Some(typ) { c.member_subst(typ, getter.get().owner) } else { arena.Table<types.TypeParamSymPtr, types.Arg> {} }
         let property = ExtensionProperty { getter: getter, args: args, is_visible: false, applies: false }
         // Nor is the type of one that doesn't fit or apply inferred, which may be in progress. `{ 8 }.p` of `(() -> String).p`: none applicable.
@@ -186,9 +308,10 @@ priv fn PropertySearch.add(mut s: PropertySearch, getters: arena.Row<types.FunSy
             if c.is_same_as_one(property, members) { continue }
             members.push(property)
         }
-        property.applies = property.is_visible && c.contexts_are_clear(getter, args)
+        property.applies = (!nullable || s.takes_nullable) && property.is_visible && c.contexts_are_clear(getter, args)
             && (getter.get().type_params.len() == 0 || s.receiver.has_vars() || c.recv_more_specific(s.receiver.flex(), arena.Row<types.TypeParamSymPtr> {}, property.receiver(), getter.get().type_params))
         if property.applies {
+            if within.is_none() && getter.get().decl.is_none() && s.applying.any({ other => c.is_source_of(other.getter, getter) }) { continue }
             ensure_fun(getter)
             s.applying.push(property)
         }
@@ -205,6 +328,14 @@ priv fn PropertySearch.add(mut s: PropertySearch, getters: arena.Row<types.FunSy
         has_best = true
     }
     has_best
+}
+
+/// A source extension replaces a compiled copy in its package. Check the declared name:
+/// imports can give two different properties the same alias, and @JvmName can rename a getter.
+priv fn CheckerPtr.is_source_of(c: CheckerPtr, f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let p = f.get().ext_prop ?? { return false }
+    if f.get().owner.is_some() || !c.same_params(types.INVALID_TYPE, f, g) { return false }
+    c.get().u.get().library.classes.pkg_ext_props(p.get().pkg, p.get().name).any_match({ getter => getter == g })
 }
 
 /// Whether `f`, the getter of a member, overrides the getter `g` of another one of the name. The class of `f` decides: in it, a `val T.p` is another property than an inherited `val String.p`, also where `T` is `String`.
@@ -253,9 +384,13 @@ pub fn CheckerPtr.recv_more_specific(c: CheckerPtr, typ: types.Type, params: are
 
 /// Reports a use as ambiguous where the property that it takes is no more specific than another that applies: `{ TODO() }.p` of
 /// `(() -> String).p` and `(() -> Unit).p`, or two that differ only in their context parameters.
-priv fn CheckerPtr.is_ambiguous_property(c: CheckerPtr, x: syntax.MemberPtr, best: ExtensionProperty, applying: [ExtensionProperty]) -> bool needs { arena.Memory } {
+priv fn CheckerPtr.is_ambiguous_property(c: CheckerPtr, x: syntax.MemberPtr, best: ExtensionProperty, applying: [ExtensionProperty], usage: ExtensionUse) -> bool needs { arena.Memory } {
     for other in applying {
-        if other.getter == best.getter || c.is_more_specific_property(best, other) { continue }
+        if other.getter == best.getter { continue }
+        // References don't break ties by preferring a non-generic property.
+        if usage == .Reference {
+            if c.takes_receiver_of(best, other) && !c.takes_receiver_of(other, best) { continue }
+        } else if c.is_more_specific_property(best, other) { continue }
         c.report(x.get().expr_base.p, "OVERLOAD_RESOLUTION_AMBIGUITY", "overload resolution ambiguity: ${x.get().name.to_str()}")
         return true
     }
@@ -307,12 +442,16 @@ priv fn CheckerPtr.invoked_property(c: CheckerPtr, x: syntax.MemberPtr, receiver
         let value = types.subst_apply(property.args, property.getter.get().ret)
         for other in invokable {
             if c.same_type(value, types.subst_apply(other.args, other.getter.get().ret)) {
+                // Whichever a call takes of hidden ones is an error.
+                if !applying.any({ one => !is_extension_hidden(one.getter, .Read) }) { return .Some(property) }
                 c.unsupported(x.get().expr_base.p, "invoked extension property", "invoking one of several extension properties with values of one type is not supported")
                 return .Some(property)
             }
         }
         invokable.push(property)
     }
+    // None takes the arguments. Of a library's, K2 names the one that is declared last, or the first if the receiver isn't written. Only whether its getter is hidden tells them apart.
+    if invokable.len() == 0 && applying.any({ one => is_extension_hidden(one.getter, .Read) }) { return .Some(applying[if is_name_alone(x) { 0 } else { applying.len() - 1 }]) }
     for i in 0..invokable.len() {
         let is_best = true
         for j in 0..invokable.len() {

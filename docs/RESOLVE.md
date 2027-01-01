@@ -61,8 +61,8 @@ and the context arguments that are chosen, and whether its system has a contradi
 | `TypeVariablesInExplicitReceivers` | Everything, from a fact. | Nothing. |
 | `InferThrowableTypeParameterToUpperBound` | Kotlin 2.5.0 has its language feature off. | Nothing. |
 | `ConstraintSystemForks`, `CheckLambdaAgainstTypeVariableContradiction` | Neither is asked for a system with a contradiction. | `Question.Stage`: the whole check of K2. The first reports the errors that the forks of the system give. The second reports an `ArgumentTypeMismatch` for a lambda whose type variable no function type fits. |
-| `CreateFreshTypeVariableSubstitutorStage` | Nothing yet. | `Question.Stage`: K2 makes the type variables of the candidate with their bounds and the type arguments of the call. It gives `InapplicableCandidate` or an `InferenceError` for each error of the system, and yields. |
-| `CollectTypeVariableUsagesInfo` | Nothing. | `Question.Stage`: K2 notes where each type variable is used. It reports nothing. |
+| `CreateFreshTypeVariableSubstitutorStage` | It isn't asked for a declaration without type parameters: the candidate then has the empty substitutor and no fresh variable. | `Question.Stage`: K2 makes the type variables of the candidate with their bounds and the type arguments of the call. It gives `InapplicableCandidate` or an `InferenceError` for each error of the system, and yields. |
+| `CollectTypeVariableUsagesInfo` | It isn't asked for a declaration without type parameters, which has no fresh variable. | `Question.Stage`: K2 notes where each type variable is used. It reports nothing. |
 | `CheckShadowedImplicits` | For an implicit dispatch receiver, the chosen extension receiver if it is implicit, and each context argument: the implicit values of the place that can be used, from the first one of the declaration that has the checked value. `DslScopeViolation` if another one of them has a DSL marker of the checked value. For the two receivers also `ReceiverShadowedByContextParameter` if a context parameter among them fits. It reports and never yields. | The DSL markers of each implicit value, as the fact `ImplicitValue.dsl_markers`: K2's `getDslMarkersOfImplicitValue`. `Question.ReceiverShadowedByContextParameter`, for one receiver and one context parameter: K2's `isSubtypeConstraintCompatible` of the type of the context parameter and K2's `starProjectedReceiverType` of the candidate. |
 | `EagerResolveOfCallableReferences`, `EagerResolveOfCollectionLiteral`, `EagerResolveOfContextSensitiveSimpleName` | Nothing yet. | `Question.Stage`: K2 resolves the postponed arguments of that kind. A reference that can't be resolved gives `UnsuccessfulCallableReferenceArgument` and a yield. |
 | `CheckIncompatibleTypeVariableUpperBounds` | Nothing. | `Question.Stage`: K2 gives `InferredEmptyIntersectionDiagnostic` and a yield for a type variable whose upper bounds have nothing in common. |
@@ -99,12 +99,11 @@ each of these kinds of call, and no way to run it from outside:
 
 They come with the constructors, in step 5 of the issue.
 
-Two guards of K2 that read no type still stay with the caller, in the checks that the
-table above marks with "nothing yet". `CreateFreshTypeVariableSubstitutorStage` and
-`CollectTypeVariableUsagesInfo` return at once for a declaration without type parameters.
-The three eager resolves and `CheckLambdaAgainstTypeVariableContradiction` return at once
-for a candidate without postponed atoms, which K2 only makes from the arguments of a call.
-The caller is still asked in both cases, and answers with nothing.
+One guard of K2 that reads no type still stays with the caller, in the checks that the
+table above marks with "nothing yet". The three eager resolves and
+`CheckLambdaAgainstTypeVariableContradiction` return at once for a candidate without
+postponed atoms, which K2 only makes from the arguments of a call. The caller is still
+asked then, and answers with nothing.
 
 ## Which K2 file each part follows
 

@@ -236,7 +236,9 @@ gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to ea
 it again for the name as a value: the same call with the kind `VariableAccess`, for which
 `call_kind()` says so. What that finds are K2's expected candidates. Then the outcome
 follows. The caller reads `resolved()`: the `ResolutionResult` of the first search, the
-reference, and the expected candidates.
+reference, and the expected candidates. While a question is open it reads `candidate()`,
+`stops_on_first_error()` and `best_candidates()` of the search that runs, as of a
+`CallResolver`.
 
 ### The outcome
 

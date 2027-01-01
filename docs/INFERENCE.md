@@ -155,21 +155,31 @@ are left to them:
   explicit type arguments, with a function-typed argument, with a candidate that needs a context or
   carries `@LowPriorityInOverloadResolution`, or where several candidates remain equally specific.
   The right side of a number's operator is solved with the choice of its overload in
-  [operands.blood](../compiler/check/operands.blood), except inside a builder or when its inferred
-  type cannot be converted back or matched to an operator overload
+  [operands.blood](../compiler/check/operands.blood), except inside a builder when it ends in an
+  open call, lambda or reference, or when its inferred type cannot be converted back or matched to
+  an operator overload
+- branching expressions (`if`, `when`, `try` and `?:`) with an expected type when a branch ends in a
+  generic call, lambda, callable reference or collection literal, such as
+  `fun g(m: Map<String, List<Int>>, k: String): List<Int> = m[k] ?: emptyList()`. Generic calls that
+  end a branch or a lambda checked by the old rules, or that are arguments of a skipped overloaded
+  call, stay with the old rules too
+- generic calls that a property is delegated to, such as `var n by remember { state(0) }`
+- reads of generic extension properties, such as `list.lastIndex`
 - calls whose open result carries a hint for an integer literal or a `Long` from the code around them,
   and calls whose lambda ends in branches and chooses an overload for a `Long`, as in
-  `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long`
-  as a hint
+  `two(if (x > 4) x else continue, maybe?.let { if (c) it else log(1) } ?: 0)`. The old rules check
+  that lambda with the `Long` as a hint
+- an elvis inside a generic call when its right side is a name that only the left side's type
+  explains, as in `println(id(color() ?: RED))` with `-Xcontext-sensitive-resolution`
 - calls with a callable reference whose name the checker can't list everything for, as a static
   method of a Java class with type arguments on its left ([refshape.blood](../compiler/check/refshape.blood)),
   or whose inferred target cannot be checked as an object of the expected type
-- calls with a lambda that is for a subtype of a function type or a functional interface with a
-  composable method, that gives a collection literal with `return@label` or in a branch, or that
-  returns a lambda with `return@label`; calls with a lambda whose body was already checked with
-  different parameter types or closed labeled returns, whose parameter or expected type the checker
-  cannot read back from the inference, whose first body check reported an error, or whose parameter
-  has no type variables of its own so the call does not pass the lambda to the inference
+- calls with a lambda for a `@NoInfer` type, a subtype of a function type or a functional interface
+  with a composable method. The same holds for a lambda that gives a collection literal with
+  `return@label` or in a branch, or returns another lambda with `return@label`. A lambda also stays
+  with the old rules if its body was already checked with different parameter types or closed labeled
+  returns, if its parameter or expected type cannot be read back, if its first body check reported an
+  error, or if its parameter has no type variables of its own
 - calls with a value that turns into a functional interface or a suspend function, or may for one
   of several overloads
 - calls with a non-generic parameter whose already-checked argument does not yet fit it before the

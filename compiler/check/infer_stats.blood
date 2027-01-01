@@ -10,6 +10,7 @@ fn infer_stats_on() -> bool needs { arena.Memory } { !check.INFER_STATS.get().is
 struct InferStats {
     failed: arena.Table<syntax.Node, arena.Bytes>
     solved: arena.Table<syntax.Node, bool>
+    in_run: arena.Table<syntax.Node, bool>
     trials: u32 = 0
     lost_why: arena.Bytes = arena.Bytes {}
 }
@@ -17,7 +18,7 @@ struct InferStats {
 fn CheckerPtr.infer_stats(c: CheckerPtr) -> arena.Ref<InferStats> needs { arena.Memory } {
     let notes = c.call_notes()
     arena.Ref.of_handle<InferStats>(notes.get().stats) ?? {
-        let made = arena.Ref.new(InferStats { failed: arena.Table.new(), solved: arena.Table.new() })
+        let made = arena.Ref.new(InferStats { failed: arena.Table.new(), solved: arena.Table.new(), in_run: arena.Table.new() })
         notes.update({ mut n => n.stats = made.handle() })
         made
     }
@@ -34,7 +35,11 @@ fn CheckerPtr.note_fallback(c: CheckerPtr, x: syntax.Node, why: str) needs { are
     let stats = c.infer_stats().get()
     stats.solved.remove(node)
     stats.failed.set(node, arena.Bytes.of(why))
+    if c.get().builders.shared.is_some() && c.get().builders.runs.len() > 0 { stats.in_run.set(node, true) }
 }
+
+/// Notes `why` for `x` only if `x` has no fallback reason yet, removing any earlier solved mark.
+fn CheckerPtr.note_older(c: CheckerPtr, x: syntax.Node, why: str) needs { arena.Memory } { if c.stats_active() && c.infer_stats().get().failed.find(check.uncheck(x)).is_none() { c.note_fallback(x, why) } }
 
 /// Marks `x` solved and removes any earlier fallback for it.
 fn CheckerPtr.note_solved(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
@@ -43,16 +48,17 @@ fn CheckerPtr.note_solved(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } 
     let stats = c.infer_stats().get()
     stats.failed.remove(node)
     stats.solved.set(node, true)
+    if c.get().builders.shared.is_some() && c.get().builders.runs.len() > 0 { stats.in_run.set(node, true) }
 }
 
 /// Marks a call `x` solved, keeping an earlier overload-choice fallback on `x` because the older rules chose its candidate.
-fn CheckerPtr.note_call_solved(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
-    if !c.stats_active() { return }
-    let node = check.uncheck(x)
+fn CheckerPtr.note_call_solved(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } { if !(c.stats_active() && c.infer_stats().get().failed.find(check.uncheck(x)) is .Some(prev) && prev.to_str().starts_with("overload")) { c.note_solved(x) } }
+
+/// Drops stats recorded inside a lost builder run so synthetic nodes (such as operator calls) don't linger beside the second check.
+fn CheckerPtr.clear_run_stats(c: CheckerPtr, lost: bool) needs { arena.Memory } {
     let stats = c.infer_stats().get()
-    if stats.failed.find(node) is .Some(prev) && prev.to_str().starts_with("overload") { return }
-    stats.failed.remove(node)
-    stats.solved.set(node, true)
+    if lost { let walk = stats.in_run.walk(); while walk.next() is .Some((n, _)) { stats.solved.remove(n); stats.failed.remove(n) } }
+    c.infer_stats().update({ mut s => s.in_run = arena.Table.new() })
 }
 
 /// Removes an inner deferred branch from `failed` once an enclosing call or tree solved it.
@@ -63,9 +69,7 @@ fn CheckerPtr.clear_fallback(c: CheckerPtr, x: syntax.Node) needs { arena.Memory
     if failed.find(node) is .Some(prev) && prev.to_str().starts_with("branch ") { failed.remove(node) }
 }
 
-fn CheckerPtr.clear_parts(c: CheckerPtr, parts: [BranchPart]) needs { arena.Memory } {
-    for part in parts { c.clear_fallback(part.tree()) }
-}
+fn CheckerPtr.clear_parts(c: CheckerPtr, parts: [BranchPart]) needs { arena.Memory } { for part in parts { c.clear_fallback(part.tree()) } }
 
 fn CheckerPtr.note_lost_reason(c: CheckerPtr, why: str) needs { arena.Memory } {
     let short = if why.starts_with("a call that the inference didn't take") { "a call that the inference didn't take" }
@@ -75,10 +79,7 @@ fn CheckerPtr.note_lost_reason(c: CheckerPtr, why: str) needs { arena.Memory } {
     c.infer_stats().update({ mut s => s.lost_why = arena.Bytes.of(short) })
 }
 
-fn CheckerPtr.note_builder_lost(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } {
-    let why = c.infer_stats().get().lost_why.to_str()
-    c.note_fallback(x, if why.is_empty() { "builder lost" } else { "builder lost: $why" })
-}
+fn CheckerPtr.note_builder_lost(c: CheckerPtr, x: syntax.Node) needs { arena.Memory } { let why = c.infer_stats().get().lost_why.to_str(); c.note_fallback(x, if why.is_empty() { "builder lost" } else { "builder lost: $why" }) }
 
 /// Deduplicated comma-separated fault kinds for `$KC_INFER_STATS`.
 fn fault_kinds(faults: [infer.Fault]) -> str {
@@ -130,7 +131,7 @@ priv fn has_literal_arg(x: syntax.Node) -> bool needs { arena.Memory } {
 priv fn has_open_arg(x: syntax.Node) -> bool needs { arena.Memory } {
     let node = check.uncheck(x)
     match syntax.node(node) {
-        .Call(call) => call.get().cl || call.get().literal || call.type_arguments().len() == 0 && (call.get().ctor is .Some(k) && k.get().type_params.len() > 0 || call.get().sym is .Some(s) && s.get().type_params.len() > 0 && s.get().ret.has_params() || call.get().args.any_match({ a => has_open_arg(a) }))
+        .Call(call) => call.get().cl || call.get().literal || infers_result(call) || call.type_arguments().len() == 0 && call.get().args.any_match({ a => has_open_arg(a) })
         .Lambda(_) | .CallableRef(_) => true
         _ => operands_of(node).any({ op => has_open_arg(op) })
     }

@@ -28,7 +28,8 @@ struct FoundAt {
     level: u64
     /// Whether it is a member of the type that this receiver had before a smart cast, which the level lists apart
     is_before_cast: bool = false
-    /// Whether it is a member of the type after the cast too, with the same types, and K2's scopes tell if it is a second candidate there
+    /// Whether it is a member of a class with type parameters that both types of the cast have above them. K2's scopes tell whether it is
+    /// one candidate there or two, and with which types, and the levels don't.
     is_on_both: bool = false
     /// The level of the receiver that it extends, 0 for the one that is written before the name. None if it extends nothing, or if an
     /// implicit receiver is meant and the levels don't say which: then it is the innermost that it fits.
@@ -402,27 +403,24 @@ priv fn FitCall.listed_as(call: FitCall, f: types.FunSymPtr, identity: str, foun
 /// Where the function `f` of the level `i` is found, until the search says it: an extension is for the receiver before the name, and a
 /// member is taken on the type of its receiver that K2 takes it on (`MemberScopeTowerLevel.processMembers` in `TowerLevels.kt`), which is
 /// the type before a smart cast if that has it, unless it can be null and the type after has it too: then only the one of the type
-/// after can be called. That holds for a member that is one symbol in the scopes of both types. A member of a class with type
-/// parameters is a symbol of its own for each type (`FirClassSubstitutionScope.kt`), so K2 has a candidate on each if the type arguments
-/// of its class differ: the `put` of an `A<String>` that is found to be an `A<Any>`.
-// shortcut: with the same type arguments on both types K2 has it once if the type after keeps the scope of the type before, as an
-// `A<Int>` that is found to be an `I`, and twice if it is a class with a scope of its own, as a `C : A<Int>`. The levels don't tell
-// that, so it is judged once and marked, and `most_specific` leaves the choice open, list it by K2's scopes when such a call counts
-priv fn FitCall.taken_at(call: FitCall, c: CheckerPtr, i: u64, f: types.FunSymPtr, identity: str) -> Vec<FoundAt> needs { arena.Memory } {
+/// after can be called. That holds for a member that is one symbol in the scopes of both types.
+// shortcut: a member of a class with type parameters is a symbol of its own in each scope that K2 makes for a type
+// (`FirClassSubstitutionScope.kt`). Whether both types of the cast share a scope, and so whether K2 has one candidate or two and
+// with which type arguments, the levels don't tell. So such a member is marked wherever its class is above both types, and `fits`
+// answers that it is unknown, list it by K2's scopes when such a call counts
+priv fn FitCall.taken_at(call: FitCall, c: CheckerPtr, i: u64, f: types.FunSymPtr, identity: str) -> FoundAt needs { arena.Memory } {
     let extends: Option<u64> = if call.receiver.is_some() { .Some(0) } else { .None }
-    let .Some(cast) = call.levels[i].smart_cast else { return [FoundAt { level: i, extends }] }
+    let .Some(cast) = call.levels[i].smart_cast else { return FoundAt { level: i, extends } }
     let is_before = call.levels[i].before.any({ listed => logged_identity(listed.f) == identity })
     let is_after = call.levels[i].callables.any({ listed => logged_identity(listed.f) == identity })
+    let is_on_both = false
+    if f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 {
+        let is_above_both = c.as_super(call.levels[i].type_before, .Some(owner)).is_some() && c.as_super(call.levels[i].t, .Some(owner)).is_some()
+        is_on_both = is_before && is_after || is_above_both
+    }
     // Departs from the hook's `SmartCast.original_can_be_null`, which takes a type parameter whose bound can be null for one that can't.
     let can_be_null = types.may_be_null(call.levels[i].type_before) || cast.is_nullable_nothing
-    if is_before && is_after && !can_be_null && f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 {
-        let (before, after) = (c.as_super(call.levels[i].type_before, .Some(owner)), c.as_super(call.levels[i].t, .Some(owner)))
-        if before is .Some(one) && after is .Some(other) && c.subtype(one, other) && c.subtype(other, one) {
-            return [FoundAt { level: i, is_before_cast: true, is_on_both: true, extends }]
-        }
-        return [FoundAt { level: i, is_before_cast: true, extends }, FoundAt { level: i, extends }]
-    }
-    [FoundAt { level: i, is_before_cast: is_before && !(is_after && can_be_null), extends }]
+    FoundAt { level: i, is_before_cast: is_before && !(is_after && can_be_null), is_on_both, extends }
 }
 
 /// The type of the receiver that the function `f` of the declaration `identity`, found at `found`, is a member of: the object that an
@@ -439,8 +437,16 @@ priv fn FitCall.member_of(call: FitCall, f: types.FunSymPtr, identity: str, foun
 /// declaration, as `logged_identity` tells it: the level's own copy for the type is judged, and the old choice with the arguments as the
 /// old rules mapped them. An extension is judged for the receiver that `found.extends` names. Without one it is the innermost implicit
 /// receiver that it fits: K2 asks a scope for its extensions once for each of them.
-// shortcut: context parameters and `@NoInfer` have no place in `infer`, so a function with one is unknown, judge them when it has
 fn FitCall.fits(mut call: FitCall, c: CheckerPtr, f: types.FunSymPtr, found: FoundAt) -> Judged needs { arena.Memory } {
+    let judged = call.fits_as_found(c, f, found)
+    // A member that `taken_at` marks has no `yes` and no `no`. What else makes it unknown keeps its reason.
+    if found.is_on_both && judged.fit != .Unknown { return unknown_fit("cast-scope") }
+    judged
+}
+
+/// `fits` for a function that is one candidate where `found` says.
+// shortcut: context parameters and `@NoInfer` have no place in `infer`, so a function with one is unknown, judge them when it has
+priv fn FitCall.fits_as_found(mut call: FitCall, c: CheckerPtr, f: types.FunSymPtr, found: FoundAt) -> Judged needs { arena.Memory } {
     if !call.unknown.is_empty() { return unknown_fit(call.unknown) }
     if found.level >= call.levels.len() || found.extends is .Some(i) && i >= call.levels.len() { return unknown_fit("level") }
     let identity = logged_identity(f)
@@ -698,7 +704,6 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
     call.undecided = ""
     let candidates: Vec<infer.Candidate> = []
     let kept: Vec<u64> = []
-    let bounded: Vec<types.FunSymPtr> = []
     // The solver as it is before a function whose type parameters have bounds for one receiver is declared, to forget those again.
     let may_be_bounded = functions.any({ f => f.get().owner.is_some() && f.get().type_params.any_match({ p => p.get().bounds.any_match({ bound => bound.has({ part => part.is_param() }) }) }) })
     let before: Vec<infer.Solver> = if may_be_bounded { [call.v.clone()] } else { [] }
@@ -706,7 +711,7 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
     // K2 gives a function with `@LowPriorityInOverloadResolution` a lower applicability, so it loses to every other one that fits.
     let has_others = false
     for f in functions { if !f.get().low_priority { has_others = true } }
-    let (is_before_cast, is_after_cast, is_converted, is_on_both) = (false, false, false, false)
+    let (is_before_cast, is_after_cast, is_converted) = (false, false, false)
     for i in 0..functions.len() {
         let identity = logged_identity(functions[i])
         let f = call.listed_as(functions[i], identity, found[i])
@@ -714,16 +719,10 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
         let mapped: Option<Option<arena.Row<i64>>> = if call.chosen == .Some(f) { .Some(call.x.get().arg_map) } else { map_args(f, call.x) }
         let .Some(places) = mapped else { continue }
         let this = call.member_of(functions[i], identity, found[i])
-        if is_bounded_by_receiver(f, this) {
-            // Its type parameters have bounds for one receiver, and `infer` has one declaration of each.
-            if bounded.contains(f) { call.undecided = "member-bounds" }
-            bounded.push(f)
-        }
         candidates.push(c.fit_candidate(mut call, f, this, places, extended, mut reason))
         kept.push(i)
         if call.levels[found[i].level].smart_cast.is_some() {
             if found[i].is_before_cast { is_before_cast = true } else { is_after_cast = true }
-            if found[i].is_on_both { is_on_both = true }
             if c.converts_lambda(call, f, this, places) { is_converted = true }
         }
     }
@@ -731,8 +730,6 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
     // cast, and only then compares the functional interfaces themselves (`ConeOverloadConflictResolver.kt`). `choose` compares the
     // interfaces at once, so the choice between both sides of a cast is unknown if a lambda is converted, ask `infer` when it has that order
     if is_before_cast && is_after_cast && is_converted { call.undecided = "converted-lambda" }
-    // A member that K2 may have on the type after the cast too is there one of those that a tie prefers (see `taken_at`).
-    if is_on_both && kept.len() > 1 { call.undecided = "cast-scope" }
     // shortcut: K2 compares the functions as they are declared. Here each has the types that are written beside a `_` in place of its
     // type parameters, which makes a `B : Num` and a `B : Any` the same, so the choice between several is unknown then, give `choose`
     // a written argument that is left open when such a call counts
@@ -814,11 +811,9 @@ fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [Logg
     let is_found = false
     for i in homes {
         if homes.len() < 2 || is_found { continue }
-        for place in call.taken_at(c, i, old, chosen) {
-            if !is_found && call.fits(c, old, place).fit == .Yes {
-                home = i
-                is_found = true
-            }
+        if call.fits(c, old, call.taken_at(c, i, old, chosen)).fit == .Yes {
+            home = i
+            is_found = true
         }
     }
     let fitting: Vec<types.FunSymPtr> = []
@@ -837,36 +832,28 @@ fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [Logg
             if seen.contains(identity) { continue }
             seen.push(identity.clone())
             let is_old = i == home && identity == chosen
-            // A member that K2 has on both types of a smart cast is judged on each, and counts once.
-            let (is_judged, is_fitting, is_unknown) = (false, false, false)
-            for place in call.taken_at(c, i, listed.f, identity) {
-                let judged = call.fits(c, listed.f, place)
-                if judged.is_unmapped && !is_judged { unmapped += 1 }
-                if judged.fit == .Unknown {
-                    if !is_unknown { unknown += 1 }
-                    is_unknown = true
-                    if is_old || reason.is_empty() { reason = judged.reason.clone() }
-                    if i == home { is_level_unknown = true }
-                }
-                // The old choice is the one of them that fits.
-                if is_old && (!is_judged || judged.fit == .Yes || old_fit == .No) { old_fit = judged.fit }
-                is_judged = true
-                if judged.fit != .Yes { continue }
-                is_fitting = true
-                if i < home { continue }
-                if !fitting.is_empty() && !same_receiver(extended, judged.extended) { is_mixed = true }
-                extended = judged.extended
-                fitting.push(listed.f)
-                found.push(place)
-                signatures.push(logged_function(listed.f))
-                identities.push(identity.clone())
+            let place = call.taken_at(c, i, listed.f, identity)
+            let judged = call.fits(c, listed.f, place)
+            if judged.is_unmapped { unmapped += 1 }
+            if judged.fit == .Unknown {
+                unknown += 1
+                if is_old || reason.is_empty() { reason = judged.reason.clone() }
+                if i == home { is_level_unknown = true }
             }
+            if is_old { old_fit = judged.fit }
             if i < home {
                 nearer += 1
-                if is_fitting { nearer_fitting += 1 }
-            } else {
-                in_level += 1
+                if judged.fit == .Yes { nearer_fitting += 1 }
+                continue
             }
+            in_level += 1
+            if judged.fit != .Yes { continue }
+            if !fitting.is_empty() && !same_receiver(extended, judged.extended) { is_mixed = true }
+            extended = judged.extended
+            fitting.push(listed.f)
+            found.push(place)
+            signatures.push(logged_function(listed.f))
+            identities.push(identity.clone())
         }
     }
     let specific = "unknown"

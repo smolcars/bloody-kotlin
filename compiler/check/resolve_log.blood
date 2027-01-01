@@ -46,6 +46,8 @@ fn CheckerPtr.note_call_place(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Me
         if functions.len() > 0 || variable.is_some() { locals.push(LocalNames { functions, variable }) }
         scope = scope.parent()
     }
+    // shortcut: `name_levels` reads the classes around the call, which can load a supertype of a library before the old rules do, take
+    // them from what is loaded when the outputs with and without the log differ
     let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, locals, around: arena.Row.of<NameLevel>(c.name_levels()) })
     let lock = check.RESOLVE_LOG_MU
     lock.lock()
@@ -53,7 +55,14 @@ fn CheckerPtr.note_call_place(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Me
     check.RESOLVE_LOG_PLACES.get().set(x, place.handle())
 }
 
-/// One level of the tower for a name: what kind of scope it is and the callables of the name that it has, each as `logged_signature` writes it.
+/// A function of a level, and the object or class that an import of its name takes it from.
+@derive(Copy)
+struct Listed {
+    f: types.FunSymPtr
+    from: Option<types.ClassSymPtr> = .None
+}
+
+/// One level of the tower for a name: what kind of scope it is and the callables of the name that it has.
 struct LoggedLevel {
     /// `receiver`, `local`, `implicit`, `object`, `static`, `import`, `package`, `star` or `default`
     kind: str
@@ -61,13 +70,33 @@ struct LoggedLevel {
     of: str
     /// ` partial` if the level may have more than is listed, ` raw` if it lists what the classes declare and not what the old rules saw
     lacks: str
-    callables: Vec<str>
+    callables: Vec<Listed>
+    /// A local variable of the name, as the line has it
+    variable: str = ""
+    /// The type of the receiver of a `receiver`, `implicit` or `object` level
+    t: types.Type = types.Type {}
+    /// The class of a `static` level
+    class: Option<types.ClassSymPtr> = .None
 }
+
+/// The callables of a level as the line has them, each as `logged_signature` writes it and once.
+fn LoggedLevel.signatures(level: LoggedLevel) -> Vec<str> needs { arena.Memory } {
+    let signatures: Vec<str> = []
+    for listed in level.callables {
+        let signature = logged_signature(listed.f)
+        if !signatures.contains(signature) { signatures.push(signature) }
+    }
+    if !level.variable.is_empty() { signatures.push(level.variable.clone()) }
+    signatures
+}
+
+priv fn listed(functions: arena.Row<types.FunSymPtr>) -> Vec<Listed> needs { arena.Memory } { [Listed { f } for f in functions.view()] }
 
 /// Writes a line for each call in the code of the file to `$KC_RESOLVE_LOG`, when the file is checked. The columns are separated by tabs:
 /// `call`, the file, the line, the column, the form, the name, what the old rules chose (`none` if nothing), where that was declared, whether
 /// a level has it (`yes`, `no`, or `-` if the form has no levels), the kind of the first level that has it, and the levels from the nearest,
-/// separated by ` | `. A level is its kind, what it is of and what it lacks, then `: ` and its callables, separated by ` ;; `.
+/// separated by ` | `. A level is its kind, what it is of and what it lacks, then `: ` and its callables, separated by ` ;; `. Four columns
+/// follow for what `compiler/resolve` finds, as `Driven` has them.
 pub fn CheckerPtr.flush_resolve_log(c: CheckerPtr) needs { arena.Memory } {
     let out = std.bytes.Bytes.new()
     let seen = arena.Table.new<syntax.CallPtr, bool>()
@@ -101,18 +130,20 @@ priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes
         else if call.builtin != .None { ("builtin:${call.builtin.index()}", "builtin") }
         else { ("none", "-") }
     let levels: Vec<LoggedLevel> = []
+    let driven = Driven {}
     if place is .Some(p) && (form == "name" || form == "member" || form == "safe") {
         if receiver is .Some(r) {
             let t = syntax.node(r).type()
             let (members, lacks) = c.logged_members(t, p.name)
-            levels.push(LoggedLevel { kind: "receiver", of: t.string().to_str(), lacks, callables: signatures_of(members) })
+            levels.push(LoggedLevel { kind: "receiver", of: t.string().to_str(), lacks, callables: listed(members), t })
         }
         c.add_levels_around(p, mut levels)
+        driven = c.drive_resolve(p.name, levels, chosen, call.sym)
     }
     let has = if levels.is_empty() || chosen == "none" { "-" } else { "no" }
     let at = "-"
     for i in 0..levels.len() {
-        if has == "no" && levels[i].callables.contains(chosen) {
+        if has == "no" && levels[i].signatures().contains(chosen) {
             has = "yes"
             at = levels[i].kind.clone()
         }
@@ -121,9 +152,9 @@ priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes
     out.push_str("call\t${c.get().file.get().path.to_str()}\t${p.line}\t${p.col}\t$form\t$name\t$chosen\t$declared\t$has\t$at\t")
     for i in 0..levels.len() {
         if i > 0 { out.push_str(" | ") }
-        out.push_str("${levels[i].kind} ${levels[i].of}${levels[i].lacks}: ${std.text.join(levels[i].callables, " ;; ")}")
+        out.push_str("${levels[i].kind} ${levels[i].of}${levels[i].lacks}: ${std.text.join(levels[i].signatures(), " ;; ")}")
     }
-    out.push_str("\n")
+    out.push_str("\t${driven.result}\t${std.text.join(driven.best, " ;; ")}\t${driven.found_at}\t${if driven.is_partial { "partial" } else { "-" }}\n")
 }
 
 /// The form of a call, by what the old rules made of it: `name` for `f()`, `member` for `r.f()` and `safe` for `r?.f()` on a value, or one of the
@@ -150,18 +181,17 @@ priv fn form_of(call: syntax.Call, place: Option<PlaceOfCall>, receiver: Option<
 priv fn CheckerPtr.add_levels_around(c: CheckerPtr, place: PlaceOfCall, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
     for i in 0..place.locals.len() {
         let local = place.locals.at(i)
-        let callables = signatures_of(local.functions)
-        if local.variable is .Some(v) { callables.push("var ${v.get().name.to_str()}: ${v.get().type.string().to_str()}") }
-        levels.push(LoggedLevel { kind: "local", of: "$i", lacks: "", callables })
+        let variable = if local.variable is .Some(v) { "var ${v.get().name.to_str()}: ${v.get().type.string().to_str()}" } else { "" }
+        levels.push(LoggedLevel { kind: "local", of: "$i", lacks: "", callables: listed(local.functions), variable })
     }
     for level in place.around.view() {
         if level.static is .Some(class) {
             let functions = if is_java_class(class) { java_statics(class, place.name) } else { class.get().statics.get(place.name) }
-            levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: signatures_of(functions) })
+            levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: listed(functions), class: .Some(class) })
             continue
         }
         let (members, lacks) = c.logged_members(level.t, place.name)
-        levels.push(LoggedLevel { kind: if level.is_object { "object" } else { "implicit" }, of: level.t.string().to_str(), lacks, callables: signatures_of(members) })
+        levels.push(LoggedLevel { kind: if level.is_object { "object" } else { "implicit" }, of: level.t.string().to_str(), lacks, callables: listed(members), t: level.t })
     }
     c.add_levels_of_file(place.name, mut levels)
 }
@@ -170,38 +200,36 @@ priv fn CheckerPtr.add_levels_around(c: CheckerPtr, place: PlaceOfCall, mut leve
 /// every file has. K2's default imports by name have no functions.
 priv fn CheckerPtr.add_levels_of_file(c: CheckerPtr, name: arena.Bytes, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
     let imports = c.get().imports
-    let imported = arena.Row.joined<types.FunSymPtr>([imports.functions.get(name), imports.library_functions.get(name)])
-    let of_package = c.funs_of(c.get().pkg, name).duplicate()
-    let of_stars = arena.Row<types.FunSymPtr> {}
-    let of_defaults = arena.Row<types.FunSymPtr> {}
+    let imported = listed(arena.Row.joined<types.FunSymPtr>([imports.functions.get(name), imports.library_functions.get(name)]))
+    let of_package = listed(c.funs_of(c.get().pkg, name))
+    let of_stars: Vec<Listed> = []
+    let of_defaults: Vec<Listed> = []
     // What the list of an imported class's members lacks
     let (lacks_imported, lacks_stars) = ("", "")
     for member in c.member_imports_of(name).view() {
         let (methods, lacks) = c.logged_methods(member.owner, name)
         let functions = if member.owner.get().object { java_statics(member.owner, name).with_all(methods) } else { java_statics(member.owner, name) }
-        if member.star {
-            of_stars.push_all(functions)
-            if member.owner.get().object && !lacks.is_empty() { lacks_stars = lacks }
-        } else {
-            imported = imported.with_all(functions)
-            if member.owner.get().object && !lacks.is_empty() { lacks_imported = lacks }
-        }
+        for f in functions.view() { if member.star { of_stars.push(Listed { f, from: .Some(member.owner) }) } else { imported.push(Listed { f, from: .Some(member.owner) }) } }
+        if member.owner.get().object && !lacks.is_empty() { if member.star { lacks_stars = lacks } else { lacks_imported = lacks } }
     }
-    for i in 0..imports.program_packages.len() { of_stars.push_all(c.funs_of(imports.program_packages.at(i), name)) }
+    for i in 0..imports.program_packages.len() { for f in c.funs_of(imports.program_packages.at(i), name).view() { of_stars.push(Listed { f }) } }
     let library = c.get().u.get().library.classes
     if library.has_kotlin() {
-        // The only lookup of the log that reads a library: it makes the symbols of the functions of the name in these packages, as a call of the name does.
+        // shortcut: `pkg_funs_where_in` makes and keeps the library's symbols of the functions of the name in these packages, as a call of the
+        // name does, list them from the library's index when it can be read without that
         for package in c.star_pkgs().view() {
             if c.renamed_away(package.get().name, name) { continue }
-            let functions = library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any)
-            if package.get().name.eq(c.get().file.get().package) { of_package.push_all(functions) } else { of_stars.push_all(functions) }
+            let is_own = package.get().name.eq(c.get().file.get().package)
+            for f in library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any).view() { if is_own { of_package.push(Listed { f }) } else { of_stars.push(Listed { f }) } }
         }
-        for package in library.default_refs().view() { if !c.renamed_away(package.get().name, name) { of_defaults.push_all(library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any)) } }
+        for package in library.default_refs().view() {
+            if !c.renamed_away(package.get().name, name) { for f in library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any).view() { of_defaults.push(Listed { f }) } }
+        }
     }
-    levels.push(LoggedLevel { kind: "import", of: "-", lacks: lacks_imported, callables: signatures_of(imported) })
-    levels.push(LoggedLevel { kind: "package", of: c.get().file.get().package.to_str(), lacks: "", callables: signatures_of(of_package) })
-    levels.push(LoggedLevel { kind: "star", of: "-", lacks: lacks_stars, callables: signatures_of(of_stars) })
-    levels.push(LoggedLevel { kind: "default", of: "-", lacks: "", callables: signatures_of(of_defaults) })
+    levels.push(LoggedLevel { kind: "import", of: "-", lacks: lacks_imported, callables: imported })
+    levels.push(LoggedLevel { kind: "package", of: c.get().file.get().package.to_str(), lacks: "", callables: of_package })
+    levels.push(LoggedLevel { kind: "star", of: "-", lacks: lacks_stars, callables: of_stars })
+    levels.push(LoggedLevel { kind: "default", of: "-", lacks: "", callables: of_defaults })
 }
 
 /// The functions of a name that a value of the type `t` has as members, and what the list lacks. The members of numbers, strings and the like
@@ -232,6 +260,8 @@ priv fn CheckerPtr.logged_methods(c: CheckerPtr, class: types.ClassSymPtr, name:
     let kept = (if is_program { c.get().u.get().caches } else { c.get().u.get().library.classes.caches() }).methods
     let (methods, lacks) = if kept.find((class, name)) is .Some(known) { (known, "") } else { (methods_of_name(class, name), " raw") }
     let extensions = arena.Row<types.FunSymPtr> {}
+    // shortcut: this walk and the one of `methods_of_name` can load a supertype of a library that the old rules didn't read, stop at
+    // those when the outputs with and without the log differ
     class.supertypes({ above =>
         extensions.push_all(above.get().ext_methods.get(name))
         true
@@ -244,15 +274,6 @@ priv fn is_loaded(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
     if class.get().load == .None { return true }
     let gate = rt.Ptr<parallel.Gate> { h: class.part { it => rt.place(mut it.once) } }
     (rt.shared.Flag { h: gate.part { it => rt.place(mut it.complete) } }).read()
-}
-
-priv fn signatures_of(functions: arena.Row<types.FunSymPtr>) -> Vec<str> needs { arena.Memory } {
-    let signatures: Vec<str> = []
-    for f in functions.view() {
-        let signature = logged_signature(f)
-        if !signatures.contains(signature) { signatures.push(signature) }
-    }
-    signatures
 }
 
 /// What tells a function from every other: the class, the facade of its file or the place of a local one, then its name, the type of its

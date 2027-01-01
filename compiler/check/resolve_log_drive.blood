@@ -1,0 +1,174 @@
+/// Drives `compiler/resolve` for a call of the log. The place and the call are described as K2 has them in `FirTowerDataContext`
+/// (`ImplicitReceiverUtils.kt`, `BodyResolveContext.kt`) and `CallInfo.kt`, and the questions of the search are answered from the levels of the
+/// log, as K2's scopes answer `ScopeBasedTowerLevel` and `DispatchReceiverMemberScopeTowerLevel` in `TowerLevels.kt`.
+namespace check
+
+/// What `compiler/resolve` found for a call: the last four columns of its line.
+struct Driven {
+    /// `only` if the best candidates are the old choice alone, `among` if it is one of them, `other` if it isn't, `none` if nothing was found,
+    /// `-` if the search didn't run or the old rules chose nothing
+    result: str = "-"
+    /// The best candidates, each as `logged_signature` writes it and once
+    best: Vec<str> = []
+    /// Where the first of the best candidates is from: its level, and after `, for ` the receiver that it extends. The package doesn't give
+    /// K2's group of the best candidates to its caller.
+    found_at: str = "-"
+    /// Whether an answer lacked something that the log can't have
+    is_partial: bool = false
+}
+
+/// The functions and classes that the search knows by a number: a function by its place here, a class by its place after `CLASS_IDS`.
+priv struct Symbols {
+    functions: Vec<types.FunSymPtr> = []
+    classes: Vec<types.ClassSymPtr> = []
+}
+
+priv const CLASS_IDS: u64 = 1 << 30
+
+priv fn Symbols.function(mut s: Symbols, f: types.FunSymPtr) -> resolve.SymbolId {
+    for i in 0..s.functions.len() { if s.functions[i] == f { return resolve.SymbolId { raw: i.to_u32() } } }
+    s.functions.push(f)
+    resolve.SymbolId { raw: (s.functions.len() - 1).to_u32() }
+}
+
+priv fn Symbols.class(mut s: Symbols, class: types.ClassSymPtr) -> resolve.SymbolId {
+    for i in 0..s.classes.len() { if s.classes[i] == class { return resolve.SymbolId { raw: (CLASS_IDS + i).to_u32() } } }
+    s.classes.push(class)
+    resolve.SymbolId { raw: (CLASS_IDS + s.classes.len() - 1).to_u32() }
+}
+
+/// A level of the log as a scope of the search: its place among `levels`.
+priv fn scope_of_level(i: u64) -> resolve.ScopeId { resolve.ScopeId { raw: i.to_u32() } }
+
+/// Runs K2's search for the call of `name` whose levels are `levels`, the nearest first and the four of the file last, and compares what it
+/// finds with `chosen`, the signature of the old choice `old`.
+fn CheckerPtr.drive_resolve(c: CheckerPtr, name: arena.Bytes, levels: [LoggedLevel], chosen: str, old: Option<types.FunSymPtr>) -> Driven needs { arena.Memory } {
+    let driven = Driven {}
+    let symbols = Symbols {}
+    let count = levels.len()
+    let has_receiver = levels[0].kind == "receiver"
+    // K2's `fileImportsScope`, the outermost first. The two scopes of the default imports of single names have no functions, so no level
+    // stands for them: they are the two after the last level.
+    let file: Vec<resolve.Scope> = [
+        resolve.Scope { id: scope_of_level(count - 1), kind: .DefaultStarImporting }, resolve.Scope { id: scope_of_level(count - 2), kind: .Importing },
+        resolve.Scope { id: scope_of_level(count), kind: .Importing }, resolve.Scope { id: scope_of_level(count + 1), kind: .Importing },
+        resolve.Scope { id: scope_of_level(count - 3), kind: .Package }, resolve.Scope { id: scope_of_level(count - 4), kind: .Importing },
+    ]
+    let elements: Vec<resolve.Element> = [resolve.Element { scope: .Some(scope) } for scope in file]
+    // shortcut: only the local scopes that have the name are described, so the depth of a local group isn't K2's, add the others when groups are compared
+    let locals: Vec<resolve.LocalScope> = []
+    let around = count - 4
+    for back in 0..around {
+        let i = around - 1 - back
+        if levels[i].kind == "local" {
+            locals.push(resolve.LocalScope { id: scope_of_level(i), may_contain_name: true })
+        } else if levels[i].class is .Some(class) {
+            // shortcut: the static scope of a supertype is described as the class's own, say which it is when CompanionExtensions is on
+            elements.push(resolve.Element { scope: .Some(resolve.Scope { id: scope_of_level(i) }), static_scope_owner_symbol: .Some(resolve.StaticScopeOwner { class: symbols.class(class), is_object: class.get().object }) })
+        } else if levels[i].kind != "receiver" {
+            // shortcut: no smart cast is described, the members of the type after it are asked for at once, describe it when the judge tells invisible members apart
+            elements.push(resolve.Element { implicit_receiver: .Some(resolve.ImplicitReceiver { id: resolve.ReceiverId { raw: i.to_u32() } }) })
+        }
+    }
+    let place = resolve.Place { local_scopes: locals, non_local_tower_data_elements: elements, file_imports_scope: file }
+    let call = if has_receiver { resolve.Call { name: name.to_str(), call_kind: .Function, explicit_receiver: .Expression(.None) } } else { resolve.Call { name: name.to_str(), call_kind: .Function } }
+    let resolver = resolve.TowerResolver.run_resolver(move place, move call, resolve.Features {})
+    while resolver.question() is .Some(question) {
+        match question {
+            .Scope { scope, extension_receiver, .. } => {
+                let given: Option<types.Type> = if extension_receiver is .Some(receiver) { type_of_receiver(levels, receiver) } else { .None }
+                resolver.found(c.found_in_level(levels, scope.raw.to_u64(), given, mut symbols, mut driven))
+            }
+            .Members { receiver, of, .. } => {
+                // The members that stand for Java's getters are properties.
+                let asked = if of == .Synthetic { count } else { level_of_receiver(levels, receiver) }
+                resolver.found(c.found_in_level(levels, asked, .None, mut symbols, mut driven))
+            }
+            // shortcut: every candidate fits, so the search stops at the nearest group that has any, ask the checks of step 2 when the package has them
+            .Candidate(_) => resolver.judged(.Resolved)
+        }
+    }
+    let best = resolver.best_candidates()
+    for kept in best {
+        let signature = logged_signature(symbols.functions[kept.candidate.symbol.raw.to_u64()])
+        if !driven.best.contains(signature) { driven.best.push(signature) }
+    }
+    if best.len() > 0 { driven.found_at = found_at(levels, best[0].candidate) }
+    // shortcut: a class of the name gives the search no constructors, so a call that means one of its class or of a fun interface isn't compared,
+    // answer with the class when the package chooses it as `FirTypeCandidateCollector` does
+    if old is .Some(f) && is_of_class_name(f) { driven.is_partial = true }
+    driven.result = if chosen == "none" { "-" } else if driven.best.is_empty() { "none" } else if !driven.best.contains(chosen) { "other" } else if driven.best.len() == 1 { "only" } else { "among" }
+    driven
+}
+
+/// The level whose members the search asks for, or none of them.
+priv fn level_of_receiver(levels: [LoggedLevel], receiver: resolve.Receiver) -> u64 {
+    match receiver {
+        .Explicit => 0
+        .Implicit(id) => id.raw.to_u64()
+        _ => levels.len()
+    }
+}
+
+priv fn type_of_receiver(levels: [LoggedLevel], receiver: resolve.Receiver) -> Option<types.Type> {
+    let i = level_of_receiver(levels, receiver)
+    if i < levels.len() { .Some(levels[i].t) } else { .None }
+}
+
+/// What the level `i` has for the name, with the facts that a level of the search reads: K2's `processFunctionsAndConstructorsByName` of a scope,
+/// or the functions of the member scope of a receiver's type. `given` is the type of the receiver that the scope's extensions are asked for.
+priv fn CheckerPtr.found_in_level(c: CheckerPtr, levels: [LoggedLevel], i: u64, given: Option<types.Type>, mut symbols: Symbols, mut driven: Driven) -> Vec<resolve.Found> needs { arena.Memory } {
+    let found: Vec<resolve.Found> = []
+    if i >= levels.len() { return found }
+    if levels[i].lacks == " partial" { driven.is_partial = true }
+    let is_default = levels[i].kind == "default"
+    for listed in levels[i].callables {
+        let d = listed.f.get()
+        let has_unfit_receiver = if is_default && d.ext && given is .Some(t) { c.has_unfit_receiver(t, d.recv) } else { false }
+        let imported_from: Option<resolve.SymbolId> = if listed.from is .Some(class) { .Some(symbols.class(class)) } else { .None }
+        // K2 looks for `@HidesMembers` under these two names only.
+        let hides_members = (d.name.is("forEach") || d.name.is("addSuppressed")) && is_hiding_members(listed.f)
+        // Kotlin 2.5.0 has CompanionExtensions off, so none is told apart.
+        found.push(resolve.Found { id: symbols.function(listed.f), has_extension_receiver: d.ext, is_static: d.static, hides_members, imported_from, has_unfit_receiver })
+    }
+    found
+}
+
+/// K2's `shouldSkipCandidateWithInconsistentExtensionReceiver`: whether a default import declared for a receiver of the type `declared` is left
+/// out early for a receiver of the type `given`, because the class of that isn't below its class. Both have to be types of classes. The test
+/// is the one of the old rules for the classes of a receiver, which infers nothing.
+priv fn CheckerPtr.has_unfit_receiver(c: CheckerPtr, given: types.Type, declared: types.Type) -> bool needs { arena.Memory } {
+    if !is_type_of_class(declared) || !is_type_of_class(given) { return false }
+    !c.recv_fits(given.non_null(), declared.nullable())
+}
+
+/// Whether K2 has the type as a `ConeClassLikeType`: no type parameter, intersection, capture or type of Java that may be null or not.
+priv fn is_type_of_class(t: types.Type) -> bool needs { arena.Memory } { !(t.is_param() || t.is_intersection() || t.is_capture() || t.is_platform || t.kind == .Invalid) }
+
+/// Whether a function has the name of its class: a constructor that the old rules make for a fun interface, or one that they call by its name.
+priv fn is_of_class_name(f: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let d = f.get()
+    let .Some(class) = d.owner else { return false }
+    let (owner, name) = (class.get().name.to_str(), d.name.to_str())
+    name == "<init>" || owner == name || owner.ends_with("/$name") || owner.ends_with("$$$name")
+}
+
+/// Where a candidate is from, in the words of the log's levels.
+priv fn found_at(levels: [LoggedLevel], candidate: resolve.Candidate) -> str {
+    let at = if candidate.scope is .Some(scope) { level_text(levels, scope.raw.to_u64()) } else if candidate.dispatch_receiver is .Some(receiver) { receiver_text(levels, receiver) } else { "?" }
+    if candidate.given_extension_receiver is .Some(receiver) { "$at, for ${receiver_text(levels, receiver)}" } else { at }
+}
+
+priv fn receiver_text(levels: [LoggedLevel], receiver: resolve.Receiver) -> str {
+    match receiver {
+        .Explicit => "receiver"
+        .Implicit(id) => level_text(levels, id.raw.to_u64())
+        .Class(_) => "class"
+        .LhsType => "type"
+    }
+}
+
+priv fn level_text(levels: [LoggedLevel], i: u64) -> str {
+    if i >= levels.len() { return "?" }
+    if levels[i].of.is_empty() || levels[i].of == "-" { levels[i].kind.clone() } else { "${levels[i].kind} ${levels[i].of}" }
+}

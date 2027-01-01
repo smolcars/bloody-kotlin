@@ -5,7 +5,7 @@ description: Fix a Kotlin/JVM behavior difference in bloody-kotlin. Use for comp
 
 # Fix one compiler rule
 
-Read the repository's AGENTS.md, docs/PLAN.md and the issue. Follow the storage, toolchain and concurrency rules before running anything. Use docs/INDEPENDENCE.md to locate the owning package.
+Read the repository's AGENTS.md, docs/PLAN.md, the issue and its review record. If an earlier attempt exists, continue its round count and findings as docs/REVIEWS.md says. Follow the storage, toolchain and concurrency rules before running anything. Use docs/INDEPENDENCE.md to locate the owning package.
 
 ## Prove the problem first
 
@@ -27,4 +27,4 @@ Change the smallest rule that explains the difference. If the fix needs another 
 
 Rebuild and rerun the failing case, its controls and affected tests. Use kotlin-differential-test for interactions. Preserve any new counterexample in executable form. If a correction breaks a previously working control, revisit the decision that produced both answers before adding an exception.
 
-Hand off the rule, changed files, exact reproducer, before/after results and remaining gaps. Keep checks focused between reviews. Run the full affected suites once on the final rebased code before merge, repeating only on failure or further changes. Follow AGENTS.md for authorized publication.
+After each review round that leaves a finding open, update the review record before a fix or the next round. After round 3, write the reassessment from docs/REVIEWS.md before the next edit. After round 4, or when you stop for another reason, hand the task off with that record. Keep checks focused between reviews. Run the full affected suites once on the final rebased code before merge, repeating only on failure or further changes. Follow AGENTS.md for authorized publication.

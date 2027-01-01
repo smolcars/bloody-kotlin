@@ -230,6 +230,7 @@ To build an Android app, follow the [app instructions](docs/APPS.md).
 | Document | What's in it |
 | --- | --- |
 | [Maintainer guide](docs/INDEPENDENCE.md) | Where the code lives and how to test it |
+| [Review rounds and handoffs](docs/REVIEWS.md) | How many reviews a change gets and what to leave for the next agent |
 | [Runtime and server](docs/RUNTIME.md) | How memory works, server mode and its limits |
 | [Android apps](docs/APPS.md) | How to rebuild the tested apps |
 | [Reference results](docs/BASELINES.md) | JetBrains' results and known failures |

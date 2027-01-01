@@ -21,7 +21,8 @@ Other agents can reduce examples, verify or review independently.
 
 - State assumptions and the observable result that will prove the change.
   Pair each step with its check. Ask when the choice changes the goal.
-- Read the plan in `docs/` and the issue of the current task. Keep changes
+- Read the plan in `docs/`, the issue of the current task and its
+  [review record](docs/REVIEWS.md#the-review-record). Keep changes
   small. Follow nearby conventions, remove what the change makes unused and
   leave unrelated work alone. Avoid speculative features and options.
 - Mark a deliberate limit with `shortcut: <the limit>, <when to upgrade>`.
@@ -106,9 +107,14 @@ commit to `main` directly. Do not push during a round. Rebase onto the latest
 `main`, recheck what that could affect and merge only when CI is green.
 Force-push only your own branch, with `--force-with-lease`. Fix a red `main`
 first. Require `compiler-regression-gate` on the current merge candidate.
-Never bypass it. Carry open finding IDs and reproducers across review
-rounds. If the same rule keeps breaking, isolate it before expanding the
-fix. At the review limit, hand off the failing inputs and remaining work.
+Never bypass it.
+
+Each task gets [four review rounds](docs/REVIEWS.md) in total, also across
+threads, branches, agents and models. If a finding still blocks approval after
+round 3, stop patching and reassess the design in writing. After round 4, stop
+and hand the task off. Only the user can allow more rounds. Update the review
+record in the issue after every round that leaves such a finding open. The next
+agent continues with its count, finding IDs and failing programs.
 
 CI time and cost matter. Test locally first. Use GitHub's standard runners
 and ask the user before moving to paid ones. Only the last test of many pull

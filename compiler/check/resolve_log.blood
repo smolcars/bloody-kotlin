@@ -32,6 +32,8 @@ struct PlaceOfCall {
 struct Around {
     /// The type of an implicit receiver. No type for a static scope.
     t: types.Type = types.Type {}
+    /// The type that the receiver had before a smart cast, if it is known
+    before: types.Type = types.Type {}
     /// Whether the receiver is an object or a companion, which the code is in without its being `this`
     is_object: bool = false
     /// The class of a static scope
@@ -78,10 +80,10 @@ priv fn CheckerPtr.elements_around(c: CheckerPtr) -> Vec<Around> needs { arena.M
     let count = 0i64
     let i = c.get().state.receivers.len() - 1
     while i >= 0 && !c.get().state.receivers.at(i).outer {
-        elements.push(Around { t: c.get().state.r#scope.narrowed(c.get().state.receivers.at(i).sym) })
+        elements.push(Around { t: c.get().state.r#scope.narrowed(c.get().state.receivers.at(i).sym), before: c.get().state.receivers.at(i).sym.get().type })
         i -= 1
     }
-    if c.get().state.class is .Some(own) { elements.push(Around { t: c.narrowed_this() ?? own.this() }) }
+    if c.get().state.class is .Some(own) { elements.push(Around { t: c.narrowed_this() ?? own.this(), before: own.this() }) }
     if around.len() > 0 {
         c.add_class_elements(around.at(0), objects, mut elements)
         count = 1
@@ -94,7 +96,7 @@ priv fn CheckerPtr.elements_around(c: CheckerPtr) -> Vec<Around> needs { arena.M
         let end = if place is .Some(place) { count + place } else { count }
         for k in count..end { c.add_class_elements(around.at(k), objects, mut elements) }
         count = end
-        elements.push(Around { t })
+        elements.push(Around { t, before: receiver.sym.get().type })
         if place.is_some() {
             c.add_class_elements(around.at(count), objects, mut elements)
             count += 1
@@ -148,12 +150,21 @@ struct LoggedLevel {
     class: Option<types.ClassSymPtr> = .None
     /// Whether that is a superclass of a class around the call
     is_of_superclass: bool = false
+    /// The members of the type that a receiver had before a smart cast
+    before: Vec<Listed> = []
+    /// The smart cast of a receiver, as `compiler/resolve` wants it described
+    smart_cast: Option<resolve.SmartCast> = .None
 }
 
-/// The callables of a level as the line has them, each as `logged_signature` writes it and once.
+/// The callables of a level as the line has them, each as `logged_signature` writes it and once: for a receiver that is smart cast those of
+/// its type, then those of the type before.
 fn LoggedLevel.signatures(level: LoggedLevel) -> Vec<str> needs { arena.Memory } {
     let signatures: Vec<str> = []
     for listed in level.callables {
+        let signature = logged_signature(listed.f)
+        if !signatures.contains(signature) { signatures.push(signature) }
+    }
+    for listed in level.before {
         let signature = logged_signature(listed.f)
         if !signatures.contains(signature) { signatures.push(signature) }
     }
@@ -205,11 +216,15 @@ priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes
     if place is .Some(p) && (form == "name" || form == "member" || form == "safe") {
         if receiver is .Some(r) {
             let t = syntax.node(r).type()
-            let (members, lacks) = c.logged_members(t, p.name)
-            levels.push(LoggedLevel { kind: "receiver", of: t.string().to_str(), lacks, callables: listed(members), t })
+            levels.push(c.receiver_level("receiver", t, type_before_cast(r, t), p.name))
         }
         c.add_levels_around(p, mut levels)
-        for i in 0..levels.len() { if levels[i].t.kind != .Invalid { levels[i].callables = c.one_per_member(levels[i].callables, chosen) } }
+        for i in 0..levels.len() {
+            if levels[i].t.kind != .Invalid {
+                levels[i].callables = c.one_per_member(levels[i].callables, chosen)
+                levels[i].before = c.one_per_member(levels[i].before, chosen)
+            }
+        }
         driven = c.drive_resolve(p.name, levels, chosen, call.sym)
     }
     let has = if levels.is_empty() || chosen == "none" { "-" } else { "no" }
@@ -263,10 +278,36 @@ priv fn CheckerPtr.add_levels_around(c: CheckerPtr, place: PlaceOfCall, mut leve
             levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: listed(functions), class: .Some(class), is_of_superclass: level.is_of_superclass })
             continue
         }
-        let (members, lacks) = c.logged_members(level.t, place.name)
-        levels.push(LoggedLevel { kind: if level.is_object { "object" } else { "implicit" }, of: level.t.string().to_str(), lacks, callables: listed(members), t: level.t })
+        levels.push(c.receiver_level(if level.is_object { "object" } else { "implicit" }, level.t, level.before, place.name))
     }
     c.add_levels_of_file(place.name, mut levels)
+}
+
+/// The level of a receiver of the type `t` for a name. If a smart cast gave it that type and it had `before`, the level has the members of
+/// both, as K2's `MemberScopeTowerLevel` asks for them (`TowerLevels.kt`), and says ` cast from ` and the type before.
+/// shortcut: a type parameter whose bound can be null counts as one that can't, ask its bounds when a call on one differs
+priv fn CheckerPtr.receiver_level(c: CheckerPtr, kind: str, t: types.Type, before: types.Type, name: arena.Bytes) -> LoggedLevel needs { arena.Memory } {
+    let (members, lacks) = c.logged_members(t, name)
+    let level = LoggedLevel { kind: kind.clone(), of: t.string().to_str(), lacks, callables: listed(members), t }
+    if before.kind == .Invalid || t.kind == .Invalid || types.Type.same(before, t) { return level }
+    let (members_before, lacks_before) = c.logged_members(before, name)
+    level.of = "${level.of} cast from ${before.string().to_str()}"
+    level.before = listed(members_before)
+    if level.lacks != " partial" && !lacks_before.is_empty() { level.lacks = lacks_before }
+    level.smart_cast = .Some(resolve.SmartCast { is_nullable_nothing: t.kind == .Null, original_can_be_null: before.is_nullable || before.is_platform })
+    level
+}
+
+/// The type that the receiver `r` of a call, which has the type `t`, had before a smart cast: the declared one of the variable that it names,
+/// or of `this`.
+/// shortcut: another receiver, as `a.b`, counts as not cast, because the tree keeps only its type after the cast. Note the type before at the
+/// entry when a call on one differs.
+priv fn type_before_cast(r: syntax.Node, t: types.Type) -> types.Type needs { arena.Memory } {
+    match syntax.node(r) {
+        .Ident(x) => if x.get().sym is .Some(v) && (v.get().kind == .Local || v.get().kind == .Param) { v.get().type } else { t }
+        .This(x) => if x.get().recv is .Some(v) { v.get().type } else { t }
+        _ => t
+    }
 }
 
 /// Adds the scopes of the file in K2's order, the nearest first: what is imported by name, the package, the imports with a star and those that

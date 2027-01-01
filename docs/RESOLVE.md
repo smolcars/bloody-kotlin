@@ -19,10 +19,13 @@ next one, until there is none:
 | --- | --- |
 | What does this scope have under the name? | `found`, with a list of `Found` |
 | What do the members of this receiver's type have under the name? | `found` |
+| What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
+| Which functions does this candidate override? Only asked for a named argument of a function that can take its parameter names from there. | `overridden`, with their parameter names |
 | What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names and whether the check yielded |
 
 A check that needs types is such a question until the step that connects the inference.
-At the end `best_candidates` has the result, each candidate with its diagnostics. K2 runs each search as coroutines that wait
+At the end `best_candidates` has the result, each candidate with its diagnostics and with
+what each parameter gets: an argument, the arguments of a vararg, or its default. K2 runs each search as coroutines that wait
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 
@@ -45,7 +48,8 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |
 | [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
 | [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, and `ResolutionDiagnostic.kt` in `compiler/fir/semantics` |
-| [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt` |
+| [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, and the checks without types of `stages/ResolutionStages.kt` |
+| [mapper](../compiler/resolve/mapper.blood) | `stages/FirArgumentsToParametersMapper.kt` |
 | [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |
 
 ## Tests

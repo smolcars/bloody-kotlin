@@ -7,9 +7,10 @@
 set -euo pipefail
 
 # The artifacts with a name that this repository made, newest first, and their runs. A fork's could claim anything, except to its own run.
+# With a run, GitHub is asked only for that one's, as its first page may have only newer ones.
 find_stored() {
   [ -n "$1" ] || { echo "No name" >&2; return 1; } # GitHub would answer with all artifacts.
-  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1&per_page=100" --jq ".artifacts
+  gh api "repos/$GITHUB_REPOSITORY/actions/${2:+runs/$2/}artifacts?name=$1&per_page=100" --jq ".artifacts
     | map(select((.expired | not) and .workflow_run and (.workflow_run.id == $GITHUB_RUN_ID or .workflow_run.head_repository_id == .workflow_run.repository_id)))
     | sort_by(.created_at, .id) | reverse | .[] | \"\(.id) \(.workflow_run.id)\""
 }
@@ -21,7 +22,7 @@ case ${1:-} in
       git ls-files -s workspace.blood compiler rt tools/proof/build.blood tools/apps/use-kc.init.gradle.kts
     } | sha256sum | sed "s/^/$RUNNER_ARCH-/; s/ .*//" ;;
   get)
-    found=$(find_stored "$2" | awk -v run="${4:-}" 'run == "" || $2 == run')
+    found=$(find_stored "$2" "${4:-}")
     [ -n "$found" ] || { echo "No artifact $2" >&2; exit 1; }
     read -r id run <<< "$found"
     zip=$(mktemp "${TMPDIR:-/tmp}/stored.XXXXXX")

@@ -69,8 +69,9 @@ when the user approves each one.
   it. A new or changed disagreement on one program blocks the change, even
   if other programs improve. Two cases don't block: Kotlin accepts a program
   and both the base and the change refuse it, or Kotlin refuses it and both
-  miss Kotlin's error. The errors they report instead may differ. Add such a
-  program to the issue that fits. Preserve interaction cases in the
+  refuse it without Kotlin's error. The errors they report instead may
+  differ. Add such a program to the issue that fits. Preserve interaction
+  cases in the
   [regression suite](docs/INDEPENDENCE.md#compiler-regression-gate).
 - Use `proof build`, `proof compare-cases`, `proof compare-kotlin`,
   `proof record-outputs`, `proof compare-records` and `proof check-server`

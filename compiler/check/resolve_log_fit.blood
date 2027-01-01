@@ -1,0 +1,440 @@
+/// Judges the functions of a logged call by their types, for `$KC_RESOLVE_LOG`: whether a function fits the call, and which of several is
+/// the most specific. It only reads, and asks `compiler/infer`, whose `Solver.choose` has the stages of K2's `ResolutionStages.kt` that need
+/// types (`CheckArguments`, `CheckExtensionReceiver`, `CreateFreshTypeVariableSubstitutorStage`) and the choice of
+/// `ConeOverloadConflictResolver.kt`. The arguments are mapped to the parameters by the old rules' `map_args`, until step 2 of
+/// `compiler/resolve` has K2's `FirArgumentsToParametersMapper.kt`.
+namespace check
+
+/// Whether a function fits a call by its types.
+@derive(Copy, Eq)
+enum Fit {
+    Yes
+    No
+    Unknown
+}
+
+priv fn Fit.text(fit: Fit) -> str {
+    match fit {
+        .Yes => "yes"
+        .No => "no"
+        .Unknown => "unknown"
+    }
+}
+
+/// A logged call as `infer` takes it. One solver judges all functions of the call.
+struct FitCall {
+    v: infer.Solver
+    x: syntax.CallPtr
+    /// The operand of each argument, in the order of the call
+    operands: Vec<infer.Operand> = []
+    /// The types that are written in `<>`, or none
+    type_args: Vec<infer.TypeId> = []
+    /// The type of the receiver that is written before the name
+    receiver: Option<types.Type> = .None
+    /// The types of the implicit receivers, from the innermost
+    implicit: Vec<types.Type> = []
+    /// The implicit receiver that the old rules put before the name
+    passed: Option<types.Type> = .None
+    /// Whether an operand is the final type of a call that K2 passes with open type variables
+    is_approx: bool = false
+    /// Why no function can be judged: an argument has no operand. Empty if each has one.
+    unknown: str = ""
+}
+
+/// What `fits` found for a function.
+struct Judged {
+    fit: Fit
+    /// Why the fit is unknown
+    reason: str = ""
+    /// Whether the old rules' mapping refused the arguments, which is the only reason that it doesn't fit
+    is_unmapped: bool = false
+    /// The receiver that it extends, which is the first operand then
+    extended: Option<types.Type> = .None
+}
+
+priv fn unknown_fit(reason: str) -> Judged { Judged { fit: .Unknown, reason: reason.clone() } }
+
+/// The call `x` with the levels of its name, ready for `fits` and `most_specific`: its arguments as operands, and its receivers.
+// shortcut: the types that are written in `<>` aren't kept where the old rules resolve them, so such a call is unknown, note them with the
+// place of the call when the hook judges for the package
+fn CheckerPtr.fit_call(c: CheckerPtr, x: syntax.CallPtr, levels: [LoggedLevel]) -> FitCall needs { arena.Memory } {
+    let call = FitCall { v: infer.Solver.new(), x }
+    let is_safe = syntax.node(x.get().fun) is .Member(member) && member.get().safe
+    if levels.len() > 0 && levels[0].kind == "receiver" { call.receiver = .Some(if is_safe { levels[0].t.non_null() } else { levels[0].t }) }
+    for level in levels {
+        if (level.kind == "implicit" || level.kind == "object") && level.t.kind != .Invalid { call.implicit.push(level.t) }
+    }
+    // One that isn't written is an implicit receiver that the old rules put before the name.
+    if syntax.node(x.get().fun) is .Member(member) && !member.get().written { call.passed = .Some(syntax.node(member.get().x).type()) }
+    if x.type_arguments().len() > 0 { call.unknown = "type-arguments" }
+    let odd = false
+    for argument in x.get().args.view() {
+        let operand = c.fit_operand(mut call, argument, mut odd)
+        call.operands.push(operand)
+    }
+    if odd && call.unknown.is_empty() { call.unknown = "operand-type" }
+    call
+}
+
+/// The argument as it is written: without the `*` of a spread and without what the old rules put around it when they converted it.
+priv fn written_value(a: syntax.Node) -> syntax.Node needs { arena.Memory } {
+    let value = a
+    let is_wrapped = true
+    while is_wrapped {
+        if syntax.node(value) is .Spread(spread) {
+            value = spread.get().x
+        } else if syntax.node(value) is .Checked(checked) {
+            value = checked.get().x
+        } else {
+            is_wrapped = false
+        }
+    }
+    value
+}
+
+/// The operand for the argument `a` as K2 has it before the function is chosen: a lambda by what is written of it, an integer literal still
+/// open, and anything else by its final type.
+// shortcut: a call with type variables is passed by its final type, which has lost them, and only a call that is the argument itself is
+// marked, pass it as an open call when the hook sees the arguments before the old rules solve them
+priv fn CheckerPtr.fit_operand(c: CheckerPtr, mut call: FitCall, a: syntax.Node, mut odd: bool) -> infer.Operand needs { arena.Memory } {
+    let value = written_value(a)
+    if syntax.node(value) is .Lambda(l) {
+        let .Some(shape) = c.written_shape(mut call, l, mut odd) else { return .Value { ty: call.v.system.types.error() } }
+        let lambda = call.v.lambda(move shape)
+        return .Lambda { lambda }
+    }
+    if syntax.node(value) is .Call(inner) && is_passed_open(inner) { call.is_approx = true }
+    .Value { ty: branch_leaf(mut call.v.system.types, value, mut odd) }
+}
+
+/// Whether K2 passes the call `inner` with type variables that aren't solved: its function or class has type parameters and none is written.
+priv fn is_passed_open(inner: syntax.CallPtr) -> bool needs { arena.Memory } {
+    if inner.type_arguments().len() > 0 { return false }
+    if inner.get().sym is .Some(f) && f.get().type_params.len() > 0 { return true }
+    inner.get().ctor is .Some(class) && class.get().type_params.len() > 0
+}
+
+/// What is written of the lambda `l`, as `lambda_operand` reads it, or none with the reason in `call.unknown`. A type that is written is the
+/// type that the old rules gave the parameter for it.
+// shortcut: a callable reference has no operand, as its targets are listed from the scopes of its place, which are gone when the file is
+// checked, list them when the place of the call is noted
+priv fn CheckerPtr.written_shape(c: CheckerPtr, mut call: FitCall, l: syntax.LambdaPtr, mut odd: bool) -> Option<infer.LambdaShape> needs { arena.Memory } {
+    let d = l.get()
+    if d.ref.is_some() || d.anon_named {
+        if call.unknown.is_empty() { call.unknown = if d.ref.is_some() { "reference" } else { "named-function" } }
+        return .None
+    }
+    let contexts = if d.anon { d.anon_ctx } else { arena.Row<syntax.ParamPtr> {} }
+    let is_known = true
+    let params: Option<Vec<Option<infer.TypeId>>> = .None
+    if d.arrow || d.anon {
+        let listed: Vec<Option<infer.TypeId>> = []
+        for p in contexts.view() { listed.push(.Some(type_of_variable(mut call.v.system.types, p.get().sym, mut odd, mut is_known))) }
+        if d.anon_recv.is_some() { listed.push(.Some(type_of_variable(mut call.v.system.types, d.recv, mut odd, mut is_known))) }
+        for p in d.params.view() {
+            listed.push(if p.get().type.is_none() { Option<infer.TypeId>.None } else { .Some(type_of_variable(mut call.v.system.types, p.get().sym, mut odd, mut is_known)) })
+        }
+        params = .Some(listed)
+    }
+    let result: Option<infer.TypeId> = if d.anon_ret.is_some() { .Some(to_infer(mut call.v.system.types, d.ret, mut odd)) } else if d.anon_unit { .Some(to_infer(mut call.v.system.types, types.UNIT_TYPE, mut odd)) } else { .None }
+    if !is_known || d.anon_ret.is_some() && d.ret.kind == .Invalid {
+        if call.unknown.is_empty() { call.unknown = "lambda-type" }
+        return .None
+    }
+    let receivers = infer.Receivers { contexts: contexts.len().to_u8(), extension: d.anon_recv.is_some() }
+    let count = d.params.len() + contexts.len() + if d.anon_recv.is_some() { 1 } else { 0 }
+    .Some(infer.LambdaShape { params, result, is_anonymous: d.anon, receivers, class: infer_class(c.function_class_of(l, count)), with_it: infer_class(c.function_class_of(l, 1)) })
+}
+
+/// The type that a parameter of a lambda has, which is the one that is written for it.
+priv fn type_of_variable(mut into: infer.Types, variable: Option<types.VarSymPtr>, mut odd: bool, mut is_known: bool) -> infer.TypeId needs { arena.Memory } {
+    if variable is .Some(v) && v.get().type.kind != .Invalid { return to_infer(mut into, v.get().type, mut odd) }
+    is_known = false
+    into.error()
+}
+
+/// The function type with `count` parameters that `l` has by itself, as `written_class` of the inferred lambdas has it.
+priv fn CheckerPtr.function_class_of(c: CheckerPtr, l: syntax.LambdaPtr, count: i64) -> types.ClassSymPtr needs { arena.Memory } {
+    let functions = c.get().u.get().library.classes.functions()
+    if l.get().suspend_mod { return functions.suspend_class(count) }
+    if l.get().annotated && c.get().u.get().library.compose && functions.composable_class(count) is .Some(class) { return class }
+    functions.class(count)
+}
+
+/// Declares what the types so far need, as `declare_missing` does, and gives a functional interface the function type of its method,
+/// which that leaves out, so that `infer` converts a lambda or a function value to it.
+// shortcut: `declaration`, `bounds_of` and `sam_target` read classes and keep what they read (`class_shapes`, `jdk`, the supertypes of
+// `as_super`, the substitutions), also of classes that the old rules didn't ask for, stop at the classes that are loaded when the outputs
+// with and without the log differ
+priv fn CheckerPtr.declare_for_fit(c: CheckerPtr, mut known: infer.Types, mut odd: bool) needs { arena.Memory } {
+    while known.next_missing() is .Some(missing) {
+        match missing {
+            .Class { class } => {
+                let decl = declaration(c, mut known, class, mut odd)
+                if class.raw >= infer.ClassId.FIRST_HOST && !decl.is_function {
+                    let sym = symbol(class)
+                    let (method, function) = c.sam_target(sym.this())
+                    if method.is_some() { decl.method = .Some(to_infer(mut known, function, mut odd)) }
+                    decl.is_java = is_from_java(sym)
+                }
+                known.declare_class(class, move decl)
+            }
+            .Param { param } => {
+                let bounds = bounds_of(mut known, param, mut odd)
+                known.declare_param(param, bounds)
+            }
+        }
+    }
+}
+
+/// Whether the function `f`, found at `level`, fits the call by its types. `is_old` says that it is the old choice, whose arguments the
+/// old rules have mapped. An extension fits if it does for the receiver before the name, or else for the innermost implicit receiver that
+/// it fits: K2 asks a scope for its extensions once for each of them.
+// shortcut: context parameters and `@NoInfer` have no place in `infer`, so a function with one is unknown, judge them when it has
+fn FitCall.fits(mut call: FitCall, c: CheckerPtr, f: types.FunSymPtr, level: LoggedLevel, is_old: bool) -> Judged needs { arena.Memory } {
+    if !call.unknown.is_empty() { return unknown_fit(call.unknown) }
+    let d = f.get()
+    // Departs from K2: `CheckHiddenDeclaration` is a stage without types, of step 2, but a hidden twin would count as a second function that fits.
+    if d.hidden { return Judged { fit: .No } }
+    if d.contexts.len() > 0 || d.view_of.is_some() { return unknown_fit("contexts") }
+    if d.no_infer_recv || d.params.any_match({ p => p.get().no_infer }) { return unknown_fit("no-infer") }
+    let mapped: Option<Option<arena.Row<i64>>> = if is_old { .Some(call.x.get().arg_map) } else { map_args(f, call.x) }
+    // Departs from K2: its mapper reports what is wrong, and the old rules' only says that the numbers and names don't fit.
+    let .Some(places) = mapped else { return Judged { fit: .No, is_unmapped: true } }
+    for i in 0..call.x.get().args.len() {
+        let place = syntax.place_in(places, i)
+        if place < 0 || place >= d.params.len() { return unknown_fit("places") }
+    }
+    if !d.ext {
+        // A function that extends nothing isn't called on a receiver that it isn't a member of.
+        if call.receiver.is_some() && level.kind != "receiver" { return Judged { fit: .No } }
+        return call.fits_extending(c, f, level, places, .None)
+    }
+    if level.kind == "receiver" { return unknown_fit("member-extension") }
+    let receivers: Vec<types.Type> = if call.receiver is .Some(written) { [written] } else if is_old && call.passed is .Some(passed) { [passed] } else { call.implicit.clone() }
+    let last = Judged { fit: .No }
+    for extended in receivers {
+        last = call.fits_extending(c, f, level, places, .Some(extended))
+        if last.fit != .No { return last }
+    }
+    last
+}
+
+/// Whether `f` fits the call whose arguments are for the parameters at `places`, with `extended` as the receiver that it extends.
+priv fn FitCall.fits_extending(mut call: FitCall, c: CheckerPtr, f: types.FunSymPtr, level: LoggedLevel, places: Option<arena.Row<i64>>, extended: Option<types.Type>) -> Judged needs { arena.Memory } {
+    let reason = ""
+    let candidate = c.fit_candidate(mut call, f, level, places, extended, mut reason)
+    let operands = call.operands_after(extended, mut reason)
+    let odd = false
+    c.declare_for_fit(mut call.v.system.types, mut odd)
+    if odd && reason.is_empty() { reason = "declared-type" }
+    if reason.is_empty() && !call.v.system.faults().is_empty() { reason = "faults" }
+    if !reason.is_empty() { return unknown_fit(reason) }
+    let type_args = call.type_args.clone()
+    let best = call.v.choose([candidate], type_args, operands)
+    Judged { fit: if best.len() == 1 { .Yes } else { .No }, extended }
+}
+
+/// The operands of the call, after the receiver that an extension extends.
+priv fn FitCall.operands_after(mut call: FitCall, extended: Option<types.Type>, mut reason: str) -> Vec<infer.Operand> needs { arena.Memory } {
+    let operands: Vec<infer.Operand> = []
+    if extended is .Some(t) {
+        let odd = false
+        operands.push(.Value { ty: to_infer(mut call.v.system.types, t, mut odd) })
+        if odd && reason.is_empty() { reason = "receiver-type" }
+    }
+    for operand in call.operands { operands.push(operand) }
+    operands
+}
+
+/// The function `f` as `infer` takes it for the call: its parameters in the order of the arguments, after the receiver that it extends. The
+/// type arguments of the receiver that it is a member of are put into its types, as `infer` has no place for that receiver. `reason` gets
+/// why a type has no counterpart.
+// shortcut: a projection of that receiver isn't captured, so a member of a `Box<*>` takes what the bound takes, capture it as K2 does for
+// a receiver when the fits of such members are compared
+priv fn CheckerPtr.fit_candidate(c: CheckerPtr, mut call: FitCall, f: types.FunSymPtr, level: LoggedLevel, places: Option<arena.Row<i64>>, extended: Option<types.Type>, mut reason: str) -> infer.Candidate needs { arena.Memory } {
+    let d = f.get()
+    let x = call.x
+    let is_member = d.owner.is_some() && !d.static && level.t.kind != .Invalid
+    let given = if is_member { c.member_subst(level.t, d.owner) } else { arena.Table<types.TypeParamSymPtr, types.Arg> {} }
+    let params: Vec<infer.TypeId> = []
+    let odd = false
+    if extended.is_some() {
+        params.push(to_infer(mut call.v.system.types, types.subst_apply(given, d.recv), mut odd))
+        if odd && reason.is_empty() { reason = "receiver-type" }
+    }
+    let elements: Vec<u64> = []
+    let exact: Vec<u64> = []
+    let arguments = x.get().args
+    for i in 0..arguments.len() {
+        let p = mapped_param(f, places, i).get()
+        if p.vararg { elements.push(params.len()) }
+        if p.exact { exact.push(params.len()) }
+        // A spread or named argument of a vararg is the array.
+        let is_element = p.vararg && !check.is_spread(arguments.at(i)) && x.name(i).is_empty()
+        let declared = if is_element { types.vararg_elem(p.type) } else { p.type }
+        params.push(to_infer(mut call.v.system.types, types.subst_apply(given, declared), mut odd))
+    }
+    let type_params: Vec<infer.ParamId> = []
+    let reified: Vec<infer.ParamId> = []
+    let only_input: Vec<infer.ParamId> = []
+    for p in d.type_params.view() {
+        // It is declared also if no type mentions it.
+        let _ = to_infer(mut call.v.system.types, types.param_type(p), mut odd)
+        let id = infer.ParamId { raw: p.h }
+        type_params.push(id)
+        if p.get().reified { reified.push(id) }
+        if p.get().only_input { only_input.push(id) }
+    }
+    if odd && reason.is_empty() { reason = "parameter-type" }
+    let defaults = 0u64
+    if places is .Some(given_places) {
+        for i in 0..d.params.len() {
+            let p = d.params.at(i).get()
+            if (!p.vararg || p.default) && !given_places.contains(i) { defaults += 1 }
+        }
+    }
+    infer.Candidate {
+        function: infer.Function { type_params, params, result: call.v.system.types.any(), is_extension: extended.is_some(), reified, only_input, exact }
+        vararg: if d.params.any_match({ p => p.get().vararg }) { .Some(elements) } else { .None }
+        defaults
+        is_java: d.owner is .Some(owner) && check.is_java_class(owner)
+        by_lambda_result: has_result_mark(f)
+    }
+}
+
+/// Which of `functions` K2 chooses for the call: their places in `functions`, one if the call is clear and several if it is ambiguous. Each
+/// is found at `level`, fits, and extends `extended` if that is a receiver. `old` is the old choice, if it is among them.
+// shortcut: K2's `filterOverrides` is only this: of two members with the same parameters for this call, the one of the subclass stays, ask
+// the package for it when it has the overrides of a member
+// shortcut: a function with `@OverloadResolutionByLambdaReturnType` isn't chosen by the result of its lambda, as that needs the body
+// checked again, so such a call has several, ask `Solver.contest` when the hook has the bodies
+fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.FunSymPtr], level: LoggedLevel, extended: Option<types.Type>, old: Option<types.FunSymPtr>) -> Vec<u64> needs { arena.Memory } {
+    let candidates: Vec<infer.Candidate> = []
+    let kept: Vec<u64> = []
+    let reason = ""
+    // K2 gives a function with `@LowPriorityInOverloadResolution` a lower applicability, so it loses to every other one that fits.
+    let has_others = false
+    for f in functions { if !f.get().low_priority { has_others = true } }
+    for i in 0..functions.len() {
+        let f = functions[i]
+        if has_others && f.get().low_priority { continue }
+        let mapped: Option<Option<arena.Row<i64>>> = if old == .Some(f) { .Some(call.x.get().arg_map) } else { map_args(f, call.x) }
+        let .Some(places) = mapped else { continue }
+        candidates.push(c.fit_candidate(mut call, f, level, places, extended, mut reason))
+        kept.push(i)
+    }
+    let overridden: Vec<u64> = []
+    for i in 0..kept.len() {
+        for j in 0..kept.len() {
+            if i != j && same_type_ids(candidates[i].function.params, candidates[j].function.params) && c.is_member_below(functions[kept[i]], functions[kept[j]]) { overridden.push(j) }
+        }
+    }
+    let left: Vec<infer.Candidate> = []
+    let places_left: Vec<u64> = []
+    for i in 0..kept.len() {
+        if overridden.contains(i) { continue }
+        left.push(candidates[i].clone())
+        places_left.push(kept[i])
+    }
+    let operands = call.operands_after(extended, mut reason)
+    let odd = false
+    c.declare_for_fit(mut call.v.system.types, mut odd)
+    let type_args = call.type_args.clone()
+    let best = call.v.choose(left, type_args, operands)
+    [places_left[i] for i in best]
+}
+
+priv fn same_type_ids(a: [infer.TypeId], b: [infer.TypeId]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether `f` is a member of a class below the class that `above` is a member of.
+priv fn CheckerPtr.is_member_below(c: CheckerPtr, f: types.FunSymPtr, above: types.FunSymPtr) -> bool needs { arena.Memory } {
+    let .Some(class) = f.get().owner else { return false }
+    let .Some(higher) = above.get().owner else { return false }
+    class != higher && !f.get().static && !above.get().static && c.as_super(class.this(), .Some(higher)).is_some()
+}
+
+/// Writes the line of the call `x` of `name`, whose levels are `levels` from the nearest, to the file of `$KC_RESOLVE_LOG` with `.fit` after
+/// its name, if the old choice is a function of a level. The columns are separated by tabs: `fit`, the file, the line and the column as the
+/// `call` line has them, the name, whether the old choice fits (`yes`, `no` or `unknown`), the functions of the old choice's level that fit,
+/// separated by ` ;; `, how many functions that level has, what is the most specific of those that fit (`old` for the old choice alone,
+/// `other`, `several`, `none` or `unknown`), how many functions of the nearer levels fit, how many functions the nearer levels have, `approx`
+/// if an operand is the final type of a call that K2 passes open, or `-`, how many functions up to that level have an unknown fit, how many
+/// of them the old rules' mapping refuses, and the reason of the first unknown, the old choice's before the others, or `-`.
+///
+/// Departs from the plan of one log: the lines are in a file of their own, as the tests of the `call` lines count every line of the log.
+fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [LoggedLevel], at: syntax.Pos) needs { arena.Memory } {
+    let .Some(old) = x.get().sym else { return }
+    let chosen = logged_signature(old)
+    let home = levels.len()
+    for i in 0..levels.len() {
+        if home == levels.len() && levels[i].callables.any({ listed => logged_signature(listed.f) == chosen }) { home = i }
+    }
+    if home == levels.len() { return }
+    let call = c.fit_call(x, levels)
+    let fitting: Vec<types.FunSymPtr> = []
+    let signatures: Vec<str> = []
+    let extended: Option<types.Type> = .None
+    let (in_level, nearer, nearer_fitting, unknown, unmapped) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let (is_mixed, is_level_unknown) = (false, false)
+    let old_fit = Fit.Unknown
+    let reason = ""
+    for i in 0..=home {
+        let seen: Vec<str> = []
+        for listed in levels[i].callables {
+            let signature = logged_signature(listed.f)
+            if seen.contains(signature) { continue }
+            seen.push(signature.clone())
+            let is_old = i == home && signature == chosen
+            let judged = call.fits(c, if is_old { old } else { listed.f }, levels[i], is_old)
+            if judged.is_unmapped { unmapped += 1 }
+            if judged.fit == .Unknown {
+                unknown += 1
+                if is_old || reason.is_empty() { reason = judged.reason.clone() }
+                if i == home { is_level_unknown = true }
+            }
+            if is_old { old_fit = judged.fit }
+            if i < home {
+                nearer += 1
+                if judged.fit == .Yes { nearer_fitting += 1 }
+                continue
+            }
+            in_level += 1
+            if judged.fit != .Yes { continue }
+            if !fitting.is_empty() && !same_receiver(extended, judged.extended) { is_mixed = true }
+            extended = judged.extended
+            fitting.push(if is_old { old } else { listed.f })
+            signatures.push(signature)
+        }
+    }
+    let specific = "unknown"
+    if !is_level_unknown && fitting.is_empty() {
+        specific = "none"
+    } else if !is_level_unknown && is_mixed {
+        // The functions are in different groups of K2's tower, which the levels of the log don't tell apart.
+        if reason.is_empty() { reason = "mixed-receivers" }
+    } else if !is_level_unknown {
+        let best = call.most_specific(c, fitting, levels[home], extended, .Some(old))
+        specific = if best.is_empty() { "none" } else if best.len() > 1 { "several" } else if fitting[best[0]] == old { "old" } else { "other" }
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_str("fit\t${c.get().file.get().path.to_str()}\t${at.line}\t${at.col}\t$name\t${old_fit.text()}\t${std.text.join(signatures, " ;; ")}\t$in_level\t$specific\t$nearer_fitting\t$nearer\t")
+    line.push_str("${if call.is_approx { "approx" } else { "-" }}\t$unknown\t$unmapped\t${if reason.is_empty() { "-" } else { reason }}\n")
+    let path = std.bytes.Bytes.new()
+    path.push_bytes(check.RESOLVE_LOG.get().view())
+    path.push_str(".fit")
+    let lock = check.RESOLVE_LOG_MU
+    lock.lock()
+    defer { lock.unlock() }
+    disk.append(path.view_of(), line.view_of()) catch { e => disk.print(.Errors, e.message()) }
+}
+
+/// Whether two functions extend the same receiver, or both none.
+priv fn same_receiver(a: Option<types.Type>, b: Option<types.Type>) -> bool {
+    if a is .Some(one) && b is .Some(other) { return types.Type.same(one, other) }
+    a.is_none() && b.is_none()
+}

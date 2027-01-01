@@ -1,0 +1,124 @@
+/// Assignments of an extension property whose setter is hidden. As in K2, they pass over it to the next property of the name.
+namespace check
+
+/// How an assignment gets to an extension property of the package with these annotations, in the file that declares it.
+fn CheckerPtr.setter_access(c: CheckerPtr, annotations: arena.Row<syntax.Annotation>) -> types.SetterAccess needs { arena.Memory } {
+    let (is_hidden, is_clear) = (false, true)
+    for a in annotations.view() {
+        let class = c.annotation_class(a, .None)
+        let name = if class is .Some(class) { class.get().name } else { arena.Bytes {} }
+        if name.is("kotlin/Deprecated") && a.target.is("set") && c.names_hidden_level(a) {
+            is_hidden = true
+        } else if name.is_empty() || name.is("kotlin/Deprecated") || name.is("kotlin/DeprecatedSinceKotlin") || name.is("kotlin/SinceKotlin") || name.starts_with(arena.text("kotlin/internal/")) {
+            is_clear = false
+        }
+    }
+    if is_clear { return if is_hidden { .Hidden } else { .Free } }
+    if is_hidden || deprecation(annotations, ["set"]).level == .Hidden { .MaybeHidden } else { .Other }
+}
+
+/// Whether the level of `@Deprecated` is written as `DeprecationLevel.HIDDEN` and that is Kotlin's.
+priv fn CheckerPtr.names_hidden_level(c: CheckerPtr, a: syntax.Annotation) -> bool needs { arena.Memory } {
+    let level = syntax.AnnotationPtr.new_(a).arg(2, arena.text("level"))
+    let .Some(level) = level else { return false }
+    let x = level.get().x ?? { return false }
+    syntax.qualified_name(x).after_last('.').is("HIDDEN") && c.lookup_class(syntax.qualifier(x)) is .Some(class) && class.get().name.is("kotlin/DeprecationLevel")
+}
+
+/// The same for one of a library, whose setter has this deprecation.
+fn setter_access_of_library(getter: types.FunSymPtr, of_setter: Option<library.Deprecation>) -> types.SetterAccess needs { arena.Memory } {
+    let (f, setter) = (getter.get(), getter.get().ext_setter)
+    let is_hidden = of_setter is .Some(d) && d.level == .Hidden
+    let is_clear = !f.hidden && f.deprecated.is_none() && f.hidden_from == .Nothing && (is_hidden || of_setter is .None && !(setter is .Some(s) && (s.get().hidden || s.get().deprecated.is_some())))
+    if is_clear { return if is_hidden { .Hidden } else { .Free } }
+    if is_hidden { .MaybeHidden } else { .Other }
+}
+
+/// Whether the assigned `x` is an extension property at the top level whose setter is hidden, as far as its annotations tell.
+fn CheckerPtr.may_have_hidden_setter(c: CheckerPtr, x: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    let getter = x.get().getter ?? { return false }
+    getter.get().ext && getter.get().owner.is_none() && (getter.get().setter_access == .Hidden || getter.get().setter_access == .MaybeHidden)
+}
+
+/// The type of what the assigned `x` means, which was found to be a property of type `t`. If the setter of that is hidden, `x` gets the next property of the name. Without one that is certain it stays as it is, and the walk over all uses reports it.
+fn CheckerPtr.past_hidden_setter(c: CheckerPtr, x: syntax.MemberPtr, t: types.Type) -> types.Type needs { arena.Memory } {
+    // A reference and an update like `x += 1` mean the property that they read.
+    if c.get().checking.assigned_member != .Some(x) || c.get().checking.ref_setter { return t }
+    x.update { it => it.past_hidden = .Nothing }
+    if !c.may_have_hidden_setter(x) { return t }
+    let is_of_implicit = syntax.node(x.get().x) is .This(this) && (this.get().implicit || this.get().class)
+    let past: types.PastHidden = .Unclear
+    if c.top_extension_properties(x.get().name) is .Some(all) && x.get().getter is .Some(getter) && all.contains(getter) {
+        if c.next_property(x, is_of_implicit, all) is .Some(next) {
+            x.update { it =>
+                it.getter = .Some(next)
+                it.setter = .None
+                it.past_hidden = .Next
+            }
+            if !c.get().diagnostics.passed_setters.has(x.get().name) { c.update { it => it.diagnostics.passed_setters.put(x.get().name, x.get().expr_base.p) } }
+            return next.get().ret
+        }
+        // Without another property the name is unresolved. An implicit receiver farther out may have one.
+        let has_other = all.any_match({ getter => getter.get().setter_access != .Hidden && (is_of_implicit || c.recv_fits(syntax.node(x.get().x).type(), getter.get().recv)) })
+        let is_alone = !is_of_implicit || c.get().state.class.is_none() && c.get().state.receivers.len() == 1 && !c.is_name_of_value(x.get().name)
+        if !has_other && is_alone { past = .Unresolved }
+    }
+    x.update { it => it.past_hidden = past }
+    t
+}
+
+/// Whether the name also means a variable, a property or an imported member without a receiver.
+priv fn CheckerPtr.is_name_of_value(c: CheckerPtr, name: arena.Bytes) -> bool needs { arena.Memory } { c.lookup_var(name).is_some() || c.value_import(name) }
+
+/// The property among `all` of the name that the assignment of `x` means. None if something else could be meant, or if that depends on more than the classes of the program.
+/// shortcut: only for a value of a final class without a smart cast or a safe call, where all properties of the name take the value, are for `Any` or a class that isn't of Kotlin or the JDK and has no type arguments, and come from one package. Allow more when the types of values, the supertypes of Kotlin's classes and the ends of `@Suppress` are as in K2 (#634, #650).
+priv fn CheckerPtr.next_property(c: CheckerPtr, x: syntax.MemberPtr, is_of_implicit: bool, all: arena.Row<types.FunSymPtr>) -> Option<types.FunSymPtr> needs { arena.Memory } {
+    let receiver = syntax.node(x.get().x).type()
+    if receiver.kind != .Class || receiver.is_nullable || receiver.is_platform || !receiver.class_symbol().get().final { return .None }
+    // `a?.x = v` holds `a` in a variable. K2 refuses it after a label or an annotation in its line, and type arguments of a property, which we don't (#650).
+    let is_held = syntax.node(x.get().x) is .Ident(name) && name.get().name.starts_with(arena.text("<"))
+    if is_held || c.smart_cast_from(x.get().receiver(), receiver).is_some() || c.get().file.get().prop_type_args.len() > 0 { return .None }
+    if is_of_implicit && (!c.is_nearest_receiver(x) || c.is_name_of_value(x.get().name)) { return .None }
+    let first = all.at(0).get()
+    for getter in all.view() {
+        let (f, takes) = (getter.get(), getter.get().recv)
+        let is_plain = (takes.kind == .Any || takes.kind == .Class && takes.args.is_empty() && (takes.class == receiver.class || !is_of_kotlin_or_jdk(takes.class_symbol()))) && !takes.is_nullable && !takes.is_platform
+        let is_beside = f.decl.is_some() == first.decl.is_some() && f.facade.before_last('/').eq(first.facade.before_last('/'))
+        if !is_plain || !is_beside || f.type_params.len() > 0 || f.contexts.len() > 0 || !c.is_usable_in(getter, .None) || !c.recv_fits(receiver, takes) || f.setter_access == .MaybeHidden || f.setter_access == .Other { return .None }
+    }
+    let none = arena.Row<types.TypeParamSymPtr> {}
+    let free = all.duplicate().remove_matching({ getter => getter.get().setter_access == .Hidden })
+    let next = free.find({ f => !free.any_match({ g => f != g && (!c.recv_more_specific(f.get().recv, none, g.get().recv, none) || c.recv_more_specific(g.get().recv, none, f.get().recv, none)) }) })?
+    // An inferred type may be another one in K2.
+    if next.get().ext_prop is .Some(p) && syntax.node(p.get().decl) is .PropDecl(d) && d.get().type.is_none() { return .None }
+    ensure_fun(next)
+    .Some(next)
+}
+
+/// Whether the program's extension property `d` has nothing on it for which K2 may report more than we do, here or where it's used.
+/// shortcut: we miss errors about opt-in markers, `@SinceKotlin`, `@JvmStatic`, `const` and the parameters of setters. A program with one of those can't assign past a hidden setter. Drop this when they are reported (#650).
+fn CheckerPtr.is_plain_extension(c: CheckerPtr, d: syntax.PropDeclPtr) -> bool needs { arena.Memory } {
+    let (modifiers, annotations) = (d.get().accessor_mods.with(d.get().modifiers.written), d.get().modifiers.annotations.with_all(d.get().recv_annotations))
+    if d.get().setter is .Some(setter) {
+        for p in setter.get().params.view() {
+            modifiers = modifiers.with(p.get().mods)
+            annotations = annotations.with_all(p.get().annotations)
+        }
+    }
+    let has_others = modifiers.any_match({ written => written.any_match({ m => !["public", "internal", "protected", "private", "open", "final", "override"].any({ name => m.name.is(name) }) }) })
+    !has_others && !annotations.any_match({ a =>
+        let class = c.annotation_class(a, .None)
+        !(class is .Some(class) && ["kotlin/Deprecated", "kotlin/Suppress", "kotlin/jvm/JvmName"].any({ name => class.get().name.is(name) }))
+    })
+}
+
+priv fn is_of_kotlin_or_jdk(class: types.ClassSymPtr) -> bool needs { arena.Memory } { class.get().name.starts_with(arena.text("kotlin/")) || class.get().name.starts_with(arena.text("java/")) }
+
+/// Whether no implicit receiver comes before the one that `x` is a property of.
+priv fn CheckerPtr.is_nearest_receiver(c: CheckerPtr, x: syntax.MemberPtr) -> bool needs { arena.Memory } {
+    let .This(this) = syntax.node(x.get().x) else { return false }
+    let receivers = c.get().state.receivers
+    if receivers.len() == 0 { return this.get().class }
+    let nearest = receivers.at(receivers.len() - 1)
+    !nearest.outer && this.get().recv == .Some(nearest.sym)
+}

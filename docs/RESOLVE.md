@@ -175,11 +175,11 @@ rule asks:
 
 When K2 has the best candidates of a call, `reduceCandidates` chooses among them. For a call,
 the step for `@OverloadResolutionByLambdaReturnType` follows. Both are ported as a part of
-their own. Nothing calls it yet.
+their own. [A whole call](#a-whole-call) starts it for a call and hands on its questions.
 
-The caller gives the best candidates as plain values. It starts `Choice.collect_candidates`
-for a call, or `Choice.reduce_candidates` for a callable reference or a delegating
-constructor call. It answers each `question()` with `answered` and reads `result()`. Where
+The choice gets the best candidates as plain values. `Choice.collect_candidates` is for a
+call, `Choice.reduce_candidates` for a callable reference or a delegating constructor
+call. Each `question()` is answered with `answered`, and `result()` has the outcome. Where
 K2 compares types or walks its scopes, the choice asks:
 
 | Question | What K2 does |
@@ -194,5 +194,39 @@ K2 compares types or walks its scopes, the choice asks:
 | --- | --- |
 | [choice](../compiler/resolve/choice.blood) | `reduceCandidates` and the end of `collectCandidates` in `FirCallResolver.kt`, `ConeCallConflictResolver.kt`, `ConeCompositeConflictResolver.kt` and `FirOverloadByLambdaReturnTypeResolver.kt` in `overloads`, and `JvmCallConflictResolverFactory.kt` in `compiler/fir/fir-jvm` |
 | [choice_resolvers](../compiler/resolve/choice_resolvers.blood) | `ConeEquivalentCallConflictResolver.kt` and `ConeIntegerOperatorConflictResolver.kt` in `overloads`, and `JvmPlatformOverloadsConflictResolver.kt` in `compiler/fir/fir-jvm` |
-| [choice_overload](../compiler/resolve/choice_overload.blood) | `ConeOverloadConflictResolver.kt` in `overloads` up to `findMaximallySpecificCall`, with `shouldHaveLowPriorityDueToSAM` of `stages/ResolutionStages.kt` and `overrides` of `FirOverrideUtils.kt` in `compiler/fir/providers` |
+| [choice_overload](../compiler/resolve/choice_overload.blood) | `ConeOverloadConflictResolver.kt` in `overloads` up to `findMaximallySpecificCall`, with `overrides` of `FirOverrideUtils.kt` in `compiler/fir/providers`. What K2's `shouldHaveLowPriorityDueToSAM` gives is kept by the search |
 | [choice_facts](../compiler/resolve/choice_facts.blood) | What the caller describes: what those files read of a `Candidate` |
+
+## A whole call
+
+K2's `collectCandidates` joins the search and the choice. The tower runs. Then
+`reduceCandidates` runs the checks of the best candidates to their end if none of them
+fits, and chooses among them. For a call, the step for
+`@OverloadResolutionByLambdaReturnType` follows. The result is K2's `ResolutionResult`: the
+call, the applicability, the candidates that stay and `met_inapplicable_candidate`. It is
+ported as one entry. Nothing calls it yet.
+
+The caller starts `CallResolver.collect_candidates` with the place and the call, answers
+each `question()` with `answered` and reads `result()`. The entry hands on the questions of
+its parts and asks one of its own:
+
+| Question | What it is |
+| --- | --- |
+| `Search` | A `Question` of the search, or of the checks that go on after it |
+| `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know, as `ChoiceFacts`. Asked after the search for each of two best candidates or more |
+| `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` |
+
+The choice reads a candidate as the `Kept` of the search, the `Declaration` that the caller
+gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to each
+`Question.Declaration`.
+
+Three limits are marked `shortcut:` in the code:
+
+- `forwarded_diagnostics` is always empty. K2 forwards a diagnostic only from its search
+  for `invoke`, which is step 5 of the issue.
+- The choice gets no candidates for the receivers of `invoke`, for the same reason.
+- `ChoiceFacts` is a question of the entry. It goes when `Declaration` has those facts.
+
+| Part | K2 source |
+| --- | --- |
+| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, and the start of `reduceCandidates`, in `FirCallResolver.kt` |

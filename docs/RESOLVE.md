@@ -173,6 +173,11 @@ the caller gives all diagnostics of a check: `stops_on_first_error` is false.
 `best_candidates` then has each candidate with its worst `applicability`. K2 goes on
 with those of the least bad one.
 
+K2 runs the same for one candidate where it makes an error reference with it
+(`createErrorReferenceWithExistingCandidate`), also after a search with success and for
+a given symbol. `fully_process_candidate(index)` is that run for the best candidate at
+that index. It asks nothing if all checks of the candidate ran.
+
 ## Calls without a search
 
 K2 also runs the checks where it doesn't search by name. The caller starts such a call

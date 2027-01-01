@@ -19,7 +19,7 @@ next one, until there is none:
 | --- | --- |
 | What does this scope have under the name? | `found`, with a list of `Found` |
 | What do the members of this receiver's type have under the name? | `found` |
-| What are the constructors of this class? A level that looks for functions first asks its scope or type for the classes of the name, chooses one as K2 does, and asks this before it asks for the functions. | `found`, with the declared constructors and then the SAM constructor |
+| What are the constructors of this class? A level that looks for functions first asks its scope or type for the classes of the name, chooses one as K2 does, and asks this before it asks for the functions. It asks the scope or the type that gave the class, so the caller takes the class as that one has it. | `found`, with the declared constructors and then the SAM constructor |
 | What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
 | Which functions does this candidate override? Only asked for a named argument of a function that can take its parameter names from there. | `overridden`, with their parameter names |
 | Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |

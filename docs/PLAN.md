@@ -323,8 +323,9 @@ build or suite at a time on the 24 GiB host. Use four Blood build workers.
 Give editing agents separate worktrees in private work directories.
 
 Work goes through small pull requests. Follow [AGENTS.md](../AGENTS.md)
-for publication and the review loop. Give each shared compiler rule one
-writer at a time. Keep each finding and its whole reproducer across rounds.
+for publication and [Review rounds and handoffs](REVIEWS.md) for the limits of
+the review loop. Give each shared compiler rule one writer at a time. Keep
+each finding and its whole reproducer across rounds.
 
 The [Linux workflow](../.github/workflows/ci.yml) runs the native tests, the
 workspace check and the tests of the tools on every pull request and on `main`. It

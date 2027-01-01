@@ -83,9 +83,13 @@ the first five, and each stays.
 
 After a search without success K2 runs the checks of every best candidate to their end.
 The caller starts that with `fully_process_candidates` once the search asks nothing more,
-and answers the questions that follow. No check yields then, so the caller gives all
-diagnostics of a check: `stops_on_first_error` is false. `best_candidates` then has each
-candidate with its worst `applicability`. K2 goes on with those of the least bad one.
+and answers the questions that follow. Each best candidate that has checks left gives a
+`Question.Declaration` again, in the order of `best_candidates`: its checks go on after
+the last one that ran, from the constraint system as the search left it for that
+candidate. Two equal candidates give the same question twice. No check yields then, so
+the caller gives all diagnostics of a check: `stops_on_first_error` is false.
+`best_candidates` then has each candidate with its worst `applicability`. K2 goes on
+with those of the least bad one.
 
 ## Open
 

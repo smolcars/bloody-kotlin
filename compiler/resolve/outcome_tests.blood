@@ -57,6 +57,7 @@ priv struct FunctionCallRan {
     reference: Option<NamedReference>
     result: ResolutionResult
     expected: Vec<Kept>
+    resolved_to_companion_object_was_recently_fixed: bool
     asked: Vec<str>
 }
 
@@ -110,9 +111,9 @@ priv fn function_call_run_with(world: World, facts: Vec<SymbolFacts>, said: Vec<
         }
     }
     let .Some(resolved) = resolver.resolved() else {
-        return FunctionCallRan { reference: .None, result: ResolutionResult { info: Call { name: "", call_kind: kind }, applicability: .Hidden, candidates: [], met_inapplicable_candidate: false }, expected: [], asked }
+        return FunctionCallRan { reference: .None, result: ResolutionResult { info: Call { name: "", call_kind: kind }, applicability: .Hidden, candidates: [], met_inapplicable_candidate: false }, expected: [], resolved_to_companion_object_was_recently_fixed: false, asked }
     }
-    FunctionCallRan { reference: .Some(resolved.name_reference), result: resolved.result, expected: resolved.expected_candidates, asked }
+    FunctionCallRan { reference: .Some(resolved.name_reference), result: resolved.result, expected: resolved.expected_candidates, resolved_to_companion_object_was_recently_fixed: resolved.resolved_to_companion_object_was_recently_fixed, asked }
 }
 
 /// The error reference of a call without a candidate of its own.
@@ -755,6 +756,93 @@ test "a constructor of a type alias that the place doesn't see names the alias" 
     let ran = function_call_run(world, [], [nearest], place_in(small_file(), [], []), call("T", .Function), CallSite {})
     assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .ContainingDeclaration(sym(22)) }, candidate: .Some(candidate) })
     assert ran.asked == ["> 60", "> 60", "visible 60 alias", "visible 60 alone", "nearest 60"]
+}
+
+/// ```kotlin
+/// class A {
+///     @Deprecated("no companion", level = DeprecationLevel.ERROR)
+///     companion object {
+///         fun foo(a: Int, b: Any) = "first"
+///         fun foo(a: Any, b: Int) = "second"
+///     }
+/// }
+///
+/// fun main() {
+///     println(A.foo(1, 2))
+/// }
+/// ```
+/// is refused: `[DEPRECATION_ERROR] 'companion object Companion : Any' is deprecated. no
+/// companion.` and `[OVERLOAD_RESOLUTION_AMBIGUITY]` with both functions. With
+/// `-XXLanguage:-ReportDeprecatedCompanionInDelegation` only the ambiguity is left: K2's
+/// checker of deprecations reads the mark on `A`.
+///
+/// ```kotlin
+/// class A {
+///     @Deprecated("no companion", level = DeprecationLevel.ERROR)
+///     companion object {
+///         fun foo() = "companion"
+///     }
+/// }
+///
+/// fun main() {
+///     println(A.foo())
+/// }
+/// ```
+/// is refused with that `[DEPRECATION_ERROR]`, also with the option. So are three
+/// others, each with and without it: `A.foo("s")` for `fun foo(a: Int)`, which has
+/// `[ARGUMENT_TYPE_MISMATCH]` too, `A.foo()` for `private fun foo()`, which has
+/// `[INVISIBLE_REFERENCE]` too, and `A.foo()` for `fun A.Companion.foo()` outside the class.
+///
+/// `A.Nested()` for a class `Nested` in that `A` prints what it makes, and `A.zzz()` has
+/// `[UNRESOLVED_REFERENCE]` alone, with and without the option: K2 reports no deprecation
+/// of the companion there, so they don't show the mark.
+test "a call on a class marks the class unless its candidate is of the companion" {
+    let on_class = on_qualifier("f", .Function, Qualifier { is_value: true, ..class_qualifier() })
+    let two = World { declared: [at("x fun", 20), at("x fun", 21)], described: [describe(20, member([])), describe(21, member([]))] }
+    let no_winner: Vec<ChoiceSaid> = [choice_overrides(0, []), choice_overrides(1, []), choice_specific([0, 1], .None), choice_generic([0, 1], .None)]
+    let ran = function_call_run(two, no_winner, [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    // The reference of an ambiguity has a candidate without a symbol, which is from no scope.
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Resolved, candidates_with_errors: [.None, .None] })
+    assert ran.resolved_to_companion_object_was_recently_fixed
+
+    let of_companion = World { declared: [at("x fun", 20)], described: [describe(20, member([]))] }
+    let ran = function_call_run(of_companion, [], [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    assert ran.reference == .Some(.NamedReferenceWithCandidate) && !ran.resolved_to_companion_object_was_recently_fixed
+
+    // A reference with an error that keeps its candidate has the scope of that one.
+    let private_member = World { declared: [at("x fun", 20)], described: [describe(20, member([]))], unseen: [Unseen { symbol: sym(20) }, Unseen { symbol: sym(20), skip_check_for_containing_class_visibility: true }] }
+    let ran = function_call_run(private_member, [], [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+    assert !ran.resolved_to_companion_object_was_recently_fixed
+
+    let extension = World { declared: [ext("s95 fun", 50)], described: [describe(50, Declaration { kind: .NamedFunction, name: "f", has_receiver_parameter: true })] }
+    let ran = function_call_run(extension, [], [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    assert ran.reference == .Some(.NamedReferenceWithCandidate) && !ran.resolved_to_companion_object_was_recently_fixed
+
+    // A candidate of the scope of the class itself, as the constructor of a nested class,
+    // a name that nothing has, and a function of an object.
+    let static = World { declared: [at("s30 fun", 40)] }
+    let ran = function_call_run(static, [], [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    assert ran.reference == .Some(.NamedReferenceWithCandidate) && ran.resolved_to_companion_object_was_recently_fixed
+    // from K2's code, not run: the same candidate with an error, which the reference keeps.
+    let unfit = World { declared: [at("s30 fun", 40)], judged: [judge(40, .Inapplicable)] }
+    let ran = function_call_run(unfit, [], [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    let kept = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: kept }, candidate: .Some(kept) })
+    assert ran.resolved_to_companion_object_was_recently_fixed
+    let ran = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_class.clone(), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false)) && ran.resolved_to_companion_object_was_recently_fixed
+    let on_object = on_qualifier("f", .Function, Qualifier { kind: .Object, is_value: true })
+    let ran = function_call_run(of_companion, [], [], place_in(small_file(), [], []), on_object, CallSite {})
+    assert ran.reference == .Some(.NamedReferenceWithCandidate) && ran.resolved_to_companion_object_was_recently_fixed
+
+    // from K2's code, not run: a reference without a candidate marks nothing.
+    let result = ResolutionResult { info: on_class, applicability: .Resolved, candidates: [Kept { candidate: Candidate { symbol: sym(40), explicit_receiver_kind: .NoExplicitReceiver } }], met_inapplicable_candidate: false }
+    assert !candidate_is_not_from_companion_object_type_scope(.ResolvedNamedReference, result)
+    assert !candidate_is_not_from_companion_object_type_scope(.BackingFieldReference, result)
+    assert !candidate_is_not_from_companion_object_type_scope(.PropertyWithExplicitBackingFieldResolvedNamedReference, result)
+    assert candidate_is_not_from_companion_object_type_scope(.NamedReferenceWithCandidate, result)
 }
 
 // from K2's code, not run

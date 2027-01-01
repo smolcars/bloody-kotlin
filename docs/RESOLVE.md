@@ -237,7 +237,11 @@ gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to ea
 it again for the name as a value: the same call with the kind `VariableAccess`, for which
 `call_kind()` says so. What that finds are K2's expected candidates. Then the outcome
 follows. The caller reads `resolved()`: the `ResolutionResult` of the first search, the
-reference, and the expected candidates. While a question is open it reads `candidate()`,
+reference, the expected candidates, and K2's condition for
+`ConeResolvedToCompanionObjectWasRecentlyFixed`: the reference has a candidate that isn't
+from the type of the companion of the qualifier that is the receiver. An error reference
+without the candidate of the result counts as one. The caller appends that diagnostic to
+a receiver that is a qualifier. While a question is open it reads `candidate()`,
 `stops_on_first_error()` and `best_candidates()` of the search that runs, as of a
 `CallResolver`. An answer of another kind than the open question is refused here too,
 also while the outcome asks. What K2 does there with sources and types is the caller's:
@@ -375,8 +379,8 @@ These limits are marked `shortcut:` in the code:
   `Declaration` has those facts.
 - A function call is never copied as an implicit `invoke` call. That comes with the search
   for `invoke`.
-- The marks on a qualifier that is the receiver of a call or of an access that K2
-  returns, and on its parent, are the caller's.
+- K2's marks that a qualifier isn't used as an expression, on the receiver of a call or
+  of an access that K2 returns and on its parent, are the caller's.
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
 - A single candidate of a search with success that isn't successful keeps the checks that
   it has. K2 runs them to their end for the error reference.

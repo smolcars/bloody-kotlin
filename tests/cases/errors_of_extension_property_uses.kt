@@ -231,3 +231,15 @@ fun f(c: C) {
         add(1)
     }
 }
+// CASE: a function that doesn't fit beside a hidden getter
+// NAMES:
+open class P
+class R : P()
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.f: (Int) -> Int get() = { it + 100 }
+fun R.f(i: String): Int = 300
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) val R.g: (() -> Int) -> Int get() = { it() }
+fun P.g(i: Int = 7): Int = i
+fun test(n: R?) {
+    println(n.f(2))
+    println(n.g { 2 })
+}

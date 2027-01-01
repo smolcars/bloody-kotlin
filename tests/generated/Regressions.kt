@@ -188,3 +188,33 @@ fun main() {
     val size = Parent()::size
     println(size.get())
 }
+
+// CASE: run references to functions behind members of a receiver that may be null
+open class Parent
+class Child : Parent()
+class Scope { val Child.size: Int get() = 1; val Child.area: Int get() = 2; val Child.width: Int get() = 3 }
+fun Child.size(i: Int) = i + 10
+val Parent.area: Int get() = 20
+fun Child.area(i: Int = 21): Int = i
+val Child.width: Int get() = 30
+fun Parent.width(): Int = 31
+fun take(f: () -> Int) = println(f())
+fun main() {
+    with(null as Scope?) {
+        with(Child()) { println(::size.name); println((::size)(1)); take(::area); take(this::width); println(let(Child::area)) }
+    }
+}
+
+// CASE: reject a reference to a function and a property that fit alike behind a receiver that may be null
+class Child
+class Scope { val Child.size: Int get() = 1 }
+val Child.size: Int get() = 2
+fun Child.size(): Int = 3
+fun take(f: () -> Int) = println(f())
+fun main() { with(null as Scope?) { take(Child()::size) } }
+
+// CASE: reject a call of a hidden value beside a function that takes something else
+class Child
+@get:Deprecated("", level = DeprecationLevel.HIDDEN) val Child.size: (Int) -> Int get() = { it }
+fun Child.size(i: String) = 3
+fun main() { val r: Child? = null; println(r.size(2)) }

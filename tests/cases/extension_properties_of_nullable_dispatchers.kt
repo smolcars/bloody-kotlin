@@ -141,3 +141,60 @@ class S {
     val R.f: () -> Int @Deprecated("", level = DeprecationLevel.HIDDEN) get() = { 12 }
 }
 fun main() { with(null as S?) { with(R()) { x += 1; x++; println(R().f()) } } }
+// CASE: references to functions behind a dispatch receiver that may be null
+class R
+class S { val R.f: Int get() = 1; val R.g: Int get() = 2; val R.h: Int get() = 3 }
+fun R.f(i: Int) = i + 30
+fun R.g() = 40
+fun h(i: Int) = i + 50
+fun S?.t(r: R) = with(r) { println(::f.name); println(::f.invoke(1)); println((r::g)()); val p = r::g; println(p.name); println(::h.invoke(1)); println(listOf(r).map(R::g)) }
+fun main() { null.t(R()); S().apply { } }
+// CASE: a library reference to a function behind a dispatch receiver that may be null
+// FILE: lib/Lib.kt
+package api
+class R
+class S { val R.f: Int get() = 1 }
+// FILE: Main.kt
+import api.*
+fun R.f(i: Int) = i + 30
+fun main() { with(null as S?) { with(R()) { println(::f.name); println((::f)(2)) } } }
+// CASE: references to the more specific of a function and a property behind a dispatch receiver that may be null
+open class Q
+class R : Q()
+class S { val R.a: Int get() = 90; val R.b: Int get() = 91; val R.c: Int get() = 92; val R.d: Int get() = 93 }
+val Q.a: Int get() = 1
+fun R.a(): Int = 2
+val Q.b: Int get() = 3
+fun R.b(i: Int = 4): Int = i
+val R.c: Int get() = 5
+fun Q.c(): Int = 6
+val R.d: Int get() = 7
+fun R.d(i: Int = 8): Int = i
+fun take(f: () -> Int) = println(f())
+fun main() { with(null as S?) { with(R()) { take(::a); take(this::b); take(this::c); take(::d); println(let(R::a)); println(let(R::b)) } } }
+// CASE: an ambiguous reference behind a dispatch receiver that may be null
+// NAMES:
+open class Q
+class R : Q()
+class S { val R.a: Int get() = 90; val R.b: Int get() = 91 }
+val R.a: Int get() = 1
+fun R.a(): Int = 2
+val Q.b: Int get() = 3
+fun R?.b(): Int = 4
+fun take(f: () -> Int) = println(f())
+fun main() { val r = R(); with(null as S?) { take(r::a); take(r::b); with(r) { take(::a) } } }
+// CASE: references that nothing else fits behind a dispatch receiver that may be null
+// NAMES:
+class R
+class S { val R.a: Int get() = 90; val R.b: Int get() = 91; val R.c: Int get() = 92 }
+val R.a: String get() = "a"
+val R.b: () -> Int get() = { 1 }
+val R.c: String get() = "c"
+fun R.c(): String = "c"
+fun take(f: () -> Int) = println(f())
+fun main() { val r = R(); with(null as S?) { take(r::a); take(r::b); take(r::c) } }
+// CASE: the value of a reference to nothing else
+// NAMES:
+class R
+class S { val R.f: Int get() = 1 }
+fun main() { with(null as S?) { with(R()) { val v = ::f; println(v.name); println(::f.name) } } }

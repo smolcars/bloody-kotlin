@@ -1,7 +1,8 @@
-// Follows K2's FirCallResolver.kt: `collectCandidates` with its `ResolutionResult`, and
-// the start of `reduceCandidates`. K2 runs the tower, the checks that go on after a search
-// without success and the choice in one go. Here each of them asks its caller, so the
-// entry hands their questions on and the answers back.
+// Follows K2's FirCallResolver.kt: `collectCandidates` with its `ResolutionResult`, the
+// start of `reduceCandidates`, and `resolveCallAndSelectCandidate`. K2 runs the tower, the
+// checks that go on after a search without success, the choice and the outcome in one go.
+// Here each of them asks its caller, so an entry hands their questions on and the answers
+// back.
 namespace resolve
 
 /// K2's `ResolutionResult`.
@@ -9,28 +10,33 @@ pub struct ResolutionResult {
     /// The call as the caller gave it. K2 makes its `CallInfo` in `collectCandidates`.
     pub info: Call
     pub applicability: CandidateApplicability
-    /// The candidates that stay, as the search kept them: one is the call, more are an
-    /// ambiguity, and none means that nothing was found. The caller runs K2's analysis of
-    /// the lambda for `@OverloadResolutionByLambdaReturnType`, so it knows what that
-    /// changed of a candidate, and this doesn't.
+    /// The candidates that stay: one is the call, more are an ambiguity, and none means
+    /// that nothing was found. Each is as the search kept it, with what the caller said
+    /// that K2's analysis of the lambda for `@OverloadResolutionByLambdaReturnType` did to
+    /// it: K2's outcome reads `isSuccessful` and `applicability` of a candidate after it.
     pub candidates: Vec<Kept>
     /// shortcut: always empty, K2 forwards a diagnostic only from its search for `invoke`, fill it with that search (step 5 of #1374)
     pub forwarded_diagnostics: Vec<ResolutionDiagnostic> = []
     pub met_inapplicable_candidate: bool
 }
 
-/// What a `CallResolver` asks its caller.
+/// What a `CallResolver` or a `FunctionCall` asks its caller.
 @derive(Eq)
 pub enum CallQuestion {
     /// A question of the search, or of the checks that go on after it.
     Search { question: Question }
     /// What the choice reads of a best candidate and the search doesn't know: K2 reads
-    /// it of `symbol` and `symbol.fir`. Asked after the search, for each of two best
-    /// candidates or more, in the order of `best_candidates`.
-    /// shortcut: a question of its own, drop it when `Declaration` has the facts of `ChoiceFacts` (#1374)
+    /// it of `symbol` and `symbol.fir`. Asked after the search and the second run of the
+    /// checks, for every best candidate as soon as there are two, in the order of
+    /// `best_candidates`. K2 reads it of fewer: only of those that stay once it has
+    /// grouped them by their applicability and taken the candidates of one symbol as
+    /// one (FirCallResolver.kt:366, 377-386).
+    /// shortcut: a question of its own for every best candidate, drop it when `Declaration` has the facts of `ChoiceFacts` (#1374)
     ChoiceFacts { candidate: Candidate }
     /// A question of the choice. It names a candidate by its index in `best_candidates`.
     Choice { question: ChoiceQuestion }
+    /// A question of the outcome. Only a `FunctionCall` asks it.
+    Outcome { question: OutcomeQuestion }
 }
 
 /// The answer to a `CallQuestion`.
@@ -49,6 +55,7 @@ pub enum CallAnswer {
     Compatible { is_compatible: bool }
     ChoiceFacts { facts: ChoiceFacts }
     Choice { answer: ChoiceAnswer }
+    Outcome { answer: OutcomeAnswer }
 }
 
 /// K2's `collectCandidates` for one call: the search, the checks of its best candidates
@@ -74,8 +81,11 @@ priv struct SymbolFir {
 }
 
 /// K2's `collectCandidates`, up to its first question. The caller gives the kind of the
-/// call, which K2 chooses there.
+/// call, which K2 chooses there: a `Function`, a `VariableAccess` or a
+/// `CollectionLiteral`. K2 resolves the other kinds elsewhere, a callable reference
+/// without the lambda step and with another choice among generics.
 pub fn CallResolver.collect_candidates(move place: Place, move call: Call, features: Features) -> CallResolver {
+    assert call.call_kind == .Function || call.call_kind == .VariableAccess || call.call_kind == .CollectionLiteral
     let r = CallResolver { resolver: TowerResolver.run_resolver(place, call, features) }
     r.run()
     r
@@ -92,9 +102,17 @@ pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
         return
     }
     assert match question {
-        .Search(_) => !(answer is .ChoiceFacts(_)) && !(answer is .Choice(_))
+        .Search(asked) => match asked {
+            .Scope { .. } | .Members { .. } => answer is .Found(_)
+            .Declaration(_) => answer is .Declared(_)
+            .OverriddenFunctions(_) => answer is .Overridden(_)
+            .Visible { .. } => answer is .Visible(_)
+            .Stage { .. } => answer is .Checked(_)
+            .ContextArgument { .. } | .ReceiverShadowedByContextParameter { .. } => answer is .Compatible(_)
+        }
         .ChoiceFacts(_) => answer is .ChoiceFacts(_)
         .Choice(_) => answer is .Choice(_)
+        .Outcome(_) => false
     }
     match answer {
         .Found(found) => r.resolver.found(found)
@@ -115,6 +133,7 @@ pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
                 r.choice = .Some(choice)
             }
         }
+        .Outcome(_) => {}
     }
     r.run()
 }
@@ -138,7 +157,7 @@ pub fn CallResolver.best_candidates(r: CallResolver) -> Vec<Kept> {
 /// K2's `ResolutionResult`. It has no candidates while a question is open.
 pub fn CallResolver.result(r: CallResolver) -> ResolutionResult {
     let reduced = if r.choice is .Some(choice) { choice.result() } else { ChoiceResult {} }
-    let candidates: Vec<Kept> = [r.resolver.collector.candidates[candidate].clone() for candidate in reduced.candidates]
+    let candidates: Vec<Kept> = if r.choice is .Some(choice) { [choice.kept(candidate) for candidate in reduced.candidates] } else { [] }
     if reduced.chosen_using_overload_resolution_by_lambda_annotation {
         // K2's FirOverloadByLambdaReturnTypeResolver adds it to the one candidate that stays.
         candidates[0].add_diagnostic(.CandidateChosenUsingOverloadResolutionByLambdaAnnotation)
@@ -196,4 +215,147 @@ priv fn CallResolver.fir(r: CallResolver, candidate: Candidate) -> Declaration {
     }
     // The checks of every kept candidate began with its declaration, so there is one.
     r.declarations[latest].declaration.clone()
+}
+
+/// The candidates of `result` as the outcome reads them.
+priv fn CallResolver.outcome_candidates(r: CallResolver) -> Vec<OutcomeCandidate> {
+    [OutcomeCandidate { declaration: r.fir(kept.candidate), kept: kept.clone() } for kept in r.result().candidates]
+}
+
+/// What K2's `resolveCallAndSelectCandidate` knows at its end.
+pub struct ResolvedFunctionCall {
+    /// K2's `result`: that of the search for a function. The caller reports its
+    /// `forwarded_diagnostics`, as K2's `convertForwardedDiagnostics` does.
+    pub result: ResolutionResult
+    /// K2's `nameReference`.
+    pub name_reference: NamedReference
+    /// K2's `forceCandidates`: what the second search found, which takes the name as a
+    /// value. Empty where K2 has null: the first search found something, or the second
+    /// found nothing. A diagnostic of `name_reference` can name one of them.
+    pub expected_candidates: Vec<Kept>
+}
+
+/// K2's `resolveCallAndSelectCandidate` for one function call: `collectCandidates`, the
+/// same for the name as a value if that finds nothing, and `createResolvedNamedReference`.
+/// The caller takes `question` until there is none, answers each one with `answered`, and
+/// then reads `resolved`.
+/// shortcut: no copy as an implicit `invoke` call, add it with the search for `invoke` (step 5 of #1374)
+/// shortcut: no marks on a qualifier that is the receiver (K2's `ConeResolvedToCompanionObjectWasRecentlyFixed`, `markNotUsedAsExpressionIf`, and `markNotUsedAsExpression` of its `explicitParent`), add them with the caller that has the qualifier (#1374)
+/// shortcut: no `processContextSensitiveResolutionAlternatives`, which K2 runs in its IDE mode only, add it if a caller resolves for an IDE
+/// Two steps of K2 are the caller's, which has the sources and the types:
+/// `updateSourcesOfReceivers` of the candidate (FirCallResolver.kt:132), and the type of
+/// the call where its callee gives an error type (:162-165).
+pub struct FunctionCall {
+    place: Place
+    site: CallSite
+    features: Features
+    /// K2's `collectCandidates` that runs, and then the last one that ran.
+    collecting: CallResolver
+    /// K2's `result`, once the search for a function is over.
+    result: Option<ResolutionResult> = .None
+    /// The candidates of `result`.
+    candidates: Vec<OutcomeCandidate> = []
+    /// `collecting` is the search for the name as a value.
+    is_variable_access: bool = false
+    expected_candidates: Vec<Kept> = []
+    outcome: Option<Outcome> = .None
+}
+
+/// K2's `resolveCallAndSelectCandidate`, up to its first question. The kind of the call
+/// is `Function`, or `CollectionLiteral` where K2 has an `outerCandidateForCollectionLiteral`.
+pub fn FunctionCall.resolve_call_and_select_candidate(move place: Place, move call: Call, site: CallSite, features: Features) -> FunctionCall {
+    assert call.call_kind == .Function || call.call_kind == .CollectionLiteral
+    let r = FunctionCall { place: place.clone(), site, features, collecting: CallResolver.collect_candidates(place, call, features) }
+    r.run()
+    r
+}
+
+/// What the call asks now, or none if it is over.
+pub fn FunctionCall.question(r: FunctionCall) -> Option<CallQuestion> {
+    if r.outcome is .Some(outcome) {
+        return if outcome.question() is .Some(question) { .Some(.Outcome(question)) } else { .None }
+    }
+    r.collecting.question()
+}
+
+/// Answers the question of `question`.
+pub fn FunctionCall.answered(mut r: FunctionCall, move answer: CallAnswer) {
+    if r.question() is .Some(.Outcome(_)) {
+        // The outcome asks: an answer of another kind is refused, as by the search.
+        assert answer is .Outcome(_)
+        if answer is .Outcome(of_outcome) && std.mem.take(mut r.outcome) is .Some(outcome) {
+            outcome.answered(of_outcome)
+            r.outcome = .Some(outcome)
+        }
+    } else {
+        // `collecting` refuses an answer to the outcome.
+        r.collecting.answered(answer)
+    }
+    r.run()
+}
+
+/// `CallResolver.candidate` of the search that runs.
+pub fn FunctionCall.candidate(r: FunctionCall) -> Option<Kept> {
+    r.collecting.candidate()
+}
+
+/// `CallResolver.stops_on_first_error` of the search that runs.
+pub fn FunctionCall.stops_on_first_error(r: FunctionCall) -> bool {
+    r.collecting.stops_on_first_error()
+}
+
+/// `CallResolver.best_candidates` of the search that runs: a question of the choice
+/// names a candidate by its index in them.
+pub fn FunctionCall.best_candidates(r: FunctionCall) -> Vec<Kept> {
+    r.collecting.best_candidates()
+}
+
+/// K2's `callInfo.callKind` of the candidates that the questions are about: that of the
+/// call, and `VariableAccess` in the second search. That one has the arguments and the
+/// type arguments of the call too.
+pub fn FunctionCall.call_kind(r: FunctionCall) -> CallKind {
+    r.collecting.resolver.call.call_kind
+}
+
+/// What K2's function knows at its end. None while a question is open.
+pub fn FunctionCall.resolved(r: FunctionCall) -> Option<ResolvedFunctionCall> {
+    if r.outcome is .Some(outcome) && outcome.reference() is .Some(name_reference) && r.result is .Some(result) {
+        let resolved = ResolvedFunctionCall { result: result.clone(), name_reference, expected_candidates: r.expected_candidates.clone() }
+        // K2's outcome changes the candidate whose visibility error it explains. It does
+        // so for an expected candidate too, which nothing reads afterwards.
+        for kept in mut resolved.result.candidates {
+            kept.dispatch_receiver_lost_smart_cast = kept.dispatch_receiver_lost_smart_cast || outcome.lost_smart_cast(kept.candidate)
+        }
+        return .Some(resolved)
+    }
+    .None
+}
+
+/// Goes on up to the next question or the end of the call.
+priv fn FunctionCall.run(mut r: FunctionCall) {
+    if r.outcome.is_some() || r.collecting.question().is_some() {
+        return
+    }
+    if r.is_variable_access {
+        r.expected_candidates = r.collecting.result().candidates
+    } else {
+        let result = r.collecting.result()
+        r.candidates = r.collecting.outcome_candidates()
+        let searches_as_variable = result.candidates.is_empty() && result.info.call_kind != .CollectionLiteral
+        let info = result.info.clone()
+        r.result = .Some(result)
+        if searches_as_variable {
+            r.is_variable_access = true
+            r.collecting = CallResolver.collect_candidates(r.place.clone(), Call { call_kind: .VariableAccess, ..info }, r.features)
+            r.run()
+            return
+        }
+    }
+    let .Some(result) = r.result else {
+        return
+    }
+    // K2 expects a `VariableAccess` exactly if the second search found something.
+    let expected_candidates: Vec<OutcomeCandidate> = if r.expected_candidates.is_empty() { [] } else { r.collecting.outcome_candidates() }
+    let expected_call_kind: Option<CallKind> = if expected_candidates.is_empty() { .None } else { .Some(.VariableAccess) }
+    r.outcome = .Some(Outcome.create_resolved_named_reference(OutcomeOf { info: result.info.clone(), place: r.place.clone(), candidates: std.mem.take(mut r.candidates), applicability: result.applicability, explicit_receiver: result.info.explicit_receiver, site: r.site, expected_call_kind, expected_candidates }))
 }

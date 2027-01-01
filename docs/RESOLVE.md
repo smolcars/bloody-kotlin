@@ -23,11 +23,14 @@ next one, until there is none:
 | What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
 | Which functions does this candidate override? Only asked for a function from the scope of a type, if an argument is named and the function takes its parameter names from there or can differ from them: it is a substitution or intersection override, or from Java. | `overridden`, with their parameter names |
 | Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |
-| What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names, whether the check came to a place where K2 yields, and whether the constraint system has a contradiction |
+| What does the type work of this check of K2 give for this candidate? | `checked`, with a `StageAnswer`. [The checks with types](#the-checks-with-types) says what each check asks. |
+| Can this implicit value of the place be the argument of this context parameter of this candidate? | `compatible` |
+| Does the type of this context parameter of the place fit the type of the dispatch receiver, or of the receiver parameter, of this candidate? | `compatible` |
 
 The package runs the checks that read no type: whether the declaration is hidden or
 visible, the mapping of the arguments and of the type arguments, the modifiers of the
-call and the priorities. A check that needs types is such a question until the step that connects the inference.
+call and the priorities. Of a check that needs types it decides what reads none, and asks
+the caller for the rest. The type work stays with the caller.
 At the end `best_candidates` has the result, each candidate with its diagnostics and with
 what each parameter gets: an argument, the arguments of a vararg, or its default.
 `best_group` is the group that they were found in, and `TowerGroup.text` names its
@@ -41,6 +44,72 @@ top-level `fun f()` the call `f()` means the variable, and this package alone an
 function. That step changes the interface: a question and `may_contain_name` are tied to
 the one name of the call, and that search also looks for `invoke`.
 
+## The checks with types
+
+The caller asks no step of K2's constraint system. It gets a question that a type checker
+can answer, and K2's names for the diagnostics. While a question is open,
+`TowerResolver.candidate` gives the candidate as the checks before left it: the mapping of
+its arguments, whether its dispatch receiver lost its smart cast, the extension receiver
+and the context arguments that are chosen, and whether an answer has reported a
+contradiction of its system.
+
+The constraint system of a candidate is the caller's, and so is this rule: each answer
+about whether types fit is K2's on that system, and once the system has a contradiction,
+whatever caused it, nothing fits. K2's `addSubtypeConstraintIfCompatible` and
+`isSubtypeConstraintCompatible` are false then (`ConstraintSystemBuilder.kt:109-122`,
+`:139-151`). That holds for the extension receiver, for every plain argument and every
+lambda, for the context arguments and for a context parameter that would shadow a
+receiver, and the answer to a `Question.Stage` says `has_contradiction`. A system can have
+a contradiction before any answer: K2 puts the systems of the call's arguments into the
+system of each candidate (`candidate/CandidateFactory.kt:46-52`), and a callable reference
+starts from the system of the call around it. The package knows only what an answer has
+reported, as `Kept.has_contradiction`. Once one has, it doesn't ask a question whose
+answer the rule has fixed. Before that it asks, and the answer follows the rule.
+
+An answer of yes or no can't report a contradiction. A candidate gets such a question
+before any `Question.Stage` about its system only in a call without arguments, and K2
+yields nowhere between `CheckContextArguments` and the next `Question.Stage`, whose answer
+reports it. So the package ends the checks where K2 does, with the same diagnostics.
+
+| Check | The package decides | The caller is asked |
+| --- | --- | --- |
+| `CheckDispatchReceiver` | Everything, from facts: whether the receiver can be null, a smart cast that isn't stable, an abstract member behind `super`. "Can be null" is K2's `!isSubtypeOfAny` here, which is false for a platform type. A stable `SmartCast` says it for the type before the cast as `original_is_nullable`, beside K2's `canBeNull()` of the types before and after the cast, which the levels and `CheckVisibility` read and which is true for a platform type. | Nothing. |
+| `CheckExtensionReceiver` | Which candidate has a receiver to check, the class of a companion extension, that the receiver is chosen, and the yield after it. Once an answer has reported a contradiction, it reports `InapplicableWrongReceiver` for a given receiver and doesn't ask: by the rule above a receiver whose type fits is a wrong one too. K2 adds the constraint of the receiver to that system all the same. Before that it asks, and the answer follows the rule. | `Question.Stage`: does the type of the given extension receiver fit the type of the receiver parameter? K2 passes both to `resolvePlainArgumentType` with `isReceiver`. The answer has its diagnostics, as `InapplicableWrongReceiver`, whether the system has a contradiction, and whether a numeric class conversion was used. |
+| `CheckArguments` | The walk over the arguments in the order of the call, a `this` that can't be used, and what follows all arguments: a contradiction gives `InapplicableCandidate` and a yield, a Kotlin function with a Java SAM parameter is lowered, a numeric class conversion gives its diagnostic. A call without arguments asks nothing. | `Question.Stage`, once: what does K2's `resolveArgument` report for each argument against the parameter that the mapping gives it? The answer has one list of diagnostics for each argument, the contradiction, and the facts for the choice below. An argument whose type doesn't fit leaves no contradiction: K2 takes the constraint back and reports `ArgumentTypeMismatch`, so the checks go on. For a system that has a contradiction before, whatever caused it, no plain argument and no lambda fits: by the rule above K2 reports the mismatch of every plain argument and every lambda, also where the type fits. |
+| `CheckContextArguments` | The search: the implicit values of the place by the declaration that has them, the nearest first, and for each context parameter the closest declaration with a value that fits. One value is chosen, several are ambiguous, none is an error. Once an answer has reported a contradiction, nothing is asked: by the rule above no value fits, so each context parameter has none. Before that it asks, and the answer follows the rule. | `Question.ContextArgument`, for one value and one context parameter: K2's `isSubtypeConstraintCompatible` of the type of the value and the type of the parameter. Before its next answer the caller adds K2's subtype constraint for each value in `Kept.context_arguments`. That list has one entry for each context parameter that the search has passed: the value that it chose, or none. K2 adds the constraint where it finds the value, so the caller adds it also after an error for another parameter. After such an error K2 keeps no context argument, and `CheckShadowedImplicits` checks none. |
+| `TypeVariablesInExplicitReceivers` | Everything, from a fact. | Nothing. |
+| `InferThrowableTypeParameterToUpperBound` | Kotlin 2.5.0 has its language feature off. | Nothing. |
+| `ConstraintSystemForks` | Kotlin 2.5.0 has ConsiderForkPointsWhenCheckingContradictions on: K2 tries the forks of the system at each `hasContradiction`, so this check has nothing left to report. | Nothing. A fork that can't be resolved is a contradiction in the answer of the first check that looks at the system: `StageAnswer.has_contradiction` includes the forks. |
+| `CheckLambdaAgainstTypeVariableContradiction` | It isn't asked once an answer has reported a contradiction, nor for a call without arguments, which has no lambda. | `Question.Stage`: the whole check of K2. It reports an `ArgumentTypeMismatch` for a lambda whose type variable no function type fits, and nothing for a system with a contradiction, where K2's check returns at once. |
+| `CreateFreshTypeVariableSubstitutorStage` | It isn't asked for a declaration without type parameters: the candidate then has the empty substitutor and no fresh variable. | `Question.Stage`: K2 makes the type variables of the candidate with their bounds and the type arguments of the call. It gives `InapplicableCandidate` or an `InferenceError` for each error of the system, and yields. |
+| `CollectTypeVariableUsagesInfo` | It isn't asked for a declaration without type parameters, which has no fresh variable. | `Question.Stage`: K2 notes where each type variable is used. It reports nothing. |
+| `CheckShadowedImplicits` | For an implicit dispatch receiver, the chosen extension receiver if it is implicit, and each context argument: the implicit values of the place that can be used, from the first one of the declaration that has the checked value. `DslScopeViolation` if another one of them has a DSL marker of the checked value. For the two receivers also `ReceiverShadowedByContextParameter` if a context parameter among them fits. Once an answer has reported a contradiction, nothing is asked, and none fits. Before that it asks, and the answer follows the rule above. It reports and never yields. | The DSL markers of each implicit value, as the fact `ImplicitValue.dsl_markers`: K2's `getDslMarkersOfImplicitValue`. For a receiver with a stable smart cast also those of its type before the cast, as `ImplicitValue.dsl_markers_of_original_type`: K2 reads the markers of a checked dispatch receiver from the type that the candidate takes it with. `Question.ReceiverShadowedByContextParameter`, for one receiver and one context parameter: K2's `isSubtypeConstraintCompatible` of the type of the context parameter and K2's `starProjectedReceiverType` of the candidate. |
+| `EagerResolveOfCallableReferences` | It isn't asked for a call without arguments: K2 only makes a postponed atom from an argument. | `Question.Stage`: K2 resolves the callable references among the arguments. A reference that can't be resolved gives `UnsuccessfulCallableReferenceArgument` and a yield. |
+| `EagerResolveOfCollectionLiteral`, `EagerResolveOfContextSensitiveSimpleName` | Kotlin 2.5.0 has their language features off: CollectionLiterals and CollectionLiteralsBasedAnnotationResolution for the first, ContextSensitiveResolutionUsingExpectedType for the second. K2 then postpones no such argument. | Nothing. |
+| `CheckIncompatibleTypeVariableUpperBounds` | Nothing. | `Question.Stage`: K2 gives `InferredEmptyIntersectionDiagnostic` and a yield for a type variable whose upper bounds have nothing in common. |
+| `CheckCallableReferenceExpectedType` | It isn't asked for a candidate that isn't a callable. `map_arguments` maps the fake arguments of an adapted reference. | `Question.Stage`: K2 checks the type of the reference against the expected type, and gives the number of defaults of its adaptation. |
+
+For a `Question.Stage` that the table doesn't mark otherwise, the answer is as in step 2:
+the diagnostics up to the first place where K2 yields and the candidate isn't successful,
+and `yielded`.
+
+K2's choice among the best candidates reads facts of a candidate. `Kept` has them:
+`uses_sam_conversion` and `is_sam_constructor`, `uses_function_kind_conversion`,
+`uses_coercion_to_unit_in_lambda`, `has_postponed_atom_with_adaptation`,
+`should_have_low_priority_due_to_sam`, `num_defaults`, `argument_mapping_initialized`, and
+`is_from_original_type_in_presence_of_smart_cast` on its `candidate`. Any answer can set
+the first five, and each stays.
+
+After a search without success K2 runs the checks of every best candidate to their end.
+The caller starts that with `fully_process_candidates` once the search asks nothing more,
+and answers the questions that follow. Each best candidate that has checks left gives a
+`Question.Declaration` again, in the order of `best_candidates`: its checks go on after
+the last one that ran, from the constraint system as the search left it for that
+candidate. Two equal candidates give the same question twice. No check yields then, so
+the caller gives all diagnostics of a check: `stops_on_first_error` is false.
+`best_candidates` then has each candidate with its worst `applicability`. K2 goes on
+with those of the least bad one.
+
 ## Open
 
 K2 also runs the checks where it doesn't search by name. The package has the list of
@@ -52,8 +121,6 @@ each of these kinds of call, and no way to run it from outside:
   reference that is an argument: K2 makes the one candidate itself.
 - An annotation call, where K2 runs the checks of a function call on one given symbol.
 - The additional checks of a collection literal, which are listed and never run.
-- A run that doesn't end at the first error. K2 uses it to report the errors of a
-  candidate that lost, and for a collection literal.
 
 They come with the constructors, in step 5 of the issue.
 
@@ -71,7 +138,7 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |
 | [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
 | [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, `ResolutionDiagnostic.kt` in `compiler/fir/semantics`, and what the checks use of `ArgumentUtils.kt` and of `declarations/deprecationUtils.kt` in `compiler/fir/providers` |
-| [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks without types of `stages/ResolutionStages.kt`, `stages/TypeArgumentMapping.kt`, and what `VisibilityUtils.kt` decides around the visibility checker |
+| [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks of `stages/ResolutionStages.kt` and `stages/CheckArguments.kt` without their type work, `stages/TypeArgumentMapping.kt`, what `VisibilityUtils.kt` decides around the visibility checker, and `fullyProcessCandidate` of `candidate/errorCandidateUtils.kt` with its use in `FirCallResolver.kt` |
 | [mapper](../compiler/resolve/mapper.blood) | `stages/FirArgumentsToParametersMapper.kt` |
 | [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |
 

@@ -21,7 +21,7 @@ next one, until there is none:
 | What do the members of this receiver's type have under the name? | `found` |
 | What are the constructors of this class? A level that looks for functions first asks its scope or type for the classes of the name, chooses one as K2 does, and asks this before it asks for the functions. It asks the scope or the type that gave the class, so the caller takes the class as that one has it. | `found`, with the declared constructors and then the SAM constructor |
 | What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
-| Which functions does this candidate override? Only asked for a named argument of a function that can take its parameter names from there. | `overridden`, with their parameter names |
+| Which functions does this candidate override? Only asked for a function from the scope of a type, if an argument is named and the function takes its parameter names from there or can differ from them: it is a substitution or intersection override, or from Java. | `overridden`, with their parameter names |
 | Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |
 | What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names and whether the check yielded |
 
@@ -54,7 +54,7 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt` |
 | [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
-| [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, and `ResolutionDiagnostic.kt` in `compiler/fir/semantics` |
+| [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, `ResolutionDiagnostic.kt` in `compiler/fir/semantics`, and what the checks use of `ArgumentUtils.kt` and of `declarations/deprecationUtils.kt` in `compiler/fir/providers` |
 | [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks without types of `stages/ResolutionStages.kt`, `stages/TypeArgumentMapping.kt`, and what `VisibilityUtils.kt` decides around the visibility checker |
 | [mapper](../compiler/resolve/mapper.blood) | `stages/FirArgumentsToParametersMapper.kt` |
 | [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |

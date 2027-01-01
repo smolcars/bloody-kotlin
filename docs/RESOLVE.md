@@ -239,7 +239,9 @@ follows. The caller reads `resolved()`: the `ResolutionResult` of the first sear
 reference, and the expected candidates. While a question is open it reads `candidate()`,
 `stops_on_first_error()` and `best_candidates()` of the search that runs, as of a
 `CallResolver`. An answer of another kind than the open question is refused here too,
-also while the outcome asks.
+also while the outcome asks. What K2 does there with sources and types is the caller's:
+the sources of the receivers of the candidate, and the type of a call whose callee gives
+an error type.
 
 ### The outcome
 
@@ -280,7 +282,7 @@ interface or to an `expect` class. What needs a symbol or a type is asked where 
 
 | Question | What it is | Its answer |
 | --- | --- | --- |
-| `Visible` | K2's visibility checker for a candidate with a visibility error, as the search asks it | `Holds` |
+| `Visible` | K2's visibility checker for a candidate with a visibility error, as the search asks it. If the declaration is only visible by itself with the type before a smart cast, K2 takes the cast from the dispatch receiver of the candidate: the candidate of the result then has `dispatch_receiver_lost_smart_cast` | `Holds` |
 | `NearestInvisibleContainingDeclaration` | The first class around a declaration that the place doesn't see | `Symbol` |
 | `FullyExpandedClass` | The class that a type alias expands to | `Symbol` |
 | `IsSomeFunctionType` | The return type of a callable is a function type | `Holds` |
@@ -295,7 +297,7 @@ These limits are marked `shortcut:` in the code:
   `Declaration` has those facts.
 - A function call is never copied as an implicit `invoke` call. That comes with the search
   for `invoke`.
-- The marks on a qualifier that is the receiver are the caller's.
+- The marks on a qualifier that is the receiver, and on its parent, are the caller's.
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
 - A single candidate of a search with success that isn't successful keeps the checks that
   it has. K2 runs them to their end for the error reference.

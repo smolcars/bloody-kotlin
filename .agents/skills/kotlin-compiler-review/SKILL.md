@@ -16,7 +16,7 @@ Read AGENTS.md, the issue, the base and head revisions, prior findings and the r
 
 ## Decide
 
-Block a missed task requirement, a newly wrong program or a changed wrong answer. An unchanged issue outside scope goes to the existing tracker. Missing evidence is a reason to withhold approval. Distinguish an unverified suspicion from a reproduced regression.
+Block a missed task requirement, a newly wrong program or a changed wrong answer. A program that the base and the candidate both refuse wrongly is no changed answer when only their errors differ. That and an unchanged issue outside scope go to the existing tracker. Missing evidence is a reason to withhold approval. Distinguish an unverified suspicion from a reproduced regression.
 
 For each finding give a stable ID, severity, changed line, minimal input, complete original if different, Kotlin/base/head observations, and a replay command. Explain which decision first diverged. Return the exact reviewed commit, verdict and limits of verification.
 

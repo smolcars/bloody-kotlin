@@ -32,11 +32,94 @@ priv struct Judged {
     applicability: CandidateApplicability
 }
 
+/// What a check that the caller runs gives for every candidate.
+priv struct Said {
+    stage: ResolutionStage
+    diagnostics: Vec<ResolutionDiagnostic> = []
+    yielded: bool = false
+    has_contradiction: bool = false
+    num_defaults: Option<u64> = .None
+}
+
+/// What the checks read of a symbol.
+priv struct Described {
+    symbol: SymbolId
+    declaration: Declaration
+}
+
 /// What the scopes and types of a test have. A symbol is `otherwise` unless `judged` says else.
 priv struct World {
     declared: Vec<Declared> = []
     judged: Vec<Judged> = []
     otherwise: CandidateApplicability = .Resolved
+    said: Vec<Said> = []
+    described: Vec<Described> = []
+    /// What every function overrides.
+    overridden: Vec<Overridden> = []
+    /// What the place of the call doesn't see. It sees everything else.
+    unseen: Vec<Unseen> = []
+}
+
+/// A declaration that a `Question.Visible` with these values doesn't see.
+@derive(Copy)
+priv struct Unseen {
+    symbol: SymbolId
+    receiver: VisibilityReceiver = .DispatchReceiver
+    of: VisibilityOf = .Declaration
+    skip_check_for_containing_class_visibility: bool = false
+}
+
+priv fn is_visible_in(world: World, question: Question) -> bool {
+    let .Visible { candidate, of, receiver, skip_check_for_containing_class_visibility } = question else {
+        return true
+    }
+    for unseen in world.unseen {
+        if unseen.symbol == candidate.symbol && unseen.receiver == receiver && unseen.of == of && unseen.skip_check_for_containing_class_visibility == skip_check_for_containing_class_visibility {
+            return false
+        }
+    }
+    true
+}
+
+/// The declaration of a symbol in a world. One that the world doesn't describe is a
+/// function `f` without parameters.
+priv fn declaration_of(world: World, symbol: SymbolId) -> Declaration {
+    for described in world.described {
+        if described.symbol == symbol {
+            return described.declaration.clone()
+        }
+    }
+    Declaration { kind: .NamedFunction, name: "f" }
+}
+
+/// A question for the classes of the name or for the constructors of one. The tests of
+/// the order leave these out of what a level asked.
+priv fn is_constructor_part(question: Question) -> bool {
+    match question {
+        .Scope { what, .. } => what is .Classes(_) || what is .Constructors(_)
+        .Members { what, .. } => what is .Classes(_) || what is .Constructors(_)
+        _ => false
+    }
+}
+
+/// Answers a question about a candidate, or one for classes and constructors. False if
+/// the question is another one about a level.
+priv fn answered(mut resolver: TowerResolver, world: World, question: Question, mut stages: Vec<ResolutionStage>) -> bool {
+    if is_constructor_part(question) {
+        resolver.found(answer_to(world, question))
+        return true
+    }
+    match question {
+        .Declaration(candidate) => resolver.declared(declaration_of(world, candidate.symbol))
+        .OverriddenFunctions(_) => resolver.overridden(world.overridden.clone())
+        .Visible { .. } => resolver.visible(is_visible_in(world, question))
+        .Stage { candidate, stage } => {
+            stages.push(stage)
+            resolver.checked(stage_answer(world, candidate, stage))
+        }
+        _ => return false
+    }
+    true
 }
 
 priv fn at(place: str, symbol: u32) -> Declared {
@@ -63,43 +146,59 @@ priv fn receiver_text(receiver: Receiver) -> str {
 
 priv fn what_text(what: What) -> str {
     match what {
-        .Functions(_) => "fun"
+        .Classes(of) => match of {
+            .Scope => "classes"
+            .FirstLevel => "first classes"
+            .SecondLevel => "second classes"
+        }
+        .Constructors(class) => "constructors of ${class.raw}"
+        .Functions => "fun"
         .Properties => "val"
         .Classifiers => "class"
     }
 }
 
-/// The scope or type that a question asks, as a test names it.
+/// The constructors that a level takes, as a test writes them after `fun`.
+priv fn filter_text(level: TowerLevel) -> str {
+    match level.constructor_filter() {
+        .OnlyInner => "/inner"
+        .OnlyNested => "/nested"
+        .Both => "/both"
+    }
+}
+
+/// The scope or type that a question asks, as a test names it. A class has the same
+/// constructors wherever it was found, so a test names them by the class alone.
 priv fn key_of(question: Question) -> str {
     match question {
-        .Scope { scope, what, .. } => "s${scope.raw} ${what_text(what)}"
+        .Scope { scope, what, .. } => if what is .Constructors(_) { what_text(what) } else { "s${scope.raw} ${what_text(what)}" }
         .Members { receiver, of, what } => {
             let part = match of {
                 .Type => ""
                 .WithoutSmartCast => "original "
                 .Synthetic => "synthetic "
             }
-            "${receiver_text(receiver)} $part${what_text(what)}"
+            if what is .Constructors(_) { what_text(what) } else { "${receiver_text(receiver)} $part${what_text(what)}" }
         }
-        .Candidate(candidate) => "> ${candidate.symbol.raw}"
+        .Declaration(candidate) => "> ${candidate.symbol.raw}"
+        .OverriddenFunctions(candidate) => "> ${candidate.symbol.raw}"
+        .Visible { candidate, .. } => "> ${candidate.symbol.raw}"
+        .Stage { candidate, .. } => "> ${candidate.symbol.raw}"
     }
 }
 
-priv fn question_text(question: Question) -> str {
+/// A question as a test writes it. `constructors` is the `filter_text` of its level.
+priv fn question_text(question: Question, constructors: str) -> str {
     let text = key_of(question)
     let what = match question {
         .Scope { what, .. } => what
         .Members { what, .. } => what
-        .Candidate(_) => What.Properties
+        _ => What.Properties
     }
-    if what is .Functions(constructors) {
-        text.push(match constructors {
-            .OnlyInner => "/inner"
-            .OnlyNested => "/nested"
-            .Both => "/both"
-        })
+    if what == .Functions {
+        text.push(constructors)
     }
-    if question is .Scope { extension_receiver, .. } && extension_receiver is .Some(receiver) {
+    if !(what is .Constructors(_)) && question is .Scope { extension_receiver, .. } && extension_receiver is .Some(receiver) {
         text.push(" on ${receiver_text(receiver)}")
     }
     text
@@ -108,6 +207,27 @@ priv fn question_text(question: Question) -> str {
 priv fn answer_to(world: World, question: Question) -> Vec<Found> {
     let key = key_of(question)
     [d.found for d in world.declared if d.at == key]
+}
+
+/// Hands a candidate to the collector as if its checks had given `applicability`.
+priv fn consume(mut collector: CandidateCollector, group: TowerGroup, candidate: Candidate, applicability: CandidateApplicability) {
+    collector.consume_candidate(group, Kept { candidate, applicability })
+}
+
+/// What a check gives in a world: what the world says for it, and else the first one
+/// that needs types reports a diagnostic of the applicability that the world gives the
+/// candidate, and every other one nothing.
+priv fn stage_answer(world: World, candidate: Candidate, stage: ResolutionStage) -> StageAnswer {
+    for said in world.said {
+        if said.stage == stage {
+            return StageAnswer { diagnostics: said.diagnostics.clone(), yielded: said.yielded, has_contradiction: said.has_contradiction, num_defaults: said.num_defaults }
+        }
+    }
+    let applicability = applicability_of(world, candidate.symbol)
+    if stage != .CreateFreshTypeVariableSubstitutorStage || applicability == .Resolved {
+        return StageAnswer {}
+    }
+    StageAnswer { diagnostics: [.InferenceError(applicability)], yielded: true }
 }
 
 priv fn applicability_of(world: World, symbol: SymbolId) -> CandidateApplicability {
@@ -121,6 +241,10 @@ priv fn applicability_of(world: World, symbol: SymbolId) -> CandidateApplicabili
 
 priv struct Handled {
     asked: Vec<str>
+    /// The same with the questions for classes and constructors.
+    all: Vec<str>
+    /// The questions for constructors as the level asked them.
+    constructors_asked: Vec<Question>
     /// All candidates, in the order in which the caller judged them.
     candidates: Vec<Candidate>
     is_empty: bool
@@ -132,17 +256,31 @@ priv fn handled(world: World, call_kind: CallKind, level: TowerLevel, smart_cast
     let collector = CandidateCollector {}
     let handler = TowerLevelHandler.handle_level(call_kind, level, TowerGroup.empty_root().member(), .NoExplicitReceiver, smart_cast, features)
     let asked: Vec<str> = []
+    let all: Vec<str> = []
+    let constructors_asked: Vec<Question> = []
     let candidates: Vec<Candidate> = []
-    while handler.next_question(collector) is .Some(question) {
-        asked.push(question_text(question))
-        if question is .Candidate(candidate) {
-            candidates.push(candidate)
-            handler.judged(mut collector, applicability_of(world, candidate.symbol))
-        } else {
-            handler.found(answer_to(world, question))
+    loop {
+        match handler.next(collector) {
+            .Ask(question) => {
+                let text = question_text(question, filter_text(handler.level))
+                if !is_constructor_part(question) {
+                    asked.push(text.clone())
+                } else if text.starts_with("constructors") {
+                    constructors_asked.push(question)
+                }
+                all.push(text)
+                handler.found(answer_to(world, question))
+            }
+            .Check(candidate) => {
+                asked.push("> ${candidate.symbol.raw}")
+                all.push("> ${candidate.symbol.raw}")
+                candidates.push(candidate)
+                handler.judged(mut collector, Kept { candidate, applicability: applicability_of(world, candidate.symbol) })
+            }
+            .Done => break
         }
     }
-    Handled { asked, candidates, is_empty: handler.process_result == .ScopeEmpty, has_found_companion_extensions: handler.has_found_companion_extensions }
+    Handled { asked, all, constructors_asked, candidates, is_empty: handler.process_result == .ScopeEmpty, has_found_companion_extensions: handler.has_found_companion_extensions }
 }
 
 priv fn asked(world: World, call_kind: CallKind, level: TowerLevel) -> Vec<str> {
@@ -366,27 +504,27 @@ test "a candidate that fits better replaces the others, and a worse one is dropp
     let collector = CandidateCollector {}
     let near = TowerGroup.empty_root().local(0)
     let far = TowerGroup.empty_root().local(1)
-    collector.consume_candidate(near, cast_candidate(1, false), .Inapplicable)
-    collector.consume_candidate(far, cast_candidate(2, false), .InapplicableWrongReceiver)
-    collector.consume_candidate(far, cast_candidate(3, false), .K2VisibilityError)
+    consume(mut collector, near, cast_candidate(1, false), .Inapplicable)
+    consume(mut collector, far, cast_candidate(2, false), .InapplicableWrongReceiver)
+    consume(mut collector, far, cast_candidate(3, false), .K2VisibilityError)
     // All unsuccessful ones are kept, and the search goes on.
     assert [k.candidate.symbol.raw for k in collector.candidates] == [1, 2, 3]
     assert collector.current_applicability == .K2VisibilityError && collector.met_inapplicable_candidate
     assert !collector.should_stop_at_the_group(TowerGroup.last()) && !collector.is_success()
-    collector.consume_candidate(far, cast_candidate(4, false), .ResolvedLowPriority)
+    consume(mut collector, far, cast_candidate(4, false), .ResolvedLowPriority)
     assert [k.candidate.symbol.raw for k in collector.candidates] == [4]
     assert collector.is_success() && !collector.should_stop_at_the_group(TowerGroup.last())
-    collector.consume_candidate(far, cast_candidate(5, false), .Resolved)
-    collector.consume_candidate(far, cast_candidate(6, false), .Resolved)
-    collector.consume_candidate(far, cast_candidate(7, false), .Inapplicable)
+    consume(mut collector, far, cast_candidate(5, false), .Resolved)
+    consume(mut collector, far, cast_candidate(6, false), .Resolved)
+    consume(mut collector, far, cast_candidate(7, false), .Inapplicable)
     assert [k.candidate.symbol.raw for k in collector.candidates] == [5, 6]
     // It stops before a group that is further out, and not before its own.
     assert collector.should_stop_at_the_group(TowerGroup.empty_root().local(2))
     assert !collector.should_stop_at_the_group(far) && !collector.should_stop_at_the_group(near)
     // Of two that fit equally well the one of the smaller group stays.
-    collector.consume_candidate(TowerGroup.empty_root().local(2), cast_candidate(8, false), .Resolved)
+    consume(mut collector, TowerGroup.empty_root().local(2), cast_candidate(8, false), .Resolved)
     assert [k.candidate.symbol.raw for k in collector.candidates] == [5, 6]
-    collector.consume_candidate(near, cast_candidate(9, false), .Resolved)
+    consume(mut collector, near, cast_candidate(9, false), .Resolved)
     assert [k.candidate.symbol.raw for k in collector.candidates] == [9]
     assert collector.should_stop_at_the_group(far)
 }

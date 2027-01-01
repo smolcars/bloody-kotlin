@@ -28,6 +28,8 @@ pub struct Choice {
     best_candidates: u64
     current_applicability: CandidateApplicability
     call_site_is_callable_reference_access: bool
+    /// K2's `collectCandidates` chooses: its resolver of the lambda follows `reduceCandidates`.
+    in_collect_candidates: bool
     answers: Vec<ChoiceAnswered> = []
     open: Option<ChoiceQuestion> = .None
     /// This run is past K2's analysis of the lambda.
@@ -37,18 +39,31 @@ pub struct Choice {
     result: ChoiceResult = ChoiceResult {}
 }
 
-/// K2's `reduceCandidates` and what `collectCandidates` does after it, up to the first
-/// question. `best_candidates` and `current_applicability` are those of the search, whose
-/// `isSuccess` the applicability says. `invoke_receivers` are the candidates that
-/// `ChoiceCandidate.candidate_for_common_invoke_receiver` names, and
-/// `call_site_is_callable_reference_access` is K2's `callInfo.callSite is FirCallableReferenceAccess`.
+/// The end of K2's `collectCandidates`, up to the first question: `reduceCandidates`, and
+/// then the resolver of `@OverloadResolutionByLambdaReturnType`. It chooses for a function
+/// call and for the access to a variable, whose call site is no callable reference.
+/// `best_candidates` and `current_applicability` are those of the search, whose `isSuccess`
+/// the applicability says. `invoke_receivers` are the candidates that
+/// `ChoiceCandidate.candidate_for_common_invoke_receiver` names.
+pub fn Choice.collect_candidates(move best_candidates: Vec<ChoiceCandidate>, move invoke_receivers: Vec<ChoiceCandidate>, current_applicability: CandidateApplicability) -> Choice {
+    Choice.started(best_candidates, invoke_receivers, current_applicability, false, true)
+}
+
+/// K2's `reduceCandidates` alone, up to the first question, as `resolveCallableReference`
+/// and `selectDelegatingConstructorCall` call it: no lambda chooses for those.
+/// `call_site_is_callable_reference_access` is K2's `callInfo.callSite is
+/// FirCallableReferenceAccess`, which the `ConeOverloadConflictResolver` reads for generics.
 pub fn Choice.reduce_candidates(move best_candidates: Vec<ChoiceCandidate>, move invoke_receivers: Vec<ChoiceCandidate>, current_applicability: CandidateApplicability, call_site_is_callable_reference_access: bool) -> Choice {
+    Choice.started(best_candidates, invoke_receivers, current_applicability, call_site_is_callable_reference_access, false)
+}
+
+priv fn Choice.started(move best_candidates: Vec<ChoiceCandidate>, invoke_receivers: Vec<ChoiceCandidate>, current_applicability: CandidateApplicability, call_site_is_callable_reference_access: bool, in_collect_candidates: bool) -> Choice {
     let candidates = best_candidates
     let count = candidates.len()
     for receiver in invoke_receivers {
         candidates.push(receiver.clone())
     }
-    let c = Choice { candidates, best_candidates: count, current_applicability, call_site_is_callable_reference_access }
+    let c = Choice { candidates, best_candidates: count, current_applicability, call_site_is_callable_reference_access, in_collect_candidates }
     c.run()
     c
 }
@@ -73,8 +88,8 @@ pub fn Choice.answered(mut c: Choice, move answer: ChoiceAnswer) {
     c.run()
 }
 
-/// The candidates that K2's `collectCandidates` returns, with their applicability. Empty
-/// while a question is open.
+/// The candidates that K2's function returns, with their applicability. Empty while a
+/// question is open.
 pub fn Choice.result(c: Choice) -> ChoiceResult {
     c.result.clone()
 }
@@ -82,15 +97,16 @@ pub fn Choice.result(c: Choice) -> ChoiceResult {
 priv fn Choice.run(mut c: Choice) {
     c.after_lambda_analysis = false
     c.failed_in_lambda_analysis = []
-    let open: Option<ChoiceQuestion> = .None
-    let result = c.collect_candidates() catch {
+    c.result = try {
+        let reduced = c.reduce()?
+        // Kotlin 2.5.0 has EagerLambdaAnalysis off, so K2's `collectCandidates` runs this resolver.
+        if c.in_collect_candidates { c.overload_by_lambda_return_type(reduced)? } else { reduced }
+    } catch {
         ChoiceUnanswered { question } => {
-            open = .Some(question)
+            c.open = .Some(question)
             ChoiceResult {}
         }
     }
-    c.open = open
-    c.result = result
 }
 
 /// The answer to a question of this run, if the caller gave it.
@@ -108,21 +124,12 @@ fn Choice.is_successful(c: Choice, candidate: u64) -> bool {
     !c.failed_in_lambda_analysis.contains(candidate) && c.candidates[candidate].kept.is_successful()
 }
 
-/// The end of K2's `collectCandidates`, from `reduceCandidates` on.
-priv fn Choice.collect_candidates(mut c: Choice) -> ChoiceResult fails { ChoiceUnanswered } {
-    let reduced = c.reduce()?
-    // Kotlin 2.5.0 has EagerLambdaAnalysis off, so K2 runs this resolver.
-    c.overload_by_lambda_return_type(reduced)?
-}
-
 /// K2's private `reduceCandidates`. Its `chooseMostSpecific` returns a single candidate
-/// before it asks the resolvers, which return it too.
+/// before it asks the resolvers, which return it too: they first take the candidates of
+/// one symbol as one, and one candidate stays one.
 /// shortcut: the candidates of a search without success are taken as processed to their end, run K2's `fullyProcessCandidate` here when the stages can go on after an error (#1374)
 priv fn Choice.reduce(c: Choice) -> ChoiceResult fails { ChoiceUnanswered } {
-    let candidates: Vec<u64> = []
-    for candidate in 0..c.best_candidates {
-        candidates.push(candidate)
-    }
+    let candidates: Vec<u64> = [candidate for candidate in 0..c.best_candidates]
     let current_applicability = c.current_applicability
     // K2's `collector.isSuccess`.
     if current_applicability.is_success() {
@@ -133,16 +140,9 @@ priv fn Choice.reduce(c: Choice) -> ChoiceResult fails { ChoiceUnanswered } {
         // Then, select the group with the least bad applicability.
         let least_bad = c.worst_applicability(candidates[0])
         for candidate in candidates {
-            if c.worst_applicability(candidate) > least_bad {
-                least_bad = c.worst_applicability(candidate)
-            }
+            least_bad = std.num.max(least_bad, c.worst_applicability(candidate))
         }
-        let group: Vec<u64> = []
-        for candidate in candidates {
-            if c.worst_applicability(candidate) == least_bad {
-                group.push(candidate)
-            }
-        }
+        let group: Vec<u64> = [candidate for candidate in candidates if c.worst_applicability(candidate) == least_bad]
         return ChoiceResult { candidates: c.choose_maximally_specific_candidates(group)?, applicability: least_bad }
     }
     ChoiceResult { candidates, applicability: current_applicability }
@@ -153,20 +153,19 @@ priv fn Choice.reduce(c: Choice) -> ChoiceResult fails { ChoiceUnanswered } {
 priv fn Choice.worst_applicability(c: Choice, candidate: u64) -> CandidateApplicability {
     let worst = CandidateApplicability.Resolved
     for diagnostic in c.candidates[candidate].kept.diagnostics {
-        if diagnostic.applicability() < worst {
-            worst = diagnostic.applicability()
-        }
+        worst = std.num.min(worst, diagnostic.applicability())
     }
     worst
 }
 
-/// K2's `ConeCompositeConflictResolver.chooseMaximallySpecificCandidates` with the resolvers
+/// K2's `chooseMaximallySpecificCandidates` of a `Collection`, which makes a set of the
+/// candidates, and then the one of the `ConeCompositeConflictResolver` with the resolvers
 /// of `ConeCallConflictResolverFactory.create` and `JvmCallConflictResolverFactory`, in
 /// their order: ConeEquivalentCallConflictResolver, JvmPlatformOverloadsConflictResolver,
 /// ConeIntegerOperatorConflictResolver, ConeOverloadConflictResolver.
 /// shortcut: no ReplOverloadCallConflictResolver, add it before the JVM's when a caller resolves the snippets of a REPL
-fn Choice.choose_maximally_specific_candidates(c: Choice, move candidates: Vec<u64>) -> Vec<u64> fails { ChoiceUnanswered } {
-    let current_candidates = candidates
+fn Choice.choose_maximally_specific_candidates(c: Choice, candidates: Vec<u64>) -> Vec<u64> fails { ChoiceUnanswered } {
+    let current_candidates = c.to_set(candidates)
     let index: u64 = 0
     while current_candidates.len() > 1 && index < 4 {
         current_candidates = match index {
@@ -178,6 +177,23 @@ fn Choice.choose_maximally_specific_candidates(c: Choice, move candidates: Vec<u
         index += 1
     }
     current_candidates
+}
+
+/// K2's `toSet()` of candidates: the first one of each symbol stays, because K2's
+/// `Candidate.equals` compares the symbols alone.
+fn Choice.to_set(c: Choice, candidates: Vec<u64>) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for candidate in candidates {
+        if [other for other in result if c.symbol(other) == c.symbol(candidate)].is_empty() {
+            result.push(candidate)
+        }
+    }
+    result
+}
+
+/// K2's `symbol` of a candidate.
+fn Choice.symbol(c: Choice, candidate: u64) -> SymbolId {
+    c.candidates[candidate].kept.candidate.symbol
 }
 
 /// K2's `FirOverloadByLambdaReturnTypeResolver.reduceCandidates` with `reduceCandidatesImpl`.
@@ -200,19 +216,12 @@ priv fn Choice.overload_by_lambda_return_type(mut c: Choice, move reduced: Choic
     if maximally_specific_candidates.len() <= 1 || without_annotation.is_empty() {
         return ChoiceResult { candidates: maximally_specific_candidates, applicability: reduced.applicability }
     }
-    let single = without_annotation.len() == 1
-    ChoiceResult { candidates: without_annotation, applicability: reduced.applicability, chosen_using_overload_resolution_by_lambda_annotation: single }
+    ChoiceResult { chosen_using_overload_resolution_by_lambda_annotation: without_annotation.len() == 1, candidates: without_annotation, applicability: reduced.applicability }
 }
 
 /// Those of the candidates that have no `@OverloadResolutionByLambdaReturnType`.
 priv fn Choice.without_annotation(c: Choice, candidates: Vec<u64>) -> Vec<u64> {
-    let result: Vec<u64> = []
-    for candidate in candidates {
-        if !c.candidates[candidate].has_overload_resolution_by_lambda_return_type {
-            result.push(candidate)
-        }
-    }
-    result
+    [candidate for candidate in candidates if !c.candidates[candidate].has_overload_resolution_by_lambda_return_type]
 }
 
 /// K2's `analyzeLambdaAndReduceNumberOfCandidatesRegardingOverloadResolutionByLambdaReturnType`.
@@ -228,18 +237,8 @@ priv fn Choice.analyze_lambda_and_reduce_number_of_candidates(mut c: Choice, can
     }
     // K2 changed the candidates: some have an error now, and their systems went on.
     c.after_lambda_analysis = true
-    let successful_candidates: Vec<u64> = []
-    let error_candidates: Vec<u64> = []
-    for candidate in candidates {
-        if successful.contains(candidate) {
-            successful_candidates.push(candidate)
-        } else {
-            error_candidates.push(candidate)
-        }
-    }
+    let successful_candidates: Vec<u64> = [candidate for candidate in candidates if successful.contains(candidate)]
+    let error_candidates: Vec<u64> = [candidate for candidate in candidates if !successful.contains(candidate)]
     c.failed_in_lambda_analysis = error_candidates.clone()
-    if !successful_candidates.is_empty() {
-        return .Some(successful_candidates)
-    }
-    .Some(error_candidates)
+    .Some(if successful_candidates.is_empty() { error_candidates } else { successful_candidates })
 }

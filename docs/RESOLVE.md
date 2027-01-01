@@ -218,7 +218,7 @@ asks one of its own:
 | `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter` |
 | `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know. Asked after the search and the second run of the checks, for every best candidate as soon as there are two. K2 reads these of fewer candidates: only of those that stay after it has grouped them and taken the candidates of one symbol as one | `ChoiceFacts` |
 | `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` | `Choice` |
-| `Outcome` | An `OutcomeQuestion`. A `FunctionCall` and a `VariableAccess` ask it | `Outcome` |
+| `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess` and a `CallableReference` ask it | `Outcome` |
 | `Qualifier` | A step of K2 for a part of a qualified name: `ContinueQualifier` or `RootPartOfQualifier`. Only a `VariableAccess` asks it | `Qualifier` with the applicability of what the caller found, or none |
 
 An answer of another kind than its question is refused. For a `Stage` the caller reads
@@ -284,11 +284,37 @@ qualifiers that it makes, the receivers of the single candidate, and the type of
 access. So is K2's `markNotUsedAsExpression` of a receiver that it continued as a
 qualifier.
 
+### A callable reference
+
+`CallableReference.resolve_callable_reference` is K2's entry for `::f`, `A::f` or `a::f`.
+Its call has the kind `CallableReference`, no arguments and no type arguments. The search
+runs, and then `reduceCandidates` without the step for a lambda. The choice doesn't
+prefer a function without type parameters there, since a reference can't write type
+arguments. The caller reads `resolved()`:
+
+| Candidates that stay | Reference | Can succeed |
+| --- | --- | --- |
+| None, or one of them failed | An error reference, see [the outcome](#the-outcome) | No |
+| Several, and all fit | None the first time: K2 postpones the reference and resolves it again when it knows more of the expected type. The caller then starts the entry again and says so, and the reference is a `ConeAmbiguityError` without an error for any candidate | The first time |
+| One that fits | `NamedReferenceWithCandidate`, also for a property | Yes |
+
+`resolved()` also has the `ResolutionResult` and K2's condition for
+`ConeResolvedToCompanionObjectWasRecentlyFixed`: no candidate stays, or one of them isn't
+from the type of the companion of the qualifier on the left. The caller appends that
+diagnostic to a receiver that is a qualifier. K2's checkers of deprecations and of opt-ins
+read it.
+
+What K2 does there with types and constraint systems is the caller's: the expected type
+of the reference, which the caller's check of it reads, the tower data context of the
+reference, the system of the containing call that each candidate starts from, and for the
+one candidate that fits its sources, its context arguments, its system as that of the
+containing call and its type as that of the reference.
+
 ### The outcome
 
 `Outcome.create_resolved_named_reference` is K2's `createResolvedNamedReference`, which
-every entry ends with. It takes K2's parameters as an `OutcomeOf` and gives a
-`NamedReference`:
+every entry ends with for a call that can have a reference without an error. It takes
+K2's parameters as an `OutcomeOf` and gives a `NamedReference`:
 
 | Reference | When |
 | --- | --- |
@@ -307,6 +333,17 @@ every entry ends with. It takes K2's parameters as an `OutcomeOf` and gives a
 | `ConeFunctionCallExpectedError` | A function is expected: the name was read as a value. It has the diagnostic that the call has without that |
 | `ConeResolutionToClassifierError` | The single expected candidate is a class, also behind a type alias |
 | What K2's `createConeDiagnosticForCandidateWithError` gives | One candidate that failed: `ConeHiddenCandidateError`, `ConeVisibilityError`, `ConeInapplicableWrongReceiver`, `ConeNoCompanionObject`, `ConeTypeParameterInQualifiedAccess`, and else `ConeInapplicableCandidateError` with its applicability |
+
+`Outcome.error_of_callable_reference` is the error reference of a callable reference
+whose candidates don't all fit. It never has a candidate: K2 makes one without a symbol
+for it.
+
+| Diagnostic | When |
+| --- | --- |
+| `ConeUnsupported` | The applicability is `K2Unsupported`: the reference is to a variable or to an enum entry. It has the candidate that says which |
+| `ConeAmbiguityError` | Several candidates, with an error for every one, also for one that fits |
+| What K2's `createConeDiagnosticForCandidateWithError` gives | One candidate |
+| `ConeUnresolvedReferenceError` | No candidate |
 
 A candidate failed if it isn't successful as K2's `isSuccessful` says: one of its
 diagnostics is an error, or an answer has reported a contradiction of its system. That
@@ -351,5 +388,5 @@ intersection override is read itself in both.
 
 | Part | K2 source |
 | --- | --- |
-| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates`, `resolveCallAndSelectCandidate` and `resolveVariableAccessAndSelectCandidate`, in `FirCallResolver.kt` |
-| [outcome](../compiler/resolve/outcome.blood) | `createResolvedNamedReference` and `createErrorReferenceForSingleCandidate` in `FirCallResolver.kt`, `createConeDiagnosticForCandidateWithError` in `../ResolveUtils.kt`, `isVisible` for a candidate in `VisibilityUtils.kt`, and the diagnostics of `ConeDiagnostics.kt` in `compiler/fir/semantics` and of `ConeSimpleDiagnostic.kt` in `compiler/fir/tree` |
+| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates`, `resolveCallAndSelectCandidate`, `resolveVariableAccessAndSelectCandidate` and `resolveCallableReference`, in `FirCallResolver.kt`, with `isFromCompanionObjectTypeScope` of `candidate/CandidateFactory.kt` |
+| [outcome](../compiler/resolve/outcome.blood) | `createResolvedNamedReference`, `createErrorReferenceForSingleCandidate` and the error reference of `resolveCallableReference` in `FirCallResolver.kt`, `createConeDiagnosticForCandidateWithError` in `../ResolveUtils.kt`, `isVisible` for a candidate in `VisibilityUtils.kt`, and the diagnostics of `ConeDiagnostics.kt` in `compiler/fir/semantics` and of `ConeSimpleDiagnostic.kt` in `compiler/fir/tree` |

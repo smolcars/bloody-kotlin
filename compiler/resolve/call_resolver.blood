@@ -1,8 +1,10 @@
 // Follows K2's FirCallResolver.kt: `collectCandidates` with its `ResolutionResult`, the
-// start of `reduceCandidates`, `resolveCallAndSelectCandidate` and
-// `resolveVariableAccessAndSelectCandidate`. K2 runs the tower, the checks that go on
-// after a search without success, the choice and the outcome in one go. Here each of them
-// asks its caller, so an entry hands their questions on and the answers back.
+// start of `reduceCandidates`, `resolveCallAndSelectCandidate`,
+// `resolveVariableAccessAndSelectCandidate` and `resolveCallableReference`. Also
+// `isFromCompanionObjectTypeScope` of candidate/CandidateFactory.kt. K2 runs the tower,
+// the checks that go on after a search without success, the choice and the outcome in one
+// go. Here each of them asks its caller, so an entry hands their questions on and the
+// answers back.
 namespace resolve
 
 /// K2's `ResolutionResult`.
@@ -37,7 +39,8 @@ pub enum QualifierStep {
     RootPartOfQualifier
 }
 
-/// What a `CallResolver`, a `FunctionCall` or a `VariableAccess` asks its caller.
+/// What a `CallResolver`, a `FunctionCall`, a `VariableAccess` or a `CallableReference`
+/// asks its caller.
 @derive(Eq)
 pub enum CallQuestion {
     /// A question of the search, or of the checks that go on after it.
@@ -108,6 +111,15 @@ priv struct SymbolFir {
 /// without the lambda step and with another choice among generics.
 pub fn CallResolver.collect_candidates(move place: Place, move call: Call, features: Features) -> CallResolver {
     assert call.call_kind == .Function || call.call_kind == .VariableAccess || call.call_kind == .CollectionLiteral
+    let r = CallResolver { resolver: TowerResolver.run_resolver(place, call, features) }
+    r.run()
+    r
+}
+
+/// The search and the `reduceCandidates` of K2's `resolveCallableReference`
+/// (FirCallResolver.kt:602-617), up to the first question: as `collect_candidates`,
+/// without the step for `@OverloadResolutionByLambdaReturnType`.
+priv fn CallResolver.reduce_candidates(move place: Place, move call: Call, features: Features) -> CallResolver {
     let r = CallResolver { resolver: TowerResolver.run_resolver(place, call, features) }
     r.run()
     r
@@ -208,7 +220,8 @@ priv fn CallResolver.run(mut r: CallResolver) {
             return
         }
         // shortcut: no candidates for the receivers of `invoke`, pass them when the search for `invoke` makes them (step 5 of #1374)
-        r.choice = .Some(Choice.collect_candidates(r.choice_candidates(), [], r.resolver.current_applicability()))
+        // K2's conflict resolver reads of the call site that it is a callable reference.
+        r.choice = .Some(if r.resolver.call.call_kind == .CallableReference { Choice.reduce_candidates(r.choice_candidates(), [], r.resolver.current_applicability(), true) } else { Choice.collect_candidates(r.choice_candidates(), [], r.resolver.current_applicability()) })
     }
     if r.choice is .Some(choice) && choice.question() is .Some(question) {
         r.open = .Some(.Choice(question))
@@ -303,17 +316,22 @@ pub fn FunctionCall.question(r: FunctionCall) -> Option<CallQuestion> {
 /// Answers the question of `question`.
 pub fn FunctionCall.answered(mut r: FunctionCall, move answer: CallAnswer) {
     if r.question() is .Some(.Outcome(_)) {
-        // The outcome asks: an answer of another kind is refused, as by the search.
-        assert answer is .Outcome(_)
-        if answer is .Outcome(of_outcome) && std.mem.take(mut r.outcome) is .Some(outcome) {
-            outcome.answered(of_outcome)
-            r.outcome = .Some(outcome)
-        }
+        answer_outcome(mut r.outcome, answer)
     } else {
         // `collecting` refuses an answer to the outcome.
         r.collecting.answered(answer)
     }
     r.run()
+}
+
+/// Hands an answer to the outcome that asks. An answer of another kind is refused, as by
+/// the search.
+priv fn answer_outcome(mut outcome: Option<Outcome>, move answer: CallAnswer) {
+    assert answer is .Outcome(_)
+    if answer is .Outcome(of_outcome) && std.mem.take(mut outcome) is .Some(asking) {
+        asking.answered(of_outcome)
+        outcome = .Some(asking)
+    }
 }
 
 /// `CallResolver.candidate` of the search that runs.
@@ -515,14 +533,7 @@ pub fn VariableAccess.answered(mut r: VariableAccess, move answer: CallAnswer) {
         return
     }
     match question {
-        .Outcome(_) => {
-            // An answer of another kind is refused, as by the search.
-            assert answer is .Outcome(_)
-            if answer is .Outcome(of_outcome) && std.mem.take(mut r.outcome) is .Some(outcome) {
-                outcome.answered(of_outcome)
-                r.outcome = .Some(outcome)
-            }
-        }
+        .Outcome(_) => answer_outcome(mut r.outcome, answer)
         .Qualifier(step) => {
             assert answer is .Qualifier(_)
             if answer is .Qualifier(applicability) {
@@ -690,4 +701,143 @@ priv fn VariableAccess.qualifier(mut r: VariableAccess, step: QualifierStep) -> 
     }
     r.step = .Some(step)
     fail AccessAsks {}
+}
+
+/// What K2's `resolveCallableReference` knows at its end.
+pub struct ResolvedCallableReference {
+    /// K2's `info`, its `reducedCandidates` and their `applicability`, the first value
+    /// that K2 returns. K2 makes no `ResolutionResult` there.
+    pub result: ResolutionResult
+    /// What K2 gives `initializeResultingReference` of the atom of the reference. None
+    /// where K2 sets the state of the atom to `POSTPONED_BECAUSE_OF_AMBIGUITY` instead:
+    /// several candidates fit, and the caller resolves the reference again when it
+    /// knows more of the expected type.
+    pub resulting_reference: Option<NamedReference>
+    /// The second value that K2 returns: the reference is resolved, or can be after
+    /// another round of resolution.
+    pub is_or_can_be_successful: bool
+    /// K2 appends `ConeResolvedToCompanionObjectWasRecentlyFixed` to the explicit
+    /// receiver if that is a qualifier, also behind a smart cast: no candidate stays, or
+    /// one that stays isn't from the type of the companion of that qualifier.
+    pub resolved_to_companion_object_was_recently_fixed: bool
+}
+
+/// K2's `resolveCallableReference` for one callable reference, as `::f`, `A::f` or
+/// `a::f`: the search, `reduceCandidates` and the reference that the atom of the
+/// reference gets. The caller takes `question` until there is none, answers each one with
+/// `answered`, and then reads `resolved`. K2 can resolve a reference twice. The second
+/// time its atom is postponed because of an ambiguity, and the caller starts again.
+/// Three steps of K2 are the caller's, which has the types and the constraint systems:
+/// the expected type of the reference (`createCallableReferencesInfoForLHS`), the tower
+/// data context of the reference with the system of the containing call that each
+/// candidate starts from (FirCallResolver.kt:605-615), and what K2 does with the single
+/// candidate that fits (:669-690): its sources, its context arguments, its system as that
+/// of the containing call and its type as that of the reference.
+pub struct CallableReference {
+    place: Place
+    /// K2's `isPostponedBecauseOfAmbiguity` of the atom.
+    is_postponed_because_of_ambiguity: bool
+    collecting: CallResolver
+    /// The reference of the candidates that stay, unless several fit.
+    outcome: Option<Outcome> = .None
+    resolved: Option<ResolvedCallableReference> = .None
+}
+
+/// K2's `resolveCallableReference`, up to its first question. The call is K2's
+/// `CallableReferenceInfo`: it has the kind `CallableReference`, no arguments and no type
+/// arguments. `is_postponed_because_of_ambiguity` is that of the atom of the reference.
+pub fn CallableReference.resolve_callable_reference(move place: Place, move call: Call, is_postponed_because_of_ambiguity: bool, features: Features) -> CallableReference {
+    assert call.call_kind == .CallableReference && call.arguments.is_empty() && call.type_arguments == 0 && !call.is_used_as_get_class_receiver
+    let r = CallableReference { place: place.clone(), is_postponed_because_of_ambiguity, collecting: CallResolver.reduce_candidates(place, call, features) }
+    r.run()
+    r
+}
+
+/// What the reference asks now, or none if it is over.
+pub fn CallableReference.question(r: CallableReference) -> Option<CallQuestion> {
+    if r.outcome is .Some(outcome) {
+        return if outcome.question() is .Some(question) { .Some(.Outcome(question)) } else { .None }
+    }
+    r.collecting.question()
+}
+
+/// Answers the question of `question`.
+pub fn CallableReference.answered(mut r: CallableReference, move answer: CallAnswer) {
+    if r.question() is .Some(.Outcome(_)) {
+        answer_outcome(mut r.outcome, answer)
+    } else {
+        // `collecting` refuses an answer to the outcome.
+        r.collecting.answered(answer)
+    }
+    r.run()
+}
+
+/// `CallResolver.candidate` of the search.
+pub fn CallableReference.candidate(r: CallableReference) -> Option<Kept> {
+    r.collecting.candidate()
+}
+
+/// `CallResolver.stops_on_first_error` of the search.
+pub fn CallableReference.stops_on_first_error(r: CallableReference) -> bool {
+    r.collecting.stops_on_first_error()
+}
+
+/// `CallResolver.best_candidates` of the search: a question of the choice names a
+/// candidate by its index in them.
+pub fn CallableReference.best_candidates(r: CallableReference) -> Vec<Kept> {
+    r.collecting.best_candidates()
+}
+
+/// What K2's function knows at its end. None while a question is open.
+pub fn CallableReference.resolved(r: CallableReference) -> Option<ResolvedCallableReference> {
+    r.resolved.clone()
+}
+
+/// Goes on up to the next question or the end of K2's function.
+priv fn CallableReference.run(mut r: CallableReference) {
+    if r.resolved.is_some() || r.collecting.question().is_some() {
+        return
+    }
+    let result = r.collecting.result()
+    let candidates = r.collecting.outcome_candidates()
+    let resolved_to_companion_object_was_recently_fixed = not_all_from_companion_object_type_scope(result.candidates, result.info)
+    let failed: Vec<SymbolId> = [c.kept.candidate.symbol for c in candidates if !c.kept.is_successful()]
+    let has_error = candidates.is_empty() || !failed.is_empty()
+    if !has_error && candidates.len() > 1 {
+        // Several candidates fit. K2 waits once for more of the expected type.
+        let resulting_reference: Option<NamedReference> = if r.is_postponed_because_of_ambiguity { .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeAmbiguityError { applicability: result.applicability, candidates_with_errors: [.None for _ in candidates] }, candidate: .None }) } else { .None }
+        r.resolved = .Some(ResolvedCallableReference { result, resulting_reference, is_or_can_be_successful: !r.is_postponed_because_of_ambiguity, resolved_to_companion_object_was_recently_fixed })
+        return
+    }
+    if r.outcome.is_none() {
+        let of = OutcomeOf { info: result.info.clone(), place: r.place.clone(), candidates, applicability: result.applicability, create_resolved_reference_without_candidate_for_local_variables: false }
+        r.outcome = .Some(if has_error { Outcome.error_of_callable_reference(of) } else { Outcome.create_resolved_named_reference(of) })
+    }
+    // K2's `isVisible` can take a smart cast from a candidate with a visibility error
+    // here too. Nothing reads that candidate afterwards: the reference has its own.
+    if r.outcome is .Some(outcome) && outcome.reference() is .Some(reference) {
+        r.resolved = .Some(ResolvedCallableReference { result, resulting_reference: .Some(reference), is_or_can_be_successful: !has_error, resolved_to_companion_object_was_recently_fixed })
+    }
+}
+
+/// K2's condition for `ConeResolvedToCompanionObjectWasRecentlyFixed` on the candidates
+/// that stay (FirCallResolver.kt:620).
+priv fn not_all_from_companion_object_type_scope(candidates: Vec<Kept>, call: Call) -> bool {
+    let from_companion: Vec<SymbolId> = [kept.candidate.symbol for kept in candidates if is_from_companion_object_type_scope(kept.candidate, call)]
+    candidates.is_empty() || from_companion.len() < candidates.len()
+}
+
+/// K2's `isFromCompanionObjectTypeScope` of a candidate
+/// (`candidate/CandidateFactory.kt:123-129`, `:256-261`): its explicit receiver is a
+/// qualifier as a value, and the type of that value is the companion of the class of the
+/// qualifier. An object is its own value and has no companion. A qualifier behind a smart
+/// cast is an expression for the search. K2 reads the class of its type after the cast,
+/// which is an intersection and has none.
+priv fn is_from_companion_object_type_scope(candidate: Candidate, call: Call) -> bool {
+    let receiver: Option<Receiver> = match candidate.explicit_receiver_kind {
+        .ExtensionReceiver => candidate.given_extension_receiver
+        .DispatchReceiver => candidate.dispatch_receiver
+        .NoExplicitReceiver => .None
+    }
+    receiver == .Some(.Explicit) && call.explicit_receiver is .Qualifier(qualifier) && qualifier.kind == .Class
 }

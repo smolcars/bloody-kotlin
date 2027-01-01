@@ -188,7 +188,7 @@ K2 compares types or walks its scopes, the choice asks:
 | `StrictlyDerivedFrom` | `strictlyDerivedFrom` of `JvmPlatformOverloadsConflictResolver.kt` |
 | `Overridden` | `processOverriddenFunctions` or `processOverriddenProperties` of the scope that a candidate comes from |
 | `MaximallySpecificCall` | `findMaximallySpecificCall` for two candidates or more |
-| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType` |
+| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType`. It changes the candidates, so the answer has for each one what K2 reported for it and whether its system has a contradiction afterwards |
 
 | Part | K2 source |
 | --- | --- |
@@ -203,8 +203,9 @@ K2's `collectCandidates` joins the search and the choice. The tower runs. Then
 `reduceCandidates` runs the checks of the best candidates to their end if none of them
 fits, and chooses among them. For a call, the step for
 `@OverloadResolutionByLambdaReturnType` follows. The result is K2's `ResolutionResult`: the
-call, the applicability, the candidates that stay and `met_inapplicable_candidate`. It is
-ported as one entry. Nothing outside the package calls it yet.
+call, the applicability, the candidates that stay and `met_inapplicable_candidate`. A
+candidate of the result is as the search kept it, with what the answer to `AnalyzeLambda`
+said about it. It is ported as one entry. Nothing outside the package calls it yet.
 
 The caller starts `CallResolver.collect_candidates` with the place and the call, answers
 each `question()` with `answered` and reads `result()`. The kind of the call is a
@@ -260,6 +261,11 @@ every entry ends with. It takes K2's parameters as an `OutcomeOf` and gives a
 | `ConeFunctionCallExpectedError` | A function is expected: the name was read as a value. It has the diagnostic that the call has without that |
 | `ConeResolutionToClassifierError` | The single expected candidate is a class, also behind a type alias |
 | What K2's `createConeDiagnosticForCandidateWithError` gives | One candidate that failed: `ConeHiddenCandidateError`, `ConeVisibilityError`, `ConeInapplicableWrongReceiver`, `ConeNoCompanionObject`, `ConeTypeParameterInQualifiedAccess`, and else `ConeInapplicableCandidateError` with its applicability |
+
+A candidate failed if it isn't successful as K2's `isSuccessful` says: one of its
+diagnostics is an error, or an answer has reported a contradiction of its system. That
+includes the answer to `AnalyzeLambda`: a single candidate that the lambda doesn't fit is
+an error with the applicability of the call, which is still a success.
 
 A diagnostic names candidates and symbols. The name of the call, the types and the text of
 a message are the caller's. So is K2's `operatorToken`: it is the token of the name of a

@@ -1,7 +1,8 @@
-// Follows K2's candidate/CallKind.kt, stages/ResolutionStageRunner.kt and
-// candidate/CheckerSink.kt. K2 runs the checks of a candidate as a coroutine that suspends
-// where a check yields. Here the runner stops there, and it stops with a question at each
-// check that the caller runs.
+// Follows K2's candidate/CallKind.kt, stages/ResolutionStageRunner.kt,
+// candidate/CheckerSink.kt, the checks of stages/ResolutionStages.kt that read no type,
+// stages/TypeArgumentMapping.kt and VisibilityUtils.kt. K2 runs the checks of a candidate
+// as a coroutine that suspends where a check yields. Here the runner stops there, and it
+// stops with a question at each check that the caller runs.
 namespace resolve
 
 /// K2's `ResolutionStage`s under the names of their objects.
@@ -202,24 +203,259 @@ struct ResolutionStageRunner {
     /// What the candidate overrides, once the caller has said it.
     overridden_functions: Vec<Overridden> = []
     has_overridden_functions: bool = false
+    /// Where `CheckVisibility` stands.
+    visibility: VisibilityStep = .Start
+}
+
+/// The questions of K2's `isVisible` for a candidate, in their order.
+@derive(Copy, Eq)
+priv enum VisibilityStep {
+    Start
+    /// With the dispatch receiver of the candidate.
+    Declaration
+    /// With the dispatch receiver before its smart cast.
+    WithoutSmartCast
+    /// With the smart cast again, whatever the visibility of the containing classes.
+    SkippingContainingClass
+    /// The type alias of a constructor.
+    TypeAlias
 }
 
 /// The checks go on up to a question to the caller, which is returned, or to their end.
 fn ResolutionStageRunner.process_candidate(mut r: ResolutionStageRunner, call: Call) -> Option<Question> {
     while !r.yielded && r.passed_stages < r.resolution_sequence.len() {
         let next_stage = r.resolution_sequence[r.passed_stages]
-        if next_stage == .MapArguments {
-            if r.reads_overridden_functions(call) && !r.has_overridden_functions {
-                return .Some(Question.OverriddenFunctions(r.candidate.candidate))
+        if next_stage == .MapArguments && r.reads_overridden_functions(call) && !r.has_overridden_functions {
+            return .Some(Question.OverriddenFunctions(r.candidate.candidate))
+        }
+        if next_stage == .CheckVisibility {
+            if r.check_visibility() is .Some(question) {
+                return .Some(question)
             }
-            r.passed_stages += 1
-            r.map_arguments(call)
-        } else {
-            r.passed_stages += 1
-            return .Some(Question.Stage { candidate: r.candidate.candidate, stage: next_stage })
+            continue
+        }
+        r.passed_stages += 1
+        match next_stage {
+            .CheckHiddenDeclaration => r.check_hidden_declaration(call)
+            .DiscriminateSyntheticAndForbiddenProperties => r.discriminate_synthetic_and_forbidden_properties()
+            .NoTypeArguments => r.no_type_arguments(call)
+            // K2's `InitializeEmptyArgumentMap`: the mapping of a new candidate is empty.
+            .InitializeEmptyArgumentMap => {}
+            .MapArguments => r.map_arguments(call)
+            .MapTypeArguments => r.map_type_arguments(call)
+            .CheckCallModifiers => r.check_call_modifiers(call)
+            .CheckLowPriorityInOverloadResolution => r.check_low_priority_in_overload_resolution()
+            .TypeParameterAsCallable => r.type_parameter_as_callable(call)
+            // Both only act for the type `dynamic` and for the members of its scope, which
+            // kotlinc refuses outside of Kotlin/JS.
+            .ProcessDynamicExtensionAnnotation | .LowerPriorityIfDynamic => {}
+            _ => return .Some(Question.Stage { candidate: r.candidate.candidate, stage: next_stage })
         }
     }
     .None
+}
+
+/// K2's `CheckHiddenDeclaration`. Kotlin 2.5.0 has SkipHiddenObjectsInResolution on.
+priv fn ResolutionStageRunner.check_hidden_declaration(mut r: ResolutionStageRunner, call: Call) {
+    if !r.declaration.kind.is_callable() {
+        if r.declaration.is_deprecated_hidden {
+            r.candidate.add_diagnostic(.HiddenCandidate)
+        }
+        return
+    }
+    if r.declaration.is_deprecated_hidden || (r.declaration.kind == .Constructor && r.declaration.is_type_alias_deprecated_hidden) || r.is_hidden_for_this_call_site(call) {
+        r.candidate.add_diagnostic(.HiddenCandidate)
+        r.yield_if_need()
+    }
+}
+
+/// K2's `isHiddenForThisCallSite`: a Java member that Kotlin hides, as `getFirst` of a list.
+priv fn ResolutionStageRunner.is_hidden_for_this_call_site(mut r: ResolutionStageRunner, call: Call) -> bool {
+    if r.declaration.kind == .SyntheticProperty && r.declaration.deprecated_override_of_hidden {
+        r.candidate.add_diagnostic(.CallToDeprecatedOverrideOfHidden)
+    }
+    if !r.declaration.has_dispatch_receiver_type || r.declaration.kind != .NamedFunction {
+        return false
+    }
+    let is_super_call = call.explicit_receiver == .Super
+    if hidden_status_of_call(r.declaration.hidden_mark, is_super_call, false) == .Hidden {
+        return true
+    }
+    // Only the scope of a type knows what a function overrides.
+    if r.candidate.candidate.scope.is_some() {
+        return false
+    }
+    for i in 0..r.declaration.overridden_hidden_marks.len() {
+        let result = hidden_status_of_call(r.declaration.overridden_hidden_marks[i], is_super_call, true)
+        if result == .Hidden {
+            return true
+        }
+        if result == .VisibleWithDeprecation {
+            r.candidate.add_diagnostic(.CallToDeprecatedOverrideOfHidden)
+            return false
+        }
+    }
+    false
+}
+
+/// K2's `CheckVisibility` with `isVisible` of VisibilityUtils.kt, up to its next question.
+/// None when the check is over.
+/// shortcut: never FragmentVisibilityError, add it when a caller resolves the code fragments of an IDE
+/// shortcut: the visibility of an explicit backing field isn't asked for, add `hasVisibleBackingField` when a caller turns on ExplicitBackingFields
+priv fn ResolutionStageRunner.check_visibility(mut r: ResolutionStageRunner) -> Option<Question> {
+    let kind = r.declaration.kind
+    // A constructor is checked without its dispatch receiver.
+    let receiver: VisibilityReceiver = if kind == .Constructor || kind == .TypeAlias { .None } else { .DispatchReceiver }
+    let candidate = r.candidate.candidate
+    match r.visibility {
+        .Start => {
+            // K2's `FirMemberDeclaration` is everything but a type parameter.
+            if kind == .TypeParameter {
+                r.passed_stages += 1
+                return .None
+            }
+            if kind == .Constructor && r.declaration.is_constructor_of_singleton {
+                r.candidate.add_diagnostic(.HiddenCandidate)
+                r.yield_if_need()
+                if r.yielded {
+                    return .None
+                }
+            }
+            r.visibility = .Declaration
+            .Some(Question.Visible { candidate, of_type_alias: false, receiver, skip_check_for_containing_class_visibility: false })
+        }
+        .Declaration => .Some(Question.Visible { candidate, of_type_alias: false, receiver, skip_check_for_containing_class_visibility: false })
+        .WithoutSmartCast => .Some(Question.Visible { candidate, of_type_alias: false, receiver: .WithoutSmartCast, skip_check_for_containing_class_visibility: false })
+        .SkippingContainingClass => .Some(Question.Visible { candidate, of_type_alias: false, receiver: .DispatchReceiver, skip_check_for_containing_class_visibility: true })
+        .TypeAlias => .Some(Question.Visible { candidate, of_type_alias: true, receiver: .None, skip_check_for_containing_class_visibility: false })
+    }
+}
+
+/// Takes the answer to a `Question.Visible`. `smart_cast` is the stable smart cast that
+/// the dispatch receiver of the candidate has.
+fn ResolutionStageRunner.visible(mut r: ResolutionStageRunner, is_visible: bool, smart_cast: Option<SmartCast>) {
+    let is_constructor = r.declaration.kind == .Constructor
+    let next: VisibilityStep = match r.visibility {
+        .Declaration => {
+            if is_visible {
+                if is_constructor && r.declaration.is_type_alias_constructor { .TypeAlias } else { .Start }
+            } else if is_constructor || r.declaration.kind == .TypeAlias {
+                r.yield_visibility_error()
+                .Start
+            } else if smart_cast is .Some(cast) && !cast.is_nullable_nothing && !cast.is_only_nullability_enhancement {
+                // K2's `removeSmartCastTypeForAttemptToFitVisibility`: the cast can make a
+                // callable invisible, so the type before it is tried.
+                .WithoutSmartCast
+            } else {
+                r.yield_visibility_error()
+                .Start
+            }
+        }
+        .WithoutSmartCast => {
+            if is_visible {
+                .SkippingContainingClass
+            } else {
+                r.yield_visibility_error()
+                .Start
+            }
+        }
+        .SkippingContainingClass => {
+            // Only the callable has to be visible through the cast. If it isn't, the
+            // candidate goes on with the receiver before the cast.
+            if !is_visible {
+                r.candidate.dispatch_receiver_lost_smart_cast = true
+            }
+            .Start
+        }
+        .TypeAlias => {
+            if !is_visible {
+                r.yield_visibility_error()
+            }
+            .Start
+        }
+        .Start => .Start
+    }
+    r.visibility = next
+    if next == .Start {
+        r.passed_stages += 1
+    }
+}
+
+priv fn ResolutionStageRunner.yield_visibility_error(mut r: ResolutionStageRunner) {
+    r.candidate.add_diagnostic(.VisibilityError)
+    r.yield_if_need()
+}
+
+/// K2's `DiscriminateSyntheticAndForbiddenProperties`. Kotlin 2.5.0 has
+/// ForbidEnumEntryNamedEntries on.
+priv fn ResolutionStageRunner.discriminate_synthetic_and_forbidden_properties(mut r: ResolutionStageRunner) {
+    if r.declaration.kind == .SyntheticProperty {
+        r.candidate.add_diagnostic(.ResolvedWithSynthetic)
+    }
+    if r.declaration.kind == .EnumEntry && r.declaration.name == "entries" {
+        r.candidate.add_diagnostic(.ResolvedWithLowPriority)
+    }
+}
+
+/// K2's `NoTypeArguments`.
+priv fn ResolutionStageRunner.no_type_arguments(mut r: ResolutionStageRunner, call: Call) {
+    r.candidate.type_argument_mapping = .NoExplicitArguments
+    if call.type_arguments != 0 {
+        r.candidate.add_diagnostic(.InapplicableCandidate)
+        r.yield_if_need()
+    }
+}
+
+/// K2's `MapTypeArguments`.
+priv fn ResolutionStageRunner.map_type_arguments(mut r: ResolutionStageRunner, call: Call) {
+    if call.type_arguments == 0 {
+        r.candidate.type_argument_mapping = if r.declaration.kind.is_callable() && r.declaration.has_raw_dispatch_receiver_type { TypeArgumentMapping.MappedForRawTypeMember } else { TypeArgumentMapping.NoExplicitArguments }
+        return
+    }
+    let desired_type_parameter_count = r.declaration.type_parameters
+    if call.type_arguments == desired_type_parameter_count || call.call_kind == .DelegatingConstructorCall {
+        r.candidate.type_argument_mapping = .Mapped(call.type_arguments)
+    } else {
+        r.candidate.type_argument_mapping = .Mapped(if call.type_arguments > desired_type_parameter_count { desired_type_parameter_count } else { call.type_arguments })
+        r.candidate.add_diagnostic(.WrongNumberOfTypeArguments(desired_type_parameter_count))
+        r.yield_if_need()
+    }
+}
+
+/// K2's `CheckCallModifiers`.
+/// shortcut: an implicit `invoke` isn't checked for `operator`, add it with the search for `invoke` (step 5 of #1374)
+priv fn ResolutionStageRunner.check_call_modifiers(mut r: ResolutionStageRunner, call: Call) {
+    let .Some(origin) = call.function_call_origin else {
+        return
+    }
+    if r.declaration.kind == .NamedFunction {
+        // An operator that is imported under another name isn't one.
+        let is_eligible_operator = r.declaration.is_operator && call.name == r.declaration.name
+        if origin == .Infix && !r.declaration.is_infix {
+            r.candidate.add_diagnostic(.InfixCallOfNonInfixFunction)
+        } else if origin == .Operator && !is_eligible_operator {
+            r.candidate.add_diagnostic(.OperatorCallOfNonOperatorFunction)
+        }
+    } else if r.declaration.kind == .Constructor && origin == .Operator {
+        r.candidate.add_diagnostic(.OperatorCallOfConstructor)
+    }
+}
+
+/// K2's `CheckLowPriorityInOverloadResolution`.
+priv fn ResolutionStageRunner.check_low_priority_in_overload_resolution(mut r: ResolutionStageRunner) {
+    let kind = r.declaration.kind
+    let has_annotations = kind == .NamedFunction || kind == .Constructor || kind == .Property || kind == .LocalProperty || kind == .SyntheticProperty
+    if has_annotations && r.declaration.has_low_priority_annotation {
+        r.candidate.add_diagnostic(.ResolvedWithLowPriority)
+    }
+}
+
+/// K2's `TypeParameterAsCallable`.
+priv fn ResolutionStageRunner.type_parameter_as_callable(mut r: ResolutionStageRunner, call: Call) {
+    if r.declaration.kind == .TypeParameter && !(call.is_used_as_get_class_receiver && r.declaration.is_reified) {
+        r.candidate.add_diagnostic(.TypeParameterAsExpression)
+        r.yield_if_need()
+    }
 }
 
 /// Takes what the check gave that `process_candidate` asked for.

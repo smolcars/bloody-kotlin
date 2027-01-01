@@ -3,13 +3,17 @@ namespace stand_in
 
 /// The longest wait for a server that is about to end, in nanoseconds.
 priv const END: u64 = 600_000_000_000
+/// How long the base build may take, alone and in a server, in nanoseconds. A runner waits 10 seconds and two minutes, and the build that it asked comes after.
+priv const BASE_ALONE: u64 = 4_000_000_000
+priv const BASE_SERVED: u64 = 40_000_000_000
 
-/// The folders whose names differ between runs.
-pub struct Places { root: str, tmp: str }
+/// The folders whose names differ between runs. The first of `moved` stands for the second.
+pub struct Places { root: str, tmp: str, moved: Option<(str, str)> = .None }
 
 /// Leaves out the checkout's path and the random part of a temporary folder's name.
 pub fn Places.clean(places: Places, text: str) -> str {
-    let short = text.replace("${places.root}/", "")
+    let own = if places.moved is .Some((from, to)) { text.replace(from, to) } else { text.clone() }
+    let short = own.replace("${places.root}/", "")
     let start = "${places.tmp}/"
     let (out, at) = ("", 0u64)
     while std.text.find_sub_in(short, at, short.len(), start) is .Some(found) {
@@ -173,13 +177,172 @@ pub fn destination(args: Vec<str>) -> str fails { work.Refused } {
     found[0].clone()
 }
 
-/// Acts as the compiler: `proof stand-in COMPILER FOLDER SUITE ROOT TMP EVERY ARGUMENTS...`. One in EVERY compiles is repeated, none if that is 0.
+/// Acts as the compiler: `proof stand-in COMPILER FOLDER SUITE ROOT TMP EVERY BASE BASE_FOLDER ARGUMENTS...`. One in EVERY compiles is repeated,
+/// none if that is 0. The build BASE compiles the same files for the record BASE_FOLDER, unless they are empty.
 pub fn main_(args: Vec<str>) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
-    if args.len() < 6 { fail work.refuse("Only record-outputs starts this") }
-    let writer = Writer.new(args[1], args[2], Places { root: args[3].clone(), tmp: args[4].clone() })?
+    if args.len() < 8 { fail work.refuse("Only record-outputs starts this") }
+    let places = Places { root: args[3].clone(), tmp: args[4].clone() }
+    let writer = Writer.new(args[1], args[2], places)?
     let every = std.num.parse_u64(args[5]) catch { _ => fail work.refuse("Not a number: ${args[5]}") }
-    let (rest, choice) = (args.slice(6, args.len()), repeats.Choice.new(every))
-    if rest == ["-serve"] { serve(args[0], mut writer, mut choice)? } else { once(args[0], rest, mut writer, mut choice)? }
+    let (rest, choice) = (args.slice(8, args.len()), repeats.Choice.new(every))
+    let is_served = rest == ["-serve"]
+    let base = Base {
+        compiler: args[6].clone(), writer: if args[6].is_empty() { .None } else { .Some(Writer.new(args[7], args[2], places)?) }
+        limit: if is_served { BASE_SERVED } else { BASE_ALONE }, running: .None
+    }
+    let code = {
+        errdefer Base.stop(move base)
+        if is_served { serve(args[0], mut writer, mut choice, mut base)? } else { once(args[0], rest, mut writer, mut choice, mut base)? }
+    }
+    Base.stop(move base)
+    code
+}
+
+/// The build to compare with. It gets each compile first, so both find the same files.
+linear struct Base { compiler: str, writer: Option<Writer>, limit: u64, running: Option<Running> }
+
+/// A server, how much of its errors belongs to earlier compiles, and the processor seconds that those took.
+priv linear struct Running { child: std.sys.IoChild, errors: str, read: u64, used: f64 }
+
+fn Base.stop(move base: Base) needs { std.sys.Fs, std.sys.Process } {
+    match move base {
+        Base { running: .Some(running), .. } => Running.stop(move running)
+        Base { running: .None, .. } => {}
+    }
+}
+
+priv fn Running.stop(move running: Running) needs { std.sys.Fs, std.sys.Process } {
+    match move running {
+        Running { child, errors, .. } => {
+            std.sys.IoChild.abort(move child)
+            std.sys.Fs.remove(errors) catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+/// Compiles the same into a folder that goes again, and writes down what came out. A compile that takes too long has only the start of its row.
+fn Base.compile(mut base: Base, args: Vec<str>, row: str, is_served: bool) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let .Some(writer) = std.mem.replace(mut base.writer, .None) else { return }
+    let (wanted, folder) = (destination(args)?, writer.temporary("base"))
+    defer std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => {} }
+    let there = trees.read(wanted)?
+    if !there.is_empty() { trees.write(folder, there)? }
+    writer.places.moved = .Some((folder.clone(), wanted))
+    append(writer.rows, std.bytes.of_str("$row}\n"))?
+    let moved = repeats.into(args, folder)
+    let answer = if is_served { base.served(writer, moved)? } else { alone(base.compiler, writer, moved, base.limit)? }
+    if answer is .Some(given) { writer.end(row, moved, given)? }
+    base.writer = .Some(writer)
+}
+
+/// Compiles in a process of its own. Nothing if that takes too long.
+priv fn alone(compiler: str, writer: Writer, args: Vec<str>, limit: u64) -> Option<Answer> needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let err = writer.temporary("base-err")
+    defer std.sys.Fs.remove(err) catch { std.sys.IoError { .. } => {} }
+    let child = std.sys.spawn_io(command(compiler, args), std.sys.SpawnOptions { stdin: .Null, stderr: .File { path: err.clone() }, own_group: false, ..std.sys.SpawnOptions.piped() })?
+    let said = std.bytes.Bytes.new()
+    let is_done = {
+        errdefer std.sys.IoChild.abort(move child)
+        read_until(mut child, mut said, false, limit)?
+    }
+    if !is_done {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    // It has closed its output, so this doesn't take long.
+    let (code, cpu, peak) = waited(detached(move child)?)?
+    .Some(Answer { code: "$code", out: writer.output(said), err: writer.output(std.sys.Fs.read(err)?), cpu, peak })
+}
+
+/// Compiles in the server. Nothing if that takes too long, and then the next compile gets a new one.
+priv fn Base.served(mut base: Base, writer: Writer, args: Vec<str>) -> Option<Answer> needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let running = match move std.mem.replace(mut base.running, .None) {
+        .Some(running) => running
+        .None => {
+            let errors = writer.temporary("base-err")
+            let child = std.sys.spawn_io(command(base.compiler, ["-serve"]), std.sys.SpawnOptions { stderr: .File { path: errors.clone() }, own_group: false, ..std.sys.SpawnOptions.piped() })?
+            Running { child, errors, read: 0, used: 0.0 }
+        }
+    }
+    let (answer, leaves) = {
+        errdefer Running.stop(move running)
+        running.answer(writer, args, base.limit)?
+    }
+    if leaves { Running.stop(move running) } else {
+        match move std.mem.replace(mut base.running, .Some(move running)) {
+            .Some(other) => Running.stop(move other)
+            .None => {}
+        }
+    }
+    answer
+}
+
+/// The answer, and whether the server is of no more use.
+priv fn Running.answer(mut running: Running, writer: Writer, args: Vec<str>, limit: u64) -> (Option<Answer>, bool) needs { work.System } fails { std.sys.IoError, work.Refused } {
+    let reply = std.bytes.Bytes.new()
+    // It may have ended before it reads.
+    let sent = try {
+        running.child.write_all("${std.json.encode(args)}\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if sent && !read_until(mut running.child, mut reply, true, limit)? { return (.None, true) }
+    let (cpu, peak) = usage(running.child.pid())
+    let (answer, valid) = writer.heard(reply, std.f64.max(0.0, cpu - running.used), peak)
+    running.used = cpu
+    let leaves = reply.len() == 0 || valid is .Some(server.Reply { exit: .Some(true), .. })
+    if reply.len() == 0 {
+        let .Some(status) = running.child.wait_within(limit)? else { return (.None, true) }
+        answer.code = "\"server ended with ${code_of(status)?}\""
+    }
+    let errors = std.sys.Fs.read(running.errors)?
+    answer.err = writer.output(errors[running.read..])
+    running.read = errors.len()
+    (.Some(answer), leaves)
+}
+
+/// Reads to the end of the output, or only to that of a line. Returns whether it came in time.
+priv fn read_until(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, is_line: bool, limit: u64) -> bool needs { work.System } fails { std.sys.IoError } {
+    let end = std.perf.now_ns() + limit
+    while !(is_line && into.view_of().ends_with("\n")) {
+        let now = std.perf.now_ns()
+        if now >= end { return false }
+        let count = try { child.read_stdout_within(mut into, end - now)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { return false }
+            _ => ?
+        }
+        if count == 0 { return true }
+    }
+    true
+}
+
+/// What a server's reply says, if it is one. The errors come later.
+priv fn Writer.heard(writer: Writer, reply: std.bytes.Bytes, cpu: f64, peak: u64) -> (Answer, Option<server.Reply>) {
+    let answer = Answer { code: "\"no valid answer\"", out: writer.output(reply), err: "\"\"", cpu, peak }
+    try {
+        let given = std.json.decode_bytes<server.Reply>(reply)?
+        answer.code = "${given.code}"
+        answer.out = writer.quoted(given.out)
+        (answer, .Some(given))
+    } catch { std.json.Bad { .. } => (answer, .None) }
+}
+
+/// The number of a process, for `waited`.
+priv fn detached(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } fails { work.Refused } {
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid
+        .Err(std.sys.IoDetachError { child: kept, .. }) => {
+            std.sys.IoChild.abort(move kept)
+            fail work.refuse("The compiler can't be waited for")
+        }
+    }
+}
+
+/// Waits for the end of a process: its exit code, processor seconds and highest memory in MB.
+priv fn waited(pid: u32) -> (i64, f64, u64) needs { std.sys.Process } fails { work.Refused } {
+    let (status, used) = try { std.perf.wait4_rusage(pid.to_i32())? } catch {
+        std.os.Errno { code } => { fail work.refuse("Waiting for the compiler gave error $code") }
+    }
+    (code_of(status)?, (used.user_ns + used.sys_ns).to_f64() / 1e9, (used.peak_rss_bytes ?? 0) / 1_048_576)
 }
 
 /// A runner kills this process when a compile takes too long, most with its group, which the compiler belongs to. It shouldn't
@@ -200,9 +363,10 @@ priv fn command(compiler: str, args: Vec<str>) -> std.sys.Command {
 /// A new file for the output of the compiler, which is gone once both have closed it.
 priv fn Writer.temporary(writer: Writer, name: str) -> str needs { std.sys.Process } { std.path.join(writer.places.tmp, "stand-in-${std.sys.Process.pid()}.$name") }
 
-priv fn once(compiler: str, args: Vec<str>, mut writer: Writer, mut choice: repeats.Choice) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+priv fn once(compiler: str, args: Vec<str>, mut writer: Writer, mut choice: repeats.Choice, mut base: Base) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
     let is_repeated = choice.take(args)?
     let row = writer.begin(args)?
+    base.compile(args, row, false)?
     let (out, err) = (writer.temporary("out"), writer.temporary("err"))
     let printed = std.sys.Fs.open(out, .ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move printed)
@@ -210,22 +374,12 @@ priv fn once(compiler: str, args: Vec<str>, mut writer: Writer, mut choice: repe
     defer std.sys.Fs.close_quiet(move errors)
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .File { path: out.clone(), append: true }, stderr: .File { path: err.clone(), append: true }, own_group: false, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(command(compiler, args), options)?
-    let pid = match move std.sys.IoChild.detach(move child) {
-        .Ok(pid) => pid
-        .Err(std.sys.IoDetachError { child: kept, .. }) => {
-            std.sys.IoChild.abort(move kept)
-            fail work.refuse("The compiler can't be waited for")
-        }
-    }
+    let pid = detached(move child)?
     std.sys.Fs.remove(out)?
     std.sys.Fs.remove(err)?
-    let (status, used) = try { std.perf.wait4_rusage(pid.to_i32())? } catch {
-        std.os.Errno { code } => { fail work.refuse("Waiting for the compiler gave error $code") }
-    }
-    let code = code_of(status)?
+    let (code, cpu, peak) = waited(pid)?
     let (said, complained) = (from(printed, 0)?, from(errors, 0)?)
-    let seconds = (used.user_ns + used.sys_ns).to_f64() / 1e9
-    writer.end(row, args, Answer { code: "$code", out: writer.output(said), err: writer.output(complained), cpu: seconds, peak: (used.peak_rss_bytes ?? 0) / 1_048_576 })?
+    writer.end(row, args, Answer { code: "$code", out: writer.output(said), err: writer.output(complained), cpu, peak })?
     if is_repeated {
         let want = repeats.outcome(args, code, "${std.text.from_utf8_lossy(said)}${std.text.from_utf8_lossy(complained)}")?
         repeats.in_server(compiler, args, writer.temporary("again"), want)?
@@ -252,7 +406,7 @@ priv fn from(file: std.os.Fd, start: u64) -> Vec<u8> needs { std.sys.Fs } fails 
 }
 
 /// Passes compiles on to a server and writes down each before its answer, after which the runner may end this process.
-priv fn serve(compiler: str, mut writer: Writer, mut choice: repeats.Choice) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
+priv fn serve(compiler: str, mut writer: Writer, mut choice: repeats.Choice, mut base: Base) -> u8 needs { work.System } fails { std.sys.IoError, work.Refused } {
     let err = writer.temporary("err")
     let errors = std.sys.Fs.open(err, .ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move errors)
@@ -261,7 +415,7 @@ priv fn serve(compiler: str, mut writer: Writer, mut choice: repeats.Choice) -> 
     let code = {
         errdefer std.sys.IoChild.abort(move child)
         std.sys.Fs.remove(err)?
-        let read = relay(compiler, mut child, errors, mut writer, mut choice)?
+        let read = relay(compiler, mut child, errors, mut writer, mut choice, mut base)?
         let code = ended(mut child)?
         let late = from(errors, read)?
         if !late.is_empty() { fail work.refuse("The server ended with $code and ${std.text.fmt_quoted(std.text.from_utf8_lossy(late))}") }
@@ -279,7 +433,7 @@ priv fn ended(mut child: std.sys.IoChild) -> i64 needs { std.sys.Process } fails
 }
 
 /// Answers requests until there are no more, or the server has ended. Returns how much of its errors belongs to them.
-priv fn relay(compiler: str, mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer, mut choice: repeats.Choice) -> u64
+priv fn relay(compiler: str, mut child: std.sys.IoChild, errors: std.os.Fd, mut writer: Writer, mut choice: repeats.Choice, mut base: Base) -> u64
 needs { work.System } fails { std.sys.IoError, work.Refused } {
     let input = std.bytes.Bytes.new()
     let (read, used) = (0u64, 0.0f64)
@@ -292,18 +446,11 @@ needs { work.System } fails { std.sys.IoError, work.Refused } {
         let args = try { std.json.decode<Vec<str>>(request)? } catch { bad => { fail work.refuse("The request: ${bad.format()}") } }
         let is_repeated = choice.take(args)?
         let row = writer.begin(args)?
+        base.compile(args, row, true)?
         let reply = answered(mut child, line)?
         let (cpu, peak) = usage(child.pid())
-        let answer = Answer { code: "\"no valid answer\"", out: writer.output(reply), err: "", cpu: std.f64.max(0.0, cpu - used), peak }
-        let leaves = reply.len() == 0
-        let valid: Option<server.Reply> = .None
-        try {
-            let given = std.json.decode_bytes<server.Reply>(reply)?
-            valid = .Some(given.clone())
-            answer.code = "${given.code}"
-            answer.out = writer.quoted(given.out)
-            leaves = given.exit ?? false
-        } catch { std.json.Bad { .. } => { if leaves { answer.out = "\"\"" } } }
+        let (answer, valid) = writer.heard(reply, std.f64.max(0.0, cpu - used), peak)
+        let leaves = reply.len() == 0 || valid is .Some(server.Reply { exit: .Some(true), .. })
         if leaves {
             let code = ended(mut child)?
             if reply.len() == 0 { answer.code = "\"server ended with $code\"" }

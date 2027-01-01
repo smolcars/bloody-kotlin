@@ -1,7 +1,7 @@
 #!/bin/bash
 # What earlier runs of CI left as artifacts. Any run can read them, unlike the caches of a pull request.
 #   key FOLDER       print the name of everything that the compiler of a clean checkout is built from
-#   get NAME FOLDER  unpack the newest artifact with this name there, or fail if there is none
+#   get NAME FOLDER [RUN]  unpack the newest artifact with this name there, only from this run if it is given, or fail if there is none
 #   wait JOB         wait until this job of the same run has passed, or fail once it didn't or after half an hour
 #   passed NAME      print the number of a run of CI with this artifact in which every job passed, if there is one
 set -euo pipefail
@@ -21,7 +21,7 @@ case ${1:-} in
       git ls-files -s workspace.blood compiler rt tools/proof/build.blood tools/apps/use-kc.init.gradle.kts
     } | sha256sum | sed "s/^/$RUNNER_ARCH-/; s/ .*//" ;;
   get)
-    found=$(find_stored "$2")
+    found=$(find_stored "$2" | awk -v run="${4:-}" 'run == "" || $2 == run')
     [ -n "$found" ] || { echo "No artifact $2" >&2; exit 1; }
     read -r id run <<< "$found"
     zip=$(mktemp "${TMPDIR:-/tmp}/stored.XXXXXX")

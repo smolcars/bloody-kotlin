@@ -163,7 +163,7 @@ are left to them:
   `fun g(m: Map<String, List<Int>>, k: String): List<Int> = m[k] ?: emptyList()`. Generic calls that
   end a branch or a lambda checked by the old rules, or that are arguments of a skipped overloaded
   call, stay with the old rules too
-- generic calls that a property is delegated to, such as `var n by remember { state(0) }`
+- generic calls that a property without a written type is delegated to, such as `var n by remember { state(0) }`
 - reads of generic extension properties, such as `list.lastIndex`
 - calls whose open result carries a hint for an integer literal or a `Long` from the code around them,
   and calls whose lambda ends in branches and chooses an overload for a `Long`, as in

@@ -72,8 +72,6 @@ fun <T> cell(x: T) = Cell(x)
 fun <T> make(f: () -> Cell<T>): Cell<T> = f()
 fun <T> makeL(f: () -> List<T>): List<T> = f()
 fun <T> two(a: () -> Cell<T>, b: () -> Cell<T>): Cell<T> { a(); return b() }
-fun <T> over(f: () -> Cell<T>): Cell<T> = f()
-fun over(f: () -> Go): Go = f()
 fun <T> overn(n: Int, f: () -> Cell<T>): Cell<T> = f()
 fun <T> overn(n: Long, f: () -> Cell<T>): Cell<T> = f()
 fun <T> maybe(f: () -> T): T? = if (on) f() else null

@@ -330,7 +330,7 @@ proof compare-generated --base OLD_COMPILER 'return: make { if (b) return@make C
 ```
 
 For another form or operand, add a line to `RET_FORMS` or `RET_OPERANDS` in [generated](../tools/proof/generated.blood).
-The native test keeps seed 1 examples that catch #740's wrong acceptances along with valid and invalid controls. Replace one that is
+The native test keeps two programs of seed 2 that #740 accepted wrongly, and checks that seed 1 has each kind of return. Replace one that is
 gone with another of its kind.
 
 [compare_broken](../tools/proof/compare_broken.blood) shows whether errors get

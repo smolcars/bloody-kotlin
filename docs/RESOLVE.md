@@ -173,16 +173,26 @@ the caller gives all diagnostics of a check: `stops_on_first_error` is false.
 `best_candidates` then has each candidate with its worst `applicability`. K2 goes on
 with those of the least bad one.
 
+## Calls without a search
+
+K2 also runs the checks where it doesn't search by name. The caller starts such a call
+with a function of its own, and answers its questions like those of a search.
+
+`TowerResolver.run_resolution_for_given_symbol` is K2's `runResolutionForGivenSymbol`:
+the checks of one given symbol for a call. K2 runs it for an annotation call, with the
+primary constructor of the annotation class. The candidate has no scope and no
+receivers. It asks for the declaration and then what the checks ask. At the end the
+candidate is the one best candidate, and `current_applicability` is its applicability.
+
 ## Open
 
-K2 also runs the checks where it doesn't search by name. The package has the list of
-each of these kinds of call, and no way to run it from outside:
+The package has the list of checks of each of these kinds of call, and no way to run
+it from outside:
 
 - A delegating constructor call: K2 takes the constructors of the constructed class
   itself. A search of this kind finds nothing here.
 - The calls that K2 makes up for `if`, `when`, `try`, `?:` and `!!`, and for a callable
   reference that is an argument: K2 makes the one candidate itself.
-- An annotation call, where K2 runs the checks of a function call on one given symbol.
 - The additional checks of a collection literal, which are listed and never run.
 
 They come with the constructors, in step 5 of the issue.
@@ -200,7 +210,7 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt`, and the runs of `InvokeFunctionResolveTask` in `tower/FirInvokeResolveTowerExtension.kt` |
 | [invoke](../compiler/resolve/invoke.blood) | `tower/FirInvokeResolveTowerExtension.kt`: the entries that `FirTowerResolver` calls, and the tasks for each value that was found |
-| [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
+| [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt`, and `runResolutionForGivenSymbol` of `FirCallResolver.kt` |
 | [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, `ResolutionDiagnostic.kt` in `compiler/fir/semantics`, and what the checks use of `ArgumentUtils.kt` and of `declarations/deprecationUtils.kt` in `compiler/fir/providers` |
 | [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks of `stages/ResolutionStages.kt` and `stages/CheckArguments.kt` without their type work, `stages/TypeArgumentMapping.kt`, what `VisibilityUtils.kt` decides around the visibility checker, and `fullyProcessCandidate` of `candidate/errorCandidateUtils.kt` with its use in `FirCallResolver.kt` |
 | [mapper](../compiler/resolve/mapper.blood) | `stages/FirArgumentsToParametersMapper.kt` |

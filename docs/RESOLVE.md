@@ -188,7 +188,7 @@ K2 compares types or walks its scopes, the choice asks:
 | `StrictlyDerivedFrom` | `strictlyDerivedFrom` of `JvmPlatformOverloadsConflictResolver.kt` |
 | `Overridden` | `processOverriddenFunctions` or `processOverriddenProperties` of the scope that a candidate comes from |
 | `MaximallySpecificCall` | `findMaximallySpecificCall` for two candidates or more |
-| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType`. It changes the candidates, so the answer has for each one what K2 reported for it and whether its system has a contradiction afterwards |
+| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType`. It changes the candidates, so the answer has for each one what K2 reported for it and whether its system has a contradiction afterwards. An answer of none, where K2 gives up before the analysis, can't say that the completion up to the lambda left a contradiction in a candidate. Only the error of that candidate in the ambiguity would show it, so this limit is marked `shortcut:` |
 
 | Part | K2 source |
 | --- | --- |

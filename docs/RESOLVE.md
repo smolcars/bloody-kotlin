@@ -49,3 +49,26 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 `blood test compiler/resolve` runs the package's tests. Where a test has a Kotlin program in
 its comment, kotlinc 2.5.0 printed what the comment says. An expectation that comes only
 from K2's code is marked `from K2's code, not run`.
+
+## The visibility rule
+
+K2's `CheckVisibility` asks its visibility checker whether the place of a call sees a
+declaration. The checker is ported as a part of its own. Nothing calls it yet.
+
+The caller describes the declaration, the place of the use and the dispatch receiver as
+plain values. It starts `VisibilityChecker.is_visible`, answers each `question()` with
+`answered` and reads `visible()`. Where K2 reads a declaration, a supertype or a type, the
+rule asks:
+
+| Question | What K2 reads |
+| --- | --- |
+| `Declaration` | The facts of a class, or of the original of a declaration |
+| `IsSubclassOf` | `isSubclassOf` |
+| `ClassRepresentation` | `findClassRepresentation` for the type of the dispatch receiver |
+| `IsSubtypeOf` | The subtype check for the receiver of a protected member |
+
+| Part | K2 source |
+| --- | --- |
+| [visibility](../compiler/resolve/visibility.blood) | `FirVisibilityChecker.kt` in `compiler/fir/providers`, with the helpers that it calls in `ClassMembers.kt` of `compiler/fir/tree` |
+| [visibility_java](../compiler/resolve/visibility_java.blood) | `FirJavaVisibilityChecker.kt` in `compiler/fir/fir-jvm` |
+| [visibility_facts](../compiler/resolve/visibility_facts.blood) | What the caller describes: `Visibilities.kt` in `core/compiler.common`, `JavaVisibilities.kt` in `core/compiler.common.jvm`, `canSeeInternalsOf` in `FirModuleData.kt`, and what the two checkers read of a declaration, of the place of a use and of its dispatch receiver |

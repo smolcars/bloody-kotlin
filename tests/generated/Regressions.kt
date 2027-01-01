@@ -162,6 +162,24 @@ fun main() {
     with(Scope()) { with(Child()) { size = 9; println(size) } }
 }
 
+// CASE: run references and calls behind members of a receiver that may be null
+class Child
+class Scope { var Child.size: Int get() = 1; set(value) { println("member $value") }; val Child.area: () -> Int get() = { 2 }; val Child.width: Int get() = 3 }
+var size: Int = 5
+fun area() = 6
+fun Child.width() = 7
+fun main() {
+    with(null as Scope?) {
+        with(Child()) { val p = ::size; p.set(8); println(p.get()); println(area()); println(width()); println(this.width()) }
+        println(Child().width())
+    }
+}
+
+// CASE: reject a call of a value that is no function of a receiver that may be null
+class Child
+class Scope { val Child.size: Int get() = 1 }
+fun main() { with(null as Scope?) { println(Child().size()) } }
+
 // CASE: reject a reference to one of two equally specific properties
 open class Parent
 var Parent.size: Int get() = 1; set(value) {}

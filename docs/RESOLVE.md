@@ -23,7 +23,7 @@ next one, until there is none:
 | What do the checks read of the declaration of this candidate? | `declared`, with a `Declaration`: its kind, its parameters and so on |
 | Which functions does this candidate override? Only asked for a function from the scope of a type, if an argument is named and the function takes its parameter names from there or can differ from them: it is a substitution or intersection override, or from Java. | `overridden`, with their parameter names |
 | Does K2's visibility checker let the place of the call see this candidate, the type alias of its constructor or the explicit backing field of its property, with this dispatch receiver? | `visible` |
-| What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names and whether the check yielded |
+| What does this check of K2 give for this candidate? | `checked`, with the diagnostics under K2's names, whether the check came to a place where K2 yields, and whether the constraint system has a contradiction |
 
 The package runs the checks that read no type: whether the declaration is hidden or
 visible, the mapping of the arguments and of the type arguments, the modifiers of the
@@ -40,6 +40,22 @@ for a property of the name that has an `invoke`, so with a local `val f = { … 
 top-level `fun f()` the call `f()` means the variable, and this package alone answers the
 function. That step changes the interface: a question and `may_contain_name` are tied to
 the one name of the call, and that search also looks for `invoke`.
+
+## Open
+
+K2 also runs the checks where it doesn't search by name. The package has the list of
+each of these kinds of call, and no way to run it from outside:
+
+- A delegating constructor call: K2 takes the constructors of the constructed class
+  itself. A search of this kind finds nothing here.
+- The calls that K2 makes up for `if`, `when`, `try`, `?:` and `!!`, and for a callable
+  reference that is an argument: K2 makes the one candidate itself.
+- An annotation call, where K2 runs the checks of a function call on one given symbol.
+- The additional checks of a collection literal, which are listed and never run.
+- A run that doesn't end at the first error. K2 uses it to report the errors of a
+  candidate that lost, and for a collection literal.
+
+They come with the constructors, in step 5 of the issue.
 
 ## Which K2 file each part follows
 

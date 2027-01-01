@@ -145,35 +145,59 @@ written and from what was known before the first
 
 If the inference finds something wrong or meets a part that it can't read, the old rules
 finish the call and report the error. They solve each branch of a tree alone, as before:
-`open_join` puts off what the branches have in common until each has its type. These calls
+`open_join` puts off what the branches have in common until each has its type. `KC_INFER_STATS=<file>`
+logs the calls and trees left to them, with the reason each gave up. On valid programs, these calls
 are left to them:
 
-- comparisons such as `x == RED` with a generic call around them, where only the type of `x` explains the name
-- calls in a builder's lambda with an `if` or `when` whose branches end in generic calls or collection literals, as in
-  `buildList { add(if (c) [1] else setOf(2)) }`. The older rules make a list of that literal and kotlinc a set
-- calls in a builder's lambda whose function a lambda or a reference decides, and all others in that
-  lambda then, see "Builder inference"
-- calls with a lambda that gives a collection literal with `return@label` or in a branch, or a lambda with
-  `return@label`, is for a
-  `@NoInfer` type or a functional interface with a composable method, and calls with an
-  anonymous function that has a name or is a `suspend fun`
-- calls whose lambda ends in branches and chooses an overload for a `Long`, as in
-  `n * (a?.let { if (c) it else id(1) } ?: 0)`, because the old rules check the lambda with that `Long` as a hint
+- overloaded calls that [inferred_overloads.blood](../compiler/check/inferred_overloads.blood) skips or
+  cannot decide: calls with a lambda argument, with an argument that cannot be checked twice cleanly
+  (such as one containing a nested lambda), inside a builder's lambda, with collection literals or
+  explicit type arguments, with a function-typed argument, with a candidate that needs a context or
+  carries `@LowPriorityInOverloadResolution`, or where several candidates remain equally specific.
+  The right side of a number's operator is solved with the choice of its overload in
+  [operands.blood](../compiler/check/operands.blood), except inside a builder when it ends in an
+  open call, lambda or reference, or when its inferred type cannot be converted back or matched to
+  an operator overload
+- branching expressions (`if`, `when`, `try` and `?:`) with an expected type when a branch ends in a
+  generic call, lambda, callable reference or collection literal, such as
+  `fun g(m: Map<String, List<Int>>, k: String): List<Int> = m[k] ?: emptyList()`. Generic calls that
+  end a branch or a lambda checked by the old rules, or that are arguments of a skipped overloaded
+  call, stay with the old rules too
+- generic calls that a property without a written type is delegated to, such as `var n by remember { state(0) }`
+- reads of generic extension properties, such as `list.lastIndex`
+- calls whose open result carries a hint for an integer literal or a `Long` from the code around them,
+  and calls whose lambda ends in branches and chooses an overload for a `Long`, as in
+  `two(if (x > 4) x else continue, maybe?.let { if (c) it else log(1) } ?: 0)`. The old rules check
+  that lambda with the `Long` as a hint
+- an elvis inside a generic call when its right side is a name that only the left side's type
+  explains, as in `println(id(color() ?: RED))` with `-Xcontext-sensitive-resolution`
 - calls with a callable reference whose name the checker can't list everything for, as a static
-  method of a Java class with type arguments on its left ([refshape.blood](../compiler/check/refshape.blood))
-- calls that are an argument of an overloaded function, where
-  [inferred_overloads.blood](../compiler/check/inferred_overloads.blood) can't choose the function,
-  because one is an extension of another type, one needs a context or none is clearly the best.
-  The old rules resolve the call again then, and report the errors. The right side of a number's
-  operator is solved with the choice of its overload, in [operands.blood](../compiler/check/operands.blood)
+  method of a Java class with type arguments on its left ([refshape.blood](../compiler/check/refshape.blood)),
+  or whose inferred target cannot be checked as an object of the expected type
+- calls with a lambda for a `@NoInfer` type, a subtype of a function type or a functional interface
+  with a composable method. The same holds for a lambda that gives a collection literal with
+  `return@label` or in a branch, or returns another lambda with `return@label`. A lambda also stays
+  with the old rules if its body was already checked with different parameter types or closed labeled
+  returns, if its parameter or expected type cannot be read back, if its first body check reported an
+  error, or if its parameter has no type variables of its own
 - calls with a value that turns into a functional interface or a suspend function, or may for one
   of several overloads
-- a reified parameter that would be an intersection, which can be an error, and one of a Java
-  function with a class as its bound
-- calls of a function whose type parameter has a captured type as its bound: the `bar` of a
-  `Foo<*>` with a `fun <T : B> bar(t: T)`
-- an elvis whose right side is a name that only the left side's type explains, as `RED` in
-  `color() ?: RED`
+- calls with a non-generic parameter whose already-checked argument does not yet fit it before the
+  call is inferred, or whose type variable is already fixed or has a captured type as its bound:
+  the `bar` of a `Foo<*>` with a `fun <T : B> bar(t: T)`
+- calls with types the inference cannot read or write back yet: raw Java types or classes with
+  missing type arguments (also in supertypes), type variables belonging to an outer call or builder,
+  empty smart-cast intersections (such as `Int & Long`), `s ?: s` with the same value on both sides
+  of an elvis, inferred types that do not round-trip back to the checker (such as captured or flexible
+  types), and a reified parameter or a Java function with a class bound that would get an intersection
+- valid calls where the inference finds a fault (for example during a non-fitting scope trial, an
+  unmatched callable reference, or an unknown type variable bounded through a nullable parameter) or
+  a result that does not fit the expected type (such as Java platform nullability)
+- calls in a builder's lambda whose shared solver is lost — an inner call or branch the solver cannot
+  finish, an unsolved call beside a builder's variables, a constraint type the inference cannot read,
+  a nested builder or a call checked while another is being solved, or a builder variable that stays
+  unsolved or remains in the tree at the end — and all calls in that lambda after the older builder
+  rules take over, see "Builder inference"
 
 The old rules can only go when the last of these has moved.
 

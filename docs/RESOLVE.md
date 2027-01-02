@@ -35,7 +35,8 @@ the caller for the rest. The type work stays with the caller.
 At the end `best_candidates` has the result, each candidate with its diagnostics and with
 what each parameter gets: an argument, the arguments of a vararg, or its default.
 `best_group` is the group that they were found in, and `TowerGroup.text` names its
-kinds for a log. K2 runs each search as coroutines that wait
+kinds for a log. `best_candidate(index)` is one of them, `call_info(0)` the call of the
+caller, and `met_inapplicable_candidate` K2's flag of that name. K2 runs each search as coroutines that wait
 in a queue for their group. Here a task is a list of the functions it is in, each with the
 step it stands at, and the queue is the same heap.
 
@@ -170,7 +171,16 @@ K2's choice among the best candidates reads facts of a candidate. `Kept` has the
 `uses_coercion_to_unit_in_lambda`, `has_postponed_atom_with_adaptation`,
 `should_have_low_priority_due_to_sam`, `num_defaults`, `argument_mapping_initialized`, and
 `is_from_original_type_in_presence_of_smart_cast` on its `candidate`. Any answer can set
-the first five, and each stays.
+the first five, and each stays. So does `used_outer_cs`, K2's `usedOuterCs`: the system
+of the candidate started from an outer one. K2 reads it of a variable that is read, to
+decide whether the reference keeps its candidate. The answer to the check of the upper
+bounds can always say it, because that check reads the system of every candidate.
+
+The choice also reads the symbol of a candidate and its declaration. `Declaration` has
+those facts behind the ones of the checks, from `containing_class_lookup_tag` on. The
+search keeps what the caller declared: `TowerResolver.declaration(index)` for the best
+candidate at that index, and `invoke_receiver_declaration(value)` for a value that is
+called.
 
 After a search without success K2 runs the checks of every best candidate to their end.
 The caller starts that with `fully_process_candidates` once the search asks nothing more,
@@ -182,16 +192,49 @@ the caller gives all diagnostics of a check: `stops_on_first_error` is false.
 `best_candidates` then has each candidate with its worst `applicability`. K2 goes on
 with those of the least bad one.
 
+K2 runs the same for one candidate where it makes an error reference with it
+(`createErrorReferenceWithExistingCandidate`), also after a search with success and for
+a given symbol. `fully_process_candidate(index)` is that run for the best candidate at
+that index. It asks nothing if all checks of the candidate ran.
+
+## Calls without a search
+
+K2 also runs the checks where it doesn't search by name. The caller starts such a call
+with a function of its own, and answers its questions like those of a search.
+
+`TowerResolver.run_resolution_for_given_symbol` is K2's `runResolutionForGivenSymbol`:
+the checks of one given symbol for a call. K2 runs it for an annotation call, with the
+primary constructor of the annotation class. The candidate has no scope and no
+receivers. It asks for the declaration and then what the checks ask. At the end the
+candidate is the one best candidate, and `current_applicability` is its applicability.
+
+`TowerResolver.run_resolver_for_delegating_constructor` is K2's
+`runResolverForDelegatingConstructor`: the `this(..)` or `super(..)` of a constructor.
+The caller gives a `ConstructedType`: whether the constructed type has an outer type,
+which an inner class has, and whether it has a regular class.
+
+1. `Question.DelegatingConstructors` asks for the declared constructors of the
+   constructed type. Each one is a candidate in the group of a member.
+2. For a type with an outer type, `Question.OuterTypeReceiver` asks whether the type of
+   an implicit receiver is a subtype of that outer type. It is asked for the receivers of
+   the place from the innermost, without the innermost, which is the class that is
+   constructed. The first one that is becomes the dispatch receiver of every candidate.
+   It may be one that can't be used there: the check of the receiver says so. Without
+   one, each candidate gets `MissingInnerClassConstructorReceiver`, or
+   `InapplicableCandidate` where the type has no regular class.
+3. The checks of each candidate run, and the collector gets it.
+
+K2 looks for the receiver before it goes over the constructors. Here the constructors
+are asked first, so a type without one asks nothing more. At the end the caller reads
+what it reads of a search.
+
 ## Open
 
-K2 also runs the checks where it doesn't search by name. The package has the list of
-each of these kinds of call, and no way to run it from outside:
+The package has the list of checks of each of these kinds of call, and no way to run
+it from outside:
 
-- A delegating constructor call: K2 takes the constructors of the constructed class
-  itself. A search of this kind finds nothing here.
 - The calls that K2 makes up for `if`, `when`, `try`, `?:` and `!!`, and for a callable
   reference that is an argument: K2 makes the one candidate itself.
-- An annotation call, where K2 runs the checks of a function call on one given symbol.
 - The additional checks of a collection literal, which are listed and never run.
 
 They come with the constructors, in step 5 of the issue.
@@ -209,11 +252,11 @@ The K2 files are under `compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolv
 | [manager](../compiler/resolve/manager.blood) | `tower/TowerResolveManager.kt`, with the heap of `java.util.PriorityQueue` |
 | [tasks](../compiler/resolve/tasks.blood) | `tower/FirTowerResolveTask.kt`, and the runs of `InvokeFunctionResolveTask` in `tower/FirInvokeResolveTowerExtension.kt` |
 | [invoke](../compiler/resolve/invoke.blood) | `tower/FirInvokeResolveTowerExtension.kt`: the entries that `FirTowerResolver` calls, and the tasks for each value that was found |
-| [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt` |
+| [resolver](../compiler/resolve/resolver.blood) | `tower/FirTowerResolver.kt`, and `runResolutionForGivenSymbol` of `FirCallResolver.kt` |
 | [candidate](../compiler/resolve/candidate.blood) | `candidate/Candidate.kt`, `candidate/CandidateFactory.kt`, `ResolutionDiagnostic.kt` in `compiler/fir/semantics`, and what the checks use of `ArgumentUtils.kt` and of `declarations/deprecationUtils.kt` in `compiler/fir/providers` |
 | [stages](../compiler/resolve/stages.blood) | `candidate/CallKind.kt`, `stages/ResolutionStageRunner.kt`, `candidate/CheckerSink.kt`, the checks of `stages/ResolutionStages.kt` and `stages/CheckArguments.kt` without their type work, `stages/TypeArgumentMapping.kt`, what `VisibilityUtils.kt` decides around the visibility checker, and `fullyProcessCandidate` of `candidate/errorCandidateUtils.kt` with its use in `FirCallResolver.kt` |
 | [mapper](../compiler/resolve/mapper.blood) | `stages/FirArgumentsToParametersMapper.kt` |
-| [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt` |
+| [place](../compiler/resolve/place.blood) | What the caller describes: `FirTowerDataContext` and `FirTowerDataElement` in `ImplicitReceiverUtils.kt`, and what the order reads of `candidate/CallInfo.kt`, `candidate/CallKind.kt` and `QualifierReceiver.kt`. For a delegating constructor call also `receiversAsReversed` of `ImplicitValueStorage.kt` in `compiler/fir/semantics` and what `outerType` of `types/TypeUtils.kt` in `compiler/fir/providers` gives |
 
 ## Tests
 

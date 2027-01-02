@@ -1,7 +1,8 @@
 // Follows K2's tower/FirTowerResolver.kt. K2's `runResolver` runs its tasks to the end,
 // and calls the scopes and the checks of a candidate on the way. Here it stops at each
 // such call with a question, and goes on with the answer. A resolver is one search, so
-// there is no `reset`.
+// there is no `reset`. Also `runResolutionForGivenSymbol` of FirCallResolver.kt, which
+// checks one candidate without a search.
 namespace resolve
 
 /// The search for what one call means. The caller takes `question` until there is none,
@@ -9,7 +10,8 @@ namespace resolve
 /// `compatible` or `described`, and then reads `best_candidates`. After a search without
 /// success `fully_process_candidates` follows, as K2's `reduceCandidates` in
 /// FirCallResolver.kt does it with `fullyProcessCandidate` of
-/// candidate/errorCandidateUtils.kt.
+/// candidate/errorCandidateUtils.kt. `fully_process_candidate` is the same for one
+/// candidate, where K2 makes an error reference with it.
 pub struct TowerResolver {
     place: Place
     /// The call of the caller: a copy of `infos[0]`, which the entry for a whole call
@@ -31,15 +33,31 @@ pub struct TowerResolver {
     /// The checks of the candidate that the level handed over.
     runner: Option<ResolutionStageRunner> = .None
     open: Option<Question> = .None
-    /// The best candidate whose checks `fully_process_candidates` runs to their end.
+    /// The best candidate whose checks `fully_process_candidates` or
+    /// `fully_process_candidate` runs to their end.
     fully_processing: Option<u64> = .None
+    /// The best candidate where that run ends, which it doesn't take.
+    fully_processing_end: u64 = 0
     /// K2's candidates of the values that the search found and looked for an `invoke`
     /// on. A call of `invoke` names its value by the index here.
     invoke_receivers: Vec<Kept> = []
+    /// K2's `symbol.fir` of each of `invoke_receivers`, at the same index.
+    invoke_receiver_declarations: Vec<Declaration> = []
     /// Where K2's `enqueueResolverTasksForInvokeReceiverCandidates` stands.
     enqueuing: Option<Enqueuing> = .None
     /// K2's `forwardedDiagnostics` of the result collector.
     forwarded_diagnostics: Vec<ResolutionDiagnostic> = []
+    /// The candidates that K2 checks without a level, in its order.
+    given: Vec<Candidate> = []
+    /// The one of them whose checks run, or are next.
+    given_at: u64 = 0
+    /// For a delegating constructor call: what K2 reads of the constructed type.
+    constructed_type: Option<ConstructedType> = .None
+    /// The constructors of that call, K2's `processDeclaredConstructors`.
+    declared_constructors: Vec<Found> = []
+    /// K2's `receiversAsReversed().drop(1)` for that call, and the one that is asked about.
+    outer_receivers: Vec<ReceiverId> = []
+    outer_receiver_at: u64 = 0
 }
 
 /// K2's `runResolver`, up to its first question.
@@ -48,6 +66,69 @@ pub fn TowerResolver.run_resolver(move place: Place, move call: Call, features: 
     r.enqueue_resolution_tasks()
     r.run_tasks()
     r
+}
+
+/// K2's `runResolutionForGivenSymbol` of FirCallResolver.kt, up to its first question:
+/// the checks of one given symbol for a call, without a search. K2 runs it for an
+/// annotation call, with the primary constructor of the annotation class. The candidate
+/// has no scope and no receiver. At the end it is the one best candidate,
+/// `current_applicability` is its applicability and `met_inapplicable_candidate` says
+/// whether that is `Inapplicable`: K2's `ResolutionResult` there. K2 has no collector
+/// for it, so `best_group` says nothing.
+pub fn TowerResolver.run_resolution_for_given_symbol(move place: Place, move call: Call, symbol: SymbolId, features: Features) -> TowerResolver {
+    let r = TowerResolver { place, call: call.clone(), infos: [call], features, given: [Candidate { symbol, explicit_receiver_kind: .NoExplicitReceiver }] }
+    r.run_tasks()
+    r
+}
+
+/// K2's `runResolverForDelegatingConstructor`, up to its first question: a `this(..)` or
+/// `super(..)` of a constructor, which has no search. Each declared constructor of the
+/// constructed type is a candidate in the group of a member, and a constructor of an
+/// inner class gets the first implicit receiver that fits its outer type as its dispatch
+/// receiver. At the end the caller reads what it reads of `run_resolver`.
+/// K2 looks for that receiver before it goes over the constructors. Here the
+/// constructors come first, so that a type without a constructor asks nothing more.
+pub fn TowerResolver.run_resolver_for_delegating_constructor(move place: Place, move call: Call, constructed_type: ConstructedType, features: Features) -> TowerResolver {
+    assert call.call_kind == .DelegatingConstructorCall
+    TowerResolver { place, call: call.clone(), infos: [call], features, constructed_type: .Some(constructed_type), open: .Some(Question.DelegatingConstructors) }
+}
+
+/// K2's `firstOrNull` over the implicit receivers, up to its next question. Without a
+/// receiver left the constructors have no dispatch receiver.
+priv fn TowerResolver.ask_outer_receiver(mut r: TowerResolver) {
+    if r.outer_receiver_at < r.outer_receivers.len() {
+        r.open = .Some(Question.OuterTypeReceiver { receiver: r.outer_receivers[r.outer_receiver_at] })
+        return
+    }
+    r.process_declared_constructors(.None)
+}
+
+/// K2's `scope.processDeclaredConstructors` there: each constructor is a candidate with
+/// that dispatch receiver, whose checks run before the collector gets it.
+priv fn TowerResolver.process_declared_constructors(mut r: TowerResolver, dispatch_receiver: Option<Receiver>) {
+    r.open = .None
+    r.given = [Candidate { symbol: found.id, explicit_receiver_kind: .NoExplicitReceiver, dispatch_receiver } for found in r.declared_constructors]
+    r.run_tasks()
+}
+
+/// Goes on with the candidates that K2 checks without a level, up to the next question
+/// or their end: the checks of each one run, and then the collector gets it.
+priv fn TowerResolver.check_given(mut r: TowerResolver) {
+    r.open = .None
+    while r.given_at < r.given.len() {
+        let .Some(runner) = std.mem.take(mut r.runner) else {
+            r.open = .Some(Question.Declaration(r.given[r.given_at]))
+            return
+        }
+        if runner.process_candidate(r.infos[0], r.place) is .Some(question) {
+            r.open = .Some(question)
+            r.runner = .Some(runner)
+            return
+        }
+        let passed_stages = runner.passed_stages
+        r.collector.consume_candidate(TowerGroup.empty_root().member(), move runner.candidate, passed_stages, move runner.declaration)
+        r.given_at += 1
+    }
 }
 
 /// K2's `enqueueResolutionTasks`.
@@ -96,6 +177,11 @@ pub fn TowerResolver.invoke_receiver(r: TowerResolver, value: u64) -> Kept {
     r.invoke_receivers[value].clone()
 }
 
+/// K2's `symbol.fir` of that candidate: what the caller declared for its checks.
+pub fn TowerResolver.invoke_receiver_declaration(r: TowerResolver, value: u64) -> Declaration {
+    r.invoke_receiver_declarations[value].clone()
+}
+
 /// K2's `forwardedDiagnostics` of the result: the diagnostics that belong to the call
 /// and to no candidate. K2 has only ImplicitPropertyTypeMakesBehaviorOrderDependant there.
 pub fn TowerResolver.forwarded_diagnostics(r: TowerResolver) -> Vec<ResolutionDiagnostic> {
@@ -108,8 +194,19 @@ pub fn TowerResolver.question(r: TowerResolver) -> Option<Question> {
 }
 
 /// Answers a `Question.Scope` or a `Question.Members` with what is there under the name
-/// of the call, in the order of the scope.
+/// of the call, in the order of the scope, or a `Question.DelegatingConstructors` with
+/// the constructors.
 pub fn TowerResolver.found(mut r: TowerResolver, move found: Vec<Found>) {
+    if r.open is .Some(question) && question is .DelegatingConstructors {
+        r.declared_constructors = found
+        if r.constructed_type is .Some(constructed_type) && constructed_type.has_outer_type && !r.declared_constructors.is_empty() {
+            // K2's `drop(1)`: the innermost receiver is the class that is constructed.
+            let receivers = r.place.receivers_as_reversed()
+            r.outer_receivers = [receivers[i] for i in 1..receivers.len()]
+        }
+        r.ask_outer_receiver()
+        return
+    }
     let .Some(handler) = std.mem.take(mut r.handler) else {
         return
     }
@@ -127,6 +224,11 @@ pub fn TowerResolver.declared(mut r: TowerResolver, move declaration: Declaratio
             r.runner = .Some(ResolutionStageRunner { candidate: r.collector.candidates[index].clone(), declaration, resolution_sequence: resolution_sequence(call_kind), passed_stages: r.collector.passed_stages[index], stop_on_first_error: false })
         } else {
             let created = create_candidate(candidate, declaration, r.infos[candidate.call_info], r.place, r.invoke_receivers)
+            // K2's `runResolverForDelegatingConstructor` adds it to the new candidate
+            // (tower/FirTowerResolver.kt:128-135).
+            if r.constructed_type is .Some(constructed_type) && constructed_type.has_outer_type && candidate.dispatch_receiver.is_none() {
+                created.add_diagnostic(if constructed_type.is_regular_class { ResolutionDiagnostic.MissingInnerClassConstructorReceiver } else { ResolutionDiagnostic.InapplicableCandidate })
+            }
             r.runner = .Some(ResolutionStageRunner { candidate: created, declaration, resolution_sequence: resolution_sequence(call_kind) })
         }
         r.run_tasks()
@@ -153,6 +255,24 @@ pub fn TowerResolver.described(mut r: TowerResolver, receiver: InvokeReceiver) {
 pub fn TowerResolver.fully_process_candidates(mut r: TowerResolver) {
     if r.open.is_none() && !r.collector.is_success() {
         r.fully_processing = .Some(0)
+        r.fully_processing_end = r.collector.candidates.len()
+        r.run_tasks()
+    }
+}
+
+/// K2's `fullyProcessCandidate` for the best candidate at `index` alone, also after a
+/// search with success. K2's `createErrorReferenceWithExistingCandidate` of
+/// candidate/errorCandidateUtils.kt runs it for the single candidate of a result, if
+/// that one isn't successful. It can find checks that are left where
+/// `fully_process_candidates` didn't run: for a candidate that isn't successful in a
+/// search with success, as one whose system has a contradiction without a diagnostic,
+/// and for the candidate of a given symbol, which has no search. The caller calls this
+/// once `question` gives none, answers the questions that follow as after
+/// `fully_process_candidates`, and reads `best_candidate(index)` again.
+pub fn TowerResolver.fully_process_candidate(mut r: TowerResolver, index: u64) {
+    if r.open.is_none() && index < r.collector.candidates.len() {
+        r.fully_processing = .Some(index)
+        r.fully_processing_end = index + 1
         r.run_tasks()
     }
 }
@@ -164,11 +284,12 @@ pub fn TowerResolver.stops_on_first_error(r: TowerResolver) -> bool {
     r.fully_processing.is_none()
 }
 
-/// Goes on with `fully_process_candidates` up to its next question or its end.
+/// Goes on with `fully_process_candidates` or `fully_process_candidate` up to its next
+/// question or its end.
 priv fn TowerResolver.fully_process_next(mut r: TowerResolver) {
     r.open = .None
     while r.fully_processing is .Some(index) {
-        if index >= r.collector.candidates.len() {
+        if index >= r.fully_processing_end {
             r.fully_processing = .None
             return
         }
@@ -182,6 +303,7 @@ priv fn TowerResolver.fully_process_next(mut r: TowerResolver) {
             // The count only shows if the caller starts this run a second time: no check is left then.
             r.collector.passed_stages[index] = runner.passed_stages
             r.collector.candidates[index] = runner.candidate
+            r.collector.declarations[index] = runner.declaration
             r.fully_processing = .Some(index + 1)
             continue
         }
@@ -203,8 +325,18 @@ pub fn TowerResolver.visible(mut r: TowerResolver, is_visible: bool) {
     r.run_tasks()
 }
 
-/// Answers a `Question.ContextArgument` or a `Question.ReceiverShadowedByContextParameter`.
+/// Answers a `Question.ContextArgument`, a `Question.ReceiverShadowedByContextParameter`
+/// or a `Question.OuterTypeReceiver`.
 pub fn TowerResolver.compatible(mut r: TowerResolver, is_compatible: bool) {
+    if r.open is .Some(question) && question is .OuterTypeReceiver { receiver } {
+        if is_compatible {
+            r.process_declared_constructors(.Some(.Implicit(receiver)))
+        } else {
+            r.outer_receiver_at += 1
+            r.ask_outer_receiver()
+        }
+        return
+    }
     let .Some(runner) = std.mem.take(mut r.runner) else {
         return
     }
@@ -261,6 +393,23 @@ pub fn TowerResolver.best_candidates(r: TowerResolver) -> Vec<Kept> {
     r.collector.candidates.clone()
 }
 
+/// The best candidate at `index` of `best_candidates`.
+pub fn TowerResolver.best_candidate(r: TowerResolver, index: u64) -> Kept {
+    r.collector.candidates[index].clone()
+}
+
+/// K2's `metInapplicableCandidate` of the collector: a candidate of the applicability
+/// `Inapplicable` came up, also one that isn't among the best candidates.
+pub fn TowerResolver.met_inapplicable_candidate(r: TowerResolver) -> bool {
+    r.collector.met_inapplicable_candidate
+}
+
+/// K2's `symbol.fir` of the best candidate at `index`: what the caller declared for its
+/// checks, the last time it was asked.
+pub fn TowerResolver.declaration(r: TowerResolver, index: u64) -> Declaration {
+    r.collector.declarations[index].clone()
+}
+
 /// K2's `bestGroup`: the group of the best candidates. `Last` if nothing was found.
 pub fn TowerResolver.best_group(r: TowerResolver) -> TowerGroup {
     r.collector.best_group
@@ -275,6 +424,10 @@ pub fn TowerResolver.current_applicability(r: TowerResolver) -> CandidateApplica
 fn TowerResolver.run_tasks(mut r: TowerResolver) {
     if r.fully_processing.is_some() {
         r.fully_process_next()
+        return
+    }
+    if r.given_at < r.given.len() {
+        r.check_given()
         return
     }
     loop {
@@ -335,9 +488,9 @@ priv fn TowerResolver.continue_level(mut r: TowerResolver, task: u64) -> bool {
             }
             let passed_stages = runner.passed_stages
             if has_own_collector {
-                handler.judged(mut r.tasks[task].collector, move runner.candidate, passed_stages)
+                handler.judged(mut r.tasks[task].collector, move runner.candidate, passed_stages, move runner.declaration)
             } else {
-                handler.judged(mut r.collector, move runner.candidate, passed_stages)
+                handler.judged(mut r.collector, move runner.candidate, passed_stages, move runner.declaration)
             }
         }
         let next = if has_own_collector { handler.next(r.tasks[task].collector) } else { handler.next(r.collector) }

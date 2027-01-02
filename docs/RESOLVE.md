@@ -372,8 +372,13 @@ that is read as a function. The entries for those searches hand on what the call
   in its result after a search for a function, but reports none. The raw list is a
   snapshot. K2's second search for the name as a value clears the shared list.
   Collection literals skip that search and never forward a warning.
-  Nested calls in `@OverloadResolutionByLambdaReturnType` analysis can also clear
-  or refill the list. The answer to `AnalyzeLambda` cannot yet describe that change.
+  During `@OverloadResolutionByLambdaReturnType` analysis, nested calls and names
+  that are read can clear or refill the list. This affects standard library calls
+  such as `listOf(1).sumOf { it }`. A delegating constructor call also resets the
+  collector if it uses the shared resolver during this analysis (`FirCallResolver.kt:727`).
+  `AnalyzeLambda` cannot yet say whether a reset occurred. After a reset the caller
+  would need to return the raw list left by the last search on the shared resolver,
+  even when the nested expression reports none of those diagnostics.
 - If several `invoke` on several values fit, the choice compares the values first, and
   keeps the `invoke` on the best one. A `ChoiceQuestion` then names a value by a number
   that follows the best candidates: the number of `best_candidates()` plus the number

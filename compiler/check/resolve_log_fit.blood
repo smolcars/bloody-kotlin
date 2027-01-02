@@ -2,7 +2,8 @@
 /// the most specific. It only reads, and asks `compiler/infer`, whose `Solver.choose` has the stages of K2's `ResolutionStages.kt` that need
 /// types (`CheckArguments`, `CheckExtensionReceiver`, `CreateFreshTypeVariableSubstitutorStage`) and the choice of
 /// `ConeOverloadConflictResolver.kt`. The arguments are mapped to the parameters by the old rules' `map_args`, until step 2 of
-/// `compiler/resolve` has K2's `FirArgumentsToParametersMapper.kt`.
+/// `compiler/resolve` has K2's `FirArgumentsToParametersMapper.kt`. The argument forms follow `createRawAtom` in
+/// `ConeResolutionAtoms.kt` and the synthetic calls of `FirSyntheticCallGenerator.kt`.
 namespace check
 
 /// Whether a function fits a call by its types.
@@ -105,6 +106,7 @@ fn CheckerPtr.fit_call(c: CheckerPtr, x: syntax.CallPtr, levels: [LoggedLevel]) 
     for i in 0..arguments.len() {
         c.declare_read_values(mut call, arguments.at(i))
         if c.captured_argument(mut call.v, x, i, mut read) is .Some(ty) {
+            if c.is_passed_open(written_value(arguments.at(i))) { call.is_approx = true }
             call.finals.push(.None)
             call.operands.push(.Value { ty })
         } else {
@@ -216,25 +218,10 @@ priv fn CheckerPtr.is_suspend_converted(c: CheckerPtr, value: syntax.Node, p: ty
     view.non_null().is_func() && !view.non_null().class_symbol().get().suspend
 }
 
-/// Whether `value` is an `if`, a `when`, a `try` or an `?:`. K2 resolves them as calls with a type variable for what they give, so an
-/// integer literal in a branch is still open where the function is chosen.
-priv fn is_branching(value: syntax.Node) -> bool needs { arena.Memory } {
-    match syntax.node(value) {
-        .If(_) => true
-        .When(_) => true
-        .Try(_) => true
-        .Binary(b) => b.get().op == syntax.ELVIS
-        _ => false
-    }
-}
-
 /// The operand for the argument `a` as K2 has it before the function is chosen: a lambda by what is written of it, an integer literal still
 /// open, and anything else by its final type.
-// shortcut: a call with type variables is passed by its final type, which has lost them, and so is an `if`, a `when`, a `try` or an `?:`,
-// whose branches K2 leaves open. Only one that is the argument itself is marked, pass it as an open call when the hook sees the
-// arguments before the old rules solve them
-// shortcut: an array literal like `[1]` is an array of what the parameter takes, which differs for each function, so it has no operand,
-// pass it as K2's call of `arrayOf` when a logged call differs by one
+// shortcut: a collection literal like `[1]` has no operand here. Its factory depends on the parameter, resolve it for each
+// candidate when the hook can postpone it as in `ConeResolutionAtoms.kt`
 priv fn CheckerPtr.fit_operand(c: CheckerPtr, mut call: FitCall, a: syntax.Node, mut odd: bool) -> infer.Operand needs { arena.Memory } {
     let value = written_value(a)
     // shortcut: the tree keeps the result type that is written for an anonymous function as text, and the type that the old rules read
@@ -257,13 +244,13 @@ priv fn CheckerPtr.fit_operand(c: CheckerPtr, mut call: FitCall, a: syntax.Node,
         return .Lambda { lambda }
     }
     call.finals.push(.None)
-    if syntax.node(value) is .Call(inner) && inner.get().literal && call.unknown.is_empty() { call.unknown = "collection-literal" }
-    if syntax.node(value) is .Call(inner) && is_passed_open(inner) || is_branching(value) { call.is_approx = true }
+    if syntax.node(value) is .Call(inner) && is_collection_literal(inner) && call.unknown.is_empty() { call.unknown = "collection-literal" }
+    if c.is_passed_open(value) { call.is_approx = true }
     .Value { ty: branch_leaf(mut call.v.system.types, value, mut odd) }
 }
 
 /// Whether the value of `x` is an anonymous function with a result type that is written, as `fun(): Word = word`: `x` itself, what a
-/// branch of an `if`, a `when` or a `try` ends with, a side of `?:`, or what a lambda that is `x` ends with.
+/// branch of an `if`, a `when` or a `try` ends with, the operand of `!!`, a side of `?:`, or what a lambda that is `x` ends with.
 priv fn has_typed_function(x: syntax.Node) -> bool needs { arena.Memory } {
     let value = written_value(x)
     let bodies = match syntax.node(value) {
@@ -271,10 +258,11 @@ priv fn has_typed_function(x: syntax.Node) -> bool needs { arena.Memory } {
             if l.get().anon || l.get().ref.is_some() { return l.get().anon_ret.is_some() }
             if l.get().body is .Some(body) { arena.Row.of<syntax.BlockPtr>([body]) } else { arena.Row<syntax.BlockPtr> {} }
         }
-        .Binary(elvis) => { return elvis.get().op == syntax.ELVIS && (has_typed_function(elvis.get().x) || has_typed_function(elvis.get().y)) }
         .If(branches) => check.if_bodies(branches)
         .When(branches) => check.when_bodies(branches)
         .Try(_) => check.value_bodies(.Some(value))
+        .NotNull(assertion) => { return has_typed_function(assertion.get().x) }
+        .Binary(elvis) => { return elvis.get().op == syntax.ELVIS && (has_typed_function(elvis.get().x) || has_typed_function(elvis.get().y)) }
         _ => { return false }
     }
     for body in bodies.view() {
@@ -283,9 +271,24 @@ priv fn has_typed_function(x: syntax.Node) -> bool needs { arena.Memory } {
     false
 }
 
-/// Whether K2 passes the call `inner` with type variables that aren't solved: its function or class has type parameters and none is written.
-priv fn is_passed_open(inner: syntax.CallPtr) -> bool needs { arena.Memory } {
-    if inner.type_arguments().len() > 0 { return false }
+/// Whether the final type may have replaced an argument that K2 still has to resolve. A named argument is already its value, a spread
+/// is unwrapped by `written_value`, and the node of a safe call is its selector, with the receiver on that node.
+// shortcut: `createRawAtom` in `ConeResolutionAtoms.kt` sees the candidate still on a call or a property and the names that wait
+// for an expected type. Here only the final choice is left. Mark generic calls (including operators, getters and constructors)
+// with inferred type arguments and names resolved by the expected type, pass the open operands when the hook sees them
+// shortcut: mark WHEN (`if` and `when`), TRY, CHECK_NOT_NULL (`!!`), ELVIS (`?:`) and EQUALITY of `FirSyntheticCallGenerator.kt`,
+// even if K2 has finished them, use the candidate itself when the hook sees it. ID and ACCEPT_SPECIFIC_TYPE wrap literals,
+// lambdas or references outside the argument list
+priv fn CheckerPtr.is_passed_open(c: CheckerPtr, value: syntax.Node) -> bool needs { arena.Memory } {
+    if syntax.node(value) is .Ident(name) {
+        if c.get().expected_names.resolved.get(name) { return true }
+        if name.get().member is .Some(member) { return is_generic_property(member.as_node()) }
+    }
+    if is_generic_property(value) || check.branches(value) { return true }
+    if syntax.node(value) is .Binary(b) && (b.get().op is syntax.EQ | syntax.NE | syntax.EQ_EQ_EQ | syntax.NOT_EQ_EQ) { return true }
+    let .Some(inner) = call_behind(value) else { return false }
+    let written = inner.type_arguments()
+    if written.len() > 0 { return written.any_match({ arg => arg.get().underscore }) }
     if inner.get().sym is .Some(f) && f.get().type_params.len() > 0 { return true }
     inner.get().ctor is .Some(class) && class.get().type_params.len() > 0
 }

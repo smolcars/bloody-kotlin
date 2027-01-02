@@ -242,7 +242,7 @@ it from outside:
   reference that is an argument: K2 makes the one candidate itself.
 - The additional checks of a collection literal, which are listed and never run.
 
-They come with the constructors, in step 5 of the issue.
+They belong to step 5 of the issue.
 
 ## Which K2 file each part follows
 
@@ -335,15 +335,16 @@ elsewhere, and the entry refuses them. The entries hand on these questions:
 
 | Question | What it is | Its answer |
 | --- | --- | --- |
-| `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter`, `Described` to an `InvokeReceiver`. The search for a delegating constructor call, which no entry starts yet, also asks `DelegatingConstructors` for a `Found` and `OuterTypeReceiver` for a `Compatible` |
+| `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope`, `Members` or `DelegatingConstructors`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument`, `ReceiverShadowedByContextParameter` or `OuterTypeReceiver`, `Described` to an `InvokeReceiver` |
 | `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` | `Choice` |
-| `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess` and a `CallableReference` ask it | `Outcome` |
+| `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess`, a `CallableReference` and a `ConstructorCall` ask it | `Outcome` |
 | `Qualifier` | A step of K2 for a part of a qualified name: `ContinueQualifier` or `RootPartOfQualifier`. Only a `VariableAccess` asks it | `Qualifier` with the applicability of what the caller found, or none |
 
 An answer of another kind than its question is refused. For a `Stage` the caller reads
 `candidate()`: the candidate whose checks run, with what they wrote down so far.
 `stops_on_first_error()` is false while the checks of the best candidates go on after a
-search without success. The caller then gives all diagnostics of a check.
+search without success or for an error reference. The caller then gives all diagnostics
+of a check.
 
 The choice reads the `Kept` and `Declaration` that the search kept together. The outcome
 reads the same declaration by the candidate's index before the choice.
@@ -352,8 +353,7 @@ reads the same declaration by the candidate's index before the choice.
 
 Every function call also looks for a value of its name and for an `invoke` on it, as
 [Values that are called](#values-that-are-called) says. So does the search for a name
-that is read as a function. Each entry but the one for a callable reference, whose search
-never looks for a value, hands on what the caller needs for it:
+that is read as a function. The entries for those searches hand on what the caller needs:
 
 - A question of a level and a candidate name their call by a number. `call_info(index)` is
   that call: 0 is the call of the caller, and another one is the name read as a value or
@@ -523,6 +523,65 @@ reference, the system of the containing call that each candidate starts from, an
 one candidate that fits its sources, its context arguments, its system as that of the
 containing call and its type as that of the reference.
 
+### A delegating constructor call
+
+Start `ConstructorCall.resolve_delegating_constructor_call` for `this(...)`, `super(...)`
+or a superclass with arguments, including an enum entry and an object literal. Give the
+place with the class whose constructor makes the call as its innermost receiver, the
+arguments in order, a `DelegatedType`, the `CallSite` and features. For `this` use the
+class's default type. For `super` use the abbreviation of the expanded type if present.
+With no constructed type give none. The entry then returns `UnresolvedSupertype`
+without a search.
+
+- Give the number of type arguments and the number of the immediate symbol's own
+  type parameters. Count only declarations of type parameters, zero for a missing
+  symbol. The entry takes that many arguments at most. Keep those projections for
+  the checks. The call is `<init>` of kind `DelegatingConstructorCall` without an
+  explicit receiver. Set the two supertype flags of `CallSite` only for a super
+  reference to an interface or an expect class.
+- Give the expanded class's `ConstructedType` facts. Answer `DelegatingConstructors`
+  with the constructors in declared order for the type as written. For an alias give
+  its constructors, with `is_type_alias_constructor`, no dispatch receiver type and
+  a receiver parameter for an alias of an inner class. Answer `OuterTypeReceiver`
+  with the subtype test against the outer type, as in
+  [Calls without a search](#calls-without-a-search).
+- Answer the declarations, checks and visibility questions as for a function.
+  The choice asks about indices in `best_candidates()`. It discriminates against
+  generics and skips the step for lambda results. Answer the outcome as below.
+
+Both constructor entries use `question()`, `answered()`, `candidate()` and
+`stops_on_first_error()`. Their only call is `call_info()`. Read `resolved()` once
+there is no question. Replace the callee with `name_reference`. An early error has
+no `result`. For a single reduced candidate of a delegating call, even on error,
+update receiver sources and context arguments and, for an inner constructor,
+the dispatch receiver from that candidate.
+
+### An annotation call
+
+Start `ConstructorCall.resolve_annotation_call` with the place, the written name,
+the transformed arguments, the written type argument count, `AnnotationType` and
+features. It makes a `Function` call without an explicit receiver or an implicit
+invoke. The type and scope lookups belong to the caller.
+
+1. Find the regular class of the fully expanded type. For an annotation class give
+   `AnnotationClass` with its expect flag and the primary constructor of the immediate
+   symbol, including a type alias. Fall back to the regular class if the immediate
+   symbol is absent or isn't class-like. Use the first constructor whose original
+   is primary and resolve it to TYPES. Kotlin 2.5.0 uses the constructor's parameter
+   mapping to transform array literals before this call. Without a constructor the
+   entry returns `ConeNoImplicitDefaultConstructorOnExpectClass` or `ConeNoConstructorError`.
+2. Otherwise transform arguments in context-dependent mode. Give `OtherClass` for
+   another regular class, or `NoClass` with the class-like and error type flags
+   and the symbol of any type error that carries one. The error is
+   `ConeIllegalAnnotationError`, except that an error or non-class-like type without
+   a class gives `ConeUnreportedDuplicateDiagnostic`. Keep the original diagnostic
+   with the symbol, or the unresolved name without one. Report it only on the type.
+3. With a constructor, answer its declaration and checks, then the outcome. There
+   are no levels or choice. The first applicability decides the reference. A hidden
+   constructor gets no further checks. For a private one the visibility error stays
+   even when the remaining checks find an argument mismatch. The caller reports
+   deprecation of the annotation class separately and completes the call.
+
 ### The outcome
 
 `Outcome.create_resolved_named_reference` is K2's `createResolvedNamedReference`, which
@@ -606,5 +665,5 @@ intersection override is read itself in both.
 
 | Part | K2 source |
 | --- | --- |
-| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates`, `resolveCallAndSelectCandidate`, `resolveVariableAccessAndSelectCandidate` and `resolveCallableReference`, in `FirCallResolver.kt`, with `isFromCompanionObjectTypeScope` of `candidate/CandidateFactory.kt` |
+| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates`, `resolveCallAndSelectCandidate`, `resolveVariableAccessAndSelectCandidate`, `resolveCallableReference`, `callInfoForDelegatingConstructorCall`, `resolveDelegatingConstructorCall`, `selectDelegatingConstructorCall`, `resolveAnnotationCall` and `runResolutionForGivenSymbol` in `FirCallResolver.kt`, with `isFromCompanionObjectTypeScope` of `candidate/CandidateFactory.kt` and `createErrorReferenceWithExistingCandidate` of `candidate/errorCandidateUtils.kt` |
 | [outcome](../compiler/resolve/outcome.blood) | `createResolvedNamedReference`, `createErrorReferenceForSingleCandidate` and the error reference of `resolveCallableReference` in `FirCallResolver.kt`, `createConeDiagnosticForCandidateWithError` in `../ResolveUtils.kt`, `isVisible` for a candidate in `VisibilityUtils.kt`, and the diagnostics of `ConeDiagnostics.kt` in `compiler/fir/semantics` and of `ConeSimpleDiagnostic.kt` in `compiler/fir/tree` |

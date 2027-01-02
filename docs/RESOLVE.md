@@ -241,7 +241,12 @@ reference, the expected candidates, and K2's condition for
 `ConeResolvedToCompanionObjectWasRecentlyFixed`: the reference has a candidate that isn't
 from the type of the companion of the qualifier that is the receiver. An error reference
 without the candidate of the result counts as one. The caller appends that diagnostic to
-a receiver that is a qualifier. While a question is open it reads `candidate()`,
+a receiver that is a qualifier. Such a receiver can stand behind a smart cast, where the
+search takes it as an expression. The caller then says with `CompanionBehindSmartCast`
+that it is a class with a companion, and whether its type after the cast is still that of
+the companion, as after `A !is I`. After `A is I` it isn't, and only a member that the
+type before the cast has is from the companion: K2 gives that candidate the qualifier
+before the cast. While a question is open it reads `candidate()`,
 `stops_on_first_error()` and `best_candidates()` of the search that runs, as of a
 `CallResolver`. An answer of another kind than the open question is refused here too,
 also while the outcome asks. What K2 does there with sources and types is the caller's:
@@ -305,7 +310,10 @@ arguments. The caller reads `resolved()`:
 `resolved()` also has the `ResolutionResult` and K2's condition for
 `ConeResolvedToCompanionObjectWasRecentlyFixed`: no candidate stays, or one of them isn't
 from the type of the companion of the qualifier on the left. The caller appends that
-diagnostic to a receiver that is a qualifier. K2's checkers of deprecations and of opt-ins
+diagnostic to a receiver that is a qualifier, and says `CompanionBehindSmartCast` for one
+behind a smart cast, as for [a function call](#a-function-call). K2 can resolve one
+reference several times, once for each candidate of the call that it is an argument of,
+and a diagnostic that it has appended stays. K2's checkers of deprecations and of opt-ins
 read it.
 
 What K2 does there with types and constraint systems is the caller's: the expected type

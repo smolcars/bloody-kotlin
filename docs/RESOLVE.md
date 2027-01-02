@@ -332,7 +332,7 @@ asks one of its own:
 | Question | What it is | Its answer |
 | --- | --- | --- |
 | `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter`, `Described` to an `InvokeReceiver`. The search for a delegating constructor call, which no entry starts yet, also asks `DelegatingConstructors` for a `Found` and `OuterTypeReceiver` for a `Compatible` |
-| `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know. Asked after the search and the second run of the checks, for every best candidate as soon as there are two. K2 reads these of fewer candidates: only of those that stay after it has grouped them and taken the candidates of one symbol as one | `ChoiceFacts` |
+| `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know. Asked after the search and the second run of the checks, for every best candidate as soon as there are two. K2 reads these of fewer candidates: only of those that stay after it has grouped them and taken the candidates of one symbol as one. Then for every value that is called which the best candidates name, as soon as they name two | `ChoiceFacts` |
 | `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` | `Choice` |
 | `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess` and a `CallableReference` ask it | `Outcome` |
 | `Qualifier` | A step of K2 for a part of a qualified name: `ContinueQualifier` or `RootPartOfQualifier`. Only a `VariableAccess` asks it | `Qualifier` with the applicability of what the caller found, or none |
@@ -363,6 +363,11 @@ never looks for a value, hands on what the caller needs for it:
 - `forwarded_diagnostics` of the result are the diagnostics of the call that belong to no
   candidate. K2 has one: `ImplicitPropertyTypeMakesBehaviorOrderDependant`. The caller of
   a function call reports them on the call. K2 reads them nowhere else.
+- If several `invoke` on several values fit, the choice compares the values first, and
+  keeps the `invoke` on the best one. A `ChoiceQuestion` then names a value by a number
+  that follows the best candidates: the number of `best_candidates()` plus the number
+  that `invoke_receiver` takes. `ChoiceFacts` is asked for those values too, after the
+  best candidates, with the candidate of the value.
 
 A `FunctionCall` and a `VariableAccess` answer both for the search that runs, and then for
 the last one that ran. The candidates of their result are of that search, unless it found
@@ -545,9 +550,9 @@ interface or to an `expect` class. What needs a symbol or a type is asked where 
 
 These limits are marked `shortcut:` in the code:
 
-- The choice gets no candidates for the receivers of `invoke` yet.
-- `ChoiceFacts` is a question of the entry for every best candidate. It goes when
-  `Declaration` has those facts.
+- `ChoiceFacts` is a question of the entry for every best candidate, and for the values
+  that are called which they name. It goes when the entry reads those facts of
+  `Declaration`, which has them now.
 - A function call is never copied as an implicit `invoke` call. That comes with the search
   for `invoke`.
 - K2's marks that a qualifier isn't used as an expression are the caller's: on the

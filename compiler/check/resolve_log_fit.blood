@@ -4,6 +4,8 @@
 /// `ConeOverloadConflictResolver.kt`. The arguments are mapped to the parameters by the old rules' `map_args`, until step 2 of
 /// `compiler/resolve` has K2's `FirArgumentsToParametersMapper.kt`. The argument forms follow `createRawAtom` in
 /// `ConeResolutionAtoms.kt` and the synthetic calls of `FirSyntheticCallGenerator.kt` and `FirSamResolver.kt`.
+/// The lambdas that can see open variables follow `ConstraintSystemCompleter.kt`, `PostponedArgumentsAnalyzer.kt` and
+/// `FirPCLAInferenceSession.kt`.
 namespace check
 
 /// Whether a function fits a call by its types.
@@ -296,6 +298,81 @@ priv fn CheckerPtr.is_passed_open(c: CheckerPtr, value: syntax.Node) -> bool nee
         if inner.get().sam && f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 { return true }
     }
     inner.get().ctor is .Some(class) && class.get().type_params.len() > 0
+}
+
+/// Whether `x` is in a lambda that K2 might analyze with a type variable of the enclosing call still open
+/// (`tryToCompleteWithPCLA` in `ConstraintSystemCompleter.kt`). Look for the call itself, also in local classes and nested lambdas.
+// shortcut: `FirPCLAInferenceSession.kt` can share constraints even through a local variable. The checked tree has lost which
+// calls shared them, so mark the whole lambda, also when an expected type fixed the variable. This marks too much for a
+// bare type parameter (`"key" to { ... }`). Narrow it when the hook sees what K2 had fixed or can follow the expected type
+// through all the enclosing calls
+priv fn CheckerPtr.in_open_lambda(c: CheckerPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let found = false
+    walk_code(c.get().file.get().decls, { node =>
+        if found { return false }
+        let .Some(outer) = call_behind(node) else { return true }
+        if outer == x { return false }
+        let .Some(f) = outer.get().sym else { return true }
+        let parameters = if outer.get().ctor is .Some(class) { class.get().type_params }
+            else if outer.get().sam && f.get().owner is .Some(owner) { owner.get().type_params }
+            else { f.get().type_params }
+        if parameters.len() == 0 { return true }
+        for i in 0..outer.get().args.len() {
+            let value = written_value(outer.get().args.at(i))
+            if !(syntax.node(value) is .Lambda(_)) && !check.branches(value) { continue }
+            if !c.has_open_input(outer, f, i, parameters) { continue }
+            for body in check.inner_lambdas(value).view() {
+                walk_node(.Some(body), { part =>
+                    if part == x.as_node() { found = true }
+                    !found
+                })
+                if found { return false }
+            }
+        }
+        true
+    })
+    found
+}
+
+/// The type declared for argument `i` of a checked call. A failed call can lack a mapping.
+priv fn fit_parameter(x: syntax.CallPtr, f: types.FunSymPtr, i: i64) -> types.Type needs { arena.Memory } {
+    let .Some(place) = x.known_place(i) else { return types.INVALID_TYPE }
+    if place < 0 || place >= f.get().params.len() { return types.INVALID_TYPE }
+    let p = f.get().params.at(place).get()
+    if p.vararg { types.vararg_elem(p.type) } else { p.type }
+}
+
+/// A lambda's inputs include its receiver. A lambda returned by it can have open inputs too.
+priv fn input_mentions(declared: types.Type, parameter: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
+    let t = declared.flex().non_null()
+    // For a SAM the parameter type is the interface. Its arguments can supply the method's inputs.
+    if !t.is_func() { return check.mentions_param(t, parameter) }
+    let last = t.args.len() - 1
+    for i in 0..last { if check.mentions_param(t.args.at(i).t, parameter) { return true } }
+    let result = t.args.at(last).t
+    result.flex().non_null().is_func() && input_mentions(result, parameter)
+}
+
+/// A type parameter in a lambda's inputs that isn't written, given by the extension receiver, or given by another finished
+/// argument can still be open when K2 checks the lambda (`PostponedArgumentsAnalyzer.kt`).
+priv fn CheckerPtr.has_open_input(c: CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, i: i64, parameters: arena.Row<types.TypeParamSymPtr>) -> bool needs { arena.Memory } {
+    let declared = fit_parameter(x, f, i)
+    let written = x.type_arguments()
+    for k in 0..parameters.len() {
+        if k < written.len() && !written.at(k).get().underscore { continue }
+        let p = parameters.at(k)
+        if !input_mentions(declared, p) || f.get().ext && check.mentions_param(f.get().recv, p) { continue }
+        let fixed = false
+        for j in 0..x.get().args.len() {
+            if j == i || !check.mentions_param(fit_parameter(x, f, j), p) { continue }
+            let other = written_value(x.get().args.at(j))
+            if syntax.node(other) is .Lambda(_) || c.is_passed_open(other) { continue }
+            fixed = true
+            break
+        }
+        if !fixed { return true }
+    }
+    false
 }
 
 /// What is written of the lambda `l`, as `lambda_operand` reads it, or none with the reason in `call.unknown`. A type that is written for
@@ -797,6 +874,7 @@ fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [Logg
     let homes = [i for i in 0..levels.len() if levels[i].functions().any({ listed => logged_identity(listed.f) == chosen })]
     if homes.is_empty() { return }
     let call = c.fit_call(x, levels)
+    if !call.is_approx && c.in_open_lambda(x) { call.is_approx = true }
     // The function can be a member of several receivers, whose type arguments differ. As K2's tower, this takes the nearest that it fits.
     let home = homes[0]
     let is_found = false

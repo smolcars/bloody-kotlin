@@ -1,0 +1,1009 @@
+// Tests of whole function calls through `FunctionCall`: K2's `resolveCallAndSelectCandidate`.
+// Also of `Outcome` alone, where K2's entry for the call isn't ported yet. A doc comment has
+// the Kotlin program that shows the rule and what kotlinc 2.5.0 printed for it with
+// `-Xrender-internal-diagnostic-names`. A world is one of the tests of the search.
+namespace resolve
+
+/// What a test answers to a question of the outcome that no world knows.
+@derive(Copy)
+priv struct OutcomeSaid {
+    question: OutcomeQuestion
+    answer: OutcomeAnswer
+}
+
+/// A question of the outcome as a test writes it.
+priv fn outcome_question_text(question: OutcomeQuestion) -> str {
+    match question {
+        .Visible { candidate, of, receiver, skip_check_for_containing_class_visibility } => {
+            let text = "visible ${candidate.symbol.raw}"
+            if of == .TypeAlias {
+                text.push(" alias")
+            }
+            if receiver == .WithoutSmartCast {
+                text.push(" original")
+            }
+            if skip_check_for_containing_class_visibility {
+                text.push(" alone")
+            }
+            text
+        }
+        .NearestInvisibleContainingDeclaration { candidate, receiver } => if receiver == .WithoutSmartCast { "nearest ${candidate.symbol.raw} original" } else { "nearest ${candidate.symbol.raw}" }
+        .FullyExpandedClass(candidate) => "expanded ${candidate.symbol.raw}"
+        .IsSomeFunctionType(candidate) => "function type ${candidate.symbol.raw}"
+        .UsedOuterCs(candidate) => "outer cs ${candidate.symbol.raw}"
+    }
+}
+
+/// What a world and a test answer to a question of the outcome. Without an answer of the
+/// test nothing is invisible around a declaration, a type alias expands to no class, no
+/// type is a function type and no candidate has an outer system.
+priv fn outcome_answer(world: World, said: Vec<OutcomeSaid>, question: OutcomeQuestion) -> OutcomeAnswer {
+    if question is .Visible { candidate, of, receiver, skip_check_for_containing_class_visibility } {
+        return .Holds(is_visible_in(world, .Visible { candidate, of, receiver, skip_check_for_containing_class_visibility }))
+    }
+    for one in said {
+        if one.question == question {
+            return one.answer
+        }
+    }
+    if question is .NearestInvisibleContainingDeclaration { .. } || question is .FullyExpandedClass(_) { .Symbol(.None) } else { .Holds(false) }
+}
+
+/// What a whole function call gave and what it asked for it: `as a value` where the
+/// second search begins, `> 10` for the declaration of symbol 10 before its checks,
+/// `facts 10` for what the choice reads of it, and the questions of the choice and of the
+/// outcome as their tests write them.
+priv struct FunctionCallRan {
+    reference: Option<NamedReference>
+    result: ResolutionResult
+    expected: Vec<Kept>
+    asked: Vec<str>
+}
+
+/// Runs a function call to its end. Every symbol is a top-level callable of the sources.
+priv fn function_call_run(world: World, said: Vec<ChoiceSaid>, of_outcome: Vec<OutcomeSaid>, move place: Place, move call: Call, site: CallSite) -> FunctionCallRan {
+    function_call_run_with(world, [], said, of_outcome, place, call, site)
+}
+
+/// The same with what the choice reads of some symbols.
+priv fn function_call_run_with(world: World, facts: Vec<SymbolFacts>, said: Vec<ChoiceSaid>, of_outcome: Vec<OutcomeSaid>, move place: Place, move call: Call, site: CallSite) -> FunctionCallRan {
+    let kind = call.call_kind
+    let resolver = FunctionCall.resolve_call_and_select_candidate(place, call, site, Features {})
+    let asked: Vec<str> = []
+    while resolver.question() is .Some(question) {
+        if resolver.call_kind() != kind && !asked.contains("as a value") {
+            asked.push("as a value")
+        }
+        match question {
+            .Search(of_search) => {
+                if of_search is .Declaration(candidate) {
+                    asked.push("> ${candidate.symbol.raw}")
+                }
+                if of_search is .Stage { candidate, .. } {
+                    let checked: Option<Candidate> = if resolver.candidate() is .Some(kept) { .Some(kept.candidate) } else { .None }
+                    assert checked == .Some(candidate)
+                }
+                resolver.answered(call_answer(world, of_search))
+            }
+            .ChoiceFacts(candidate) => {
+                asked.push("facts ${candidate.symbol.raw}")
+                let of_symbol: Vec<ChoiceFacts> = [f.facts.clone() for f in facts if f.symbol == candidate.symbol]
+                resolver.answered(.ChoiceFacts(of_symbol.get_cloned(0) ?? ChoiceFacts { containing_class_lookup_tag: .None }))
+            }
+            .Choice(of_choice) => {
+                asked.push(choice_question_text(of_choice))
+                let answers: Vec<ChoiceAnswer> = [s.answer.clone() for s in said if s.question == of_choice]
+                let .Some(answer) = answers.get_cloned(0) else {
+                    asked.push("has no answer")
+                    break
+                }
+                resolver.answered(.Choice(answer))
+            }
+            .Outcome(question_of_outcome) => {
+                asked.push(outcome_question_text(question_of_outcome))
+                resolver.answered(.Outcome(outcome_answer(world, of_outcome, question_of_outcome)))
+            }
+        }
+    }
+    let .Some(resolved) = resolver.resolved() else {
+        return FunctionCallRan { reference: .None, result: ResolutionResult { info: Call { name: "", call_kind: kind }, applicability: .Hidden, candidates: [], met_inapplicable_candidate: false }, expected: [], asked }
+    }
+    FunctionCallRan { reference: .Some(resolved.name_reference), result: resolved.result, expected: resolved.expected_candidates, asked }
+}
+
+/// The error reference of a call without a candidate of its own.
+priv fn error_without_candidate(move diagnostic: ConeDiagnostic) -> Option<NamedReference> {
+    .Some(.ErrorReferenceWithCandidate { diagnostic, candidate: .None })
+}
+
+/// The symbols of some candidates.
+priv fn symbols_of(candidates: Vec<Kept>) -> Vec<u32> {
+    [kept.candidate.symbol.raw for kept in candidates]
+}
+
+/// The call `f(a)` in the package of a small file.
+priv fn f_of_one() -> Call {
+    Call { name: "f", call_kind: .Function, arguments: [pos()] }
+}
+
+/// ```kotlin
+/// fun f(a: String) = a
+///
+/// fun main() {
+///     println(f("s"))
+/// }
+/// ```
+/// prints `s`.
+test "a function call that fits refers to its candidate" {
+    let world = World { declared: [at("s95 fun", 50)], described: [describe(50, function([param("a")]))] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), f_of_one(), CallSite {})
+    assert ran.reference == .Some(.NamedReferenceWithCandidate)
+    assert symbols_of(ran.result.candidates) == [50] && ran.result.applicability == .Resolved
+    // No second search, and the outcome asks nothing about a function.
+    assert ran.expected.is_empty()
+    assert ran.asked == ["> 50"]
+}
+
+/// ```kotlin
+/// fun f(a: Any) = "any"
+///
+/// fun f(a: String) = "string"
+///
+/// fun main() {
+///     println(f("s"))
+/// }
+/// ```
+/// prints `string`.
+test "a caller answers the choice of a function call from its best candidates" {
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("a")])), describe(51, function([param("a")]))] }
+    let resolver = FunctionCall.resolve_call_and_select_candidate(place_in(small_file(), [], []), f_of_one(), CallSite {}, Features {})
+    let asked_choice = false
+    while resolver.question() is .Some(question) {
+        match question {
+            .Search(of_search) => resolver.answered(call_answer(world, of_search))
+            .ChoiceFacts(_) => resolver.answered(.ChoiceFacts(ChoiceFacts { containing_class_lookup_tag: .None }))
+            .Choice(of_choice) => {
+                let .MaximallySpecificCall { candidates, .. } = of_choice else {
+                    break
+                }
+                // The caller knows a candidate of the question by what the entry gives
+                // for its index: here the function of `String` is the more specific one.
+                let best = resolver.best_candidates()
+                let of_string: Vec<u64> = [index for index in candidates if best[index].candidate.symbol == sym(51)]
+                asked_choice = true
+                resolver.answered(.Choice(.MostSpecific(of_string.get_cloned(0))))
+            }
+            .Outcome(_) => break
+        }
+    }
+    let .Some(resolved) = resolver.resolved() else {
+        assert false
+        return
+    }
+    assert asked_choice && symbols_of(resolved.result.candidates) == [51]
+    assert resolved.name_reference == .NamedReferenceWithCandidate
+}
+
+/// ```kotlin
+/// fun main() {
+///     f()
+/// }
+/// ```
+/// is refused: `[UNRESOLVED_REFERENCE] Unresolved reference 'f'.` With `"s".foo()` and with
+/// `super.f()` in a class whose superclass `B` has no `f` the same error ends with `on
+/// receiver of type 'String'` and `on receiver of type 'B'`. With `O.foo()` for an object
+/// and `A.foo()` for a class it has no receiver.
+test "a name that nothing has is unresolved, with the receiver that is no qualifier" {
+    let nothing = function_call_run(World {}, [], [], place_in(small_file(), [], []), call("f", .Function), CallSite {})
+    assert nothing.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+    assert nothing.result.candidates.is_empty() && nothing.expected.is_empty()
+    // The name is searched as a value too, and nothing is asked about what isn't there.
+    assert nothing.asked == ["as a value"]
+
+    let on_value = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_expression("foo", .Function), CallSite {})
+    assert on_value.reference == error_without_candidate(.ConeUnresolvedNameError(true))
+    let on_super = function_call_run(World {}, [], [], place_in(small_file(), [], []), Call { name: "f", call_kind: .Function, explicit_receiver: .Super }, CallSite {})
+    assert on_super.reference == error_without_candidate(.ConeUnresolvedNameError(true))
+    let object = Qualifier { kind: .Object, is_value: true, ..class_qualifier() }
+    let on_object = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_qualifier("foo", .Function, object), CallSite {})
+    assert on_object.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+    let on_class = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_qualifier("foo", .Function, class_qualifier()), CallSite { explicit_receiver_type_is_unit: true })
+    assert on_class.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+}
+
+/// ```kotlin
+/// fun main() {
+///     val x = 1
+///     x()
+/// }
+/// ```
+/// is refused: `[UNRESOLVED_REFERENCE] Unresolved reference 'x'.`
+test "a local variable that is called is unresolved" {
+    let world = World { declared: [at("s1 val", 5)], described: [describe(5, Declaration { kind: .LocalProperty, name: "x" })] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], [local(1)]), call("x", .Function), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+    // The second search finds the variable: K2's expected candidates.
+    assert ran.result.candidates.is_empty() && symbols_of(ran.expected) == [5]
+    assert ran.asked == ["as a value", "> 5"]
+}
+
+/// ```kotlin
+/// interface I
+///
+/// fun main() {
+///     I()
+/// }
+/// ```
+/// is refused: `[INTERFACE_AS_FUNCTION] Interface 'interface I : Any' does not have
+/// constructors.` With `typealias T = I` and `T()` it is the same error, for `I`.
+test "a class without a constructor that is called is a resolution to a classifier" {
+    let interface = Declaration { kind: .Class, name: "I", is_regular_class_without_companion: true }
+    let world = World { declared: [at("s95 class", 20)], described: [describe(20, interface)] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("I", .Function), CallSite {})
+    assert symbols_of(ran.expected) == [20] && ran.expected[0].applicability == .K2NoCompanionObject
+    assert ran.reference == error_without_candidate(.ConeResolutionToClassifierError { candidate: ran.expected[0].candidate, candidate_symbol: sym(20) })
+    assert ran.asked == ["as a value", "> 20"]
+
+    let alias = Declaration { kind: .TypeAlias, name: "T", is_regular_class_without_companion: true }
+    let world = World { declared: [at("s95 class", 21)], described: [describe(21, alias)] }
+    let expands = OutcomeSaid { question: .FullyExpandedClass(Candidate { symbol: sym(21), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), objects_by_name: true }), answer: .Symbol(.Some(sym(20))) }
+    let ran = function_call_run(world, [], [expands], place_in(small_file(), [], []), call("T", .Function), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeResolutionToClassifierError { candidate: ran.expected[0].candidate, candidate_symbol: sym(20) })
+    assert ran.asked == ["as a value", "> 21", "expanded 21"]
+
+    // from K2's code, not run: an alias that expands to no class is no classifier, and
+    // without a receiver a candidate that failed gives its own error.
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("T", .Function), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeNoCompanionObject(ran.expected[0].candidate))
+    assert ran.asked == ["as a value", "> 21", "expanded 21"]
+}
+
+/// ```kotlin
+/// interface I
+///
+/// class A {
+///     @Deprecated("", level = DeprecationLevel.HIDDEN)
+///     val I = 1
+///
+///     fun f() {
+///         I()
+///     }
+/// }
+/// ```
+/// is refused: `[INTERFACE_AS_FUNCTION] Interface 'interface I : Any' does not have
+/// constructors.`
+test "the expected candidate is the least bad one of the second search, with its own declaration" {
+    let hidden = Declaration { kind: .Property, name: "I", has_dispatch_receiver_type: true, is_deprecated_hidden: true }
+    let interface = Declaration { kind: .Class, name: "I", is_regular_class_without_companion: true }
+    let world = World { declared: [at("this2 val", 5), at("s95 class", 20)], described: [describe(5, hidden), describe(20, interface)] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [receiver_element(2)], []), call("I", .Function), CallSite {})
+    assert symbols_of(ran.expected) == [20]
+    assert ran.reference == error_without_candidate(.ConeResolutionToClassifierError { candidate: ran.expected[0].candidate, candidate_symbol: sym(20) })
+}
+
+/// ```kotlin
+/// fun main() {
+///     "s".length()
+/// }
+/// ```
+/// is refused: `[FUNCTION_EXPECTED] Expression 'length' of type 'Int' cannot be invoked as a
+/// function. Function 'invoke()' is not found.`
+///
+/// ```kotlin
+/// enum class E { X }
+///
+/// object O {
+///     val x = 1
+/// }
+///
+/// fun main() {
+///     E.X()
+///     O.x()
+/// }
+/// ```
+/// is refused: `[UNRESOLVED_REFERENCE] Unresolved reference 'X'.` and `[FUNCTION_EXPECTED]
+/// Expression 'x' of type 'Int' cannot be invoked as a function. Function 'invoke()' is not
+/// found.`
+test "a value of a receiver that is called is no function, unless the receiver has no type" {
+    let property = Declaration { kind: .Property, name: "length", has_dispatch_receiver_type: true }
+    let world = World { declared: [at("x val", 10)], described: [describe(10, property)] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), on_expression("length", .Function), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: false, type_of: .Some(sym(10)) })
+    // A candidate that fits isn't asked for its type.
+    assert ran.asked == ["as a value", "> 10"]
+
+    // A class that is no value has the type `Unit` as a receiver.
+    let entry = Declaration { kind: .EnumEntry, name: "X" }
+    let world = World { declared: [at("s30 val", 11)], described: [describe(11, entry)] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), on_qualifier("X", .Function, class_qualifier()), CallSite { explicit_receiver_type_is_unit: true })
+    assert symbols_of(ran.expected) == [11]
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+
+    let object = Qualifier { kind: .Object, is_value: true, ..class_qualifier() }
+    let of_object = Declaration { kind: .Property, name: "x", has_dispatch_receiver_type: true }
+    let world = World { declared: [at("x val", 12)], described: [describe(12, of_object)] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), on_qualifier("x", .Function, object), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: false, type_of: .Some(sym(12)) })
+}
+
+/// ```kotlin
+/// val x = 1
+///
+/// fun main() {
+///     x<Int>()
+/// }
+/// ```
+/// is refused: `[INAPPLICABLE_CANDIDATE] Inapplicable candidate(s): val x: Int`.
+///
+/// ```kotlin
+/// class A {
+///     val plus = 1
+/// }
+///
+/// fun main() {
+///     A() + 1
+/// }
+/// ```
+/// is refused: `[FUNCTION_EXPECTED] Expression 'plus' of type 'Int' cannot be invoked as a
+/// function. Function 'invoke()' is not found.`
+test "the search for the name as a value has the type arguments and the origin of the call" {
+    let world = World { declared: [at("s95 val", 5)], described: [describe(5, Declaration { kind: .Property, name: "x" })] }
+    let with_type_argument = Call { name: "x", call_kind: .Function, type_arguments: 1 }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), with_type_argument, CallSite {})
+    // A value takes no type arguments, so the expected candidate failed.
+    let value = ran.expected[0].candidate
+    assert value.symbol == sym(5) && ran.expected[0].diagnostics == [.InapplicableCandidate]
+    assert ran.reference == error_without_candidate(.ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: value })
+
+    let property = Declaration { kind: .Property, name: "plus", has_dispatch_receiver_type: true }
+    let world = World { declared: [at("x val", 10)], described: [describe(10, property)] }
+    let operator = Call { name: "plus", call_kind: .Function, explicit_receiver: .Expression(.None), arguments: [pos()], function_call_origin: .Some(.Operator) }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), operator, CallSite {})
+    // The value has the diagnostic of an operator call. That is no error, so K2 doesn't
+    // ask whether its type is a function type.
+    assert ran.expected[0].diagnostics == [.NotFunctionAsOperator]
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: false, type_of: .Some(sym(10)) })
+    assert ran.asked == ["as a value", "> 10"]
+}
+
+/// ```kotlin
+/// class A {
+///     private val f: () -> Unit = {}
+/// }
+///
+/// fun test(a: A) {
+///     a.f()
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'val f: () -> Unit': it is private in
+/// 'A'.` With `private val f = 1` it is `[FUNCTION_EXPECTED] Expression 'f' of type 'Int'
+/// cannot be invoked as a function. Function 'invoke()' is not found.`
+test "a value that failed and is called gives its own error if its type is a function type" {
+    let property = Declaration { kind: .Property, name: "f", has_dispatch_receiver_type: true }
+    let world = World { declared: [at("x val", 10)], described: [describe(10, property)], unseen: [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }] }
+    let member = Candidate { symbol: sym(10), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.Explicit) }
+    let is_function = OutcomeSaid { question: .IsSomeFunctionType(member), answer: .Holds(true) }
+    let ran = function_call_run(world, [], [is_function], place_in(small_file(), [], []), on_expression("f", .Function), CallSite {})
+    assert ran.expected[0].candidate == member
+    assert ran.reference == error_without_candidate(.ConeVisibilityError { candidate: member, symbol: .Declaration })
+    // The second `> 10` is the run of its checks to their end after the search.
+    assert ran.asked == ["as a value", "> 10", "> 10", "function type 10", "visible 10 alone"]
+
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), on_expression("f", .Function), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: false, type_of: .Some(sym(10)) })
+    assert ran.asked == ["as a value", "> 10", "> 10", "function type 10"]
+}
+
+/// ```kotlin
+/// fun <T> f() {
+///     T()
+/// }
+/// ```
+/// is refused: `[TYPE_PARAMETER_IS_NOT_AN_EXPRESSION] Type parameter 'T' is not an
+/// expression.`
+test "a type parameter that is called is no expression" {
+    let world = World { declared: [at("s95 class", 7)], described: [describe(7, Declaration { kind: .TypeParameter, name: "T" })] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("T", .Function), CallSite {})
+    assert ran.expected[0].diagnostics == [.TypeParameterAsExpression]
+    assert ran.reference == error_without_candidate(.ConeTypeParameterInQualifiedAccess(sym(7)))
+}
+
+/// ```kotlin
+/// fun main() {
+///     1()
+/// }
+/// ```
+/// is refused without the standard library (`-no-stdlib`): `[FUNCTION_EXPECTED] Expression
+/// '1' of type 'Int' cannot be invoked as a function. Function 'invoke()' is not found.`
+/// With it the `invoke` of `DeepRecursiveFunction` is found: `[UNRESOLVED_REFERENCE_WRONG_RECEIVER]
+/// Candidate 'fun <T, R> DeepRecursiveFunction<T, R>.invoke(value: T): R' is inapplicable
+/// because of a receiver type mismatch. Actual receiver type is 'Int'.` The call is one of
+/// `invoke` on the literal. The search for that is step 5 of the issue, so the model
+/// searches `invoke` as any other name.
+test "a literal that is called is no function" {
+    let literal = CallSite { explicit_receiver_is_literal: true }
+    let ran = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_expression("invoke", .Function), literal)
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: true, type_of: .None })
+    // Another name on a literal is unresolved, and so is `invoke` on another receiver.
+    let ran = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_expression("f", .Function), literal)
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(true))
+    let ran = function_call_run(World {}, [], [], place_in(small_file(), [], []), on_expression("invoke", .Function), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(true))
+
+    let wrong_receiver = Said { stage: .CheckExtensionReceiver, diagnostics: [.InapplicableWrongReceiver], yielded: true }
+    let extension = Declaration { has_receiver_parameter: true, ..function([param("value")]) }
+    let world = World { declared: [ext("s95 fun", 50)], described: [describe(50, extension)], said: [wrong_receiver] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), on_expression("invoke", .Function), literal)
+    assert ran.result.applicability == .InapplicableWrongReceiver
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeInapplicableWrongReceiver(candidate), candidate: .Some(candidate) })
+}
+
+/// ```kotlin
+/// fun f(a: Int) {}
+///
+/// fun f(a: String) {}
+///
+/// fun main() {
+///     f(1.0)
+/// }
+/// ```
+/// is refused: `[NONE_APPLICABLE] None of the following candidates is applicable:`, and for
+/// each function its own `Argument type mismatch: actual type is 'Double', but 'Int' was
+/// expected.` or `but 'String' was expected.`
+///
+/// ```kotlin
+/// fun f(a: Int, b: Any) = 1
+///
+/// fun f(a: Any, b: Int) = 2
+///
+/// fun main() {
+///     println(f(1, 1))
+/// }
+/// ```
+/// is refused: `[OVERLOAD_RESOLUTION_AMBIGUITY] Overload resolution ambiguity between
+/// candidates:` with both functions.
+test "several candidates that stay are an ambiguity with the error of each one" {
+    let mismatch = Said { stage: .CheckArguments, argument_diagnostics: [[.ArgumentTypeMismatch(false)]] }
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("a")])), describe(51, function([param("a")]))], said: [mismatch] }
+    let ran = function_call_run(world, choice_no_winner([0, 1]), [], place_in(small_file(), [], []), f_of_one(), CallSite {})
+    let first = ran.result.candidates[0].candidate
+    let second = ran.result.candidates[1].candidate
+    let errors: Vec<Option<ConeDiagnostic>> = [.Some(.ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: first }), .Some(.ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: second })]
+    assert first.symbol == sym(50) && second.symbol == sym(51)
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Inapplicable, candidates_with_errors: errors })
+
+    let two = Call { name: "f", call_kind: .Function, arguments: [pos(), pos()] }
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("a"), param("b")])), describe(51, function([param("a"), param("b")]))] }
+    let ran = function_call_run(world, choice_no_winner([0, 1]), [], place_in(small_file(), [], []), two, CallSite {})
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Resolved, candidates_with_errors: [.None, .None] })
+    assert ran.expected.is_empty()
+}
+
+/// ```kotlin
+/// @Deprecated("", level = DeprecationLevel.HIDDEN)
+/// fun f() {}
+///
+/// fun main() {
+///     f()
+/// }
+/// ```
+/// is refused: `[UNRESOLVED_REFERENCE] Unresolved reference 'f'.`
+test "a hidden candidate is an error without it" {
+    let world = World { declared: [at("s95 fun", 50)], described: [describe(50, Declaration { is_deprecated_hidden: true, ..function([]) })] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("f", .Function), CallSite {})
+    assert ran.result.applicability == .Hidden && symbols_of(ran.result.candidates) == [50]
+    // K2 makes a candidate without a symbol for the reference, as for a name that nothing has.
+    assert ran.reference == error_without_candidate(.ConeHiddenCandidateError(ran.result.candidates[0].candidate))
+    assert ran.expected.is_empty()
+}
+
+/// ```kotlin
+/// fun f(a: Int) {}
+///
+/// fun main() {
+///     f("s")
+/// }
+/// ```
+/// is refused: `[ARGUMENT_TYPE_MISMATCH] Argument type mismatch: actual type is 'String',
+/// but 'Int' was expected.`
+///
+/// ```kotlin
+/// fun String.f() {}
+///
+/// fun main() {
+///     1.f()
+/// }
+/// ```
+/// is refused: `[UNRESOLVED_REFERENCE_WRONG_RECEIVER] Candidate 'fun String.f(): Unit' is
+/// inapplicable because of a receiver type mismatch. Actual receiver type is 'Int'.`
+test "one candidate that doesn't fit is an error with it" {
+    let mismatch = Said { stage: .CheckArguments, argument_diagnostics: [[.ArgumentTypeMismatch(false)]] }
+    let world = World { declared: [at("s95 fun", 50)], described: [describe(50, function([param("a")]))], said: [mismatch] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), f_of_one(), CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeInapplicableCandidateError { applicability: .Inapplicable, candidate }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 50"]
+
+    let wrong_receiver = Said { stage: .CheckExtensionReceiver, diagnostics: [.InapplicableWrongReceiver], yielded: true }
+    let world = World { declared: [ext("s95 fun", 50)], described: [describe(50, Declaration { has_receiver_parameter: true, ..function([]) })], said: [wrong_receiver] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), on_expression("f", .Function), CallSite { explicit_receiver_type_is_integer_literal: true })
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeInapplicableWrongReceiver(candidate), candidate: .Some(candidate) })
+}
+
+/// ```kotlin
+/// class A {
+///     private fun f() {}
+/// }
+///
+/// fun test(a: A) {
+///     a.f()
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'fun f(): Unit': it is private in 'A'.`
+///
+/// ```kotlin
+/// // p/Hidden.java
+/// package p;
+///
+/// class Hidden {
+///     public void foo() {}
+/// }
+///
+/// // p/Api.java
+/// package p;
+///
+/// public class Api {
+///     public static Hidden make() {
+///         return new Hidden();
+///     }
+/// }
+///
+/// // main.kt
+/// fun main() {
+///     p.Api.make().foo()
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'class Hidden : Any': it is
+/// package-private in file.`
+test "a visibility error names the member, or the nearest class around it that is invisible" {
+    let private_member = World { declared: [at("x fun", 10)], described: [describe(10, member([]))], unseen: [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }] }
+    let ran = function_call_run(private_member, [], [], place_in(small_file(), [], []), on_expression("f", .Function), CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.result.applicability == .K2VisibilityError
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+    // The second `> 10` is the run of its checks to their end after the search. A member
+    // that is invisible by itself isn't asked for the classes around it.
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone"]
+
+    let of_hidden_class = World { declared: [at("x fun", 10)], described: [describe(10, member([]))], unseen: [Unseen { symbol: sym(10) }] }
+    let nearest = OutcomeSaid { question: .NearestInvisibleContainingDeclaration { candidate, receiver: .DispatchReceiver }, answer: .Symbol(.Some(sym(20))) }
+    let ran = function_call_run(of_hidden_class, [], [nearest], place_in(small_file(), [], []), on_expression("f", .Function), CallSite {})
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .ContainingDeclaration(sym(20)) }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone", "nearest 10"]
+    // The member is visible by itself with the receiver as it is, which stays.
+    assert !ran.result.candidates[0].dispatch_receiver_lost_smart_cast
+
+    // from K2's code, not run: if no class around it is invisible either, it names the member.
+    let ran = function_call_run(of_hidden_class, [], [], place_in(small_file(), [], []), on_expression("f", .Function), CallSite {})
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+}
+
+// from K2's code, not run
+test "a member that is only visible by itself before a smart cast is asked with the type before it" {
+    let cast = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.Some(SmartCast {})) }
+    let unseen: Vec<Unseen> = [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), receiver: .WithoutSmartCast }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }]
+    let world = World { declared: [at("x fun", 10)], described: [describe(10, member([]))], unseen }
+    let member_of_cast = Candidate { symbol: sym(10), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.Explicit) }
+    let nearest = OutcomeSaid { question: .NearestInvisibleContainingDeclaration { candidate: member_of_cast, receiver: .WithoutSmartCast }, answer: .Symbol(.Some(sym(20))) }
+    let ran = function_call_run(world, [], [nearest], place_in(small_file(), [], []), cast.clone(), CallSite {})
+    assert ran.result.candidates[0].candidate == member_of_cast
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate: member_of_cast, symbol: .ContainingDeclaration(sym(20)) }, candidate: .Some(member_of_cast) })
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone", "visible 10 original alone", "nearest 10 original"]
+    // K2 changes the candidate there: the call gets the receiver without its cast.
+    assert ran.result.candidates[0].dispatch_receiver_lost_smart_cast
+
+    // Invisible by itself before the cast too: the member.
+    let unseen: Vec<Unseen> = [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), receiver: .WithoutSmartCast }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }, Unseen { symbol: sym(10), receiver: .WithoutSmartCast, skip_check_for_containing_class_visibility: true }]
+    let world = World { declared: [at("x fun", 10)], described: [describe(10, member([]))], unseen }
+    let ran = function_call_run(world, [], [nearest], place_in(small_file(), [], []), cast, CallSite {})
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate: member_of_cast, symbol: .Declaration }, candidate: .Some(member_of_cast) })
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone", "visible 10 original alone"]
+    assert !ran.result.candidates[0].dispatch_receiver_lost_smart_cast
+}
+
+/// ```kotlin
+/// open class A {
+///     private fun f() = "A"
+/// }
+///
+/// fun g(a: A?) {
+///     if (a != null) {
+///         println(a.f())
+///     }
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'fun f(): String': it is private in
+/// 'A'.` The same with `if (a == null)`, and with `class B : A()`, `a: A` and `if (a is B)`.
+/// In each world the member would be visible by itself with the type before the cast, so
+/// a question for it would change the error.
+test "the type before a smart cast isn't tried for the error where K2 doesn't take the cast off" {
+    let unseen: Vec<Unseen> = [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), receiver: .WithoutSmartCast }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }]
+    let world = World { declared: [at("x fun", 10)], described: [describe(10, member([]))], unseen: unseen.clone() }
+    // The cast only takes `null` away.
+    let not_null = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.Some(SmartCast { is_only_nullability_enhancement: true })) }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), not_null, CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone"]
+
+    // The cast is to `Nothing?`.
+    let nothing = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.Some(SmartCast { is_nullable_nothing: true })) }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), nothing, CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone"]
+
+    // The candidate is the member of the type before the cast already.
+    let world = World { declared: [at("x original fun", 10), at("x fun", 10)], described: [describe(10, member([]))], unseen }
+    let cast = Call { name: "f", call_kind: .Function, explicit_receiver: .Expression(.Some(SmartCast {})) }
+    let ran = function_call_run_with(world, [member_of(10, 20)], [], [], place_in(small_file(), [], []), cast, CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert candidate.is_from_original_type_in_presence_of_smart_cast && ran.result.candidates.len() == 1
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 10", "> 10", "> 10", "> 10", "facts 10", "facts 10", "visible 10 alone"]
+}
+
+/// ```kotlin
+/// // a.kt
+/// class A
+///
+/// private typealias T = A
+///
+/// // main.kt
+/// fun main() {
+///     T()
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'typealias T = A': it is private in
+/// file.`
+///
+/// ```kotlin
+/// class A private constructor()
+///
+/// fun main() {
+///     A()
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'constructor(): A': it is private in
+/// 'A'.`
+test "a constructor of a type alias that the place doesn't see names the alias" {
+    let constructor = Declaration { kind: .Constructor, name: "A", is_type_alias_constructor: true }
+    let world = World { declared: [at("s95 classes", 20), at("constructors of 20", 60)], described: [describe(60, constructor.clone())], unseen: [Unseen { symbol: sym(60), receiver: .None, of: .TypeAlias }] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("T", .Function), CallSite {})
+    let candidate = ran.result.candidates[0].candidate
+    assert candidate.symbol == sym(60) && ran.result.applicability == .K2VisibilityError
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .TypeAlias }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 60", "> 60", "visible 60 alias"]
+
+    // A constructor is asked without its dispatch receiver, and the classes around it
+    // with the one that it has.
+    let private_constructor: Vec<Unseen> = [Unseen { symbol: sym(60), receiver: .None }, Unseen { symbol: sym(60), receiver: .None, skip_check_for_containing_class_visibility: true }]
+    let world = World { declared: [at("s95 classes", 20), at("constructors of 20", 60)], described: [describe(60, Declaration { kind: .Constructor, name: "A" })], unseen: private_constructor }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("A", .Function), CallSite {})
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .Declaration }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 60", "> 60", "visible 60 alone"]
+
+    // from K2's code, not run: both the alias and a class around the constructor are visible.
+    let nearest = OutcomeSaid { question: .NearestInvisibleContainingDeclaration { candidate, receiver: .DispatchReceiver }, answer: .Symbol(.Some(sym(22))) }
+    let world = World { declared: [at("s95 classes", 20), at("constructors of 20", 60)], described: [describe(60, constructor)], unseen: [Unseen { symbol: sym(60), receiver: .None }] }
+    let ran = function_call_run(world, [], [nearest], place_in(small_file(), [], []), call("T", .Function), CallSite {})
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeVisibilityError { candidate, symbol: .ContainingDeclaration(sym(22)) }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 60", "> 60", "visible 60 alias", "visible 60 alone", "nearest 60"]
+}
+
+// from K2's code, not run
+test "a collection literal that finds nothing is not searched as a value" {
+    let world = World { declared: [at("s95 val", 5)], described: [describe(5, Declaration { kind: .Property, name: "of" })] }
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("of", .CollectionLiteral), CallSite {})
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+    assert ran.expected.is_empty() && ran.asked.is_empty()
+    // The same name as a function call is searched as a value.
+    let ran = function_call_run(world, [], [], place_in(small_file(), [], []), call("of", .Function), CallSite {})
+    assert symbols_of(ran.expected) == [5] && ran.asked == ["as a value", "> 5"]
+}
+
+/// The call `f { … }` of two functions of the package of a small file, 50 and 51, that
+/// take a function. `successful` are the best candidates that the lambda fits, and each
+/// other one gets the mismatch of what the lambda returns.
+priv fn lambda_call_run(facts: Vec<SymbolFacts>, move successful: Vec<u64>) -> FunctionCallRan {
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("block")])), describe(51, function([param("block")]))] }
+    let said: Vec<ChoiceSaid> = [choice_specific([0, 1], .None), choice_generic([0, 1], .None), choice_lambda([0, 1], .Some(successful))]
+    function_call_run_with(world, facts, said, [], place_in(small_file(), [], []), Call { name: "f", call_kind: .Function, arguments: [lambda()] }, CallSite {})
+}
+
+/// ```kotlin
+/// import kotlin.experimental.ExperimentalTypeInference
+///
+/// @OptIn(ExperimentalTypeInference::class)
+/// @OverloadResolutionByLambdaReturnType
+/// @JvmName("fInt")
+/// fun f(block: () -> Int): Int = 1
+///
+/// fun f(block: () -> String): Int = 2
+///
+/// fun main() {
+///     println(f { 1.0 })
+/// }
+/// ```
+/// is refused: `[RETURN_TYPE_MISMATCH] Return type mismatch: expected 'String', actual
+/// 'Double'.` With `f { 1 }` and `f { "s" }` it prints `1` and `2`.
+test "the one candidate that stays after the lambda is an error if the lambda doesn't fit it" {
+    let ran = lambda_call_run([annotated(50)], [])
+    // Both fail, and K2 then takes the one without the annotation.
+    let candidate = ran.result.candidates[0].candidate
+    assert symbols_of(ran.result.candidates) == [51] && ran.result.applicability == .Resolved
+    assert ran.result.candidates[0].diagnostics == [.ArgumentTypeMismatch(false), .CandidateChosenUsingOverloadResolutionByLambdaAnnotation]
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeInapplicableCandidateError { applicability: .Resolved, candidate }, candidate: .Some(candidate) })
+    assert ran.asked == ["> 50", "> 51", "facts 50", "facts 51", "specific 0,1", "specific 0,1 generics", "lambda 0,1", "specific 0,1", "specific 0,1 generics"]
+
+    // The lambda fits one: that is the call, and the other isn't chosen among.
+    let ran = lambda_call_run([annotated(50)], [0])
+    assert symbols_of(ran.result.candidates) == [50] && ran.result.candidates[0].diagnostics.is_empty()
+    assert ran.reference == .Some(.NamedReferenceWithCandidate)
+    let ran = lambda_call_run([annotated(50)], [1])
+    assert symbols_of(ran.result.candidates) == [51] && ran.result.candidates[0].diagnostics.is_empty()
+    assert ran.reference == .Some(.NamedReferenceWithCandidate)
+}
+
+/// ```kotlin
+/// import kotlin.experimental.ExperimentalTypeInference
+///
+/// @OptIn(ExperimentalTypeInference::class)
+/// @OverloadResolutionByLambdaReturnType
+/// @JvmName("fInt")
+/// fun f(block: () -> Int): Int = 1
+///
+/// @OptIn(ExperimentalTypeInference::class)
+/// @OverloadResolutionByLambdaReturnType
+/// fun f(block: () -> String): Int = 2
+///
+/// fun main() {
+///     println(f { 1.0 })
+/// }
+/// ```
+/// is refused: `[OVERLOAD_RESOLUTION_AMBIGUITY] Overload resolution ambiguity between
+/// candidates:` with both functions. The applicability of the call is still that of the
+/// search, and each candidate has the error of the lambda.
+///
+/// ```kotlin
+/// fun main() {
+///     println(listOf(1).sumOf { "x" })
+/// }
+/// ```
+/// is refused the same way: `[OVERLOAD_RESOLUTION_AMBIGUITY] Overload resolution ambiguity
+/// between candidates:` with `fun <T> Iterable<T>.sumOf(selector: (T) -> Int): Int` and
+/// `fun <T> Iterable<T>.sumOf(selector: (T) -> UInt): UInt`.
+test "candidates that the lambda doesn't fit are an ambiguity with the error of each one" {
+    let ran = lambda_call_run([annotated(50), annotated(51)], [])
+    let first = ran.result.candidates[0].candidate
+    let second = ran.result.candidates[1].candidate
+    assert first.symbol == sym(50) && second.symbol == sym(51) && ran.result.applicability == .Resolved
+    let errors: Vec<Option<ConeDiagnostic>> = [.Some(.ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: first }), .Some(.ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: second })]
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Resolved, candidates_with_errors: errors })
+
+    // from K2's code, not run: the analysis leaves the system of a candidate with a
+    // contradiction and reports nothing. The candidate keeps its applicability.
+    let world = World { declared: [at("s95 fun", 50), at("s95 fun", 51)], described: [describe(50, function([param("block")])), describe(51, function([param("block")]))] }
+    let contradiction = ChoiceSaid { question: .AnalyzeLambda([0, 1]), answer: .Analyzed(.Some([AnalyzedLambda { has_contradiction: true }, AnalyzedLambda { has_contradiction: true }])) }
+    let said: Vec<ChoiceSaid> = [choice_specific([0, 1], .None), choice_generic([0, 1], .None), contradiction]
+    let ran = function_call_run_with(world, [annotated(50), annotated(51)], said, [], place_in(small_file(), [], []), Call { name: "f", call_kind: .Function, arguments: [lambda()] }, CallSite {})
+    let errors: Vec<Option<ConeDiagnostic>> = [.Some(.ConeInapplicableCandidateError { applicability: .Resolved, candidate: first }), .Some(.ConeInapplicableCandidateError { applicability: .Resolved, candidate: second })]
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Resolved, candidates_with_errors: errors })
+    assert ran.result.candidates[0].has_contradiction && ran.result.candidates[0].diagnostics.is_empty()
+}
+
+/// A candidate of an outcome that no search made: the declaration of a symbol with the
+/// diagnostics of its checks.
+priv fn outcome_candidate(symbol: u32, move declaration: Declaration, diagnostics: Vec<ResolutionDiagnostic>) -> OutcomeCandidate {
+    let kept = Kept { candidate: Candidate { symbol: sym(symbol), explicit_receiver_kind: .NoExplicitReceiver } }
+    for diagnostic in diagnostics {
+        kept.add_diagnostic(diagnostic)
+    }
+    OutcomeCandidate { kept, declaration }
+}
+
+/// What an outcome alone gave, and what it asked.
+priv struct OutcomeRan {
+    reference: Option<NamedReference>
+    asked: Vec<str>
+}
+
+priv fn outcome_run(move of: OutcomeOf, said: Vec<OutcomeSaid>) -> OutcomeRan {
+    let outcome = Outcome.create_resolved_named_reference(of)
+    let asked: Vec<str> = []
+    while outcome.question() is .Some(question) {
+        asked.push(outcome_question_text(question))
+        outcome.answered(outcome_answer(World {}, said, question))
+    }
+    OutcomeRan { reference: outcome.reference(), asked }
+}
+
+/// The outcome of a name that is read and resolves to one candidate.
+priv fn read_of(move candidate: OutcomeCandidate) -> OutcomeOf {
+    let applicability = candidate.kept.applicability
+    OutcomeOf { info: call("x", .VariableAccess), place: place_in(small_file(), [], []), candidates: [candidate], applicability }
+}
+
+/// ```kotlin
+/// class A
+///
+/// val a = A
+/// ```
+/// is refused: `[NO_COMPANION_OBJECT] Classifier 'class A : Any' does not have a companion
+/// object, so it cannot be used as an expression.` The entry for a name that is read is
+/// part 2, so this is the outcome alone.
+test "a class without a companion that is read has its own error" {
+    let class = outcome_candidate(20, Declaration { kind: .Class, name: "A", is_regular_class_without_companion: true }, [.NoCompanionObject])
+    let candidate = class.kept.candidate
+    let ran = outcome_run(read_of(class), [])
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeNoCompanionObject(candidate), candidate: .Some(candidate) })
+    assert ran.asked.is_empty()
+}
+
+/// ```kotlin
+/// fun f() = 1
+///
+/// val a = f
+/// ```
+/// is refused: `[FUNCTION_CALL_EXPECTED] Function invocation 'f()' expected.` With `fun
+/// f(a: Int) = a` it is `[FUNCTION_CALL_EXPECTED] Function invocation 'f(...)' expected.`
+/// and `[NO_VALUE_FOR_PARAMETER] No value passed for parameter 'a'.` K2 has searched the
+/// name as a function then, which is part 2.
+test "a function that is read expects a call, with the error of the call" {
+    let function_of_none = outcome_candidate(50, function([]), [])
+    let candidate = function_of_none.kept.candidate
+    let ran = outcome_run(OutcomeOf { expected_call_kind: .Some(.Function), ..read_of(function_of_none) }, [])
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeFunctionCallExpectedError { has_value_parameters: false, original_diagnostic: [] }, candidate: .Some(candidate) })
+
+    let function_of_one = outcome_candidate(50, function([param("a")]), [.NoValueForParameter(0)])
+    let original: ConeDiagnostic = .ConeInapplicableCandidateError { applicability: .InapplicableArgumentsMappingError, candidate }
+    let ran = outcome_run(OutcomeOf { expected_call_kind: .Some(.Function), ..read_of(function_of_one) }, [])
+    assert ran.reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeFunctionCallExpectedError { has_value_parameters: true, original_diagnostic: [original] }, candidate: .Some(candidate) })
+}
+
+/// ```kotlin
+/// interface I
+///
+/// class A : I()
+/// ```
+/// is refused: `[NO_CONSTRUCTOR] This type does not have a constructor.` The entry for a
+/// delegating constructor call is part 2.
+test "a super constructor call for an interface or an expect class has no constructor" {
+    let nothing = OutcomeOf { info: call("<init>", .DelegatingConstructorCall), place: place_in(small_file(), [], []), candidates: [], applicability: .Hidden }
+    let ran = outcome_run(OutcomeOf { site: CallSite { super_type_is_interface: true, super_type_is_expect: true }, ..nothing.clone() }, [])
+    assert ran.reference == error_without_candidate(.ConeNoConstructorError)
+    // from K2's code, not run: it needs a module with `expect` classes.
+    let ran = outcome_run(OutcomeOf { site: CallSite { super_type_is_expect: true }, ..nothing.clone() }, [])
+    assert ran.reference == error_without_candidate(.ConeNoImplicitDefaultConstructorOnExpectClass)
+    // The literal comes first.
+    let ran = outcome_run(OutcomeOf { info: call("invoke", .Function), site: CallSite { explicit_receiver_is_literal: true, super_type_is_interface: true }, ..nothing }, [])
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: true, type_of: .None })
+}
+
+/// ```kotlin
+/// val x: Int = 1
+///     get() = field + 1
+///
+/// fun main() {
+///     println(x)
+/// }
+/// ```
+/// prints `2`.
+///
+/// ```kotlin
+/// class A {
+///     val x: List<Int>
+///         field = mutableListOf<Int>()
+///
+///     fun add() {
+///         x.add(1)
+///     }
+/// }
+///
+/// fun main() {
+///     val a = A()
+///     a.add()
+///     println(a.x)
+/// }
+/// ```
+/// prints `[1]`. With `class A<T>`, `val items: List<T>`, `field = mutableListOf<T>()` and
+/// `fun add(a: A<String>) { a.items.add("x") }` it prints `[x]`: the substitution override
+/// in `A<String>` has the field too.
+test "a backing field and a property with an explicit one have references of their own" {
+    let ran = outcome_run(read_of(outcome_candidate(5, Declaration { kind: .BackingField, name: "field" }, [])), [])
+    assert ran.reference == .Some(.BackingFieldReference)
+    let with_field = Declaration { kind: .Property, name: "x", has_explicit_backing_field: true, has_dispatch_receiver_type: true }
+    let ran = outcome_run(read_of(outcome_candidate(5, with_field.clone(), [])), [])
+    assert ran.reference == .Some(.PropertyWithExplicitBackingFieldResolvedNamedReference)
+    assert ran.asked.is_empty()
+    // from K2's code, not run: only a name that is read is an access to the field.
+    let reference = OutcomeOf { info: call("x", .CallableReference), create_resolved_reference_without_candidate_for_local_variables: false, ..read_of(outcome_candidate(5, with_field, [])) }
+    assert outcome_run(reference, []).reference == .Some(.NamedReferenceWithCandidate)
+}
+
+/// ```kotlin
+/// fun main() {
+///     val x = 1
+///     println(x)
+/// }
+/// ```
+/// prints `1`.
+///
+/// ```kotlin
+/// val <T> T.self: T
+///     get() = this
+///
+/// fun main() {
+///     println("s".self)
+/// }
+/// ```
+/// prints `s`. Both programs only show that the names resolve: no program of Kotlin prints
+/// which reference K2 made.
+test "a variable without type parameters is resolved without its candidate" {
+    let local_variable = Declaration { kind: .LocalProperty, name: "x" }
+    let ran = outcome_run(read_of(outcome_candidate(5, local_variable.clone(), [])), [])
+    assert ran.reference == .Some(.ResolvedNamedReference)
+    assert ran.asked == ["outer cs 5"]
+
+    let generic = Declaration { kind: .Property, name: "self", type_parameters: 1, has_receiver_parameter: true }
+    let ran = outcome_run(read_of(outcome_candidate(5, generic, [])), [])
+    assert ran.reference == .Some(.NamedReferenceWithCandidate)
+    assert ran.asked.is_empty()
+
+    // from K2's code, not run: each other condition keeps the candidate too.
+    let outer = OutcomeSaid { question: .UsedOuterCs(Candidate { symbol: sym(5), explicit_receiver_kind: .NoExplicitReceiver }), answer: .Holds(true) }
+    assert outcome_run(read_of(outcome_candidate(5, local_variable.clone(), [])), [outer]).reference == .Some(.NamedReferenceWithCandidate)
+    let of_reference = OutcomeOf { create_resolved_reference_without_candidate_for_local_variables: false, ..read_of(outcome_candidate(5, local_variable.clone(), [])) }
+    assert outcome_run(of_reference, []).reference == .Some(.NamedReferenceWithCandidate)
+    let on_integer = OutcomeOf { site: CallSite { explicit_receiver_type_is_integer_literal: true }, ..read_of(outcome_candidate(5, local_variable.clone(), [])) }
+    assert outcome_run(on_integer, []).reference == .Some(.NamedReferenceWithCandidate)
+    let overrides_other = outcome_candidate(5, local_variable, [.ResolutionResultOverridesOtherToPreserveCompatibility])
+    assert outcome_run(read_of(overrides_other), []).reference == .Some(.NamedReferenceWithCandidate)
+    assert outcome_run(read_of(outcome_candidate(5, function([]), [])), []).reference == .Some(.NamedReferenceWithCandidate)
+}
+
+// from K2's code, not run
+test "several expected candidates are no function on a receiver, and unresolved without one" {
+    let expected: Vec<OutcomeCandidate> = [outcome_candidate(5, Declaration { kind: .Property, name: "x" }, []), outcome_candidate(6, Declaration { kind: .Property, name: "x" }, [])]
+    let nothing = OutcomeOf { info: call("x", .Function), place: place_in(small_file(), [], []), candidates: [], applicability: .Hidden, expected_call_kind: .Some(.VariableAccess), expected_candidates: expected }
+    let ran = outcome_run(OutcomeOf { explicit_receiver: .Expression(.None), ..nothing.clone() }, [])
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: false, type_of: .None })
+    let ran = outcome_run(nothing.clone(), [])
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+
+    // One that is no callable has no type of its own: the type is that of the receiver.
+    let alias: Vec<OutcomeCandidate> = [outcome_candidate(7, Declaration { kind: .TypeAlias, name: "x" }, [])]
+    let ran = outcome_run(OutcomeOf { explicit_receiver: .Expression(.None), expected_candidates: alias, ..nothing.clone() }, [])
+    assert ran.reference == error_without_candidate(.ConeFunctionExpectedError { expression_is_explicit_receiver: false, type_of: .None })
+    assert ran.asked == ["expanded 7"]
+
+    // An unresolved name has no candidate, also where the call has one of its own.
+    let ran = outcome_run(OutcomeOf { candidates: [outcome_candidate(50, function([]), [])], applicability: .Resolved, expected_candidates: [], ..nothing }, [])
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+}
+
+// from K2's code, not run
+test "a candidate of an ambiguity has the error of its own applicability, a single one that of the result" {
+    let hidden = outcome_candidate(50, function([]), [.HiddenCandidate])
+    let unfit = outcome_candidate(51, function([]), [.InapplicableCandidate])
+    let first = hidden.kept.candidate
+    let second = unfit.kept.candidate
+    let two = OutcomeOf { info: call("f", .Function), place: place_in(small_file(), [], []), candidates: [hidden.clone(), unfit], applicability: .Inapplicable }
+    let errors: Vec<Option<ConeDiagnostic>> = [.Some(.ConeHiddenCandidateError(first)), .Some(.ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: second })]
+    assert outcome_run(two, []).reference == error_without_candidate(.ConeAmbiguityError { applicability: .Inapplicable, candidates_with_errors: errors })
+
+    let one = OutcomeOf { info: call("f", .Function), place: place_in(small_file(), [], []), candidates: [hidden], applicability: .Inapplicable }
+    assert outcome_run(one, []).reference == .Some(.ErrorReferenceWithCandidate { diagnostic: .ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: first }, candidate: .Some(first) })
+}

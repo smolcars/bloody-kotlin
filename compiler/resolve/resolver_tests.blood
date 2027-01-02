@@ -21,6 +21,18 @@ priv struct Searched {
     best: Vec<u32>
     candidates: Vec<Kept>
     applicability: CandidateApplicability
+    /// The checks that the caller ran, for all candidates.
+    stages: Vec<ResolutionStage>
+    /// The questions for classes and constructors, which `levels` leaves out.
+    classes: Vec<str>
+    /// The text of the group of the best candidates.
+    best_group: str
+    /// The symbols that a `Question.OverriddenFunctions` was about.
+    overridden_asked: Vec<u32>
+    /// Each `Question.ContextArgument`, as `candidate.parameter: value`, and each
+    /// `Question.ReceiverShadowedByContextParameter`, as `candidate dispatch: value` or
+    /// `candidate extension: value`.
+    context_asked: Vec<str>
 }
 
 priv fn group_of(resolver: TowerResolver) -> TowerGroup {
@@ -30,21 +42,53 @@ priv fn group_of(resolver: TowerResolver) -> TowerGroup {
     TowerGroup.last()
 }
 
+/// The `filter_text` of the level that asks.
+priv fn filter_of(resolver: TowerResolver) -> str {
+    if resolver.handler is .Some(handler) {
+        return filter_text(handler.level)
+    }
+    ""
+}
+
 priv fn search(world: World, move place: Place, move call: Call, features: Features) -> Searched {
     let resolver = TowerResolver.run_resolver(place, call, features)
     let levels: Vec<Level> = []
+    let stages: Vec<ResolutionStage> = []
+    let classes: Vec<str> = []
+    let overridden_asked: Vec<u32> = []
+    let context_asked: Vec<str> = []
     while resolver.question() is .Some(question) {
-        if question is .Candidate(candidate) {
+        if question is .Declaration(candidate) {
             let last = levels.len() - 1
             levels[last].asked.push(" > ${candidate.symbol.raw}")
-            resolver.judged(applicability_of(world, candidate.symbol))
-        } else {
-            levels.push(Level { group: group_of(resolver), asked: question_text(question) })
+        }
+        if question is .OverriddenFunctions(candidate) {
+            overridden_asked.push(candidate.symbol.raw)
+        }
+        if is_constructor_part(question) {
+            classes.push(key_of(question))
+        }
+        if question is .ContextArgument { candidate, context_parameter, value } {
+            context_asked.push("${candidate.symbol.raw}.$context_parameter: ${value.raw}")
+        }
+        if question is .ReceiverShadowedByContextParameter { candidate, is_dispatch_receiver, context_parameter } {
+            let receiver = if is_dispatch_receiver { "dispatch" } else { "extension" }
+            context_asked.push("${candidate.symbol.raw} $receiver: ${context_parameter.raw}")
+        }
+        if !answered(mut resolver, world, question, mut stages) {
+            levels.push(Level { group: group_of(resolver), asked: question_text(question, filter_of(resolver)) })
             resolver.found(answer_to(world, question))
         }
     }
+    if world.fully {
+        resolver.fully_process_candidates()
+        while resolver.question() is .Some(question) {
+            assert !resolver.stops_on_first_error()
+            assert answered(mut resolver, world, question, mut stages)
+        }
+    }
     let candidates = resolver.best_candidates()
-    Searched { levels, best: [kept.candidate.symbol.raw for kept in candidates], candidates, applicability: resolver.current_applicability() }
+    Searched { levels, best: [kept.candidate.symbol.raw for kept in candidates], candidates, applicability: resolver.current_applicability(), stages, classes, best_group: resolver.best_group().text(), overridden_asked, context_asked }
 }
 
 /// Where the levels of a search differ from the expected ones. Nothing if they don't.
@@ -135,6 +179,16 @@ test "a call without a receiver asks the local scopes from the innermost, then t
     ]) == ""
     assert found.best.is_empty()
     assert found.applicability == .Hidden
+    assert found.best_group == "TowerGroup(debugKinds=[Last], invokeResolvePriority=NONE)"
+}
+
+// from K2's code, not run
+test "the group of the best candidates is the one of the level that had them" {
+    let found = search(World { declared: [at("s95 fun", 50)] }, place_in(small_file(), [], [local(1)]), call("f", .Function), Features {})
+    assert found.best == [50]
+    assert found.best_group == "TowerGroup(debugKinds=[ImplicitOrNonLocal(1)], invokeResolvePriority=NONE)"
+    let local_one = search(World { declared: [at("s1 fun", 10), at("s95 fun", 50)] }, place_in(small_file(), [], [local(1)]), call("f", .Function), Features {})
+    assert local_one.best_group == "TowerGroup(debugKinds=[Local(0)], invokeResolvePriority=NONE)"
 }
 
 /// ```kotlin
@@ -154,7 +208,7 @@ test "the search stops at the innermost local scope that has a function that fit
     let world = World { declared: [at("s1 fun", 10), at("s2 fun", 11), at("s95 fun", 12)] }
     let inner = search(world, place_in(small_file(), [], [local(1), local(2)]), call("f", .Function), Features {})
     assert difference(inner.levels, [lv(root().local(0), "s2 fun/nested > 11")]) == ""
-    assert inner.candidates == [Kept { candidate: Candidate { symbol: sym(11), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(2)) }, applicability: .Resolved }]
+    assert inner.candidates == [Kept { candidate: Candidate { symbol: sym(11), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(2)) }, applicability: .Resolved, argument_mapping_initialized: true }]
     let outer = search(world, place_in(small_file(), [], [local(1)]), call("f", .Function), Features {})
     assert difference(outer.levels, [lv(root().local(0), "s1 fun/nested > 10")]) == ""
     assert outer.best == [10]
@@ -333,7 +387,7 @@ test "a member extension of an outer receiver that fits ends the search at its l
     let found = search(crowded(.Inapplicable, [judge(31, .Resolved)]), two_receivers(), call("f", .Function), Features {})
     assert found.levels.len() == 5
     assert found.levels[4].asked == "this1 fun/inner > 31"
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(31), explicit_receiver_kind: .NoExplicitReceiver, dispatch_receiver: .Some(this(1)), given_extension_receiver: .Some(this(2)) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(31), explicit_receiver_kind: .NoExplicitReceiver, dispatch_receiver: .Some(this(1)), given_extension_receiver: .Some(this(2)) }, applicability: .Resolved, argument_mapping_initialized: true, chosen_extension_receiver: .Some(this(2)) }]
 }
 
 /// ```kotlin
@@ -357,7 +411,7 @@ test "a member extension of an outer receiver that fits ends the search at its l
 test "an extension of the inner receiver comes before a member of an outer one" {
     let world = World { declared: [at("this1 fun", 30), ext("s95 fun", 51)] }
     let found = search(world, two_receivers(), call("f", .Function), Features {})
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(51), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), given_extension_receiver: .Some(this(2)) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(51), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), given_extension_receiver: .Some(this(2)) }, applicability: .Resolved, argument_mapping_initialized: true, chosen_extension_receiver: .Some(this(2)) }]
     assert found.levels[found.levels.len() - 1].group.equals(root().implicit(0).non_local(3))
 }
 
@@ -421,7 +475,7 @@ test "an object of the package is found after the package had no property for a 
         lv(root().non_local(2), "s95 val"),
         lv(root().non_local(2), "s95 class > 11"),
     ]) == ""
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(11), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), objects_by_name: true }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(11), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), objects_by_name: true }, applicability: .Resolved, argument_mapping_initialized: true }]
 }
 
 /// A member function of class 7: the companion is receiver 1, the static scope of the
@@ -466,7 +520,7 @@ test "in a class a member comes before one of the companion, and that before the
         lv(root().implicit(0).non_local(5), "s95 fun/both on this2"),
         lv(root().implicit(3).member(), "this1 fun/inner > 30"),
     ]) == ""
-    assert companion.candidates == [Kept { candidate: Candidate { symbol: sym(30), explicit_receiver_kind: .NoExplicitReceiver, dispatch_receiver: .Some(this(1)) }, applicability: .Resolved }]
+    assert companion.candidates == [Kept { candidate: Candidate { symbol: sym(30), explicit_receiver_kind: .NoExplicitReceiver, dispatch_receiver: .Some(this(1)) }, applicability: .Resolved, argument_mapping_initialized: true }]
     let g = World { declared: [at("this2 fun", 20), at("this1 fun", 30), at("s95 fun", 50)] }
     let member = search(g, in_class(), call("g", .Function), Features {})
     assert difference(member.levels, [lv(root().local(0), "s1 fun/nested"), lv(root().implicit(0).member(), "this2 fun/inner > 20")]) == ""
@@ -527,14 +581,14 @@ test "the constructor of a nested class comes from the static scope, before the 
         lv(root().implicit(0).non_local(5), "s95 fun/both on this2"),
         lv(root().non_local(2), "s20 fun/nested > 60"),
     ]) == ""
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(60), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(20)) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(60), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(20)) }, applicability: .Resolved, argument_mapping_initialized: true }]
 }
 
 // from K2's code, not run
 test "a static function of the class gets the class as its dispatch receiver" {
     let world = World { declared: [Declared { at: "s20 fun", found: Found { id: sym(61), is_static: true } }] }
     let found = search(world, in_class(), call("f", .Function), Features {})
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(61), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(20)), dispatch_receiver: .Some(.Class(sym(7))) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(61), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(20)), dispatch_receiver: .Some(.Class(sym(7))) }, applicability: .Resolved, argument_mapping_initialized: true }]
 }
 
 /// The place of `x.f()`: a file, the implicit receiver 1 and a local scope.
@@ -642,7 +696,7 @@ test "an extension that hides members is looked for in the file before the membe
         lv(root().top_prioritized(4), "s92 fun/both on x"),
         lv(root().top_prioritized(5), "s91 fun/both on x > 12"),
     ]) == ""
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(12), explicit_receiver_kind: .ExtensionReceiver, scope: .Some(scope_id(91)), given_extension_receiver: .Some(.Explicit) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(12), explicit_receiver_kind: .ExtensionReceiver, scope: .Some(scope_id(91)), given_extension_receiver: .Some(.Explicit) }, applicability: .Resolved, argument_mapping_initialized: true, chosen_extension_receiver: .Some(.Explicit) }]
 }
 
 // from K2's code, not run
@@ -778,7 +832,7 @@ test "a qualifier that can be a value is then searched like an expression" {
 test "a static function of a class that is the qualifier gets it as its dispatch receiver" {
     let world = World { declared: [Declared { at: "s30 fun", found: Found { id: sym(13), is_static: true } }] }
     let of_class = search(world, place_in(small_file(), [], []), on_qualifier("f", .Function, class_qualifier()), Features {})
-    assert of_class.candidates == [Kept { candidate: Candidate { symbol: sym(13), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(30)), dispatch_receiver: .Some(.Explicit) }, applicability: .Resolved }]
+    assert of_class.candidates == [Kept { candidate: Candidate { symbol: sym(13), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(30)), dispatch_receiver: .Some(.Explicit) }, applicability: .Resolved, argument_mapping_initialized: true }]
     let package = Qualifier { kind: .Package, ..class_qualifier() }
     let of_package = search(world, place_in(small_file(), [], []), on_qualifier("f", .Function, package), Features {})
     assert of_package.candidates[0].candidate.dispatch_receiver == .None
@@ -855,7 +909,7 @@ test "a reference on a type looks at the members of the type, then at the qualif
 test "a reference on a type finds a member of the type before one of the companion" {
     let lhs = Qualifier { callable_scope: .None, classifier_scope: .None, lhs_as_type: true, is_value: true, ..class_qualifier() }
     let member = search(World { declared: [at("lhs fun", 10), at("x fun", 20)] }, place_in(small_file(), [], []), on_qualifier("f", .CallableReference, lhs), Features {})
-    assert member.candidates == [Kept { candidate: Candidate { symbol: sym(10), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.LhsType) }, applicability: .Resolved }]
+    assert member.candidates == [Kept { candidate: Candidate { symbol: sym(10), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.LhsType) }, applicability: .Resolved, argument_mapping_initialized: true }]
 }
 
 /// ```kotlin
@@ -879,7 +933,7 @@ test "super only gives the members of the supertype" {
     let super_call = Call { name: "f", call_kind: .Function, explicit_receiver: .Super }
     let member = search(World { declared: [at("x fun", 10), ext("s95 fun", 51)] }, with_receiver(), super_call, Features {})
     assert difference(member.levels, [lv(root().member(), "x fun/inner > 10")]) == ""
-    assert member.candidates == [Kept { candidate: Candidate { symbol: sym(10), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.Explicit) }, applicability: .Resolved }]
+    assert member.candidates == [Kept { candidate: Candidate { symbol: sym(10), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.Explicit) }, applicability: .Resolved, argument_mapping_initialized: true }]
     let extension = Call { name: "g", call_kind: .Function, explicit_receiver: .Super }
     let none = search(World { declared: [ext("s95 fun", 51)] }, with_receiver(), extension, Features {})
     assert difference(none.levels, [lv(root().member(), "x fun/inner")]) == ""
@@ -908,7 +962,7 @@ test "with companion extensions the class of a static scope is tried as their re
         lv(root().implicit(0).non_local(3), "s95 fun/both on this2 > 51"),
         lv(root().non_local(1).non_local(3), "s95 fun/both on C7 > 60"),
     ]) == ""
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(60), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), given_extension_receiver: .Some(.Class(sym(7))) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(60), explicit_receiver_kind: .NoExplicitReceiver, scope: .Some(scope_id(95)), given_extension_receiver: .Some(.Class(sym(7))) }, applicability: .Resolved, argument_mapping_initialized: true, chosen_extension_receiver: .Some(.Class(sym(7))) }]
     // Kotlin 2.5.0 has the feature off.
     let off = search(world, in_class_without_companion(), call("f", .Function), Features {})
     assert difference(off.levels, [
@@ -964,7 +1018,7 @@ test "with companion extensions a class that is the qualifier is tried as their 
         lv(TowerGroup.qualifier_or_classifier().non_local(0), "s96 fun/both on x"),
         lv(TowerGroup.qualifier_or_classifier().non_local(1), "s95 fun/both on x > 60"),
     ]) == ""
-    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(60), explicit_receiver_kind: .ExtensionReceiver, scope: .Some(scope_id(95)), given_extension_receiver: .Some(.Explicit) }, applicability: .Resolved }]
+    assert found.candidates == [Kept { candidate: Candidate { symbol: sym(60), explicit_receiver_kind: .ExtensionReceiver, scope: .Some(scope_id(95)), given_extension_receiver: .Some(.Explicit) }, applicability: .Resolved, argument_mapping_initialized: true, chosen_extension_receiver: .Some(.Explicit) }]
     let object = Qualifier { kind: .Object, ..class_qualifier() }
     assert search(world, place_in(small_file(), [], []), on_qualifier("f", .Function, object), on).levels.len() == 2
     assert search(world, place_in(small_file(), [], []), on_qualifier("f", .Function, class_qualifier()), Features {}).levels.len() == 2
@@ -978,14 +1032,15 @@ priv fn two_tasks(world: World) -> Vec<str> {
     resolver.manager.enqueue_resolver_task(1)
     resolver.run_tasks()
     let asked: Vec<str> = []
+    let stages: Vec<ResolutionStage> = []
     while resolver.question() is .Some(question) {
-        if question is .Candidate(candidate) {
+        if question is .Declaration(candidate) {
             let last = asked.len() - 1
             asked[last].push(" > ${candidate.symbol.raw}")
-            resolver.judged(applicability_of(world, candidate.symbol))
-        } else {
+        }
+        if !answered(mut resolver, world, question, mut stages) {
             let task = resolver.running ?? 9
-            asked.push("$task: ${question_text(question)}")
+            asked.push("$task: ${question_text(question, filter_of(resolver))}")
             resolver.found(answer_to(world, question))
         }
     }

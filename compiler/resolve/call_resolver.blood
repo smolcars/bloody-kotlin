@@ -17,7 +17,10 @@ pub struct ResolutionResult {
     /// that K2's analysis of the lambda for `@OverloadResolutionByLambdaReturnType` did to
     /// it: K2's outcome reads `isSuccessful` and `applicability` of a candidate after it.
     pub candidates: Vec<Kept>
-    /// shortcut: always empty, K2 forwards a diagnostic only from its search for `invoke`, fill it with that search (step 5 of #1374)
+    /// A snapshot of the search's result collector (FirCallResolver.kt:353): the
+    /// diagnostics of the call that belong to no candidate. K2 has only
+    /// `ImplicitPropertyTypeMakesBehaviorOrderDependant` there, from its search for a
+    /// value that is called.
     pub forwarded_diagnostics: Vec<ResolutionDiagnostic> = []
     pub met_inapplicable_candidate: bool
 }
@@ -50,10 +53,14 @@ pub enum CallQuestion {
     /// checks, for every best candidate as soon as there are two, in the order of
     /// `best_candidates`. K2 reads it of fewer: only of those that stay once it has
     /// grouped them by their applicability and taken the candidates of one symbol as
-    /// one (FirCallResolver.kt:366, 377-386).
-    /// shortcut: a question of its own for every best candidate, drop it when `Declaration` has the facts of `ChoiceFacts` (#1374)
+    /// one (FirCallResolver.kt:366, 377-386). Then it is asked for the values that are
+    /// called which those candidates name, as soon as they name two: `candidate` is
+    /// that of the value, and the order is that in which the best candidates name them.
+    /// shortcut: a question of its own for every best candidate and every such value, drop it when the entry reads the facts that `Declaration` has for the choice (#1374)
     ChoiceFacts { candidate: Candidate }
     /// A question of the choice. It names a candidate by its index in `best_candidates`.
+    /// A larger number is a value that is called: the number of best candidates plus the
+    /// number that `invoke_receiver` of the entry takes.
     Choice { question: ChoiceQuestion }
     /// A question of the outcome. A `CallResolver` doesn't ask it.
     Outcome { question: OutcomeQuestion }
@@ -63,7 +70,9 @@ pub enum CallQuestion {
 
 /// The answer to a `CallQuestion`.
 pub enum CallAnswer {
-    /// To a `Question.Scope` or a `Question.Members`.
+    /// To a `Question.Scope` or a `Question.Members`. Also to a
+    /// `Question.DelegatingConstructors`, which only the search for a delegating
+    /// constructor call asks: no entry starts that one yet.
     Found { found: Vec<Found> }
     /// To a `Question.Declaration`.
     Declared { declaration: Declaration }
@@ -74,7 +83,11 @@ pub enum CallAnswer {
     /// To a `Question.Stage`.
     Checked { answer: StageAnswer }
     /// To a `Question.ContextArgument` or a `Question.ReceiverShadowedByContextParameter`.
+    /// Also to a `Question.OuterTypeReceiver` of the same search as `DelegatingConstructors`.
     Compatible { is_compatible: bool }
+    /// To a `Question.InvokeReceiver`. `invoke_receiver` of the entry gives the candidate
+    /// of the value that the question names.
+    Described { receiver: InvokeReceiver }
     ChoiceFacts { facts: ChoiceFacts }
     Choice { answer: ChoiceAnswer }
     Outcome { answer: OutcomeAnswer }
@@ -94,7 +107,8 @@ pub struct CallResolver {
     declarations: Vec<SymbolFir> = []
     /// K2's `reduceCandidates` has begun: the search is over.
     is_reducing: bool = false
-    /// The answers to `CallQuestion.ChoiceFacts` so far, in the order of the best candidates.
+    /// The answers to `CallQuestion.ChoiceFacts` so far: for the best candidates in their
+    /// order, and then for the values of `common_invoke_receivers` in theirs.
     facts: Vec<ChoiceFacts> = []
     choice: Option<Choice> = .None
     open: Option<CallQuestion> = .None
@@ -130,24 +144,30 @@ pub fn CallResolver.question(r: CallResolver) -> Option<CallQuestion> {
     r.open.clone()
 }
 
-/// Answers the question of `question`.
-pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
-    let .Some(question) = std.mem.take(mut r.open) else {
-        return
-    }
-    assert match question {
+/// K2 reads each answer directly. The pull protocol checks its kind first.
+fn CallQuestion.accepts_search_or_choice_answer(question: CallQuestion, answer: CallAnswer) -> bool {
+    match question {
         .Search(asked) => match asked {
-            .Scope { .. } | .Members { .. } => answer is .Found(_)
+            .Scope { .. } | .Members { .. } | .DelegatingConstructors => answer is .Found(_)
             .Declaration(_) => answer is .Declared(_)
             .OverriddenFunctions(_) => answer is .Overridden(_)
             .Visible { .. } => answer is .Visible(_)
             .Stage { .. } => answer is .Checked(_)
-            .ContextArgument { .. } | .ReceiverShadowedByContextParameter { .. } => answer is .Compatible(_)
+            .ContextArgument { .. } | .ReceiverShadowedByContextParameter { .. } | .OuterTypeReceiver(_) => answer is .Compatible(_)
+            .InvokeReceiver { .. } => answer is .Described(_)
         }
         .ChoiceFacts(_) => answer is .ChoiceFacts(_)
         .Choice(_) => answer is .Choice(_)
         .Outcome(_) | .Qualifier(_) => false
     }
+}
+
+/// Answers the question of `question`.
+pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
+    let .Some(question) = std.mem.take(mut r.open) else {
+        return
+    }
+    assert question.accepts_search_or_choice_answer(answer)
     match answer {
         .Found(found) => r.resolver.found(found)
         .Declared(declaration) => {
@@ -160,6 +180,7 @@ pub fn CallResolver.answered(mut r: CallResolver, move answer: CallAnswer) {
         .Visible(is_visible) => r.resolver.visible(is_visible)
         .Checked(of_stage) => r.resolver.checked(of_stage)
         .Compatible(is_compatible) => r.resolver.compatible(is_compatible)
+        .Described(receiver) => r.resolver.described(receiver)
         .ChoiceFacts(facts) => r.facts.push(facts)
         .Choice(of_choice) => {
             if std.mem.take(mut r.choice) is .Some(choice) {
@@ -188,6 +209,20 @@ pub fn CallResolver.best_candidates(r: CallResolver) -> Vec<Kept> {
     r.resolver.best_candidates()
 }
 
+/// K2's `CallInfo` that a candidate or a question of the search names by a number:
+/// `TowerResolver.call_info`. 0 is the call of the caller. Another one is a call that the
+/// search made for a value that is called: the name read as a value, or the call of
+/// `invoke` on a value that it found.
+pub fn CallResolver.call_info(r: CallResolver, index: u64) -> Call {
+    r.resolver.call_info(index)
+}
+
+/// K2's candidate of a value that is called, by the number that a
+/// `Question.InvokeReceiver` and `Call.invoke_receiver` have: `TowerResolver.invoke_receiver`.
+pub fn CallResolver.invoke_receiver(r: CallResolver, value: u64) -> Kept {
+    r.resolver.invoke_receiver(value)
+}
+
 /// K2's `ResolutionResult`. It has no candidates while a question is open.
 pub fn CallResolver.result(r: CallResolver) -> ResolutionResult {
     let reduced = if r.choice is .Some(choice) { choice.result() } else { ChoiceResult {} }
@@ -196,7 +231,7 @@ pub fn CallResolver.result(r: CallResolver) -> ResolutionResult {
         // K2's FirOverloadByLambdaReturnTypeResolver adds it to the one candidate that stays.
         candidates[0].add_diagnostic(.CandidateChosenUsingOverloadResolutionByLambdaAnnotation)
     }
-    ResolutionResult { info: r.resolver.call.clone(), applicability: reduced.applicability, candidates, met_inapplicable_candidate: r.resolver.collector.met_inapplicable_candidate }
+    ResolutionResult { info: r.resolver.call_info(0), applicability: reduced.applicability, candidates, forwarded_diagnostics: r.resolver.forwarded_diagnostics(), met_inapplicable_candidate: r.resolver.collector.met_inapplicable_candidate }
 }
 
 /// Goes on up to the next question or the end of the call.
@@ -219,9 +254,16 @@ priv fn CallResolver.run(mut r: CallResolver) {
             r.open = .Some(.ChoiceFacts(r.resolver.collector.candidates[r.facts.len()].candidate))
             return
         }
-        // shortcut: no candidates for the receivers of `invoke`, pass them when the search for `invoke` makes them (step 5 of #1374)
+        // Nor does it read anything of a single value that is called
+        // (overloads/ConeOverloadConflictResolver.kt:91, :188-189).
+        let values = r.common_invoke_receivers()
+        if values.len() > 1 && r.facts.len() < best_candidates + values.len() {
+            r.open = .Some(.ChoiceFacts(r.resolver.invoke_receiver(values[r.facts.len() - best_candidates]).candidate))
+            return
+        }
         // K2's conflict resolver reads of the call site that it is a callable reference.
-        r.choice = .Some(if r.resolver.call.call_kind == .CallableReference { Choice.reduce_candidates(r.choice_candidates(), [], r.resolver.current_applicability(), true) } else { Choice.collect_candidates(r.choice_candidates(), [], r.resolver.current_applicability()) })
+        // The search for one looks for no value that is called.
+        r.choice = .Some(if r.resolver.call_info(0).call_kind == .CallableReference { Choice.reduce_candidates(r.choice_candidates(), [], r.resolver.current_applicability(), true) } else { Choice.collect_candidates(r.choice_candidates(), r.invoke_receiver_candidates(), r.resolver.current_applicability()) })
     }
     if r.choice is .Some(choice) && choice.question() is .Some(question) {
         r.open = .Some(.Choice(question))
@@ -235,6 +277,48 @@ priv fn CallResolver.choice_candidates(r: CallResolver) -> Vec<ChoiceCandidate> 
         let kept = r.resolver.collector.candidates[index].clone()
         // A single candidate has no facts, and nothing reads them.
         let facts = if index < r.facts.len() { r.facts[index].clone() } else { ChoiceFacts { containing_class_lookup_tag: .None } }
+        // K2's `callInfo.candidateForCommonInvokeReceiver` of an `invoke` on a value.
+        let candidate_for_common_invoke_receiver = r.resolver.call_info(kept.candidate.call_info).candidate_for_common_invoke_receiver
+        candidates.push(ChoiceCandidate { declaration: r.fir(kept.candidate), kept, facts, candidate_for_common_invoke_receiver })
+    }
+    candidates
+}
+
+/// The values that are called which the best candidates name as K2's
+/// `callInfo.candidateForCommonInvokeReceiver`, each once, in the order of those
+/// candidates: K2's choice compares them (overloads/ConeOverloadConflictResolver.kt:182-193).
+priv fn CallResolver.common_invoke_receivers(r: CallResolver) -> Vec<u64> {
+    let values: Vec<u64> = []
+    for kept in r.resolver.collector.candidates {
+        if r.resolver.call_info(kept.candidate.call_info).candidate_for_common_invoke_receiver is .Some(value) && !values.contains(value) {
+            values.push(value)
+        }
+    }
+    values
+}
+
+/// K2's candidates of those values, as the choice reads them. The choice names a value
+/// by its number of the search, so every value up to the last one of them is here.
+priv fn CallResolver.invoke_receiver_candidates(r: CallResolver) -> Vec<ChoiceCandidate> {
+    let values = r.common_invoke_receivers()
+    let best_candidates = r.resolver.collector.candidates.len()
+    let count = 0
+    for value in values {
+        if value >= count {
+            count = value + 1
+        }
+    }
+    let candidates: Vec<ChoiceCandidate> = []
+    for value in 0..count {
+        let kept = r.resolver.invoke_receiver(value)
+        // A single value has no facts, and neither has one that no best candidate
+        // names: nothing reads them.
+        let facts = ChoiceFacts { containing_class_lookup_tag: .None }
+        for index in 0..values.len() {
+            if values[index] == value && best_candidates + index < r.facts.len() {
+                facts = r.facts[best_candidates + index].clone()
+            }
+        }
         candidates.push(ChoiceCandidate { declaration: r.fir(kept.candidate), kept, facts })
     }
     candidates
@@ -254,14 +338,23 @@ priv fn CallResolver.fir(r: CallResolver, candidate: Candidate) -> Declaration {
 
 /// The candidates of `result` as the outcome reads them.
 priv fn CallResolver.outcome_candidates(r: CallResolver) -> Vec<OutcomeCandidate> {
-    [OutcomeCandidate { declaration: r.fir(kept.candidate), kept: kept.clone() } for kept in r.result().candidates]
+    [OutcomeCandidate { declaration: r.fir(kept.candidate), call_info: r.implicit_invoke_call(kept.candidate), kept: kept.clone() } for kept in r.result().candidates]
+}
+
+/// K2's `candidate.callInfo` of a candidate of `result` where it isn't the `info` of the
+/// result (FirCallResolver.kt:135): the call of `invoke` on a value that is called.
+priv fn CallResolver.implicit_invoke_call(r: CallResolver, candidate: Candidate) -> Option<Call> {
+    if candidate.call_info == 0 { .None } else { .Some(r.resolver.call_info(candidate.call_info)) }
 }
 
 /// What K2's `isFromCompanionObjectTypeScope` reads of an explicit receiver that is a
 /// `FirResolvedQualifier` behind a smart cast (candidate/CandidateFactory.kt:256-261):
 /// the companion of the class of the qualifier, and the class of the type after the cast.
 /// The search takes such a receiver as an expression, so the caller of a function call or
-/// of a callable reference says it.
+/// of a callable reference says it. A class that is written with type arguments counts
+/// too, as `X<Int>` after `X as I`, unless it is named through a type alias: K2 gives it
+/// the type of the companion (ResolveUtils.kt:443-458), also where `Qualifier.is_value`
+/// would be false for it.
 @derive(Copy, Eq)
 pub enum CompanionBehindSmartCast {
     /// The explicit receiver is no class with a companion as a value behind a smart cast.
@@ -277,8 +370,9 @@ pub enum CompanionBehindSmartCast {
 
 /// What K2's `resolveCallAndSelectCandidate` knows at its end.
 pub struct ResolvedFunctionCall {
-    /// K2's `result`: that of the search for a function. The caller reports its
-    /// `forwarded_diagnostics`, as K2's `convertForwardedDiagnostics` does.
+    /// K2's `result` of the search for a function. Report its `forwarded_diagnostics`
+    /// only if it has candidates and `implicit_invoke_call` is none.
+    /// See `forwarded_diagnostics_to_report`.
     pub result: ResolutionResult
     /// K2's `nameReference`.
     pub name_reference: NamedReference
@@ -290,19 +384,66 @@ pub struct ResolvedFunctionCall {
     /// receiver if that is a qualifier, also behind a smart cast: `name_reference` has a
     /// candidate, and that one isn't from the type of the companion of the qualifier.
     /// Behind a smart cast the entry knows the qualifier from `CompanionBehindSmartCast`.
+    /// A copy without an `invoke_receiver` keeps the caller's qualifier and smart cast.
+    /// With an `invoke_receiver` the receiver is the value the search found, which is a
+    /// qualifier only for a class or an object that is called: the caller appends the
+    /// diagnostic to the qualifier that it built for that value. For another value it is
+    /// false, and the receiver of the caller's own call gets nothing, as the `X` of `X.f()`.
     pub resolved_to_companion_object_was_recently_fixed: bool
+    /// K2 returns a copy of the call as an implicit `invoke` call if the reference has
+    /// a candidate whose call isn't that of `result` (FirCallResolver.kt:135-145): it is
+    /// an `invoke` on a value that is called. This is that call, K2's
+    /// `candidate.callInfo`. If `invoke_receiver` names a value, its expression is the
+    /// explicit receiver. Without one, as in `with("abc") { (f)() }`, the copy keeps
+    /// the caller's explicit receiver. Of the candidate call's arguments, with the
+    /// `implicit_invoke_mode` `ReceiverAsArgument` the first one
+    /// is the receiver of the caller's call or an implicit one. The dispatch receiver,
+    /// the extension receiver and the context arguments of the copy are those of the
+    /// candidate. Its callee is `name_reference`, with the name of the caller's call.
+    /// None where K2 returns the call itself.
+    pub implicit_invoke_call: Option<Call> = .None
+}
+
+/// The second search clears the first collector's list (FirCallResolver.kt:100-108,
+/// :338). Collection literals skip it but never search for a value to invoke.
+/// K2 attaches the list to the original call (:128-130). Its copyAsImplicitInvokeCall
+/// omits nonFatalDiagnostics (CopyUtils.kt:23-39).
+///
+/// shortcut: AnalyzeLambda doesn't say what nested calls left in the shared collector, use its final list when the caller can return it
+/// With `-Xreport-all-warnings`, kotlinc 2.5.0 warns
+/// IMPLICIT_PROPERTY_TYPE_MAKES_BEHAVIOR_ORDER_DEPENDANT at L's f, neither
+/// M's nor N's (their lambda resets the collector), and at both f and zz in R
+/// (the nested search adds its own warning). Here M and N keep L's warning
+/// and R's outer call misses the nested warning.
+/// ```kotlin
+/// @file:OptIn(kotlin.experimental.ExperimentalTypeInference::class)
+/// class A
+/// @OverloadResolutionByLambdaReturnType @JvmName("fi") fun A.f(block: () -> Int): Int = 1
+/// @OverloadResolutionByLambdaReturnType @JvmName("fs") fun A.f(block: () -> String): String = ""
+/// fun number(): Int = 1
+/// val x = 1
+/// class L { val f = A().g(); fun A.g() = A().f { 1 } }
+/// class M { val f = A().g(); fun A.g() = A().f { number() } }
+/// class N { val f = A().g(); fun A.g() = A().f { x } }
+/// fun A.zz(x: Int): Int = 1
+/// class R { val zz = A().g(); fun A.g() = A().f { A().zz(1) } }
+/// ```
+pub fn ResolvedFunctionCall.forwarded_diagnostics_to_report(r: ResolvedFunctionCall) -> Vec<ResolutionDiagnostic> {
+    if !r.result.candidates.is_empty() && r.implicit_invoke_call.is_none() { r.result.forwarded_diagnostics.clone() } else { [] }
 }
 
 /// K2's `resolveCallAndSelectCandidate` for one function call: `collectCandidates`, the
 /// same for the name as a value if that finds nothing, and `createResolvedNamedReference`.
 /// The caller takes `question` until there is none, answers each one with `answered`, and
 /// then reads `resolved`.
-/// shortcut: no copy as an implicit `invoke` call, add it with the search for `invoke` (step 5 of #1374)
 /// shortcut: no marks of use on a qualifier that is the receiver (K2's `markNotUsedAsExpressionIf`, and `markNotUsedAsExpression` of its `explicitParent`), add them with the caller that has the qualifier (#1374)
 /// shortcut: no `processContextSensitiveResolutionAlternatives`, which K2 runs in its IDE mode only, add it if a caller resolves for an IDE
 /// K2 marks the qualifier if the reference has a candidate that is successful and
 /// doesn't use the qualifier as a value (FirCallResolver.kt:153-156), which `VariableAccess`
-/// says how to read, and its `explicitParent` in every case (:159).
+/// says how to read, and its `explicitParent` in every case (:159). With a copy for a
+/// value found by the search the qualifier is the class or the object that is called, and
+/// its `explicitParent` the qualifier of the caller's call
+/// (tower/FirInvokeResolveTowerExtension.kt:353-358).
 /// Two steps of K2 are the caller's, which has the sources and the types:
 /// `updateSourcesOfReceivers` of the candidate (FirCallResolver.kt:132), and the type of
 /// the call where its callee gives an error type (:162-165).
@@ -379,23 +520,59 @@ pub fn FunctionCall.best_candidates(r: FunctionCall) -> Vec<Kept> {
     r.collecting.best_candidates()
 }
 
-/// K2's `callInfo.callKind` of the candidates that the questions are about: that of the
-/// call, and `VariableAccess` in the second search. That one has the arguments and the
-/// type arguments of the call too.
+/// K2's `callKind` of the call that the search that runs is for: that of the call, and
+/// `VariableAccess` in the second search. That one has the arguments and the type
+/// arguments of the call too.
 pub fn FunctionCall.call_kind(r: FunctionCall) -> CallKind {
-    r.collecting.resolver.call.call_kind
+    r.collecting.call_info(0).call_kind
+}
+
+/// `CallResolver.call_info` of the search that runs, and then of the last one that ran:
+/// the call that a candidate or a question names by a number. 0 is the call of that
+/// search. The candidates of `resolved` are of the search for a function, which is the
+/// last one unless it found nothing.
+pub fn FunctionCall.call_info(r: FunctionCall, index: u64) -> Call {
+    r.collecting.call_info(index)
+}
+
+/// `CallResolver.invoke_receiver` of the same search: the candidate of a value that is
+/// called, by its number.
+pub fn FunctionCall.invoke_receiver(r: FunctionCall, value: u64) -> Kept {
+    r.collecting.invoke_receiver(value)
 }
 
 /// What K2's function knows at its end. None while a question is open.
 pub fn FunctionCall.resolved(r: FunctionCall) -> Option<ResolvedFunctionCall> {
     if r.outcome is .Some(outcome) && outcome.reference() is .Some(name_reference) && r.result is .Some(result) {
-        let resolved_to_companion_object_was_recently_fixed = candidate_is_not_from_companion_object_type_scope(name_reference, result, r.companion_behind_smart_cast)
-        let resolved = ResolvedFunctionCall { result: result.clone(), name_reference, expected_candidates: r.expected_candidates.clone(), resolved_to_companion_object_was_recently_fixed }
+        // K2's "We need desugaring". A candidate of the reference is one of the search
+        // for a function, which then was the last one.
+        let candidate = candidate_of_reference(name_reference, result)
+        let implicit_invoke_call: Option<Call> = if candidate is .Some(single) { r.collecting.implicit_invoke_call(single) } else { .None }
+        // Only a value found by the search replaces the caller's receiver. For (f)()
+        // withReceiverAsArgument changes just the arguments and mode.
+        let resolved_to_companion_object_was_recently_fixed = if implicit_invoke_call is .Some(copy) && copy.invoke_receiver.is_some() && candidate is .Some(single) {
+            copy.explicit_receiver is .Qualifier(_) && !is_from_companion_object_type_scope(single, copy, .No)
+        } else {
+            candidate_is_not_from_companion_object_type_scope(name_reference, result, r.companion_behind_smart_cast)
+        }
+        let resolved = ResolvedFunctionCall { result: result.clone(), name_reference, expected_candidates: r.expected_candidates.clone(), resolved_to_companion_object_was_recently_fixed, implicit_invoke_call }
         // K2 does so for an expected candidate too, which nothing reads afterwards.
         note_lost_smart_casts(outcome, mut resolved.result)
         return .Some(resolved)
     }
     .None
+}
+
+/// K2's `candidate` of the reference of a function call (FirCallResolver.kt:131), where
+/// it is one of the result: the single one. Only K2's `FirNamedReferenceWithCandidate`
+/// has a candidate. A reference with an error is one too, and none here where its
+/// candidate has no symbol: that one has the call of the result.
+priv fn candidate_of_reference(name_reference: NamedReference, result: ResolutionResult) -> Option<Candidate> {
+    match name_reference {
+        .ErrorReferenceWithCandidate { candidate, .. } => candidate
+        .NamedReferenceWithCandidate => .Some(result.candidates[0].candidate)
+        .BackingFieldReference | .PropertyWithExplicitBackingFieldResolvedNamedReference | .ResolvedNamedReference => .None
+    }
 }
 
 /// K2's condition for `ConeResolvedToCompanionObjectWasRecentlyFixed` on the candidate of
@@ -629,6 +806,21 @@ pub fn VariableAccess.best_candidates(r: VariableAccess) -> Vec<Kept> {
 /// in the second search, which has them.
 pub fn VariableAccess.call_kind(r: VariableAccess) -> CallKind {
     if r.is_function_call { .Function } else { .VariableAccess }
+}
+
+/// `CallResolver.call_info` of the search that runs, and then of the last one that ran:
+/// the call that a candidate or a question names by a number. 0 is the call of that
+/// search. Only the search for the name as a function has others: it looks for a value
+/// that is called too, as in `a.f` for a value `f` of an extension function type.
+pub fn VariableAccess.call_info(r: VariableAccess, index: u64) -> Call {
+    if r.collecting is .Some(collecting) { collecting.call_info(index) } else { r.call.clone() }
+}
+
+/// `CallResolver.invoke_receiver` of the same search: the candidate of a value that is
+/// called, by its number. None before a search ran, which is the only one to ask about
+/// a value.
+pub fn VariableAccess.invoke_receiver(r: VariableAccess, value: u64) -> Option<Kept> {
+    if r.collecting is .Some(collecting) { .Some(collecting.invoke_receiver(value)) } else { .None }
 }
 
 /// What K2's function knows at its end. None while a question is open.

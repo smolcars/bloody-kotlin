@@ -106,17 +106,34 @@ pub struct Candidate {
     pub is_from_original_type_in_presence_of_smart_cast: bool = false
     /// `Found.is_from_unstable_smart_cast` of a member.
     pub is_from_unstable_smart_cast: bool = false
+    /// K2's `callInfo` of the candidate, as its number for `TowerResolver.call_info`. 0 is
+    /// the call of the caller. Another one is a call that the search made for a value
+    /// that is called: the name as a value that is read, or the `invoke` of a value that
+    /// was found. `Receiver.Explicit` is the explicit receiver of that call.
+    pub call_info: u64 = 0
 }
 
 @derive(Copy, Eq)
 pub enum Question {
-    /// What a scope has. `extension_receiver` is only there for `Found.has_unfit_receiver`.
-    Scope { scope: ScopeId, what: What, extension_receiver: Option<Receiver> }
-    /// What the members of a receiver's type have.
-    Members { receiver: Receiver, of: MemberScope, what: What }
+    /// What a scope has under the name of the call `call_info`, which the candidates
+    /// explain. `extension_receiver` is only there for `Found.has_unfit_receiver`.
+    Scope { scope: ScopeId, what: What, extension_receiver: Option<Receiver>, call_info: u64 = 0 }
+    /// What the members of a receiver's type have under the name of the call `call_info`.
+    Members { receiver: Receiver, of: MemberScope, what: What, call_info: u64 = 0 }
+    /// What K2 reads of a value that was found for the call, as the receiver of its
+    /// `invoke`. `TowerResolver.invoke_receiver` gives the candidate of the value. Asked
+    /// once for each value that a level of a search for it found with success, and
+    /// answered with `described`. With `invoke_builtin_extension_mode` the call is
+    /// `x.f()` and the value `f` was found without `x`. K2 then only calls a value of an
+    /// extension function type (tower/FirInvokeResolveTowerExtension.kt:184-186): a
+    /// class isn't asked about, and for another value the caller gives no
+    /// `InvokeReceiver.expression`, as K2 builds none. Where K2 builds it in this mode,
+    /// it is the access to the value without the extension receiver of the candidate.
+    InvokeReceiver { value: u64, invoke_builtin_extension_mode: bool }
     /// What the checks read of the declaration of a candidate. Asked before its checks.
     /// After `fully_process_candidates` it is asked again for each best candidate that
-    /// has checks left, in the order of `best_candidates`: the checks then go on after
+    /// has checks left, in the order of `best_candidates`, and after
+    /// `fully_process_candidate` for that one: the checks then go on after
     /// the last one that ran, from the constraint system as the search left it for
     /// that candidate. Two equal candidates give the same question twice.
     Declaration { candidate: Candidate }
@@ -134,9 +151,12 @@ pub enum Question {
     /// What a check of K2 gives for a candidate that the package can't run itself, on
     /// the constraint system of the caller. Once that system has a contradiction,
     /// whatever caused it, K2's `addSubtypeConstraintIfCompatible` is false and nothing
-    /// fits: `CheckExtensionReceiver` reports a wrong receiver, and `CheckArguments`
-    /// the mismatch of every plain argument and every lambda, also of one whose type
-    /// fits. The system can have one before any answer, from an argument of the call.
+    /// fits: `CheckExtensionReceiver` reports a wrong receiver, `CheckArguments` the
+    /// mismatch of every plain argument and every lambda whose type K2 checks against a
+    /// parameter, also of one whose type fits, and `CheckCallableReferenceExpectedType`
+    /// `InapplicableCandidate`. A lambda for a type variable is postponed, and an
+    /// argument without a parameter isn't checked. The system can have one before any
+    /// answer, from an argument of the call or from the inference session.
     /// `Kept.has_contradiction` of `TowerResolver.candidate` only says what an answer
     /// has reported.
     Stage { candidate: Candidate, stage: ResolutionStage }
@@ -156,6 +176,20 @@ pub enum Question {
     /// contradiction, whatever caused it. It is asked for each context parameter that is
     /// as close as the receiver or closer, and answered with `compatible`.
     ReceiverShadowedByContextParameter { candidate: Candidate, is_dispatch_receiver: bool, context_parameter: SymbolId }
+    /// The constructors that a delegating constructor call chooses from: what K2's
+    /// `processDeclaredConstructors` gives for the `delegatingConstructorScope` of the
+    /// constructed type (providers, ScopeUtils.kt:55-73), in its order. None where K2
+    /// has no such scope: the type has no class, or its outer type has none. Asked once,
+    /// before everything else of `run_resolver_for_delegating_constructor`, and answered
+    /// with `found`.
+    DelegatingConstructors
+    /// Whether the type of the implicit receiver `receiver` is a subtype of the outer
+    /// type of the constructed type: K2's `AbstractTypeChecker.isSubtypeOf` in
+    /// `runResolverForDelegatingConstructor` (tower/FirTowerResolver.kt:108-113). Asked
+    /// only for a type with an outer type that has a constructor, for the implicit
+    /// receivers of the place from the innermost, without the innermost, until one is.
+    /// Answered with `compatible`.
+    OuterTypeReceiver { receiver: ReceiverId }
 }
 
 /// What of a candidate K2's visibility checker is asked about.
@@ -265,6 +299,8 @@ struct TowerLevelHandler {
     type_candidates: FirTypeCandidateCollector = FirTypeCandidateCollector {}
     /// The constructors of the class that K2's `getFirstClassifierOrNull` chose.
     constructors: Vec<Found> = []
+    /// K2's `info` of `handleLevel`: the call that the level is handled for.
+    call_info: u64 = 0
 }
 
 /// The classes whose constructors a level takes. K2 passes `OnlyInner` for members.
@@ -317,7 +353,7 @@ fn TowerLevelHandler.next(mut h: TowerLevelHandler, collector: CandidateCollecto
             // K2 asks the synthetic scope for functions too, but it only has properties.
             if h.synthetic_receiver() is .Some(receiver) && h.step == .Judging && what == .Properties {
                 h.step = .Synthetic
-                return .Ask(Question.Members { receiver, of: .Synthetic, what })
+                return .Ask(Question.Members { receiver, of: .Synthetic, what, call_info: h.call_info })
             }
             h.pass += 1
             h.step = .Begin
@@ -363,8 +399,8 @@ priv fn TowerLevelHandler.question(h: TowerLevelHandler, what: What, of: MemberS
         }
     }
     match h.level {
-        .ScopeBased { scope, given_extension_receiver, .. } => Question.Scope { scope: scope.id, what: asked, extension_receiver: given_extension_receiver }
-        .DispatchReceiverMemberScope { dispatch_receiver, .. } => Question.Members { receiver: dispatch_receiver, of, what: asked }
+        .ScopeBased { scope, given_extension_receiver, .. } => Question.Scope { scope: scope.id, what: asked, extension_receiver: given_extension_receiver, call_info: h.call_info }
+        .DispatchReceiverMemberScope { dispatch_receiver, .. } => Question.Members { receiver: dispatch_receiver, of, what: asked, call_info: h.call_info }
     }
 }
 
@@ -410,11 +446,11 @@ fn TowerLevelHandler.found(mut h: TowerLevelHandler, move answer: Vec<Found>) {
 }
 
 /// Takes the candidate of the last `Next.Check` after its checks, with how many of
-/// them ran.
-fn TowerLevelHandler.judged(mut h: TowerLevelHandler, mut collector: CandidateCollector, move kept: Kept, passed_stages: u64) {
+/// them ran and what the caller declared for them.
+fn TowerLevelHandler.judged(mut h: TowerLevelHandler, mut collector: CandidateCollector, move kept: Kept, passed_stages: u64, move declaration: Declaration) {
     let pending = h.pending[h.at]
     let applicability = kept.applicability
-    collector.consume_candidate(h.group, kept, passed_stages)
+    collector.consume_candidate(h.group, kept, passed_stages, declaration)
     if applicability == .K2VisibilityError && pending.retries_if_invisible {
         // K2 keeps the scope before the cast as the `originScope` of this second candidate.
         // The mapper and the choice of the most specific read it for what the member
@@ -437,7 +473,7 @@ priv fn TowerLevelHandler.process_scope(mut h: TowerLevelHandler, found: [Found]
     let objects_by_name = h.passes[h.pass] == .Classifiers
     for candidate in found {
         if objects_by_name {
-            h.pending.push(Pending { candidate: Candidate { symbol: candidate.id, explicit_receiver_kind: h.explicit_receiver_kind, scope: .Some(scope.id), objects_by_name } })
+            h.pending.push(Pending { candidate: Candidate { symbol: candidate.id, explicit_receiver_kind: h.explicit_receiver_kind, scope: .Some(scope.id), objects_by_name, call_info: h.call_info } })
         } else if h.callable_candidate(candidate) is .Some(made) {
             h.pending.push(Pending { candidate: made })
         }
@@ -475,7 +511,7 @@ priv fn TowerLevelHandler.callable_candidate(mut h: TowerLevelHandler, candidate
     if dispatch_receiver.is_none() && h.is_default_star_importing() && given_extension_receiver.is_some() && candidate.has_unfit_receiver {
         return .None
     }
-    .Some(Candidate { symbol: candidate.id, explicit_receiver_kind: h.explicit_receiver_kind, scope: .Some(scope.id), dispatch_receiver, given_extension_receiver })
+    .Some(Candidate { symbol: candidate.id, explicit_receiver_kind: h.explicit_receiver_kind, scope: .Some(scope.id), dispatch_receiver, given_extension_receiver, call_info: h.call_info })
 }
 
 /// K2's `processMembers`, after the type has answered, and again for its synthetic
@@ -523,9 +559,9 @@ priv fn TowerLevelHandler.process_members(mut h: TowerLevelHandler, found: [Foun
 
 priv fn TowerLevelHandler.member_candidate(h: TowerLevelHandler, symbol: SymbolId, is_from_original_type_in_presence_of_smart_cast: bool) -> Candidate {
     let .DispatchReceiverMemberScope { dispatch_receiver, given_extension_receiver, .. } = h.level else {
-        return Candidate { symbol, explicit_receiver_kind: h.explicit_receiver_kind }
+        return Candidate { symbol, explicit_receiver_kind: h.explicit_receiver_kind, call_info: h.call_info }
     }
-    Candidate { symbol, explicit_receiver_kind: h.explicit_receiver_kind, dispatch_receiver: .Some(dispatch_receiver), given_extension_receiver, is_from_original_type_in_presence_of_smart_cast }
+    Candidate { symbol, explicit_receiver_kind: h.explicit_receiver_kind, dispatch_receiver: .Some(dispatch_receiver), given_extension_receiver, is_from_original_type_in_presence_of_smart_cast, call_info: h.call_info }
 }
 
 priv fn index_of(map: [MemberFromSmartcastScope], member: SymbolId) -> Option<u64> {

@@ -417,6 +417,11 @@ These limits are marked `shortcut:` in the code:
 - K2's marks that a qualifier isn't used as an expression are the caller's: on the
   receiver of a function call and on its parent, and on the receiver of a name that is
   read, whichever expression K2 returns for it after its two steps for a qualifier.
+- For `ConeResolvedToCompanionObjectWasRecentlyFixed` a class that is written with type
+  arguments never counts as its companion. K2 still gives it the type of the companion
+  unless it is named through a type alias. Only a companion extension has such a class as
+  its receiver, and Kotlin 2.5.0 has those off. It goes when `Qualifier` says K2's
+  `resolvedToCompanionObject`.
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
 - A single candidate of a search with success that isn't successful keeps the checks that
   it has. K2 runs them to their end for the error reference.

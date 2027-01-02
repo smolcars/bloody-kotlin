@@ -365,7 +365,9 @@ never looks for a value, hands on what the caller needs for it:
   candidate. K2 has one: `ImplicitPropertyTypeMakesBehaviorOrderDependant`. The caller of
   a function call reports them only if the function search kept at least one
   candidate and `implicit_invoke_call` is none. Use
-  `ResolvedFunctionCall.forwarded_diagnostics_to_report()`. The raw list is a
+  `ResolvedFunctionCall.forwarded_diagnostics_to_report()`. K2 reads these
+  diagnostics nowhere else. In particular, a name that is read can have them
+  in its result after a search for a function, but reports none. The raw list is a
   snapshot. K2's second search for the name as a value clears the shared list.
   Collection literals skip that search and never forward a warning.
   Nested calls in `@OverloadResolutionByLambdaReturnType` analysis can also clear

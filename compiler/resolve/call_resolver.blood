@@ -1,6 +1,7 @@
 // Follows K2's FirCallResolver.kt: `collectCandidates` with its `ResolutionResult`, the
 // start of `reduceCandidates`, `resolveCallAndSelectCandidate`,
-// `resolveVariableAccessAndSelectCandidate` and `resolveCallableReference`. Also
+// `resolveVariableAccessAndSelectCandidate`, `resolveCallableReference` and
+// `resolveDelegatingConstructorCall`. Also
 // `isFromCompanionObjectTypeScope` of candidate/CandidateFactory.kt. K2 runs the tower,
 // the checks that go on after a search without success, the choice and the outcome in one
 // go. Here each of them asks its caller, so an entry hands their questions on and the
@@ -42,8 +43,7 @@ pub enum QualifierStep {
     RootPartOfQualifier
 }
 
-/// What a `CallResolver`, a `FunctionCall`, a `VariableAccess` or a `CallableReference`
-/// asks its caller.
+/// What an entry asks its caller.
 @derive(Eq)
 pub enum CallQuestion {
     /// A question of the search, or of the checks that go on after it.
@@ -62,7 +62,7 @@ pub enum CallQuestion {
 pub enum CallAnswer {
     /// To a `Question.Scope` or a `Question.Members`. Also to a
     /// `Question.DelegatingConstructors`, which only the search for a delegating
-    /// constructor call asks: no entry starts that one yet.
+    /// constructor call asks.
     Found { found: Vec<Found> }
     /// To a `Question.Declaration`.
     Declared { declaration: Declaration }
@@ -222,9 +222,12 @@ priv fn CallResolver.run(mut r: CallResolver) {
             r.open = .Some(.Search(question))
             return
         }
-        // K2's conflict resolver reads of the call site that it is a callable reference.
-        // The search for one looks for no value that is called.
-        r.choice = .Some(if r.resolver.call_info(0).call_kind == .CallableReference { Choice.reduce_candidates(r.choice_candidates(), [], r.resolver.current_applicability(), true) } else { Choice.collect_candidates(r.choice_candidates(), r.invoke_receiver_candidates(), r.resolver.current_applicability()) })
+        // Only a callable reference disables discrimination against generics.
+        let kind = r.call_info(0).call_kind
+        r.choice = .Some(match kind {
+            .CallableReference | .DelegatingConstructorCall => Choice.reduce_candidates(r.choice_candidates(), [], r.resolver.current_applicability(), kind == .CallableReference)
+            _ => Choice.collect_candidates(r.choice_candidates(), r.invoke_receiver_candidates(), r.resolver.current_applicability())
+        })
     }
     if r.choice is .Some(choice) && choice.question() is .Some(question) {
         r.open = .Some(.Choice(question))
@@ -303,6 +306,105 @@ priv fn CallResolver.outcome_candidates(r: CallResolver) -> Vec<OutcomeCandidate
 /// result (FirCallResolver.kt:135): the call of `invoke` on a value that is called.
 priv fn CallResolver.implicit_invoke_call(r: CallResolver, candidate: Candidate) -> Option<Call> {
     if candidate.call_info == 0 { .None } else { .Some(r.resolver.call_info(candidate.call_info)) }
+}
+
+/// The constructed type as written (including a type alias). K2 reads the two
+/// counts from that type and its immediate symbol. The search uses the expanded class.
+@derive(Copy)
+pub struct DelegatedType {
+    pub constructed: ConstructedType = ConstructedType {}
+    pub type_arguments: u64 = 0
+    /// Only FirTypeParameter, excluding references to parameters of an outer class.
+    pub own_type_parameters: u64 = 0
+}
+
+/// K2's call with its replacement callee. There is no resolution result where K2
+/// builds an error candidate before it starts checking constructors.
+pub struct ResolvedConstructorCall {
+    pub name_reference: NamedReference
+    pub result: Option<ResolutionResult>
+}
+
+/// A call with a known target type. K2 writes the sources, the inner constructor's
+/// dispatch receiver and the context arguments into the tree. The caller does that
+/// from the single reduced candidate, also on error (FirCallResolver.kt:881-891).
+pub struct ConstructorCall {
+    place: Place
+    info: Call
+    site: CallSite = CallSite {}
+    collecting: Option<CallResolver> = .None
+    outcome: Option<Outcome> = .None
+    early_error: Option<ConeDiagnostic> = .None
+}
+
+/// K2's callInfoForDelegatingConstructorCall and resolveDelegatingConstructorCall
+/// (:694-750). The caller keeps the projections themselves, including variance.
+pub fn ConstructorCall.resolve_delegating_constructor_call(move place: Place, move arguments: Vec<Argument>, constructed_type: Option<DelegatedType>, site: CallSite, features: Features) -> ConstructorCall {
+    let type_arguments = if constructed_type is .Some(t) { std.num.min(t.type_arguments, t.own_type_parameters) } else { 0 }
+    let info = Call { name: "<init>", call_kind: .DelegatingConstructorCall, arguments, type_arguments }
+    let .Some(t) = constructed_type else {
+        return ConstructorCall { place, info, early_error: .Some(.UnresolvedSupertype) }
+    }
+    let resolver = TowerResolver.run_resolver_for_delegating_constructor(place.clone(), info.clone(), t.constructed, features)
+    let collecting = CallResolver { resolver }
+    collecting.run()
+    ConstructorCall { place, info, site, collecting: .Some(collecting) }
+}
+
+/// The only CallInfo of the entry.
+pub fn ConstructorCall.call_info(r: ConstructorCall) -> Call {
+    r.info.clone()
+}
+
+pub fn ConstructorCall.question(r: ConstructorCall) -> Option<CallQuestion> {
+    if r.outcome is .Some(outcome) && outcome.question() is .Some(question) {
+        return .Some(.Outcome(question))
+    }
+    if r.collecting is .Some(collecting) { collecting.question() } else { .None }
+}
+
+pub fn ConstructorCall.candidate(r: ConstructorCall) -> Option<Kept> {
+    if r.collecting is .Some(collecting) { collecting.candidate() } else { .None }
+}
+
+pub fn ConstructorCall.stops_on_first_error(r: ConstructorCall) -> bool {
+    if r.collecting is .Some(collecting) { collecting.stops_on_first_error() } else { true }
+}
+
+pub fn ConstructorCall.best_candidates(r: ConstructorCall) -> Vec<Kept> {
+    if r.collecting is .Some(collecting) { collecting.best_candidates() } else { [] }
+}
+
+/// K2's selectDelegatingConstructorCall (:868-893), with the search and the
+/// reduction in CallResolver. Each answer runs up to the next question.
+pub fn ConstructorCall.answered(mut r: ConstructorCall, move answer: CallAnswer) {
+    let .Some(question) = r.question() else { return }
+    let .Some(collecting) = std.mem.take(mut r.collecting) else { return }
+    if question is .Outcome(_) {
+        answer_outcome(mut r.outcome, answer)
+    } else {
+        collecting.answered(answer)
+    }
+    if collecting.question().is_none() && r.outcome.is_none() {
+        let result = collecting.result()
+        r.outcome = .Some(Outcome.create_resolved_named_reference(OutcomeOf { info: r.info.clone(), place: r.place.clone(), candidates: collecting.outcome_candidates(), applicability: result.applicability, site: r.site }))
+    }
+    if r.outcome is .Some(outcome) && outcome.reference() is .Some(reference) {
+        collecting.finish_error(reference)
+    }
+    r.collecting = .Some(collecting)
+}
+
+pub fn ConstructorCall.resolved(r: ConstructorCall) -> Option<ResolvedConstructorCall> {
+    if r.early_error is .Some(diagnostic) {
+        return .Some(ResolvedConstructorCall { name_reference: .ErrorReferenceWithCandidate { diagnostic: diagnostic.clone(), candidate: .None }, result: .None })
+    }
+    if r.question().is_none() && r.collecting is .Some(collecting) && r.outcome is .Some(outcome) && outcome.reference() is .Some(name_reference) {
+        let result = collecting.result()
+        collecting.refresh(mut result)
+        return .Some(ResolvedConstructorCall { name_reference, result: .Some(result) })
+    }
+    .None
 }
 
 /// What K2's `isFromCompanionObjectTypeScope` reads of an explicit receiver that is a

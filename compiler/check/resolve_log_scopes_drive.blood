@@ -1,0 +1,203 @@
+// Follows K2's TowerLevels.kt, FirCallResolver.kt, FirTypeScope.kt and FirOverrideUtils.kt.
+namespace check
+
+@derive(Copy, Eq)
+enum ListSource {
+    Kotlin(scopes.ScopeId)
+    OldMember
+    OldEquality
+    OldScope
+}
+
+/// A stable smart cast gives the tower two lists. Each can be requested
+/// repeatedly, for example with different extension receivers.
+@derive(Copy)
+struct ScopeLists {
+    current: ListSource = .OldScope
+    original: ListSource = .OldMember
+    read: bool = false
+    read_original: bool = false
+}
+
+/// The two controls have no entries here. Only the scopes drive fills this in.
+struct ScopeRun {
+    members: MemberScopes = MemberScopes {}
+    lists: Vec<ScopeLists> = []
+}
+
+fn ScopeRun.read_scope(mut run: ScopeRun, i: u64) {
+    // The extra empty default import has no list in the log.
+    if i < run.lists.len() { run.lists[i].read = true }
+}
+
+/// Only a complete answer supersedes the old check for a missing super member.
+fn ScopeRun.read_member(mut run: ScopeRun, i: u64, before: bool) -> bool {
+    if i >= run.lists.len() { return false }
+    if before {
+        run.lists[i].read_original = true
+        return run.lists[i].original is .Kotlin(_)
+    }
+    run.lists[i].read = true
+    run.lists[i].current is .Kotlin(_)
+}
+
+fn ScopeRun.provenance(run: ScopeRun) -> str {
+    let (kotlin, members, equality, other) = (0u64, 0u64, 0u64, 0u64)
+    for level in run.lists {
+        for before in [true, false] {
+            if !(if before { level.read_original } else { level.read }) { continue }
+            let source = if before { level.original } else { level.current }
+            match source {
+                .Kotlin(_) => kotlin += 1
+                .OldMember => members += 1
+                .OldEquality => equality += 1
+                .OldScope => other += 1
+            }
+        }
+    }
+    "kotlin=$kotlin,old-member=$members,old-equality=$equality,old-scope=$other"
+}
+
+/// The old receiver and its position in the tower stay put. Replace all or
+/// none of the functions of this side, including any old list warnings.
+priv fn ScopeRun.replace(mut run: ScopeRun, name: arena.Bytes, mut level: LoggedLevel, before: bool) -> ListSource needs { arena.Memory } {
+    let t = if before { level.type_before } else { level.t }
+    match run.members.lookup(t, name) {
+        .Incomplete(.NeedEquality(_)) => .OldEquality
+        .Incomplete(_) => .OldMember
+        .Complete { id, functions, .. } => {
+            let list = [Listed { f: run.members.functions[m.function.symbol.raw.to_u64()] } for m in functions]
+            if before {
+                level.before = list
+                level.lacks_before = ""
+                level.unsure_before = []
+            } else {
+                level.callables = list
+                level.lacks = ""
+                level.unsure = []
+            }
+            .Kotlin(id)
+        }
+    }
+}
+
+fn ScopeRun.rebuild(mut run: ScopeRun, c: CheckerPtr, name: arena.Bytes, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
+    let u = c.get().u.get()
+    let lib = u.library
+    // shortcut: the tree cannot identify every contribution of a plugin or
+    // another fragment, keep their old lists until their scopes are available.
+    let supported = !lib.compose && !lib.serialization && !lib.parcelize && lib.metro_plan.is_none() &&
+        lib.metro_options.len() == 0 && !u.options.recovered && u.options.fragments.len() == 0 && !u.options.separate_kmp
+    for level in mut levels {
+        let sources = ScopeLists {}
+        if level.kind == "receiver" || level.kind == "implicit" || level.kind == "object" {
+            sources.current = .OldMember
+            if supported {
+                if level.smart_cast.is_some() { sources.original = run.replace(name, mut level, true) }
+                sources.current = run.replace(name, mut level, false)
+            }
+        }
+        run.lists.push(sources)
+    }
+}
+
+/// Symbols.function assigns the same id to different copies of a declaration.
+/// Check the lists the search used before it reads visibility or the signature.
+/// An unvisited level must not change the fit of a surviving old candidate.
+fn ScopeRun.use_declaration(run: ScopeRun, f: types.FunSymPtr, mut fit: FitCall) -> bool needs { arena.Memory } {
+    if run.lists.is_empty() || f.get().owner.is_none() || !(syntax.node(f.get().decl) is .FunDecl(_)) { return true }
+    let (rebuilt, different) = (false, false)
+    for i in 0..run.lists.len() {
+        let lists = run.lists[i]
+        if lists.read { check_copy(f, fit.levels[i].callables, lists.current, mut rebuilt, mut different) }
+        if lists.read_original { check_copy(f, fit.levels[i].before, lists.original, mut rebuilt, mut different) }
+    }
+    if !rebuilt { return true }
+    // shortcut: a projected member needs a distinct symbol, decline the
+    // mixed case until the log has substitution scopes.
+    if different { return false }
+    // FitCall.listed_as would prefer the checked copy and its argument map.
+    if fit.chosen is .Some(old) && old != f && old.get().decl == f.get().decl {
+        fit.chosen = .None
+        fit.old = ""
+    }
+    true
+}
+
+priv fn check_copy(f: types.FunSymPtr, items: [Listed], source: ListSource, mut rebuilt: bool, mut different: bool) needs { arena.Memory } {
+    for item in items {
+        if item.is_hidden || item.f.get().decl != f.get().decl { continue }
+        if source is .Kotlin(_) { rebuilt = true }
+        if item.f != f { different = true }
+    }
+}
+
+/// K2's processOverriddenFunctions starts at the origin scope, which stays
+/// the original one even when a visibility retry changes the dispatch receiver.
+fn ScopeRun.overrides(run: ScopeRun, candidate: resolve.Candidate, levels: [LoggedLevel], mut symbols: Symbols) -> Option<Vec<resolve.SymbolId>> needs { arena.Memory } {
+    if run.lists.is_empty() || candidate.scope.is_some() { return .None }
+    let i = level_of_receiver(levels, candidate.dispatch_receiver?)
+    if i >= run.lists.len() { return .None }
+    let f = symbols.functions[candidate.symbol.raw.to_u64()]
+    let original = candidate.is_from_original_type_in_presence_of_smart_cast ||
+        levels[i].smart_cast is .Some(cast) && !cast.original_can_be_null && !cast.is_nullable_nothing &&
+            levels[i].before.any({ item => !item.is_hidden && logged_identity(item.f) == symbols.identities[candidate.symbol.raw.to_u64()] })
+    let source = if original { run.lists[i].original } else { run.lists[i].current }
+    let .Kotlin(id) = source else { return .None }
+    let .Complete { functions, .. } = run.members.results[id.raw.to_u64()] else { return .None }
+    for member in functions {
+        if run.members.functions[member.function.symbol.raw.to_u64()] != f { continue }
+        let result: Vec<resolve.SymbolId> = []
+        let seen: Vec<scopes.MemberWithBaseScope> = []
+        let first = scopes.MemberWithBaseScope { member: member.function.symbol, base_scope: id }
+        if !run.members.visit(first, mut seen, mut symbols, mut result) { return .None }
+        return .Some(result)
+    }
+    .None
+}
+
+/// doProcessAllOverriddenCallables visits each (scope, symbol) pair once,
+/// emitting a direct link before it follows the link into the base scope.
+priv fn MemberScopes.visit(s: MemberScopes, at: scopes.MemberWithBaseScope, mut seen: Vec<scopes.MemberWithBaseScope>, mut symbols: Symbols, mut result: Vec<resolve.SymbolId>) -> bool needs { arena.Memory } {
+    if seen.contains(at) { return true }
+    seen.push(at)
+    let .Complete { functions, .. } = s.results[at.base_scope.raw.to_u64()] else { return false }
+    for member in functions {
+        if member.function.symbol != at.member { continue }
+        for link in member.direct_overridden {
+            result.push(symbols.function(s.functions[link.member.raw.to_u64()]))
+            if !s.visit(link, mut seen, mut symbols, mut result) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Run after the controls for this file. The shared type adapter memoizes
+/// overrides, class shapes and supertype checks. Give it private scratch space.
+/// Keep the old method table for the adapter's read of a missing original cast.
+fn CheckerPtr.log_scopes(c: CheckerPtr, waiting: [PortedCall], marks: [Option<bool>]) -> std.bytes.Bytes needs { arena.Memory } {
+    let out = std.bytes.Bytes.new()
+    if waiting.is_empty() { return out }
+    let original = c.get().u.get()
+    let caches = Caches { methods: original.caches.methods, ..Caches.new() }
+    let u = UniversePtr.new_(Universe { caches, overridden: cmap.new(), ..original })
+    let copy = CheckerPtr.new_(Checker { u, ..c.get() })
+    let notes = CallNotes { class_shapes: arena.Table.new(), ..copy.call_notes().get() }
+    copy.update { it => it.checking.call_notes = arena.Ref.new(notes).handle() }
+    for i in 0..waiting.len() { copy.log_scope_call(waiting[i], marks[i], mut out) }
+    out
+}
+
+priv fn CheckerPtr.log_scope_call(c: CheckerPtr, original: PortedCall, mark: Option<bool>, mut out: std.bytes.Bytes) needs { arena.Memory } {
+    let run = ScopeRun {}
+    let call = original.clone()
+    run.rebuild(c, call.noted.name, mut call.levels)
+    let fit = c.fit_call(call.x, call.levels)
+    let result = if mark.is_some() {
+        let site = CheckerPtr.new_(Checker { state: call.noted.state.get(), ..c.get() })
+        site.drive_port(call.x, call.noted, call.levels, call.chosen, true, mut fit, mut run)
+    } else { Ported { detail: "no-fit" } }
+    let marks: Vec<str> = if mark == .Some(true) || fit.is_approx { ["approx"] } else { [] }
+    write_result(call, result, "scopes", mut marks, mut out, "\t${run.provenance()}")
+}

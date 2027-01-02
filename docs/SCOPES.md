@@ -14,8 +14,8 @@ combined methods by JVM signature.
 
 ## Boundary
 
-[compiler/scopes](../compiler/scopes) takes plain values. No compiler code
-calls it yet. For a member lookup the log will supply the name, declarations
+[compiler/scopes](../compiler/scopes) takes plain values. Only the optional
+log calls it. For a member lookup the log supplies the name, declarations
 grouped by owner and immediate supertype scopes of the receiver in order.
 A substituted view can have its own symbol in a particular scope. It must
 also retain the original declaration, the type arguments and the scope it
@@ -27,8 +27,8 @@ needs the original method names, descriptors, flags and enhanced types.
 An unavailable list and a complete empty list have different meanings.
 Only the latter lets a search conclude that the name is absent.
 
-The log will run the same function-call entry twice with types. The existing
-run keeps its candidate lists. The second run will use the new scopes where
+The log runs the same function-call entry twice with types. The existing
+run keeps its candidate lists. The second run uses the new scopes where
 they have enough facts. Its answers go in a separate file. Neither result
 may affect the compiler's choice, messages, exit status or class files.
 
@@ -95,7 +95,11 @@ Only pass facts known to hold, including values left at their defaults.
 Use `Declaration.Unsupported` for a declaration that could affect the name
 but can't be described. Pass `Lookup.Incomplete(.Unsupported)` for an
 unsupported super scope. Decline the lookup if Java rules, platform filtering,
-class substitution, delegation or synthesized members could change it.
+class substitution, delegation, synthesized members, enum entries or plugin
+generation could change it. In particular, `FirTrivialEnumEntryScope`
+delegates direct override links to the enum class without an extra step.
+`FirGeneratedClassDeclaredMemberScope` can supply the whole declared scope
+of a generated class or supplement the declarations of a source class.
 Missing lists, a super lookup of a different name and incomplete super
 results all prevent a complete answer.
 
@@ -120,6 +124,92 @@ receivers, contexts and private bases. The [declaration](../compiler/scopes/decl
 [override](../compiler/scopes/overrides_tests.blood) tests include the
 programs and outcomes. List order, links and comparison order come from
 K2's code. The 21 package tests, check and lint passed.
+
+## Step 2. A second typed search
+
+For every row of `$KC_RESOLVE_LOG.typed` there is a row in
+`$KC_RESOLVE_LOG.scopes`, in the same order. The tag is `scopes`. Columns
+2 through 6 still identify the call and the compiler's choice. Columns
+7 through 11 give the new search's result, detail, candidates, position
+and [marks](RESOLVE.md#the-log-and-the-two-scores). The two searches share
+the mark from the fit measurement. Each also marks its own approximations.
+
+Column 12 counts distinct function lists the tower asked for. A list
+counts once even if the search tried several extension receivers. The two
+sides of a smart cast count separately. An empty list counts too. All
+counts are zero if the drive stopped before asking for functions.
+
+| Count | Source |
+| --- | --- |
+| `kotlin` | A complete answer from `compiler/scopes` |
+| `old-member` | The old member list because the receiver, declarations or super scopes weren't supported or complete |
+| `old-equality` | The old member list because an override needed a type comparison the log couldn't prove |
+| `old-scope` | The old local, static, import or package list |
+
+The [member adapter](../compiler/check/resolve_log_scopes.blood) follows
+`FirDeclaredMemberScopeProvider.kt`, `FirClassDeclaredMemberScope.kt` and
+`FirKotlinScopeProvider.kt`. For a name it walks the source declarations
+in order, matching each symbol to the next entry in `methods` or
+`ext_methods`. It checks the immediate supertype list against the tree,
+superclass and interfaces. The implicit JVM root can contribute only
+`Any`'s three function names on this path. Those names stay with the
+old lists. Each class has one lookup per call, shared across receivers.
+The adapter supplies equality for simple resolved types on demand in
+the order of `FirStandardOverrideChecker.kt`. It checks nested type
+arguments for unloaded classes before handing a signature to the search.
+
+The [drive](../compiler/check/resolve_log_scopes_drive.blood) follows
+`TowerLevels.kt` and uses the same `FirCallResolver.kt` entry as the typed
+control. A new list replaces one side of one receiver on a copy of the
+tower. Only that list loses the old partial and uncertain checks. The
+resolver still supplies the dispatch receiver, side of the cast and given
+extension receiver for each candidate. For the choice between members,
+the log follows the direct links from the originating scope, as in
+`FirTypeScope.kt` and `FirOverrideUtils.kt`. A missing link or scope
+leaves that question unanswered. A copy of the compiler's choice with a
+different signature can't supply the parameters or the argument map of
+a new candidate. If two consulted lists need different copies of a new
+member under one symbol, the drive reports `unknown` with `scope-symbol`.
+
+### Limits
+
+shortcut: use regular Kotlin source classes and interfaces without type
+parameters, until the later steps supply intersection, substitution, JVM
+and generated scopes. Keep the old lists for library classes even if
+loaded, since the loader can omit private declarations. Decline generated
+classes, plugin runs, enum entries, delegated classes and classes with
+special member synthesis. Also decline annotated functions whose names
+`FirPlatformDeclarationFilter` checks. No new lookup loads a class.
+
+shortcut: keep the typed adapter's checks and its limits on the answers
+until the corresponding facts are available. They include the original
+tower shape, calls through values, named arguments needing override facts,
+missing smart casts, visibility and the inference contest. In particular,
+the fit measurement can't order SAM conversions across a smart cast. An
+`unknown` after a complete lookup needn't mean a missing function. The
+shared checks still read the library and the final checked arguments.
+The scopes drive has its own solver, override table, class shapes and
+program type caches. As in the typed control, shared library and symbol
+reads can fill lazy facts. Compare fresh processes for each program.
+
+### Evidence
+
+The [log tests](../compiler/check/resolve_log_scopes_tests.blood) include
+the two opposing SAM calls from #630. With a lambda literal, Kotlin 2.5.0
+prints `A`. The compiler prints `B` and the typed control stops at
+`list-unsure`. The new search picks `A.m(Sub)`. With a function value
+and a smart cast, Kotlin prints `B` and the compiler prints `A`. The
+new search gets both lists and stops at `choice` with `cast-both`.
+
+The [member tests](../compiler/check/resolve_log_scopes_members_tests.blood)
+check that the scope restores a dropped private base, preserves declaration
+order across both tables and keeps the old list on incomplete input.
+All 187 log tests, 21 scope tests and 425 resolver tests passed. On 18
+sample programs, including two split across files, all four original
+logs matched the base byte for byte. The class files, diagnostics and
+exit statuses matched the base with the log both off and on. The 119
+rows had the same call identifiers in both drives. Of these, 41 used
+at least one new list. All 95 previous `same` answers stayed `same`.
 
 ## First comparison in the log
 

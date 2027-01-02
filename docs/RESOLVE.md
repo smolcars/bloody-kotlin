@@ -378,13 +378,14 @@ the last one that ran. The candidates of their result are of that search, unless
 nothing.
 
 The result keeps the call of the caller as its `info`, and the reference keeps its name.
-If the reference of a function call has a candidate that is an `invoke` on a value, K2
-returns a copy of the call as an implicit `invoke` call. `resolved()` then has the call
+If the reference has a candidate whose call differs from the caller's, K2 returns a
+copy as an implicit `invoke` call. This includes `with("abc") { (f)() }` when the
+implicit receiver becomes the first argument. `resolved()` then has the call
 of that candidate as `implicit_invoke_call`, and the caller builds the copy from it:
 
 | Part of the copy | Where it is from |
 | --- | --- |
-| Explicit receiver | The expression that the caller described for the value `invoke_receiver` of that call |
+| Explicit receiver | The expression described for `invoke_receiver` if present. Otherwise keep the caller's own explicit receiver, including its smart cast |
 | Arguments | Those of that call. With the `implicit_invoke_mode` `ReceiverAsArgument` the first one is the receiver of the caller's call, or the implicit receiver that it names |
 | Dispatch receiver, extension receiver, context arguments | Those of the candidate |
 | Callee, type arguments | Those of the caller's call: the reference with the name that is written |
@@ -395,7 +396,9 @@ Int`, and the call is copied. An ambiguity, an unresolved name and a hidden cand
 have none of the result, and K2 returns the call itself.
 
 K2's condition for `ConeResolvedToCompanionObjectWasRecentlyFixed` is then about the
-receiver of the copy. That is a qualifier only for a class or an object that is called,
+receiver of the copy. Without an `invoke_receiver`, apply the diagnostic and marks of
+use to the caller's receiver as for an unmodified call, also behind a smart cast.
+With an `invoke_receiver`, the value is a qualifier only for a class or an object that is called,
 as `I()` for an interface with a companion: the caller appends the diagnostic to the
 qualifier that it built for that value. For every other value the condition is false.
 The receiver of the caller's own call gets nothing, as the `X` of `X.f()`. K2's marks of

@@ -1,0 +1,239 @@
+// Follows K2's TowerLevels.kt, FirKotlinScopeProvider.kt and FirClassUseSiteMemberScope.kt.
+namespace check
+
+/// Compare the two drives row by row, including repeated calls and the old choice.
+priv fn scope_lines(source: str) -> (Vec<str>, Vec<str>) needs { arena.Memory } fails { failures.Failure, disk.Error } {
+    let log = stats_temp_file("resolve-scopes")
+    defer {
+        for suffix in ["", ".port", ".fit", ".typed", ".scopes"] {
+            let _ = try disk.remove(std.bytes.of_str("${log.to_str()}$suffix"))
+        }
+    }
+    let classes = classpath.open(classpath.find_jdk()?, 0, arena.Row.of<arena.Bytes>([classpath.find_stdlib()?]), arena.Row<arena.Bytes> {})?
+    defer { classes.close() }
+    let (errors, _) = check_all_with_resolve_log([source.clone()], classes, log)
+    assert errors.len() == 0
+    let control = std.text.from_utf8_lossy(disk.read(std.bytes.of_str("${log.to_str()}.typed"))?)
+    let measured = std.text.from_utf8_lossy(disk.read(std.bytes.of_str("${log.to_str()}.scopes"))?)
+    let typed = [line.clone() for line in control.lines()]
+    let rows = [line.clone() for line in measured.lines()]
+    assert !typed.is_empty() && typed.len() == rows.len()
+    for i in 0..typed.len() {
+        let a = typed[i].split("\t")
+        let b = rows[i].split("\t")
+        assert a.len() == 11 && b.len() == 12 && a[0] == "typed" && b[0] == "scopes"
+        for j in 1..6 { assert a[j] == b[j] }
+    }
+    (typed, rows)
+}
+
+/// kotlinc 2.5.0 prints [base, child, extension].
+///
+///     interface Empty
+///     open class Base { fun f(x: Int) = "base" }
+///     class Sub : Empty, Base() { fun f(x: String) = "child" }
+///     fun Sub.ext() = "extension"
+///     fun main() { println(listOf(Sub().f(1), Sub().f("a"), Sub().ext())) }
+test "scopes replaces the unsure list, including a complete empty answer before an extension" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (typed, rows) = scope_lines("interface Empty\nopen class Base { fun f(x: Int) = \"base\" }\nclass Sub : Empty, Base() { fun f(x: String) = \"child\" }\nfun Sub.ext() = \"extension\"\nfun main() { println(listOf(Sub().f(1), Sub().f(\"a\"), Sub().ext())) }\n")?
+            assert typed.contains("typed\tMain.kt\t5\t35\tf\tBase#f(Int) @2:23\tunknown\tlist-unsure\t\t-\t-")
+            assert typed.contains("typed\tMain.kt\t5\t47\tf\tSub#f(String) @3:33\tunknown\tlist-unsure\t\t-\t-")
+            assert rows.any({ row => row.contains("\tf\tBase#f(Int) @2:23\tsame\t-\tBase#f(Int) @2:23\treceiver\t-\tkotlin=1,") })
+            assert rows.any({ row => row.contains("\tf\tSub#f(String) @3:33\tsame\t-\tSub#f(String) @3:33\treceiver\t-\tkotlin=1,") })
+            assert rows.any({ row => row.contains("\text\tMainKt#ext(Sub;) @4:9\tsame\t-\tMainKt#ext(Sub;) @4:9\tpackage, for receiver\t-\tkotlin=1,") })
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints A. The compiler chooses B and the first typed
+/// drive doesn't reach the comparison between the two functions.
+///
+///     fun interface Base { fun f() }
+///     fun interface Sub : Base
+///     open class A { fun m(x: Sub) = "A" }
+///     class B : A() { fun m(x: Base) = "B" }
+///     fun g(a: B) = a.m { }
+///     fun main() { println(g(B())) }
+test "scopes gives the typed choice both SAM overloads for the lambda" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (typed, rows) = scope_lines("fun interface Base { fun f() }\nfun interface Sub : Base\nopen class A { fun m(x: Sub) = \"A\" }\nclass B : A() { fun m(x: Base) = \"B\" }\nfun g(a: B) = a.m { }\nfun main() { println(g(B())) }\n")?
+            assert typed.contains("typed\tMain.kt\t5\t17\tm\tB#m(Base) @4:21\tunknown\tlist-unsure\t\t-\t-")
+            assert rows.contains("scopes\tMain.kt\t5\t17\tm\tB#m(Base) @4:21\tother\t-\tA#m(Sub) @3:20\treceiver\t-\tkotlin=1,old-member=0,old-equality=0,old-scope=0")
+            assert rows.contains("scopes\tMain.kt\t6\t22\tg\tMainKt#g(B) @5:5\tsame\t-\tMainKt#g(B) @5:5\tpackage\t-\tkotlin=0,old-member=0,old-equality=0,old-scope=2")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints B. The compiler chooses A. The typed contest
+/// cannot compare converted function values across a cast (converted-lambda).
+///
+///     fun interface Base { fun f() }
+///     fun interface Sub : Base
+///     open class A { fun m(x: Sub) = "A" }
+///     class B : A() { fun m(x: Base) = "B" }
+///     fun f2(a: A, r: () -> Unit) = if (a is B) a.m(r) else "-"
+///     fun main() { val r: () -> Unit = {}; println(f2(B(), r)) }
+test "scopes keeps the original and narrowed lists and the limit on the SAM choice" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (typed, rows) = scope_lines("fun interface Base { fun f() }\nfun interface Sub : Base\nopen class A { fun m(x: Sub) = \"A\" }\nclass B : A() { fun m(x: Base) = \"B\" }\nfun f2(a: A, r: () -> Unit) = if (a is B) a.m(r) else \"-\"\nfun main() { val r: () -> Unit = {}; println(f2(B(), r)) }\n")?
+            assert typed.contains("typed\tMain.kt\t5\t45\tm\tA#m(Sub) @3:20\tunknown\tlist-unsure\t\t-\tcast-both")
+            assert rows.contains("scopes\tMain.kt\t5\t45\tm\tA#m(Sub) @3:20\tunknown\tchoice\t\t-\tcast-both\tkotlin=2,old-member=0,old-equality=0,old-scope=0")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints B. C inherits the very same symbol as B.
+/// The base link in C goes to B, then B's override goes to A.
+///
+///     open class A { open fun f(x: Int) = "A" }
+///     open class B : A() { override fun f(x: Int) = "B" }
+///     class C : B()
+///     fun pick(a: A) = if (a is C) a.f(1) else "-"
+///     fun main() { println(pick(C())) }
+test "scopes follows direct override links in the right origin scope across a cast" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (typed, rows) = scope_lines("open class A { open fun f(x: Int) = \"A\" }\nopen class B : A() { override fun f(x: Int) = \"B\" }\nclass C : B()\nfun pick(a: A) = if (a is C) a.f(1) else \"-\"\nfun main() { println(pick(C())) }\n")?
+            assert typed.contains("typed\tMain.kt\t4\t32\tf\tB#f(Int) @2:35\tunknown\toverrides\t\t-\thidden-mark")
+            assert rows.contains("scopes\tMain.kt\t4\t32\tf\tB#f(Int) @2:35\tsame\t-\tB#f(Int) @2:35\treceiver\thidden-mark\tkotlin=2,old-member=0,old-equality=0,old-scope=0")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints [public, private]. The more specific overload can
+/// be called on the implicit receiver inside B, but is invisible outside.
+///
+///     open class A { fun f(x: Any) = "public" }
+///     class B : A() {
+///         private fun f(x: String) = "private"
+///         fun inside() = f("s")
+///     }
+///     fun main() { val b = B(); println(listOf(b.f("s"), b.inside())) }
+test "scopes lets the visibility checker decide between private and public overloads at each use" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (typed, rows) = scope_lines("open class A { fun f(x: Any) = \"public\" }\nclass B : A() {\n    private fun f(x: String) = \"private\"\n    fun inside() = f(\"s\")\n}\nfun main() { val b = B(); println(listOf(b.f(\"s\"), b.inside())) }\n")?
+            assert typed.contains("typed\tMain.kt\t4\t20\tf\tB#f(String) @3:17\tunknown\tlist-unsure\t\t-\t-")
+            assert typed.contains("typed\tMain.kt\t6\t44\tf\tA#f(Any) @1:20\tunknown\tlist-unsure\t\t-\t-")
+            assert rows.any({ row => row.contains("\tf\tB#f(String) @3:17\tsame\t-\tB#f(String) @3:17\timplicit B\t-\tkotlin=1,") })
+            assert rows.any({ row => row.contains("\tf\tA#f(Any) @1:20\tsame\t-\tA#f(Any) @1:20\treceiver\t-\tkotlin=1,") })
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints [base, child, plain].
+///
+///     class Key
+///     open class Parent {
+///         fun Key.show(x: Int) = "base"
+///     }
+///     class Host : Parent() {
+///         fun show(x: Int) = "plain"
+///         fun Key.show(x: String) = "child"
+///         fun use(k: Key) = listOf(k.show(1), k.show("a"), show(2))
+///     }
+///     fun main() { println(Host().use(Key())) }
+test "scopes replaces a partial member extension list and fits both receivers" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (typed, rows) = scope_lines("class Key\nopen class Parent {\n    fun Key.show(x: Int) = \"base\"\n}\nclass Host : Parent() {\n    fun show(x: Int) = \"plain\"\n    fun Key.show(x: String) = \"child\"\n    fun use(k: Key) = listOf(k.show(1), k.show(\"a\"), show(2))\n}\nfun main() { println(Host().use(Key())) }\n")?
+            assert typed.contains("typed\tMain.kt\t8\t32\tshow\tParent#show(Key;Int) @3:13\tunknown\tlist-partial\t\t-\t-")
+            assert rows.any({ row => row.contains("\tsame\t-\tParent#show(Key;Int) @3:13\timplicit Host, for receiver\t-\tkotlin=2,") })
+            assert rows.any({ row => row.contains("\tsame\t-\tHost#show(Key;String) @7:13\timplicit Host, for receiver\t-\tkotlin=2,") })
+            assert rows.any({ row => row.contains("\tsame\t-\tHost#show(Int) @6:9\timplicit Host\t-\tkotlin=1,") })
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints L and box. Both contributing interfaces have to
+/// reach the package. A generic parent needs a substitution scope.
+///
+///     interface L { fun f(x: Int) = "L" }
+///     interface R { fun f(x: String) = "R" }
+///     class Both : L, R
+///     open class Box<T> { fun get(x: T) = x }
+///     class Child : Box<String>()
+///     fun main() { println(Both().f(1)); println(Child().get("box")) }
+test "scopes preserves both the warnings and the answers of unsupported levels" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (_, rows) = scope_lines("interface L { fun f(x: Int) = \"L\" }\ninterface R { fun f(x: String) = \"R\" }\nclass Both : L, R\nopen class Box<T> { fun get(x: T) = x }\nclass Child : Box<String>()\nfun main() { println(Both().f(1)); println(Child().get(\"box\")) }\n")?
+            assert rows.contains("scopes\tMain.kt\t6\t29\tf\tL#f(Int) @1:19\tunknown\tlist-unsure\t\t-\t-\tkotlin=0,old-member=1,old-equality=0,old-scope=0")
+            assert rows.contains("scopes\tMain.kt\t6\t52\tget\tBox#get(T) @4:25\tsame\t-\tBox#get(T) @4:25\treceiver\t-\tkotlin=0,old-member=1,old-equality=0,old-scope=0")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints A. Only the list before the smart cast is complete.
+///
+///     open class A { fun f(x: Int) = "A" }
+///     class B<T> : A() { fun f(x: T) = "B" }
+///     fun pick(a: A) = if (a is B<*>) a.f(1) else "-"
+///     fun main() { println(pick(B<String>())) }
+test "scopes checks the original and the projected sides independently" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (_, rows) = scope_lines("open class A { fun f(x: Int) = \"A\" }\nclass B<T> : A() { fun f(x: T) = \"B\" }\nfun pick(a: A) = if (a is B<*>) a.f(1) else \"-\"\nfun main() { println(pick(B<String>())) }\n")?
+            assert rows.contains("scopes\tMain.kt\t3\t35\tf\tA#f(Int) @1:20\tunknown\tlist-unsure\t\t-\tcast-both\tkotlin=1,old-member=1,old-equality=0,old-scope=0")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints child. List<String> needs a type equality
+/// outside the adapter's plain types. Both old marks still apply.
+///
+///     open class Parent { open fun pick(x: List<String>) = "parent" }
+///     class Child : Parent() { override fun pick(x: List<String>) = "child" }
+///     fun main() { println(Child().pick(listOf("s"))) }
+test "scopes distinguishes missing equality from an incomplete member scope" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (_, rows) = scope_lines("open class Parent { open fun pick(x: List<String>) = \"parent\" }\nclass Child : Parent() { override fun pick(x: List<String>) = \"child\" }\nfun main() { println(Child().pick(listOf(\"s\"))) }\n")?
+            assert rows.contains("scopes\tMain.kt\t3\t30\tpick\tChild#pick(java/util/List<String>) @2:39\tsame\t-\tChild#pick(java/util/List<String>) @2:39\treceiver\tapprox+hidden-mark\tkotlin=0,old-member=0,old-equality=1,old-scope=0")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints top:1. The earlier capture regression checked
+/// the lambda itself in the port tests. The new drive must stop before
+/// consulting even the two member lists it could build for this name.
+///
+///     class A
+///     fun A.mep(x: Int) = "top:$x"
+///     class Host {
+///         val A.mep: Int get() = 42
+///         fun make(a: A): () -> String = { a.mep(1) }
+///     }
+///     fun main() { println(Host().make(A())()) }
+test "scopes declines a possible callable value before asking for functions" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (_, rows) = scope_lines("class A\nfun A.mep(x: Int) = \"top:$$x\"\nclass Host {\n    val A.mep: Int get() = 42\n    fun make(a: A): () -> String = { a.mep(1) }\n}\nfun main() { println(Host().make(A())()) }\n")?
+            assert rows.contains("scopes\tMain.kt\t5\t40\tmep\tMainKt#mep(A;Int) @2:7\tunknown\tvalue-of-name\t\t-\t-\tkotlin=0,old-member=0,old-equality=0,old-scope=0")
+        }
+    }
+}

@@ -1,0 +1,198 @@
+// Follows K2's FirClassDeclaredMemberScope.kt, FirClassUseSiteMemberScope.kt and TowerLevels.kt.
+namespace check
+
+priv fn signatures_for_scopes(source: str) -> CheckerPtr needs { arena.Memory } {
+    let (file, _) = lower.parse(arena.text("Main.kt"), arena.text(source))
+    let (_, checkers) = check.signatures(arena.Row.of<syntax.FilePtr>([file]), check.new_library(classpath.Path {}), check.Options {})
+    checkers.at(0)
+}
+
+/// kotlinc 2.5.0 prints [override, override, public, private].
+///
+///     open class A {
+///         open fun f(x: Int) = "A"
+///         private fun p() = "private"
+///         fun inside() = p()
+///     }
+///     class B : A() {
+///         override fun f(x: Int) = "override"
+///         fun p() = "public"
+///         fun g() = f(1)
+///     }
+///     fun main() { val b = B(); println(listOf(b.f(1), b.g(), b.p(), b.inside())) }
+///
+/// The lists and the direct link are from K2's code, not run.
+test "scopes restores a dropped private base but keeps a true override as one member" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let c = signatures_for_scopes("open class A {\n    open fun f(x: Int) = \"A\"\n    private fun p() = \"private\"\n    fun inside() = p()\n}\nclass B : A() {\n    override fun f(x: Int) = \"override\"\n    fun p() = \"public\"\n    fun g() = f(1)\n}\nfun main() { val b = B(); println(listOf(b.f(1), b.g(), b.p(), b.inside())) }\n")
+            let classes = c.get().pkg.classes
+            if classes.find(arena.text("A")) is .Some(a) && classes.find(arena.text("B")) is .Some(b) {
+                let p = arena.text("p")
+                let public = b.get().methods.get(p).at(0)
+                let private = a.get().methods.get(p).at(0)
+                let (old, lacks) = c.logged_members(b.this(), p)
+                assert old.len() == 1 && old.at(0) == public
+                let original = LoggedLevel { kind: "receiver", of: "B", t: b.this(), lacks, callables: [Listed { f: public }] }
+                let levels: Vec<LoggedLevel> = [original.clone()]
+                let run = ScopeRun {}
+                run.rebuild(c, p, mut levels)
+                assert run.read_member(0, false)
+                assert levels[0].lacks.is_empty() && levels[0].callables.len() == 2
+                assert levels[0].callables[0].f == public && levels[0].callables[1].f == private
+                assert !levels[0].callables[1].is_hidden && original.callables.len() == 1
+                assert c.get().u.get().caches.methods.find((b, p)).is_none()
+
+                let name = arena.text("f")
+                let members = MemberScopes {}
+                if members.lookup(b.this(), name) is .Complete { functions, .. } {
+                    assert functions.len() == 1 && functions[0].direct_overridden.len() == 1
+                    assert members.functions[functions[0].function.symbol.raw.to_u64()] == b.get().methods.get(name).at(0)
+                    let base = functions[0].direct_overridden[0]
+                    assert members.classes[base.base_scope.raw.to_u64()] == a
+                    assert members.functions[base.member.raw.to_u64()] == a.get().methods.get(name).at(0)
+                } else { assert false }
+            } else { assert false }
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints [first, second, third].
+///
+///     class Key
+///     class Host {
+///         fun Key.f(x: Int) = "first"
+///         fun f(x: Int) = "second"
+///         fun Key.f(x: String) = "third"
+///     }
+///     fun main() { with(Host()) { println(listOf(Key().f(1), f(2), Key().f("x"))) } }
+///
+/// Declaration order is from K2's code, not run.
+test "scopes recovers declaration order across the two method tables" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let c = signatures_for_scopes("class Key\nclass Host {\n    fun Key.f(x: Int) = \"first\"\n    fun f(x: Int) = \"second\"\n    fun Key.f(x: String) = \"third\"\n}\nfun main() { with(Host()) { println(listOf(Key().f(1), f(2), Key().f(\"x\"))) } }\n")
+            if c.get().pkg.classes.find(arena.text("Host")) is .Some(host) {
+                let name = arena.text("f")
+                let extensions = host.get().ext_methods.get(name)
+                let levels: Vec<LoggedLevel> = [LoggedLevel { kind: "implicit", of: "Host", t: host.this(), lacks: " partial", callables: [] }]
+                let run = ScopeRun {}
+                run.rebuild(c, name, mut levels)
+                assert run.provenance() == "kotlin=0,old-member=0,old-equality=0,old-scope=0"
+                assert run.read_member(0, false) && run.read_member(0, false)
+                assert run.provenance() == "kotlin=1,old-member=0,old-equality=0,old-scope=0"
+                assert levels[0].callables.len() == 3 && levels[0].lacks.is_empty()
+                assert levels[0].callables[0].f == extensions.at(0)
+                assert levels[0].callables[1].f == host.get().methods.get(name).at(0)
+                assert levels[0].callables[2].f == extensions.at(1)
+            } else { assert false }
+        }
+    }
+}
+
+/// The following tests change the checker's inputs after reading signatures.
+/// The need for complete lists and a separate declared scope for generated
+/// classes comes from K2's code, not run.
+priv fn expect_old_list(c: CheckerPtr, b: types.ClassSymPtr, f: types.FunSymPtr) needs { arena.Memory } {
+    let levels: Vec<LoggedLevel> = [LoggedLevel { kind: "receiver", of: "B", t: b.this(), lacks: " raw", unsure: ["MKK"], callables: [Listed { f, is_hidden: true }] }]
+    let run = ScopeRun {}
+    run.rebuild(c, f.get().name, mut levels)
+    assert !run.read_member(0, false)
+    assert levels[0].callables.len() == 1 && levels[0].callables[0].f == f && levels[0].callables[0].is_hidden
+    assert levels[0].lacks == " raw" && levels[0].unsure == ["MKK"]
+    assert run.provenance() == "kotlin=0,old-member=1,old-equality=0,old-scope=0"
+}
+
+test "scopes declines an incomplete supertype, generated class, enum entry and lost declaration" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let c = signatures_for_scopes("open class A { fun f() = 1 }\nclass B : A()\n")
+            let classes = c.get().pkg.classes
+            if classes.find(arena.text("A")) is .Some(a) && classes.find(arena.text("B")) is .Some(b) && syntax.node(a.get().decl) is .ClassDecl(d) {
+                let name = arena.text("f")
+                let f = a.get().methods.get(name).at(0)
+                let members = MemberScopes {}
+                assert members.lookup(b.this(), name) is .Complete { .. }
+                a.update { it => it.are_supers_read = false }
+                expect_old_list(c, b, f)
+                a.update { it => it.are_supers_read = true }
+                d.update { it => it.generated = true }
+                expect_old_list(c, b, f)
+                d.update { it => it.generated = false; it.enum_entry = true }
+                expect_old_list(c, b, f)
+                d.update { it => it.enum_entry = false }
+                a.get().methods.set(name, arena.Row<types.FunSymPtr> {})
+                expect_old_list(c, b, f)
+            } else { assert false }
+        }
+    }
+}
+
+/// Internal guard on a partially loaded signature. Reading an argument of
+/// a type must not start its loader, even if the name needs no comparison.
+test "scopes declines a lazy class inside a parameter type without loading it" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let c = signatures_for_scopes("class Box<T>\nclass B { fun f(x: Box<String>) = 1 }\n")
+            let classes = c.get().pkg.classes
+            if classes.find(arena.text("B")) is .Some(b) && classes.find(arena.text("Box")) is .Some(box) {
+                let f = b.get().methods.get(arena.text("f")).at(0)
+                let lazy = types.new_external(arena.text("p/Unloaded"), .Missing)
+                let ty = types.generic_type(.Some(box), arena.Row.of<types.Arg>([types.Arg { t: types.class_type(.Some(lazy)) }]))
+                f.get().params.at(0).update { it => it.type = ty }
+                assert !is_loaded(lazy)
+                expect_old_list(c, b, f)
+                assert !is_loaded(lazy)
+            } else { assert false }
+        }
+    }
+}
+
+/// Internal check of the symbol and dispatch receiver passed to the type
+/// stage. A projected, hidden copy stands in for an old choice with the
+/// same declaration identity. The declaration itself is visible and fits.
+test "scopes judges the raw function for the supplied receiver despite a projected choice" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let c = signatures_for_scopes("class B { fun f() = 1; fun g(x: Int) = 2 }\n")
+            if c.get().pkg.classes.find(arena.text("B")) is .Some(b) {
+                let f = b.get().methods.get(arena.text("f")).at(0)
+                let g = b.get().methods.get(arena.text("g")).at(0)
+                let copy = types.FunSymPtr.new_(types.FunSym { hidden: true, params: g.get().params, ..f.get() })
+                assert logged_identity(copy) == logged_identity(f)
+                let levels: Vec<LoggedLevel> = [LoggedLevel { kind: "receiver", of: "B", t: b.this(), lacks: "", callables: [Listed { f: copy, is_hidden: true }] }]
+                let run = ScopeRun {}
+                run.rebuild(c, f.get().name, mut levels)
+                assert run.read_member(0, false) && levels[0].callables.len() == 1
+                let symbols = Symbols {}
+                let driven = Driven {}
+                let found = c.found_in_level(levels, 0, false, .None, mut symbols, mut driven)
+                assert found.len() == 1 && symbols.functions[found[0].id.raw.to_u64()] == f
+                let candidate = resolve.Candidate { symbol: found[0].id, explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.Explicit) }
+                let x = syntax.CallPtr.new_(syntax.Call { sym: .Some(copy) })
+                let fit = c.fit_call(x, levels)
+                assert run.use_declaration(f, mut fit)
+                assert fit.chosen.is_none() && fit.old.is_empty()
+                assert fit.judge_candidate(c, candidate, symbols).fit == .Yes
+                assert x.get().sym == .Some(copy) && copy.get().hidden && !f.get().hidden
+                // A second legacy level only matters once read. Whichever
+                // copy Symbols.function interned first, don't conflate them.
+                run.lists.push(ScopeLists { current: .OldMember })
+                fit.levels.push(LoggedLevel { kind: "implicit", of: "B", t: b.this(), lacks: "", callables: [Listed { f: copy }] })
+                assert run.use_declaration(f, mut fit)
+                assert !run.read_member(1, false)
+                assert !run.use_declaration(f, mut fit) && !run.use_declaration(copy, mut fit)
+            } else { assert false }
+        }
+    }
+}

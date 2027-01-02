@@ -47,8 +47,7 @@ struct PortedCall {
     levels: Vec<LoggedLevel>
     /// The identity of the old choice
     chosen: str
-    /// None if the measurement wrote no line. Otherwise the value of its approx mark.
-    fit_mark: Option<bool>
+    at: syntax.Pos
     /// The first columns of the line after `port`: the file, the line, the column, the name and the old choice
     head: str
 }
@@ -58,16 +57,27 @@ struct PortedCall {
 /// declaration for the type of a receiver before and after its smart cast. K2 has two symbols there for a member of a class with type
 /// parameters (`FirClassSubstitutionScope.kt`), and the entry takes the two candidates for one.
 /// Queries use a copy of the checker with the state that it had at the call.
-fn CheckerPtr.log_port(c: CheckerPtr, call: PortedCall, mut out: std.bytes.Bytes, mut typed: std.bytes.Bytes) needs { arena.Memory } {
+fn CheckerPtr.log_port(c: CheckerPtr, call: PortedCall, mut out: std.bytes.Bytes) needs { arena.Memory } {
     let site = CheckerPtr.new_(Checker { state: call.noted.state.get(), ..c.get() })
-    // A fresh solver for the search. The measurement has already run a different contest at the old choice's level.
-    let fit = c.fit_call(call.x, call.levels)
+    let fit = FitCall { v: infer.Solver.new(), x: call.x, levels: [] }
     let control = site.drive_port(call.x, call.noted, call.levels, call.chosen, false, mut fit)
     let marks: Vec<str> = ["untyped"]
     write_result(call, control, "port", mut marks, mut out)
-    let result = if call.fit_mark.is_some() { site.drive_port(call.x, call.noted, call.levels, call.chosen, true, mut fit) }
-        else { Ported { detail: "no-fit" } }
-    let approx = call.fit_mark == .Some(true) || fit.is_approx
+}
+
+/// A fresh solver for the search. The measurement ran a different contest at the old choice's level.
+fn CheckerPtr.log_typed(c: CheckerPtr, call: PortedCall, mark: Option<bool>, mut typed: std.bytes.Bytes) needs { arena.Memory } {
+    let fit = c.fit_call(call.x, call.levels)
+    let result = if mark.is_some() {
+        let site = CheckerPtr.new_(Checker { state: call.noted.state.get(), ..c.get() })
+        site.drive_port(call.x, call.noted, call.levels, call.chosen, true, mut fit)
+    } else { Ported { detail: "no-fit" } }
+    write_typed(call, result, mark, fit, mut typed)
+}
+
+/// Either contest can use the final return type of a lambda.
+fn write_typed(call: PortedCall, result: Ported, mark: Option<bool>, fit: FitCall, mut typed: std.bytes.Bytes) needs { arena.Memory } {
+    let approx = mark == .Some(true) || fit.is_approx
     let typed_marks: Vec<str> = if approx { ["approx"] } else { [] }
     write_result(call, result, "typed", mut typed_marks, mut typed)
 }
@@ -102,11 +112,17 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
     let written: Option<syntax.Node> = if syntax.node(x.get().fun) is .Member(member) && member.get().written { member.get().x } else { .None }
     if noted.state.get().context_parameters.len() > 0 { ported.detail = "contexts" }
         else if written is .Some(r) && is_qualifier_receiver(r) { ported.detail = "qualifier" }
-        else if written is .Some(r) && !noted.is_safe && is_cast_undescribed(r) { ported.detail = "receiver-cast" }
+        else if !typed && written is .Some(r) && !noted.is_safe && is_cast_undescribed(r) { ported.detail = "receiver-cast" }
         else if levels.any({ level => c.is_without_class(level.t) || c.is_without_class(level.type_before) }) { ported.detail = "type-without-class" }
         else if c.has_class_of_name(noted.name, levels) { ported.detail = "class-of-name" }
         else if c.has_value_of_name(noted, levels) { ported.detail = "value-of-name" }
     if ported.detail != "-" { return ported }
+    // Visibility can reject a candidate before the type stage. Don't let that happen
+    // against the narrowed list alone when the original scope could also contribute.
+    if typed && (fit.missing_original_members || fit.unknown == "receiver-cast") {
+        ported.detail = if fit.unknown.is_empty() && fit.chosen is .Some(old) && fit.taken_at(c, 0, old, chosen).is_on_both { "cast-scope" } else { "receiver-cast" }
+        return ported
+    }
     let symbols = Symbols {}
     let driven = Driven {}
     let has_receiver = levels[0].kind == "receiver"
@@ -134,6 +150,7 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
     // A class used for its companion was set aside as a qualifier above, also behind a smart cast.
     let resolver = resolve.FunctionCall.resolve_call_and_select_candidate(move place, move call, site, .No, resolve.Features {})
     let reason = ""
+    let refused = false
     while reason.is_empty() && resolver.question() is .Some(question) {
         match question {
             .Search(asked) => match asked {
@@ -169,7 +186,10 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
                     if typed && stage == .CheckIncompatibleTypeVariableUpperBounds {
                         let judged = fit.judge_candidate(c, candidate, symbols)
                         if judged.fit == .Unknown { reason = judged.reason.clone() }
-                        else if judged.fit == .No { answer = resolve.StageAnswer { diagnostics: [.InapplicableCandidate], yielded: true } }
+                        else if judged.fit == .No {
+                            refused = true
+                            answer = resolve.StageAnswer { diagnostics: [.InapplicableCandidate], yielded: true }
+                        }
                     }
                     if reason.is_empty() { resolver.answered(.Checked(move answer)) }
                 }
@@ -216,6 +236,12 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
         return ported
     }
     let .Some(resolved) = resolver.resolved() else { return ported }
+    // A combined refusal has no measured stage. It cannot rank unsuccessful candidates.
+    if refused && resolved.name_reference is .ErrorReferenceWithCandidate { .. } {
+        ported.result = "error"
+        ported.detail = "no-fit"
+        return ported
+    }
     let is_chosen = false
     for kept in resolved.result.candidates {
         let at = kept.candidate.symbol.raw.to_u64()
@@ -593,7 +619,7 @@ priv fn CheckerPtr.visible_access(c: CheckerPtr, move access: resolve.Access, t:
     .Some(check.visible())
 }
 
-priv fn Symbols.by_id(s: Symbols, id: resolve.SymbolId) -> types.ClassSymPtr { s.classes[id.raw.to_u64() - CLASS_IDS] }
+fn Symbols.by_id(s: Symbols, id: resolve.SymbolId) -> types.ClassSymPtr { s.classes[id.raw.to_u64() - CLASS_IDS] }
 
 priv fn CheckerPtr.visibility_file(c: CheckerPtr, file: arena.Bytes, library: bool) -> Option<resolve.FileId> needs { arena.Memory } {
     if library { .None } else { .Some(resolve.FileId { raw: if file.eq(c.get().file.class()) { 0 } else { 1 } }) }

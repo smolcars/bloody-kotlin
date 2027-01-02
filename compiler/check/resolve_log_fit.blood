@@ -30,6 +30,9 @@ priv fn Fit.text(fit: Fit) -> str {
 struct FoundAt {
     /// The place among the call's levels of the one that lists it: a scope, or the receiver that it is a member of
     level: u64
+    /// Object or class named by this import, independent of the declaration's owner.
+    imported_from: Option<types.ClassSymPtr> = .None
+    multiple_imports: bool = false
     /// Whether it is a member of the type that this receiver had before a smart cast, which the level lists apart
     is_before_cast: bool = false
     /// Whether it is a member of a class with type parameters that both types of the cast have above them. K2's scopes tell whether it is
@@ -61,6 +64,10 @@ struct FitCall {
     partly: Vec<Option<types.Type>> = []
     /// The type of the receiver that is written before the name
     receiver: Option<types.Type> = .None
+    /// The declared type of a written receiver narrowed by more than a null check.
+    before_receiver: Option<types.Type> = .None
+    /// A property or class this can have a declaration but no second member list at the hook.
+    missing_original_members: bool = false
     /// The types of the implicit receivers, from the innermost
     implicit: Vec<types.Type> = []
     /// The implicit receiver that the old rules put before the name
@@ -86,13 +93,58 @@ struct Judged {
 
 priv fn unknown_fit(reason: str) -> Judged { Judged { fit: .Unknown, reason: reason.clone() } }
 
+/// A JVM cast instruction can be absent even when the flow type adds an interface.
+/// Compare to the value's declaration, substituting the receiver of a property first.
+priv fn CheckerPtr.declared_receiver(c: CheckerPtr, x: syntax.CallPtr, r: syntax.Node) -> Option<types.Type> needs { arena.Memory } {
+    let t = syntax.node(r).type()
+    if (syntax.node(r) is .Member(_) || syntax.node(r) is .Ident(_)) && member_read(r) is .Some(read) {
+        return .Some(types.subst_apply(c.member_subst(syntax.node(read.receiver).type(), read.owner), read.declared))
+    }
+    match syntax.node(r) {
+        .Ident(id) => {
+            if id.get().sym is .Some(v) { return .Some(v.get().type) }
+            if id.get().getter is .Some(g) { return .Some(g.get().ret) }
+            if id.get().object.is_none() { return .None }
+        }
+        .Member(m) => {
+            // check_java_class types the literal directly. There is no property declaration.
+            if syntax.node(m.get().x) is .ClassLit(_) && m.get().name.is("java") && !m.get().safe { return .Some(t) }
+            if m.get().prop is .Some(p) { return .Some(p.get().type) }
+            if m.get().field is .Some(p) { return .Some(p.get().type) }
+            if m.get().getter is .Some(g) { return .Some(g.get().ret) }
+            if m.get().object.is_none() && m.get().builtin == .None { return .None }
+        }
+        .This(node) => {
+            if node.get().recv is .Some(v) { return .Some(v.get().type) }
+            if node.get().obj is .Some(obj) { return .Some(obj.this()) }
+            let place = arena.Ref.of_handle<PlaceOfCall>(check.RESOLVE_LOG_PLACES.get().find(x)?)?
+            return .Some(place.get().state.get().class?.this())
+        }
+        // An evaluated expression (including a call) has its instantiated result type.
+        // Re-reading a generic function's uninstantiated return type would invent a cast.
+        _ => {}
+    }
+    .Some(t)
+}
+
 /// The call `x` with the levels of its name, ready for `fits` and `most_specific`: its arguments as operands, and its receivers.
 fn CheckerPtr.fit_call(c: CheckerPtr, x: syntax.CallPtr, levels: [LoggedLevel]) -> FitCall needs { arena.Memory } {
     let call = FitCall { v: infer.Solver.new(), x, levels: [level.clone() for level in levels], chosen: x.get().sym }
     if x.get().sym is .Some(old) { call.old = logged_identity(old) }
     call.is_safe = syntax.node(x.get().fun) is .Member(member) && member.get().safe
-    if call.is_safe && syntax.node(x.get().fun) is .Member(member) && member.get().x is .Some(r) && is_cast_undescribed(r) {
-        call.unknown = "receiver-cast"
+    if levels.len() > 0 && levels[0].kind == "receiver" && syntax.node(x.get().fun) is .Member(member) && member.get().x is .Some(r) {
+        let t = levels[0].t
+        if c.declared_receiver(x, r) is .Some(before) && before.kind != .Invalid {
+            if !c.same_type(before.non_null(), t.non_null()) {
+                call.before_receiver = .Some(before)
+                if !call.is_safe && levels[0].smart_cast.is_none() {
+                    let (original, lacks) = c.logged_members(before, member.get().name)
+                    call.missing_original_members = original.len() > 0 || !lacks.is_empty()
+                }
+                // A property's declaration with a projection does not give the original captured type.
+                if syntax.node(r) is .Member(_) && has_projected_argument(before) { call.unknown = "receiver-cast" }
+            }
+        } else { call.unknown = "receiver-cast" }
     }
     if levels.len() > 0 && levels[0].kind == "receiver" { call.receiver = .Some(call.dispatched(FoundAt { level: 0 })) }
     for level in levels {
@@ -562,6 +614,11 @@ priv fn FitCall.dispatched(call: FitCall, found: FoundAt) -> types.Type needs { 
 /// The function of the declaration `identity` as the level lists it for the type that `found` names: the old rules can have a copy of one
 /// declaration with other types for another receiver. The old choice is the function that the old rules called. `f` if the level lacks it.
 priv fn FitCall.listed_as(call: FitCall, f: types.FunSymPtr, identity: str, found: FoundAt) -> types.FunSymPtr needs { arena.Memory } {
+    if found.imported_from.is_some() {
+        for item in call.levels[found.level].callables {
+            if item.from == found.imported_from && logged_identity(item.f) == identity { return item.f }
+        }
+    }
     if identity == call.old && call.chosen is .Some(old) { return old }
     let listed = if found.is_before_cast { call.levels[found.level].before.clone() } else { call.levels[found.level].callables.clone() }
     if listed.any({ other => other.f == f }) { return f }
@@ -579,12 +636,22 @@ priv fn FitCall.listed_as(call: FitCall, f: types.FunSymPtr, identity: str, foun
 // answers that it is unknown, list it by K2's scopes when such a call counts
 fn FitCall.taken_at(call: FitCall, c: CheckerPtr, i: u64, f: types.FunSymPtr, identity: str) -> FoundAt needs { arena.Memory } {
     let extends: Option<u64> = if call.receiver.is_some() { .Some(0) } else { .None }
+    if call.levels[i].kind == "import" || call.levels[i].kind == "star" {
+        let place = FoundAt { level: i, extends }
+        let seen = false
+        for item in call.levels[i].callables {
+            if item.is_hidden || logged_identity(item.f) != identity { continue }
+            if seen && item.from != place.imported_from { place.multiple_imports = true }
+            place.imported_from = item.from
+            seen = true
+        }
+        return place
+    }
     // The search sees a checked safe-call subject, with no second list. The measurement still needs the
     // original type to know whether the parameterized member could have two different substitutions.
-    if call.is_safe && i == 0 && call.levels[i].kind == "receiver" && syntax.node(call.x.get().fun) is .Member(member) && member.get().x is .Some(r) {
+    if i == 0 && call.levels[i].kind == "receiver" && call.levels[i].smart_cast.is_none() {
         let t = call.levels[i].t
-        let before = type_before_cast(r, t)
-        let both = !types.Type.same(before, t) && f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 &&
+        let both = call.before_receiver is .Some(before) && f.get().owner is .Some(owner) && owner.get().type_params.len() > 0 &&
             c.as_super(before, .Some(owner)).is_some() && c.as_super(t, .Some(owner)).is_some()
         return FoundAt { level: i, extends, is_on_both: both }
     }
@@ -601,12 +668,9 @@ fn FitCall.taken_at(call: FitCall, c: CheckerPtr, i: u64, f: types.FunSymPtr, id
     FoundAt { level: i, is_before_cast: is_before && !(is_after && can_be_null), is_on_both, extends }
 }
 
-/// The type of the receiver that the function `f` of the declaration `identity`, found at `found`, is a member of: the object that an
-/// import takes it from, which K2 gives it as its dispatch receiver, or else the receiver of its level.
-priv fn FitCall.member_of(call: FitCall, f: types.FunSymPtr, identity: str, found: FoundAt) -> types.Type needs { arena.Memory } {
-    for listed in call.levels[found.level].callables {
-        if listed.from is .Some(object) && (listed.f == f || logged_identity(listed.f) == identity) { return object.this() }
-    }
+/// K2 gives an imported member its object's dispatch receiver.
+priv fn FitCall.member_of(call: FitCall, found: FoundAt) -> types.Type needs { arena.Memory } {
+    if found.imported_from is .Some(object) { return object.this() }
     call.dispatched(found)
 }
 
@@ -616,6 +680,9 @@ priv fn FitCall.member_of(call: FitCall, f: types.FunSymPtr, identity: str, foun
 /// old rules mapped them. An extension is judged for the receiver that `found.extends` names. Without one it is the innermost implicit
 /// receiver that it fits: K2 asks a scope for its extensions once for each of them.
 fn FitCall.fits(mut call: FitCall, c: CheckerPtr, f: types.FunSymPtr, found: FoundAt) -> Judged needs { arena.Memory } {
+    // The old choice identifies a declaration only. A candidate of the typed search also names its object.
+    if found.multiple_imports { return unknown_fit("import-receiver") }
+    if call.missing_original_members && !found.is_on_both { return unknown_fit("receiver-cast") }
     let judged = call.fits_as_found(c, f, found)
     // A member that `taken_at` marks has no `yes` and no `no`. What else makes it unknown keeps its reason.
     // Even if the argument count or names don't map, a `no` would be a new exact answer for a scope the log doesn't have.
@@ -632,7 +699,7 @@ priv fn FitCall.fits_as_found(mut call: FitCall, c: CheckerPtr, f: types.FunSymP
     let is_old = identity == call.old
     let function = call.listed_as(f, identity, found)
     let kind = call.levels[found.level].kind.clone()
-    let this = call.member_of(f, identity, found)
+    let this = call.member_of(found)
     let d = function.get()
     // shortcut: a private member can return an anonymous object whose class carries the member's type parameter into another
     // call. The solver has just one declaration for it, both as a type of the argument and with the bound for this receiver.
@@ -882,7 +949,7 @@ fn FitCall.most_specific(mut call: FitCall, c: CheckerPtr, functions: [types.Fun
         if has_others && f.get().low_priority { continue }
         let mapped: Option<Option<arena.Row<i64>>> = if call.chosen == .Some(f) { .Some(call.x.get().arg_map) } else { map_args(f, call.x) }
         let .Some(places) = mapped else { continue }
-        let this = call.member_of(functions[i], identity, found[i])
+        let this = call.member_of(found[i])
         candidates.push(c.fit_candidate(mut call, f, this, places, extended, mut reason))
         kept.push(i)
         if call.levels[found[i].level].smart_cast.is_some() {
@@ -958,7 +1025,7 @@ priv fn is_of_java(f: types.FunSymPtr) -> bool needs { arena.Memory } { f.get().
 /// make two distinct overloads look alike. Do this separately on each side of a smart cast.
 /// shortcut: without a declared Kotlin override or the hook's delegation target, leave matching signatures
 /// of different owners unknown until the use-site scope supplies its override edges.
-priv fn CheckerPtr.measured_members(c: CheckerPtr, members: [Listed], t: types.Type, before: [Listed], mut unsure: Vec<str>) -> Vec<Listed> needs { arena.Memory } {
+fn CheckerPtr.measured_members(c: CheckerPtr, members: [Listed], t: types.Type, before: [Listed], mut unsure: Vec<str>) -> Vec<Listed> needs { arena.Memory } {
     let kept: Vec<Listed> = []
     for item in members {
         if item.is_hidden { continue }
@@ -993,7 +1060,7 @@ priv fn CheckerPtr.measured_members(c: CheckerPtr, members: [Listed], t: types.T
 
 /// Two unrelated interface defaults with matching signatures. No class implementation takes precedence
 /// and there are no type parameters to substitute in the result of either declaration.
-priv fn CheckerPtr.narrows_result(c: CheckerPtr, after: types.FunSymPtr, original: types.FunSymPtr, before: [Listed]) -> bool needs { arena.Memory } {
+fn CheckerPtr.narrows_result(c: CheckerPtr, after: types.FunSymPtr, original: types.FunSymPtr, before: [Listed]) -> bool needs { arena.Memory } {
     if before.is_empty() { return false }
     for f in [after, original] {
         let .Some(owner) = f.get().owner else { return false }
@@ -1005,13 +1072,13 @@ priv fn CheckerPtr.narrows_result(c: CheckerPtr, after: types.FunSymPtr, origina
         c.subtype(after.get().ret, original.get().ret) && !c.subtype(original.get().ret, after.get().ret)
 }
 
-priv fn CheckerPtr.needs_member_visibility(c: CheckerPtr, functions: [types.FunSymPtr]) -> bool needs { arena.Memory } {
+priv fn needs_member_visibility(functions: [types.FunSymPtr]) -> bool needs { arena.Memory } {
     for f in functions {
         let visibility = member_visibility(f)
         if visibility != syntax.PROTECTED && visibility != syntax.PRIVATE { continue }
-        let .Some(owner) = f.get().owner else { continue }
+        if f.get().owner.is_none() { continue }
         for g in functions {
-            if f.get().owner != g.get().owner && g.get().owner.is_some() && c.same_params(owner.this(), f, g) { return true }
+            if f.get().owner != g.get().owner && g.get().owner.is_some() { return true }
         }
     }
     false
@@ -1103,7 +1170,7 @@ fn CheckerPtr.log_fit(c: CheckerPtr, x: syntax.CallPtr, name: str, levels: [Logg
         // The entry checks visibility for each candidate. The list alone cannot compare a protected
         // override with its base through a smart cast, or a private member with an inherited namesake.
         // shortcut: leave these contests open until the measurement has the entry's visibility answers.
-        if c.needs_member_visibility(fitting) {
+        if needs_member_visibility(fitting) {
             if reason.is_empty() { reason = "member-visibility" }
         } else if !call.undecided.is_empty() {
             if reason.is_empty() { reason = call.undecided.clone() }

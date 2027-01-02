@@ -54,12 +54,10 @@ struct PortedCall {
 /// while no check of types is answered, `hidden-mark` as `Ported.has_hidden_doubt` tells, and `cast-both` if a level lists one
 /// declaration for the type of a receiver before and after its smart cast. K2 has two symbols there for a member of a class with type
 /// parameters (`FirClassSubstitutionScope.kt`), and the entry takes the two candidates for one.
-/// The old rules are asked with the state that the checker had at the call, which is put back afterwards.
+/// Queries use a copy of the checker with the state that it had at the call.
 fn CheckerPtr.log_port(c: CheckerPtr, call: PortedCall, mut out: std.bytes.Bytes) needs { arena.Memory } {
-    let state = c.get().state
-    c.update { it => it.state = call.noted.state.get() }
-    let ported = c.drive_port(call.x, call.noted, call.levels, call.chosen)
-    c.update { it => it.state = state }
+    let site = CheckerPtr.new_(Checker { state: call.noted.state.get(), ..c.get() })
+    let ported = site.drive_port(call.x, call.noted, call.levels, call.chosen)
     let marks: Vec<str> = ["untyped"]
     if ported.has_hidden_doubt { marks.push("hidden-mark") }
     if call.levels.any({ level => level.callables.any({ after => !after.is_hidden && level.before.any({ before => !before.is_hidden && logged_identity(before.f) == logged_identity(after.f) }) }) }) { marks.push("cast-both") }
@@ -87,7 +85,7 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
     let ported = Ported {}
     let written: Option<syntax.Node> = if syntax.node(x.get().fun) is .Member(member) && member.get().written { member.get().x } else { .None }
     if noted.state.get().context_parameters.len() > 0 { ported.detail = "contexts" }
-        else if written is .Some(r) && c.is_qualifier_receiver(r) { ported.detail = "qualifier" }
+        else if written is .Some(r) && is_qualifier_receiver(r) { ported.detail = "qualifier" }
         else if written is .Some(r) && !noted.is_safe && is_cast_undescribed(r) { ported.detail = "receiver-cast" }
         else if levels.any({ level => c.is_without_class(level.t) || c.is_without_class(level.type_before) }) { ported.detail = "type-without-class" }
         else if c.has_class_of_name(noted.name, levels) { ported.detail = "class-of-name" }
@@ -110,7 +108,8 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
         arguments.push(resolve.Argument { name, is_spread: argument.is_spread, is_trailing_lambda: argument.is_trailing_lambda })
     }
     let explicit_receiver = if has_receiver { resolve.ExplicitReceiver.Expression(smart_cast_of(levels[0])) } else { resolve.ExplicitReceiver.None }
-    let origin = if x.get().infix { resolve.FunctionCallOrigin.Infix } else { resolve.FunctionCallOrigin.Regular }
+    // An infix expression has form `other` and never reaches the function log.
+    let origin = resolve.FunctionCallOrigin.Regular
     let type_arguments = if x.get().type_args is .Some(list) { list.len().to_u64() } else { 0 }
     // The receiver of a safe call can't be null.
     let call = resolve.Call { name: noted.name.to_str(), call_kind: .Function, arguments, explicit_receiver, function_call_origin: .Some(origin), type_arguments, explicit_receiver_can_be_null: has_receiver && !noted.is_safe && can_be_null(levels[0].t, 0) }
@@ -124,6 +123,11 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
             .Search(asked) => match asked {
                 // A level has no class and no value of the name: a line that may have one is `unknown` before the entry runs.
                 .Scope { scope, what, extension_receiver, .. } => {
+                    let i = scope.raw.to_u64()
+                    if what == .Functions && i < levels.len() && lacks_imported_member(levels[i]) {
+                        reason = "list-partial"
+                        continue
+                    }
                     let given: Option<types.Type> = if extension_receiver is .Some(r) { type_of_receiver(levels, r) } else { .None }
                     resolver.answered(.Found(if what == .Functions { c.found_in_level(levels, scope.raw.to_u64(), false, given, mut symbols, mut driven) } else { [] }))
                 }
@@ -142,7 +146,7 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
                 }
                 .OverriddenFunctions(_) => { reason = "overrides" }
                 .Visible { candidate, receiver, skip_check_for_containing_class_visibility, .. } => {
-                    if c.is_seen(symbols.functions[candidate.symbol.raw.to_u64()], candidate, receiver, skip_check_for_containing_class_visibility, levels) is .Some(holds) { resolver.answered(.Visible(holds)) } else { reason = "visibility" }
+                    if c.is_seen(candidate, receiver, skip_check_for_containing_class_visibility, levels, mut symbols) is .Some(holds) { resolver.answered(.Visible(holds)) } else { reason = "visibility" }
                 }
                 .Stage { .. } => resolver.answered(.Checked(checked_stage()))
                 .ContextArgument { .. } | .ReceiverShadowedByContextParameter { .. } => { reason = "contexts" }
@@ -167,7 +171,10 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
             }
             .Outcome(asked) => match asked {
                 .Visible { candidate, receiver, skip_check_for_containing_class_visibility, .. } => {
-                    if c.is_seen(symbols.functions[candidate.symbol.raw.to_u64()], candidate, receiver, skip_check_for_containing_class_visibility, levels) is .Some(holds) { resolver.answered(.Outcome(.Holds(holds))) } else { reason = "visibility" }
+                    if c.is_seen(candidate, receiver, skip_check_for_containing_class_visibility, levels, mut symbols) is .Some(holds) { resolver.answered(.Outcome(.Holds(holds))) } else { reason = "visibility" }
+                }
+                .NearestInvisibleContainingDeclaration { candidate, receiver } => {
+                    if c.invisible_parent(candidate, receiver, levels, mut symbols) is .Some(parent) { resolver.answered(.Outcome(.Symbol(parent))) } else { reason = "visibility" }
                 }
                 _ => { reason = "outcome" }
             }
@@ -206,51 +213,80 @@ priv fn checked_stage() -> resolve.StageAnswer { resolve.StageAnswer {} }
 
 /// A member may have disappeared from the old list by erasure (see `logged_methods`). If a supertype declares a member of
 /// the name and no listed member belongs to that class or one above or below it, the list can't stand for K2's scope.
-/// shortcut: this doesn't catch a private member above a listed one or a member under another name such as CharSequence.charAt.
-/// Ask K2's member scopes when the port has them. Only the port uses this mark, so the order alone still has the original list.
-priv fn CheckerPtr.lacks_supertype_member(c: CheckerPtr, level: LoggedLevel, before: bool, name: arena.Bytes) -> bool needs { arena.Memory } {
+/// shortcut: related owners can still have distinct overloads. Ask K2's member scopes when the port has them.
+/// Only the port uses this mark, so the order alone still has the original list.
+fn CheckerPtr.lacks_supertype_member(c: CheckerPtr, level: LoggedLevel, before: bool, name: arena.Bytes) -> bool needs { arena.Memory } {
     let t = if before { level.type_before } else { level.t }
     if t.kind == .Invalid { return false }
     let parts: Vec<types.Type> = []
     add_parts_of(t, 0, mut parts)
     for part in parts {
         let .Some(class) = c.class_of_type(part) else { continue }
-        let missing = false
-        class.supertypes({ above =>
-            if above != class && above.get().methods.get(name).any_match({ f => !f.get().static && f.get().owner == .Some(above) }) {
-                missing = if before { !has_related_owner(level.before, above) } else { !has_related_owner(level.callables, above) }
-            }
-            !missing
-        })
-        if missing { return true }
+        if before {
+            if incomplete_members(class, name, level.before, .None) { return true }
+        } else if incomplete_members(class, name, level.callables, .None) { return true }
     }
     false
 }
 
-priv fn has_related_owner(list: [Listed], above: types.ClassSymPtr) -> bool needs { arena.Memory } {
+priv fn lacks_imported_member(level: LoggedLevel) -> bool needs { arena.Memory } {
+    if level.kind != "import" && level.kind != "star" { return false }
+    for item in level.callables {
+        if item.from is .Some(cls) && cls.get().object && incomplete_members(cls, item.f.get().name, level.callables, item.from) { return true }
+    }
+    false
+}
+
+priv fn incomplete_members(class: types.ClassSymPtr, name: arena.Bytes, list: [Listed], from: Option<types.ClassSymPtr>) -> bool needs { arena.Memory } {
+    let missing = false
+    class.supertypes({ above =>
+        if has_jvm_rename(above.get().name, name) { missing = true }
+        else if above != class && above.get().methods.get(name).any_match({ f => !static_for_search(f) && f.get().owner == .Some(above) && member_visibility(f) != syntax.PRIVATE }) {
+            missing = !has_related_owner(list, above, from)
+        }
+        !missing
+    })
+    missing
+}
+
+/// K2's SpecialGenericSignatures.kt, SIGNATURE_TO_JVM_REPRESENTATION_NAME. A scope indexed by JVM name can miss this Kotlin name.
+priv fn has_jvm_rename(owner: arena.Bytes, name: arena.Bytes) -> bool needs { arena.Memory } {
+    if name.is("get") { return owner.is("java/lang/CharSequence") || owner.is("kotlin/CharSequence") }
+    if name.is("removeAt") { return owner.is("java/util/List") || owner.is("kotlin/collections/MutableList") }
+    if owner.is("java/lang/Number") || owner.is("kotlin/Number") { return name.is("toByte") || name.is("toShort") || name.is("toInt") || name.is("toLong") || name.is("toFloat") || name.is("toDouble") }
+    if !owner.starts_with(arena.text("java/util/concurrent/atomic/Atomic")) { return false }
+    let scalar = name.is("load") || name.is("store") || name.is("exchange")
+    let array = name.is("loadAt") || name.is("storeAt") || name.is("exchangeAt") || name.is("compareAndSetAt")
+    if owner.is("java/util/concurrent/atomic/AtomicBoolean") || owner.is("java/util/concurrent/atomic/AtomicReference") { return scalar }
+    if owner.is("java/util/concurrent/atomic/AtomicInteger") || owner.is("java/util/concurrent/atomic/AtomicLong") { return scalar || name.is("fetchAndAdd") || name.is("addAndFetch") }
+    if owner.is("java/util/concurrent/atomic/AtomicReferenceArray") { return array }
+    (owner.is("java/util/concurrent/atomic/AtomicIntegerArray") || owner.is("java/util/concurrent/atomic/AtomicLongArray")) && (array || name.is("fetchAndAddAt") || name.is("addAndFetchAt"))
+}
+
+priv fn has_related_owner(list: [Listed], above: types.ClassSymPtr, from: Option<types.ClassSymPtr>) -> bool needs { arena.Memory } {
     for listed in list {
+        if listed.from != from { continue }
         if !listed.is_hidden && listed.f.get().owner is .Some(owner) && (above == owner || is_below(above, .Some(owner)) || is_below(owner, .Some(above))) { return true }
     }
     false
 }
 
-/// Whether the receiver `r` names a class: the old rules marked it as the object that the name means as a value, or they find a class
-/// for it now. The scope of the noted state has the variables that are declared after the call too, so the mark is asked first.
-priv fn CheckerPtr.is_qualifier_receiver(c: CheckerPtr, r: syntax.Node) -> bool needs { arena.Memory } {
+/// Whether the checked receiver names a class or an object.
+priv fn is_qualifier_receiver(r: syntax.Node) -> bool needs { arena.Memory } {
     let is_marked = match syntax.node(r) {
         .Ident(name) => name.get().object.is_some() || name.get().unit
         .Member(member) => member.get().object.is_some()
         _ => false
     }
-    is_marked || c.class_ref(r).is_some()
+    // The checked expression already has the object that was used. Looking up the name again would also check properties.
+    is_marked
 }
 
 /// Whether the receiver `r` has a smart cast to another class that the levels don't describe: it is no local variable and no `this`
 /// of a function, whose type before the cast `type_before_cast` gives. K2 has the members of the type before such a cast too
 /// (`MemberScopeTowerLevel` in `TowerLevels.kt`), and takes one of them where the place doesn't see the one of the type after it.
 /// shortcut: the old rules mark a cast only where the class of the value changes (`needs_cast`), so a cast of such a receiver that
-/// takes null away, changes type arguments or adds an interface counts as none. K2 finds the same declarations then, and `is_seen`
-/// has no answer where the place doesn't see one by a type of several parts. Note the type before at the entry, as
+/// takes null away, changes type arguments or adds an interface counts as none. Note the type before at the entry, as
 /// `type_before_cast` says, when the count of these lines says so.
 priv fn is_cast_undescribed(r: syntax.Node) -> bool needs { arena.Memory } {
     match syntax.node(r) {
@@ -277,10 +313,11 @@ priv fn CheckerPtr.is_without_class(c: CheckerPtr, t: types.Type) -> bool needs 
 /// receiver has one nested or isn't known.
 /// shortcut: a line with a class of the name is `unknown` whatever the level of the class, describe its constructors when the count of
 /// these lines says so
-/// shortcut: `find_classifier` keeps what it finds for the file and can read a class of the class path by the name, as a use of the
-/// name as a type does. Ask the tables without it when the outputs with and without the log differ.
+/// shortcut: the lookup outside the enclosing classes can load a class. Use a class path index of names when one is available.
 priv fn CheckerPtr.has_class_of_name(c: CheckerPtr, name: arena.Bytes, levels: [LoggedLevel]) -> bool needs { arena.Memory } {
-    !c.find_classifier(name).is_none() || levels.any({ level => c.type_has_named(level.t, name, true) || c.type_has_named(level.type_before, name, true) })
+    if !c.get().state.r#scope.find_classifier_past(name, { k => c.is_skipped(k) }).is_none() { return true }
+    let (nested, _) = c.nested_and_visible(name)
+    !nested.is_none() || !c.find_classifier1(name).is_none() || levels.any({ level => c.type_has_named(level.t, name, true) || c.type_has_named(level.type_before, name, true) })
 }
 
 /// Whether a level may have a variable or a property of the name that K2 can call: a local scope
@@ -288,12 +325,50 @@ priv fn CheckerPtr.has_class_of_name(c: CheckerPtr, name: arena.Bytes, levels: [
 /// extension, or its class isn't known.
 /// shortcut: the search can call a value, but these lists only tell that there can be one. Keep `value-of-name` until the type of
 /// the access gives its members named `invoke` and tells whether the value has an extension function type for `x.f()`.
-/// shortcut: `non_local_var`, `has_prop` and `has_extension_property` are the old rules' own lookups. They can read the classes that a
-/// property of the name is looked up in, and the last two check a name that they make and take the errors of that away again. Ask the
-/// tables without them when the outputs with and without the log differ.
+/// Read name tables only. Checking an expression for a property here can add a capture to a lambda that code generation still uses.
 priv fn CheckerPtr.has_value_of_name(c: CheckerPtr, noted: PlaceOfCall, levels: [LoggedLevel]) -> bool needs { arena.Memory } {
     for i in 0..noted.locals.len() { if noted.locals.at(i).variable.is_some() { return true } }
-    c.non_local_var(noted.name) || levels.any({ level => c.type_has_named(level.t, noted.name, false) || c.type_has_named(level.type_before, noted.name, false) || level.t.kind != .Invalid && c.has_extension_property(level.t, noted.name) })
+    let name = noted.name
+    let imports = c.get().imports
+    if imports.properties.has(name) || imports.private_properties.has(name) || imports.extension_properties.get(name).len() > 0 { return true }
+    let own = c.get().pkg
+    if own.properties.has(name) || own.private_properties.has(name) || own.extension_getters.get(name).len() > 0 { return true }
+    for p in imports.program_packages.view() { if p.properties.has(name) || p.extension_getters.get(name).len() > 0 { return true } }
+    for item in c.member_imports_of(name).view() {
+        if lists_value(item.owner, if item.star { name } else { item.name }, !item.owner.get().object) { return true }
+    }
+    for level in levels {
+        if level.class is .Some(class) && lists_value(class, name, true) { return true }
+        if c.type_has_named(level.t, name, false) || c.type_has_named(level.type_before, name, false) { return true }
+    }
+    let library = c.get().u.get().library.classes
+    if library.has_kotlin() {
+        for p in c.star_pkgs().duplicate().with_all(library.default_refs()).view() {
+            if library.pkg_var_in(p, name).is_some() || library.pkg_ext_props_in(p, name).len() > 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn lists_value(class: types.ClassSymPtr, name: arena.Bytes, only_static: bool) -> bool needs { arena.Memory } {
+    if !is_loaded(class) { return true }
+    let found = false
+    let getters = names_of_getters(name)
+    class.supertypes({ above =>
+        let d = above.get()
+        found = d.fields.has(name) || d.static_props.get(name).len() > 0 || d.is_enum && (name.is("entries") || d.entries.any_match({ entry => entry.eq(name) }))
+        if !only_static && !found {
+            found = above.prop(name).is_some() || d.kprops.has(name) || d.java_fields.has(name) || d.ext_props.get(name).len() > 0 ||
+                is_java_class(above) && getters.any({ getter => d.methods.get(getter).any_match({ f => !f.get().static && f.get().params.len() == 0 && f.get().ret.kind != .Unit }) })
+            // BuiltinSpecialProperties.kt: these JVM getters don't all start with get.
+            if d.name.is("java/lang/Enum") && (name.is("name") || name.is("ordinal")) ||
+                d.name.is("java/lang/CharSequence") && name.is("length") ||
+                d.name.is("java/util/Collection") && name.is("size") ||
+                d.name.is("java/util/Map") && (name.is("size") || name.is("entries") || name.is("keys") || name.is("values")) { found = true }
+        }
+        !found
+    })
+    found
 }
 
 /// Whether a value of the type `t` has a nested class (`is_class`) or else a property of the name as a member, or may have one: a
@@ -305,7 +380,7 @@ priv fn CheckerPtr.type_has_named(c: CheckerPtr, t: types.Type, name: arena.Byte
     for part in parts {
         let class = c.class_of_type(part) ?? { return true }
         if !is_loaded(class) { return true }
-        let is_found = !is_class && c.has_prop(class, name)
+        let is_found = !is_class && lists_value(class, name, false)
         if is_class {
             class.supertypes({ above =>
                 is_found = is_found || above.get().nested.find(name).is_some() || above.get().aliases.find(name).is_some()
@@ -350,19 +425,119 @@ priv fn type_of_dispatch(candidate: resolve.Candidate, is_before: bool, levels: 
 
 /// Whether the place of the call sees the function `f` of a candidate, with the dispatch receiver that K2's checker gets, or none if
 /// that isn't known. `is_alone` is K2's `skipCheckForContainingClassVisibility`: the classes around the declaration aren't asked.
-/// shortcut: the old rules' own check, `is_visible_in`, and not K2's. It has the classes around the declaration in it, so where it
-/// fails for one of them, what holds of the declaration alone isn't known. It takes one class for the receiver, so where it fails
-/// for a type of several parts, as a type parameter with two bounds, what holds of the other parts isn't known. It reports nothing.
-/// `fun_visible` in it walks the classes above the class around the call, which are read by then. Connect the ported checker when
-/// the package has it.
-priv fn CheckerPtr.is_seen(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve.Candidate, receiver: resolve.VisibilityReceiver, is_alone: bool, levels: [LoggedLevel]) -> Option<bool> needs { arena.Memory } {
-    let t = if receiver == .None { types.Type {} } else { type_of_dispatch(candidate, receiver == .WithoutSmartCast, levels) }
-    let class: Option<types.ClassSymPtr> = if t.kind == .Invalid { .None } else { c.class_of_type(t.non_null()) }
+/// shortcut: the levels lack the bound symbol of a `this` for private-to-this and the friend relation of libraries.
+/// Leave those accesses unknown until the caller supplies both. The file ids distinguish the file of the call from every other.
+priv fn CheckerPtr.is_seen(c: CheckerPtr, candidate: resolve.Candidate, receiver: resolve.VisibilityReceiver, is_alone: bool, levels: [LoggedLevel], mut symbols: Symbols) -> Option<bool> needs { arena.Memory } {
+    let f = symbols.functions[candidate.symbol.raw.to_u64()]
+    let d = f.get()
+    let library = d.owner is .Some(cls) && cls.get().external || d.owner.is_none() && declared_at(f).line == 0
+    let v = member_visibility(f)
+    if d.private_to_this || library && v == syntax.INTERNAL { return .None }
+    let static = static_for_search(f)
+    let declaration = resolve.MemberDeclaration {
+        kind: .NamedFunction, name: d.name.to_str(), is_static: static, is_from_library: library,
+        visibility: port_visibility(v, d.package_private, static, d.owner is .Some(cls) && is_java_class(cls)),
+        module_data: resolve.ModuleId { raw: if library { 1 } else { 0 } }, containing_file: c.visibility_file(d.facade, library),
+        package_fq_name: if d.owner is .Some(cls) { visibility_package(cls) } else { d.pkg.to_str() }
+    }
+    if d.owner is .Some(cls) {
+        if static { declaration.containing_class_for_static_member = .Some(symbols.class(cls)) }
+        else { declaration.dispatch_receiver_class = .Some(symbols.class(cls)) }
+    }
+    let t = types.Type {}
+    let dispatch: Option<resolve.DispatchReceiver> = .None
+    if receiver != .None && candidate.dispatch_receiver is .Some(r) {
+        t = if r is .Class(id) { symbols.by_id(id).this() } else { type_of_dispatch(candidate, receiver == .WithoutSmartCast, levels) }
+        if t.kind == .Invalid { return .None }
+        let tag: Option<resolve.SymbolId> = .None
+        // A bound is a class representation, never the lookup tag of the type parameter itself.
+        if !t.is_param() && c.class_of_type(t) is .Some(cls) { tag = .Some(symbols.class(cls)) }
+        dispatch = .Some(resolve.DispatchReceiver { lookup_tag: tag })
+    }
+    let access = resolve.Access { declaration, dispatch_receiver: dispatch, skip_check_for_containing_class_visibility: is_alone }
+    c.visible_access(move access, t, d.owner, mut symbols)
+}
+
+/// For the diagnostic, K2 asks about each class on its own. A receiver with several possible representations
+/// or a static access through a subclass needs the full parentDeclarationSequence.
+priv fn CheckerPtr.invisible_parent(candidate_site: CheckerPtr, candidate: resolve.Candidate, receiver: resolve.VisibilityReceiver, levels: [LoggedLevel], mut symbols: Symbols) -> Option<Option<resolve.SymbolId>> needs { arena.Memory } {
+    let f = symbols.functions[candidate.symbol.raw.to_u64()]
+    if static_for_search(f) { return .None }
+    let t = type_of_dispatch(candidate, receiver == .WithoutSmartCast, levels)
+    if t.is_param() { return .None }
+    let next: Option<types.ClassSymPtr> = if candidate.dispatch_receiver is .Some(.Class(id)) { .Some(symbols.by_id(id)) } else { candidate_site.class_of_type(t) }
+    while next is .Some(cls) {
+        let declaration = candidate_site.visibility_class(cls, mut symbols)?
+        next = if declaration.outer_class_id is .Some(parent) { .Some(symbols.by_id(parent)) } else { .None }
+        let access = resolve.Access { declaration, skip_check_for_containing_class_visibility: true }
+        if !candidate_site.visible_access(move access, types.Type {}, .None, mut symbols)? { return .Some(.Some(symbols.class(cls))) }
+    }
+    .Some(.None)
+}
+
+priv fn CheckerPtr.visibility_class(c: CheckerPtr, cls: types.ClassSymPtr, mut symbols: Symbols) -> Option<resolve.MemberDeclaration> needs { arena.Memory } {
+    let k = cls.get()
+    let outer = if k.companion_of.is_some() { k.companion_of } else if k.outer.is_some() { k.outer } else { k.java_outer }
+    let parent: Option<resolve.SymbolId> = if outer is .Some(o) { .Some(symbols.class(o)) } else { .None }
+    let written = decl_visibility(k.decl) ?? (if k.private { syntax.PRIVATE } else if k.protected_nested { syntax.PROTECTED } else if k.internal { syntax.INTERNAL } else { syntax.PUBLIC })
+    // shortcut: an inferred common type invisible throughout the file can give a warning alone.
+    // Leave its representation unknown until the type work supplies the receiver seen by FIR.
+    if !k.external && written == syntax.PRIVATE && outer.is_none() && !k.anonymous && !k.file.is_empty() && !k.file.eq(c.get().file.class()) { return .None }
+    if k.external && (k.internal || k.package_private && !c.same_package(cls)) { return .None }
+    .Some(resolve.MemberDeclaration {
+        kind: .Class, visibility: port_visibility(written, k.package_private, false, is_java_class(cls)),
+        module_data: resolve.ModuleId { raw: if k.external { 1 } else { 0 } }, package_fq_name: visibility_package(cls),
+        containing_file: c.visibility_file(k.file, k.external), outer_class_id: parent, is_companion: k.companion_of.is_some(),
+        is_local: k.local, containing_class_for_local: parent
+    })
+}
+
+priv fn CheckerPtr.visible_access(c: CheckerPtr, move access: resolve.Access, t: types.Type, declared: Option<types.ClassSymPtr>, mut symbols: Symbols) -> Option<bool> needs { arena.Memory } {
+    let site = resolve.UseSite { file: resolve.FileId { raw: 0 }, package_fq_name: c.get().file.get().package.to_str(), containing_declarations: [.File] }
+    for cls in c.enclosing_classes().view() { site.containing_declarations.push(.Class(symbols.class(cls))) }
     let parts: Vec<types.Type> = []
     if t.kind != .Invalid { add_parts_of(t, 0, mut parts) }
-    let is_visible = c.is_visible_in(f, class)
-    let is_for_class = c.in_private_class(f.get().owner) || c.is_hidden_companion(f.get().owner) || c.is_hidden_companion(class)
-    if !is_visible && (parts.len() > 1 || is_alone && is_for_class) { .None } else { .Some(is_visible) }
+    let check = resolve.VisibilityChecker.is_visible(resolve.Session { module_data: resolve.ModuleId { raw: 0 } }, move site, move access)
+    while check.question() is .Some(question) {
+        match question {
+            .Declaration(id) => {
+                let cls = symbols.by_id(id)
+                check.answered(.Described(.Some(c.visibility_class(cls, mut symbols)?)))
+            }
+            .IsSubclassOf { class, owner } => check.answered(.Decided(symbols.by_id(class).is_subclass_of(symbols.by_id(owner))))
+            .ClassRepresentation(parameter) => {
+                let target = if parameter is .StarProjected(id) { symbols.by_id(id) } else { declared ?? { return .None } }
+                let represented: Option<resolve.SymbolId> = .None
+                for part in parts {
+                    let cls = c.class_of_type(part) ?? { return .None }
+                    if !t.is_param() || cls.is_subclass_of(target) {
+                        represented = .Some(symbols.class(cls))
+                        break
+                    }
+                }
+                check.answered(.Represented(represented))
+            }
+            .IsSubtypeOf { class, of_this_of_super } => {
+                if of_this_of_super { return .None }
+                let base = symbols.by_id(class)
+                check.answered(.Decided(parts.any({ part => c.class_of_type(part) is .Some(cls) && cls.is_subclass_of(base) })))
+            }
+        }
+    }
+    .Some(check.visible())
+}
+
+priv fn Symbols.by_id(s: Symbols, id: resolve.SymbolId) -> types.ClassSymPtr { s.classes[id.raw.to_u64() - CLASS_IDS] }
+
+priv fn CheckerPtr.visibility_file(c: CheckerPtr, file: arena.Bytes, library: bool) -> Option<resolve.FileId> needs { arena.Memory } {
+    if library { .None } else { .Some(resolve.FileId { raw: if file.eq(c.get().file.class()) { 0 } else { 1 } }) }
+}
+
+priv fn visibility_package(cls: types.ClassSymPtr) -> str needs { arena.Memory } { package_of(cls).replace_all(arena.text("/"), arena.text(".")).to_str() }
+
+priv fn port_visibility(v: u8, package_private: bool, static: bool, java: bool) -> resolve.Visibility {
+    if package_private { .PackageVisibility } else if v == syntax.PRIVATE { .Private } else if v == syntax.INTERNAL { .Internal }
+    else if v != syntax.PROTECTED { .Public } else if !java { .Protected } else if static { .ProtectedStaticVisibility } else { .ProtectedAndPackage }
 }
 
 /// K2's `symbol.fir` of a candidate as its checks read it, from the function `f` of the old rules. A level lists functions alone, so
@@ -380,7 +555,7 @@ priv fn CheckerPtr.is_seen(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve
 ///   one module for the JVM, and Kotlin 2.5.0 has no companion extensions.
 priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve.Candidate, levels: [LoggedLevel], mut ported: Ported, mut symbols: Symbols) -> resolve.Declaration needs { arena.Memory } {
     let d = f.get()
-    let is_member = d.owner.is_some() && !d.static
+    let is_member = d.owner.is_some() && !static_for_search(f)
     let is_java = d.owner is .Some(owner) && is_java_class(owner)
     let is_declared_here = syntax.node(d.decl) is .FunDecl(declared) && !declared.get().modifiers.override
     if is_member && !is_declared_here { ported.has_hidden_doubt = true }
@@ -400,7 +575,7 @@ priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: 
         kind: .NamedFunction, name: d.name.to_str(), value_parameters: parameters, is_operator: d.operator, is_infix: d.infix,
         forbidden_named_arguments_target: forbidden, are_named_arguments_forbidden_ignoring_overridden: forbidden.is_some(),
         is_substitution_or_intersection_override: candidate.scope.is_none() && is_member && !is_own, is_java_or_enhancement: is_java,
-        type_parameters: d.type_params.len().to_u64(), has_low_priority_annotation: d.low_priority, is_deprecated_hidden: deprecated_hidden(f),
+        type_parameters: d.type_params.len().to_u64(), has_low_priority_annotation: d.low_priority, is_deprecated_hidden: deprecated_hidden(f) || c.since_kotlin_hidden(f),
         has_dispatch_receiver_type: is_member, requires_companion_block_lf: d.companion_block, is_abstract: d.abstract,
         has_receiver_parameter: d.ext, context_parameters: d.contexts.len().to_u64()
     }
@@ -431,17 +606,25 @@ priv fn describe_for_choice(f: types.FunSymPtr, mut symbols: Symbols, mut declar
 }
 
 /// K2's comparison of two functions without a class in `areEquivalentTopLevelCallables`: each overrides the other by its signature
-/// (`FirStandardOverrideChecker.isOverriddenFunction`). A private one, and two that differ in the number of their parameters or type
-/// parameters or in having a receiver, don't. Two that are written alike do. Two that aren't and have no type parameters don't: their
-/// types are of classes, whose full names the signature has. With type parameters the names of two equal signatures can differ, so it
-/// isn't known.
+/// (`FirStandardOverrideChecker.isOverriddenFunction`, ignoring visibility). Only compare plain class types. Projections,
+/// type parameters and platform types need K2's type checker. The printed signature loses distinctions such as mutability.
 priv fn override_each_other(a: types.FunSymPtr, b: types.FunSymPtr) -> Option<bool> needs { arena.Memory } {
+    if a == b { return .Some(true) }
     let (first, second) = (a.get(), b.get())
-    if member_visibility(a) == syntax.PRIVATE || member_visibility(b) == syntax.PRIVATE || first.params.len() != second.params.len() || first.type_params.len() != second.type_params.len() || first.ext != second.ext { return .Some(false) }
-    let (x, y) = (logged_signature(a), logged_signature(b))
-    // The text after the place of the declaration
-    if x.split("#")[1] == y.split("#")[1] { return .Some(true) }
-    if first.type_params.len() == 0 { .Some(false) } else { .None }
+    if first.params.len() != second.params.len() || first.type_params.len() != second.type_params.len() || first.ext != second.ext { return .Some(false) }
+    if first.type_params.len() > 0 { return .None }
+    if first.ext && !same_plain_type(first.recv, second.recv)? { return .Some(false) }
+    for i in 0..first.params.len() {
+        if !same_plain_type(first.params.at(i).get().type, second.params.at(i).get().type)? { return .Some(false) }
+    }
+    .Some(true)
+}
+
+priv fn same_plain_type(x: types.Type, y: types.Type) -> Option<bool> needs { arena.Memory } {
+    for t in [x, y] {
+        if !is_type_of_class(t) || t.kind == .TypeVar || t.kind == .Range || t.args.len() > 0 || t.class is .Some(cls) && cls.get().type_params.len() > 0 { return .None }
+    }
+    .Some(x.kind == y.kind && x.class == y.class && x.is_nullable == y.is_nullable)
 }
 
 /// The name of K2's class of a diagnostic.

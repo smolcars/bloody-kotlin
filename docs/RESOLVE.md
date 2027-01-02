@@ -331,7 +331,7 @@ asks one of its own:
 
 | Question | What it is | Its answer |
 | --- | --- | --- |
-| `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter` |
+| `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter`, `Described` to an `InvokeReceiver`. The search for a delegating constructor call, which no entry starts yet, also asks `DelegatingConstructors` for a `Found` and `OuterTypeReceiver` for a `Compatible` |
 | `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know. Asked after the search and the second run of the checks, for every best candidate as soon as there are two. K2 reads these of fewer candidates: only of those that stay after it has grouped them and taken the candidates of one symbol as one | `ChoiceFacts` |
 | `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` | `Choice` |
 | `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess` and a `CallableReference` ask it | `Outcome` |
@@ -345,6 +345,28 @@ search without success. The caller then gives all diagnostics of a check.
 The choice reads a candidate as the `Kept` of the search, the `Declaration` that the caller
 gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to each
 `Question.Declaration`.
+
+### A value that is called
+
+Every function call also looks for a value of its name and for an `invoke` on it, as
+[Values that are called](#values-that-are-called) says. So does the search for a name
+that is read as a function. Each entry but the one for a callable reference, whose search
+never looks for a value, hands on what the caller needs for it:
+
+- A question of a level and a candidate name their call by a number. `call_info(index)` is
+  that call: 0 is the call of the caller, and another one is the name read as a value or
+  the call of `invoke` on a value. The caller answers for the name and the arguments of
+  that call, and not for those of its own.
+- `Question.InvokeReceiver` and a call of `invoke` name a value by its number.
+  `invoke_receiver(value)` is the candidate of that value. The caller builds the
+  expression of the value from it and answers with `Described`.
+- `forwarded_diagnostics` of the result are the diagnostics of the call that belong to no
+  candidate. K2 has one: `ImplicitPropertyTypeMakesBehaviorOrderDependant`. The caller of
+  a function call reports them on the call. K2 reads them nowhere else.
+
+A `FunctionCall` and a `VariableAccess` answer both for the search that runs, and then for
+the last one that ran. The candidates of their result are of that search, unless it found
+nothing.
 
 ### A function call
 
@@ -523,9 +545,7 @@ interface or to an `expect` class. What needs a symbol or a type is asked where 
 
 These limits are marked `shortcut:` in the code:
 
-- `forwarded_diagnostics` is always empty. K2 forwards a diagnostic only from its search
-  for `invoke`, which is step 5 of the issue.
-- The choice gets no candidates for the receivers of `invoke`, for the same reason.
+- The choice gets no candidates for the receivers of `invoke` yet.
 - `ChoiceFacts` is a question of the entry for every best candidate. It goes when
   `Declaration` has those facts.
 - A function call is never copied as an implicit `invoke` call. That comes with the search

@@ -1,0 +1,1603 @@
+/// Tests for `$KC_RESOLVE_LOG`: the lines it writes, and that it changes nothing that is reported.
+namespace check
+
+/// Checks `source` as `Main.kt` and returns the errors and the lines that were logged to `log`, none if it is empty.
+priv fn check_with_resolve_log(source: str, log: arena.Bytes) -> (arena.Row<syntax.ErrorPtr>, Vec<str>) needs { arena.Memory } {
+    check_all_with_resolve_log([source.clone()], classpath.Path {}, log)
+}
+
+/// Checks `sources` with the classes of `path`, the last as `Main.kt` and each one before as `P` with its place and `.kt`, and returns the
+/// errors and the lines that were logged to `log`, none if it is empty.
+priv fn check_all_with_resolve_log(sources: [str], path: classpath.Path, log: arena.Bytes) -> (arena.Row<syntax.ErrorPtr>, Vec<str>) needs { arena.Memory } {
+    check.RESOLVE_LOG.set(log)
+    if !log.is_empty() { check.RESOLVE_LOG_PLACES.set(arena.Table.new()) }
+    defer { check.RESOLVE_LOG.set(arena.Bytes {}) }
+    let files = arena.Row<syntax.FilePtr> {}
+    for i in 0..sources.len() {
+        let name = if i + 1 == sources.len() { "Main.kt" } else { "P${i}.kt" }
+        let (file, syntax_errors) = lower.parse(arena.Bytes.of(name), arena.Bytes.of(sources[i]))
+        assert syntax_errors.len() == 0 && file.get().errors.len() == 0
+        files.push(file)
+    }
+    let errors = check.errors_of(files, check.new_library(path), 1, check.Options {})
+    let logged = if !log.is_empty() && disk.exists(log.view()) { std.text.from_utf8_lossy((try disk.read(log.view())).ok() ?? []) } else { "" }
+    (errors, [line.clone() for line in logged.lines()])
+}
+
+/// Checks the Kotlin `sources`, the last as `Main.kt`, with the standard library of KOTLIN_HOME, a JDK and the Java sources `java`, the path
+/// of each before its text. Returns the errors and the lines that were logged.
+priv fn check_with_library(sources: [str], java: [str], log: str) -> (arena.Row<syntax.ErrorPtr>, Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    let classes = classpath.open(classpath.find_jdk()?, 0, arena.Row.of<arena.Bytes>([classpath.find_stdlib()?]), arena.Row<arena.Bytes> {})?
+    defer { classes.close() }
+    if !java.is_empty() {
+        let outside = javasrc.Outside.new()
+        let read: Vec<javasrc.SourceFile> = []
+        for i in 0..java.len() / 2 {
+            let (file, _) = javasrc.read(arena.Bytes.of(java[2 * i]), arena.Bytes.of(java[2 * i + 1]))?
+            read.push(file)
+        }
+        let set = javasrc.SourceSet.of(read, outside)
+        classes.add_sources(arena.Row.of<classpath.Source>([classpath.Source.of(name, set) for name in set.names().view()]))
+        outside.set_path(classes)
+    }
+    let path = stats_temp_file(log)
+    defer { let _ = try disk.remove(path.view()) }
+    check_all_with_resolve_log(sources, classes, path)
+}
+
+/// The columns from `first` up to `end` of the line of the call at `line` and `column`.
+priv fn columns_at(lines: Vec<str>, line: u64, column: u64, first: u64, end: u64) -> str {
+    let start = "call\tMain.kt\t$line\t$column\t"
+    for logged in lines {
+        if logged.starts_with(start) {
+            let columns = logged.split("\t")
+            if columns.len() != 15 { return "${columns.len()} columns" }
+            return std.text.join(columns.slice(first, end), "\t")
+        }
+    }
+    "not logged"
+}
+
+/// The form of the call at `line` and `column`, its name, the old choice and the levels: the fifth to the eleventh column of its line.
+priv fn logged_at(lines: Vec<str>, line: u64, column: u64) -> str { columns_at(lines, line, column, 4, 11) }
+
+/// What `compiler/resolve` found for the call at `line` and `column`: the last four columns of its line.
+priv fn driven_at(lines: Vec<str>, line: u64, column: u64) -> str { columns_at(lines, line, column, 11, 15) }
+
+/// kotlinc 2.5.0 compiles this program, and it prints `2`, `a`, `1`, `1`, `3` and `4`, each on its own line:
+///
+/// ```kotlin
+/// class A {
+///     fun m(x: Int) = x
+///     fun go() = m(1)
+/// }
+/// fun top(s: String) = s
+/// fun A.ext() = 1
+/// inline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()
+/// fun A.far() = with(this) { m(4) }
+/// fun main() {
+///     fun local(x: Int) = x
+///     println(local(2))
+///     println(top("a"))
+///     println(A().go())
+///     println(A().ext())
+///     println(A().m(3))
+///     println(A().far())
+/// }
+/// ```
+///
+/// The test has no library, so the program has a `with` of its own, and `println` is the compiler's, which no level has.
+test "resolve_log writes the place and the old choice of each call and changes no report" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class A {\n    fun m(x: Int) = x\n    fun go() = m(1)\n}\nfun top(s: String) = s\nfun A.ext() = 1\ninline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()\nfun A.far() = with(this) { m(4) }\nfun main() {\n    fun local(x: Int) = x\n    println(local(2))\n    println(top(\"a\"))\n    println(A().go())\n    println(A().ext())\n    println(A().m(3))\n    println(A().far())\n}\n"
+            let path = stats_temp_file("resolve-log")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            let file =" | import -:  | package :  | named -:  | star -:  | default -: "
+            // A member of the class around: the receiver of the class comes before its static scope.
+            assert logged_at(lines, 3, 16) == "name\tm\tA#m(Int) @2:9\tsrc-member\tyes\timplicit\timplicit A: A#m(Int) @2:9 | static A: $file"
+            // A local function, and the scopes of the file after it.
+            assert logged_at(lines, 11, 13) == "name\tlocal\tlocal#local(Int) @10:5\tsrc-local\tyes\tlocal\tlocal 0: local#local(Int) @10:5$file"
+            // A function of the package: a level has only what the name of the call can mean.
+            assert logged_at(lines, 12, 13) == "name\ttop\tMainKt#top(String) @5:5\tsrc-top\tyes\tpackage\timport -:  | package : MainKt#top(String) @5:5 | named -:  | star -:  | default -: "
+            // The other forms have no levels yet.
+            assert logged_at(lines, 14, 13) == "constructor\tA\tA#<init>() @1:7\tsrc-member\t-\t-\t"
+            assert logged_at(lines, 7, 69) == "invoke\tblock\tkc/jvm/functions/Function1#invoke(P1) @made\tmade-member\t-\t-\t"
+            // A member and an extension on a value: the members of its type come first, then the levels that can have extensions.
+            assert logged_at(lines, 13, 17) == "member\tgo\tA#go() @3:9\tsrc-member\tyes\treceiver\treceiver A: A#go() @3:9$file"
+            assert logged_at(lines, 14, 17) == "member\text\tMainKt#ext(A;) @6:7\tsrc-ext\tyes\tpackage\treceiver A:  | import -:  | package : MainKt#ext(A;) @6:7 | named -:  | star -:  | default -: "
+            // In a lambda with a receiver inside an extension: the lambda's receiver, then the function's.
+            assert logged_at(lines, 8, 28) == "name\tm\tA#m(Int) @2:9\tsrc-member\tyes\timplicit\timplicit A: A#m(Int) @2:9 | implicit A: A#m(Int) @2:9$file"
+            // One line for each call: 6 of println, 4 constructors, 3 of m, and one each of block, with, local, top, go, ext and far.
+            assert lines.len() == 20
+            // The search of `compiler/resolve` finds each of them alone, where the levels have it. It doesn't run for a constructor.
+            assert driven_at(lines, 3, 16) == "only\tA#m(Int) @2:9\timplicit A\t-"
+            assert driven_at(lines, 11, 13) == "only\tlocal#local(Int) @10:5\tlocal 0\t-"
+            assert driven_at(lines, 12, 13) == "only\tMainKt#top(String) @5:5\tpackage\t-"
+            assert driven_at(lines, 14, 13) == "-\t\t-\t-"
+            assert driven_at(lines, 13, 17) == "only\tA#go() @3:9\treceiver\t-"
+            // An extension is found in its scope, for the receiver that the call gives it.
+            assert driven_at(lines, 14, 17) == "only\tMainKt#ext(A;) @6:7\tpackage, for receiver\t-"
+            assert driven_at(lines, 8, 28) == "only\tA#m(Int) @2:9\timplicit A\t-"
+            // Without the variable nothing is written, and the errors are the same.
+            let (unlogged, none) = check_with_resolve_log(source, arena.Bytes {})
+            assert unlogged.len() == 0 && none.is_empty()
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `aa` and `2`, each on its own line:
+///
+/// ```kotlin
+/// class Box {
+///     fun String.twice() = this + this
+///     fun go() = "a".twice()
+///     companion object { operator fun invoke(x: Int) = x + 1 }
+/// }
+/// fun main() {
+///     println(Box().go())
+///     println(Box(1))
+/// }
+/// ```
+test "resolve_log lists the extensions of a class with its members and keeps the name of a value that is called" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class Box {\n    fun String.twice() = this + this\n    fun go() = \"a\".twice()\n    companion object { operator fun invoke(x: Int) = x + 1 }\n}\nfun main() {\n    println(Box().go())\n    println(Box(1))\n}\n"
+            let path = stats_temp_file("resolve-log-members")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The extension is a member of the class around, whose receiver has it: after the members of the String, which the log can't list.
+            assert logged_at(lines, 3, 20) == "member\ttwice\tBox#twice(String;) @2:16\tsrc-memberext\tyes\timplicit\treceiver String partial:  | implicit Box raw: Box#twice(String;) @2:16 | static Box:  | object Box.Companion raw:  | import -:  | package :  | named -:  | star -:  | default -: "
+            // The old rules call the companion's `invoke`: the line has the name that is written, and no levels.
+            assert logged_at(lines, 8, 13) == "invoke\tBox\tBox$$Companion#invoke(Int) @4:37\tsrc-member\t-\t-\t"
+            // One line for each call: 2 of println and one each of twice, go, the constructor and the companion.
+            assert lines.len() == 6
+            // The search asks the members of the String first, which the log can't list: what it finds counts as partial.
+            assert driven_at(lines, 3, 20) == "only\tBox#twice(String;) @2:16\timplicit Box, for receiver\tpartial"
+            assert driven_at(lines, 8, 13) == "-\t\t-\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program with a warning that the extension is shadowed by a member, and it prints `member`, `member`, `local`,
+/// `top a` and `int`, each on its own line:
+///
+/// ```kotlin
+/// class A {
+///     fun m() = "member"
+///     fun go() = m()
+/// }
+/// fun A.m() = "extension"
+/// fun m() = "top"
+/// fun f(s: String) = "top " + s
+/// fun g(x: Int) = "int"
+/// fun g(s: String) = "string"
+/// fun main() {
+///     fun f(x: Int) = "local"
+///     println(A().m())
+///     println(A().go())
+///     println(f(1))
+///     println(f("a"))
+///     println(g(1))
+/// }
+/// ```
+test "resolve_log has what compiler/resolve finds in K2's order, while every candidate fits" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class A {\n    fun m() = \"member\"\n    fun go() = m()\n}\nfun A.m() = \"extension\"\nfun m() = \"top\"\nfun f(s: String) = \"top \" + s\nfun g(x: Int) = \"int\"\nfun g(s: String) = \"string\"\nfun main() {\n    fun f(x: Int) = \"local\"\n    println(A().m())\n    println(A().go())\n    println(f(1))\n    println(f(\"a\"))\n    println(g(1))\n}\n"
+            let path = stats_temp_file("resolve-log-order")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The member of the receiver comes before the extension and the function of the package, which the levels list together.
+            assert logged_at(lines, 12, 17) == "member\tm\tA#m() @2:9\tsrc-member\tyes\treceiver\treceiver A: A#m() @2:9 | import -:  | package : MainKt#m(A;) @5:7 ;; MainKt#m() @6:5 | named -:  | star -:  | default -: "
+            assert driven_at(lines, 12, 17) == "only\tA#m() @2:9\treceiver\t-"
+            // The member of the class around comes before the function of the package.
+            assert driven_at(lines, 3, 16) == "only\tA#m() @2:9\timplicit A\t-"
+            // A local function comes before one of the package.
+            assert driven_at(lines, 14, 13) == "only\tlocal#f(Int) @11:5\tlocal 0\t-"
+            // Kotlin calls the function of the package, because the local one takes no String. Here every candidate fits, so the search
+            // stops at the local one.
+            assert logged_at(lines, 15, 13) == "name\tf\tMainKt#f(String) @7:5\tsrc-top\tyes\tpackage\tlocal 0: local#f(Int) @11:5 | import -:  | package : MainKt#f(String) @7:5 | named -:  | star -:  | default -: "
+            assert driven_at(lines, 15, 13) == "other\tlocal#f(Int) @11:5\tlocal 0\t-"
+            // Two functions of one level are both the best.
+            assert driven_at(lines, 16, 13) == "among\tMainKt#g(Int) @8:5 ;; MainKt#g(String) @9:5\tpackage\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `n` and `c`, each on its own line:
+///
+/// ```kotlin
+/// interface N
+/// interface C
+/// class One : N
+/// class Two : C
+/// fun <T : N> f(t: T) = "n"
+/// fun <T : C> f(t: T) = "c"
+/// fun main() {
+///     println(f(One()))
+///     println(f(Two()))
+/// }
+/// ```
+test "resolve_log tells two functions apart that differ in the bound of a type parameter" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface N\ninterface C\nclass One : N\nclass Two : C\nfun <T : N> f(t: T) = \"n\"\nfun <T : C> f(t: T) = \"c\"\nfun main() {\n    println(f(One()))\n    println(f(Two()))\n}\n"
+            let path = stats_temp_file("resolve-log-bounds")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // Both are candidates of each call, and the old choice is one of the two: the search has no check of the bound yet.
+            assert columns_at(lines, 8, 13, 6, 7) == "MainKt#f<T : N>(T) @5:13"
+            assert driven_at(lines, 8, 13) == "among\tMainKt#f<T : N>(T) @5:13 ;; MainKt#f<T : C>(T) @6:13\tpackage\t-"
+            assert columns_at(lines, 9, 13, 6, 7) == "MainKt#f<T : C>(T) @6:13"
+            assert driven_at(lines, 9, 13) == "among\tMainKt#f<T : N>(T) @5:13 ;; MainKt#f<T : C>(T) @6:13\tpackage\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `class` and `fun`, each on its own line:
+///
+/// ```kotlin
+/// interface N
+/// object One : N
+/// class X<T : N>(val v: T) {
+///     fun f(t: T) = "class"
+///     fun <T> f(t: T) = "fun"
+/// }
+/// fun main() {
+///     println(X(One).f(One))
+///     println(X(One).f("a"))
+/// }
+/// ```
+test "resolve_log tells two declarations apart by where they are declared" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface N\nobject One : N\nclass X<T : N>(val v: T) {\n    fun f(t: T) = \"class\"\n    fun <T> f(t: T) = \"fun\"\n}\nfun main() {\n    println(X(One).f(One))\n    println(X(One).f(\"a\"))\n}\n"
+            let path = stats_temp_file("resolve-log-identity")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The two take a `T`, the one of the class and the one of the function. Each is told by the line and column of its declaration,
+            // and the signature names the type parameter of the function.
+            assert columns_at(lines, 8, 20, 6, 7) == "X#f(T) @4:9"
+            assert columns_at(lines, 9, 20, 6, 7) == "X#f<T>(T) @5:13"
+            assert driven_at(lines, 8, 20) == "among\tX#f(T) @4:9 ;; X#f<T>(T) @5:13\treceiver\t-"
+            assert driven_at(lines, 9, 20) == "among\tX#f(T) @4:9 ;; X#f<T>(T) @5:13\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `b` and `impl`, each on its own line:
+///
+/// ```kotlin
+/// class K
+/// open class A { open fun K.f() = "a" }
+/// class B : A() {
+///     override fun K.f() = "b"
+///     fun go() = K().f()
+/// }
+/// interface Named { fun n(): String }
+/// interface Loud { fun n(): String }
+/// interface Both : Named, Loud
+/// class Impl : Both { override fun n() = "impl" }
+/// fun call(x: Both) = x.n()
+/// fun main() {
+///     println(B().go())
+///     println(call(Impl()))
+/// }
+/// ```
+///
+/// K2's member scope has one `f` for a B and one `n` for a Both. The log doesn't decide which functions are one member: it has the `f`
+/// of B and the one of A apart, and isn't sure. Of `n` the old rules list one function.
+test "resolve_log lists an override beside what it overrides, and of two supertypes what the old rules kept" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class K\nopen class A { open fun K.f() = \"a\" }\nclass B : A() {\n    override fun K.f() = \"b\"\n    fun go() = K().f()\n}\ninterface Named { fun n(): String }\ninterface Loud { fun n(): String }\ninterface Both : Named, Loud\nclass Impl : Both { override fun n() = \"impl\" }\nfun call(x: Both) = x.n()\nfun main() {\n    println(B().go())\n    println(call(Impl()))\n}\n"
+            let path = stats_temp_file("resolve-log-members")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The extension of B overrides the one of A, which the log doesn't decide: the two are apart, and `unsure` tells that a
+            // function of the program's Kotlin is below another. The level of B lists what the classes declare, so the line is partial
+            // too: the level of the receiver, a class of the program without the name, lacks nothing that counts.
+            assert columns_at(lines, 5, 20, 10, 11) == "receiver K:  | implicit B raw unsure=BKK: B#f(K;) @4:20 ;; A#f(K;) @2:27 | static B:  | static A:  | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 5, 20) == "among\tB#f(K;) @4:20 ;; A#f(K;) @2:27\timplicit B, for receiver\tpartial+unsure"
+            // Named and Loud declare `n` alike. The old rules have kept the first of the two for a Both, so the level has one function,
+            // as K2's scope has one member.
+            assert columns_at(lines, 11, 23, 6, 7) == "Named#n() @7:23"
+            assert columns_at(lines, 11, 23, 10, 11) == "receiver Both: Named#n() @7:23 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 11, 23) == "only\tNamed#n() @7:23\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `base`, `sub`, `bs`, `A`, `B`, `P`, `Q`, `impl`, `obj` and `int`, each on its own line:
+///
+/// ```kotlin
+/// import Obj.shout
+/// open class Base {
+///     fun foo(x: Int) = "base"
+///     fun Int.mext2() = "b"
+/// }
+/// class Sub : Base() {
+///     fun foo(x: String) = "sub"
+///     fun String.mext2() = "s"
+///     fun go() = 1.mext2() + "a".mext2()
+/// }
+/// open class A { fun f(x: String) = "A" }
+/// class B : A() { fun f(x: Int) = "B" }
+/// interface N
+/// interface C
+/// object One : N
+/// object Two : C
+/// interface P<T : N> { fun f(t: T) = "P" }
+/// interface Q<T : C> { fun f(t: T) = "Q" }
+/// class Both : P<One>, Q<Two>
+/// interface GenA<T> { fun g(x: T): String }
+/// interface SpecB { fun g(x: String): String }
+/// interface InterC : GenA<String>, SpecB
+/// class Impl : InterC { override fun g(x: String) = "impl" }
+/// open class Loud { open fun String.shout() = "loud" }
+/// object Obj : Loud() { override fun String.shout() = "obj" }
+/// open class Up<T> { open fun h(x: T) = "up" }
+/// open class Mid : Up<String>() { override fun h(x: String) = "mid"; fun h(x: Int) = "int" }
+/// class Low : Mid() { fun h(x: Long) = "long" }
+/// fun main() {
+///     println(Sub().foo(1))
+///     println(Sub().foo("x"))
+///     println(Sub().go())
+///     println(B().f("x"))
+///     println(B().f(1))
+///     println(Both().f(One))
+///     println(Both().f(Two))
+///     val c: InterC = Impl()
+///     println(c.g("x"))
+///     println("a".shout())
+///     println(Low().h(1))
+/// }
+/// ```
+///
+/// Which functions are one member is K2's `FirStandardOverrideChecker.isOverriddenFunction`, which compares their types for the receiver.
+/// // from K2's code, not run
+test "resolve_log keeps two functions of two classes apart and isn't sure that they are two members" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import Obj.shout\nopen class Base {\n    fun foo(x: Int) = \"base\"\n    fun Int.mext2() = \"b\"\n}\nclass Sub : Base() {\n    fun foo(x: String) = \"sub\"\n    fun String.mext2() = \"s\"\n    fun go() = 1.mext2() + \"a\".mext2()\n}\nopen class A { fun f(x: String) = \"A\" }\nclass B : A() { fun f(x: Int) = \"B\" }\ninterface N\ninterface C\nobject One : N\nobject Two : C\ninterface P<T : N> { fun f(t: T) = \"P\" }\ninterface Q<T : C> { fun f(t: T) = \"Q\" }\nclass Both : P<One>, Q<Two>\ninterface GenA<T> { fun g(x: T): String }\ninterface SpecB { fun g(x: String): String }\ninterface InterC : GenA<String>, SpecB\nclass Impl : InterC { override fun g(x: String) = \"impl\" }\nopen class Loud { open fun String.shout() = \"loud\" }\nobject Obj : Loud() { override fun String.shout() = \"obj\" }\nopen class Up<T> { open fun h(x: T) = \"up\" }\nopen class Mid : Up<String>() { override fun h(x: String) = \"mid\"; fun h(x: Int) = \"int\" }\nclass Low : Mid() { fun h(x: Long) = \"long\" }\nfun main() {\n    println(Sub().foo(1))\n    println(Sub().foo(\"x\"))\n    println(Sub().go())\n    println(B().f(\"x\"))\n    println(B().f(1))\n    println(Both().f(One))\n    println(Both().f(Two))\n    val c: InterC = Impl()\n    println(c.g(\"x\"))\n    println(\"a\".shout())\n    println(Low().h(1))\n}\n"
+            let path = stats_temp_file("resolve-log-one-member")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The scope of Sub has both, for each of the two calls. That the function of Sub doesn't say `override` doesn't make the
+            // log sure that it overrides nothing.
+            assert columns_at(lines, 30, 19, 6, 7) == "Base#foo(Int) @3:9"
+            assert columns_at(lines, 30, 19, 10, 11).starts_with("receiver Sub unsure=BKK: Sub#foo(String) @7:9 ;; Base#foo(Int) @3:9 | ")
+            assert driven_at(lines, 30, 19) == "among\tSub#foo(String) @7:9 ;; Base#foo(Int) @3:9\treceiver\tunsure"
+            assert columns_at(lines, 31, 19, 6, 7) == "Sub#foo(String) @7:9"
+            assert driven_at(lines, 31, 19) == "among\tSub#foo(String) @7:9 ;; Base#foo(Int) @3:9\treceiver\tunsure"
+            assert driven_at(lines, 33, 17) == "among\tB#f(Int) @12:21 ;; A#f(String) @11:20\treceiver\tunsure"
+            assert driven_at(lines, 34, 17) == "among\tB#f(Int) @12:21 ;; A#f(String) @11:20\treceiver\tunsure"
+            // The same for extensions that are members, on the receiver of the class around.
+            assert driven_at(lines, 9, 18) == "among\tSub#mext2(String;) @8:16 ;; Base#mext2(Int;) @4:13\timplicit Sub, for receiver\tpartial+unsure"
+            assert driven_at(lines, 9, 32) == "among\tSub#mext2(String;) @8:16 ;; Base#mext2(Int;) @4:13\timplicit Sub, for receiver\tpartial+unsure"
+            // Two supertypes declare a function of one text, whose types differ for a Both: two members. Neither class is below the other,
+            // so the log isn't sure of it.
+            assert columns_at(lines, 35, 20, 6, 7) == "P#f(T) @17:26"
+            assert columns_at(lines, 36, 20, 6, 7) == "Q#f(T) @18:26"
+            assert driven_at(lines, 35, 20) == "among\tP#f(T) @17:26 ;; Q#f(T) @18:26\treceiver\tunsure"
+            // Two supertypes declare one with other texts, whose types are the same for an InterC: one member in K2. The log has the two
+            // apart and isn't sure.
+            assert driven_at(lines, 38, 15) == "among\tGenA#g(T) @20:25 ;; SpecB#g(String) @21:23\treceiver\tunsure"
+            // What an import takes from an object is beside the function that it overrides there.
+            assert logged_at(lines, 39, 17) == "member\tshout\tObj#shout(String;) @25:43\tsrc-memberext\tyes\timport\treceiver String partial:  | import - raw unsure=BKK: Obj#shout(String;) @25:43 ;; Loud#shout(String;) @24:35 | package :  | named -:  | star -:  | default -: "
+            // The override of Mid is beside the function of Up that it overrides, and beside the two that override nothing.
+            assert columns_at(lines, 40, 19, 6, 7) == "Mid#h(Int) @27:72"
+            assert driven_at(lines, 40, 19) == "among\tLow#h(Long) @28:25 ;; Mid#h(String) @27:46 ;; Mid#h(Int) @27:72 ;; Up#h(T) @26:29\treceiver\tunsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `2` and `2`, each on its own line:
+///
+/// ```kotlin
+/// import Obj.foo as bar
+/// import Obj.ext as extBar
+/// object Obj {
+///     fun foo(x: Int) = x + 1
+///     fun String.ext() = length
+/// }
+/// fun main() {
+///     println(bar(1))
+///     println("hi".extBar())
+/// }
+/// ```
+test "resolve_log finds a member that an import gives another name" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import Obj.foo as bar\nimport Obj.ext as extBar\nobject Obj {\n    fun foo(x: Int) = x + 1\n    fun String.ext() = length\n}\nfun main() {\n    println(bar(1))\n    println(\"hi\".extBar())\n}\n"
+            let path = stats_temp_file("resolve-log-renamed")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The call is one of a name, and the scope of the imports has the member under the name that the object declares.
+            assert logged_at(lines, 8, 13) == "name\tbar\tObj#foo(Int) @4:9\tsrc-member\tyes\timport\timport -: Obj#foo(Int) @4:9 | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 8, 13) == "only\tObj#foo(Int) @4:9\timport\t-"
+            assert logged_at(lines, 9, 18) == "member\textBar\tObj#ext(String;) @5:16\tsrc-memberext\tyes\timport\treceiver String partial:  | import - raw: Obj#ext(String;) @5:16 | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 9, 18) == "only\tObj#ext(String;) @5:16\timport, for receiver\tpartial"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `5` and `6`, each on its own line:
+///
+/// ```kotlin
+/// import Obj.invoke as call
+/// object Obj { operator fun invoke(x: Int) = x + 2 }
+/// fun main() {
+///     println(call(3))
+///     println(Obj(4))
+/// }
+/// ```
+test "resolve_log takes a call of a name that an import gives to an invoke for a call of the name" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import Obj.invoke as call\nobject Obj { operator fun invoke(x: Int) = x + 2 }\nfun main() {\n    println(call(3))\n    println(Obj(4))\n}\n"
+            let path = stats_temp_file("resolve-log-renamed-invoke")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The import gives the member the name that is written, so the call is one of a name and the search runs.
+            assert columns_at(lines, 4, 13, 4, 7) == "name\tcall\tObj#invoke(Int) @2:27"
+            assert columns_at(lines, 4, 13, 11, 14) == "only\tObj#invoke(Int) @2:27\timport"
+            // The object itself is called by its operator, which the old rules mark: that isn't a call of a name.
+            assert columns_at(lines, 5, 13, 4, 7) == "operator\tObj\tObj#invoke(Int) @2:27"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `square side four` and `four side`, each on its own line:
+///
+/// ```kotlin
+/// open class Shape {
+///     open fun kind() = "shape"
+///     fun side() = "side"
+/// }
+/// class Square : Shape() {
+///     override fun kind() = "square"
+///     fun corners() = "four"
+/// }
+/// fun all(s: Shape) = if (s is Square) s.kind() + " " + s.side() + " " + s.corners() else s.kind()
+/// fun Shape.own() = if (this is Square) corners() + " " + side() else kind()
+/// fun main() {
+///     println(all(Square()))
+///     println(Square().own())
+/// }
+/// ```
+///
+/// That the search has both `kind` of a receiver that is smart cast is K2's `MemberScopeTowerLevel.processMembers`, and K2 drops the one that
+/// is overridden after its checks, in `ConeOverloadConflictResolver`. // from K2's code, not run
+test "resolve_log describes the smart cast of a receiver" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Shape {\n    open fun kind() = \"shape\"\n    fun side() = \"side\"\n}\nclass Square : Shape() {\n    override fun kind() = \"square\"\n    fun corners() = \"four\"\n}\nfun all(s: Shape) = if (s is Square) s.kind() + \" \" + s.side() + \" \" + s.corners() else s.kind()\nfun Shape.own() = if (this is Square) corners() + \" \" + side() else kind()\nfun main() {\n    println(all(Square()))\n    println(Square().own())\n}\n"
+            let path = stats_temp_file("resolve-log-cast")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The level has the members of the type after the cast and of the type before. The override and what it overrides are two
+            // candidates of the search.
+            assert logged_at(lines, 9, 40) == "member\tkind\tSquare#kind() @6:18\tsrc-member\tyes\treceiver\treceiver Square cast from Shape: Square#kind() @6:18 ;; Shape#kind() @2:14 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 9, 40) == "among\tShape#kind() @2:14 ;; Square#kind() @6:18\treceiver\t-"
+            // A member that both types have is one candidate, and one that only the type after the cast has is found.
+            assert columns_at(lines, 9, 57, 11, 14) == "only\tShape#side() @3:9\treceiver"
+            assert columns_at(lines, 9, 74, 11, 14) == "only\tSquare#corners() @7:9\treceiver"
+            // Without a cast the level is the one of the declared type.
+            assert driven_at(lines, 9, 91) == "only\tShape#kind() @2:14\treceiver\t-"
+            // The same for the receiver of an extension.
+            assert columns_at(lines, 10, 39, 11, 14) == "only\tSquare#corners() @7:9\timplicit Square cast from Shape"
+            assert columns_at(lines, 10, 57, 11, 14) == "only\tShape#side() @3:9\timplicit Square cast from Shape"
+            assert columns_at(lines, 10, 69, 11, 14) == "only\tShape#kind() @2:14\timplicit Shape"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `of P, of B`:
+///
+/// ```kotlin
+/// open class P { companion object { fun make() = "of P" } }
+/// class B : P() {
+///     companion object { fun own() = "of B" }
+///     fun go() = make() + ", " + own()
+/// }
+/// fun main() {
+///     println(B().go())
+/// }
+/// ```
+///
+/// The order of the elements is the one of K2's `collectTowerDataElementsForClass` and `withScopesForClass`. // from K2's code, not run
+test "resolve_log lists the elements of a class as K2 adds them" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class P { companion object { fun make() = \"of P\" } }\nclass B : P() {\n    companion object { fun own() = \"of B\" }\n    fun go() = make() + \", \" + own()\n}\nfun main() {\n    println(B().go())\n}\n"
+            let path = stats_temp_file("resolve-log-class")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The receiver of the class, its static scope and its companion, then the static scope and the companion of its superclass.
+            assert logged_at(lines, 4, 16) == "name\tmake\tP$$Companion#make() @1:39\tsrc-member\tyes\tobject\timplicit B:  | static B:  | object B.Companion:  | static P:  | object P.Companion: P$$Companion#make() @1:39 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 4, 16) == "only\tP$$Companion#make() @1:39\tobject P.Companion\t-"
+            assert driven_at(lines, 4, 32) == "only\tB$$Companion#own() @3:28\tobject B.Companion\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `BP`, `S` and `own`, each on its own line:
+///
+/// ```kotlin
+/// open class P { companion object { fun make() = "P" } }
+/// class B : P() {
+///     companion object {
+///         fun fromB() = "B"
+///         class NestedInComp { fun callComp() = fromB() + make() }
+///     }
+/// }
+/// object Singleton {
+///     fun sm() = "S"
+///     fun anonInObj() = object { fun callS() = sm() }.callS()
+/// }
+/// class Out {
+///     companion object {
+///         fun own() = "own"
+///         fun inC() = object { fun h() = own() }.h()
+///     }
+/// }
+/// fun main() {
+///     println(B.Companion.NestedInComp().callComp())
+///     println(Singleton.anonInObj())
+///     println(Out.inC())
+/// }
+/// ```
+///
+/// That the receiver of an object is an element once is K2's `withScopesForClass`: `forNestedClasses` of an object is the context of its
+/// members, and `forCompanionObject` has no receiver of the companion. // from K2's code, not run
+test "resolve_log lists the receiver of an object around the code once" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class P { companion object { fun make() = \"P\" } }\nclass B : P() {\n    companion object {\n        fun fromB() = \"B\"\n        class NestedInComp { fun callComp() = fromB() + make() }\n    }\n}\nobject Singleton {\n    fun sm() = \"S\"\n    fun anonInObj() = object { fun callS() = sm() }.callS()\n}\nclass Out {\n    companion object {\n        fun own() = \"own\"\n        fun inC() = object { fun h() = own() }.h()\n    }\n}\nfun main() {\n    println(B.Companion.NestedInComp().callComp())\n    println(Singleton.anonInObj())\n    println(Out.inC())\n}\n"
+            let path = stats_temp_file("resolve-log-objects")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // A class in a companion: the companion's receiver is an element once, as the object that the class is in, and not again as the
+            // companion of B. The companion of B's superclass is still one.
+            assert logged_at(lines, 5, 47) == "name\tfromB\tB$$Companion#fromB() @4:13\tsrc-member\tyes\tobject\timplicit B.Companion.NestedInComp:  | static B$$Companion$$NestedInComp:  | object B.Companion: B$$Companion#fromB() @4:13 | static B$$Companion:  | static B:  | static P:  | object P.Companion:  | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 5, 57) == "only\tP$$Companion#make() @1:39\tobject P.Companion\t-"
+            // An anonymous object in an object, and in a companion: the receiver of the function around it, and no object after it.
+            assert logged_at(lines, 10, 46) == "name\tsm\tSingleton#sm() @9:9\tsrc-member\tyes\timplicit\timplicit <anonymous object>:  | static Singleton$$anonInObj$$1:  | implicit Singleton: Singleton#sm() @9:9 | static Singleton:  | import -:  | package :  | named -:  | star -:  | default -: "
+            assert logged_at(lines, 15, 40) == "name\town\tOut$$Companion#own() @14:13\tsrc-member\tyes\timplicit\timplicit <anonymous object>:  | static Out$$Companion$$inC$$1:  | implicit Out.Companion: Out$$Companion#own() @14:13 | static Out$$Companion:  | static Out:  | import -:  | package :  | named -:  | star -:  | default -: "
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles these two files, and the program prints `[0, 1]`, `p.listOf`, `[]` and `p.Pair`, each on its own line:
+///
+/// ```kotlin
+/// package p
+///
+/// fun <T> List(size: Int, init: (Int) -> T): List<T> { println("p.List"); return listOf() }
+/// fun <T> listOf(vararg e: T): List<T> { println("p.listOf"); return emptyList() }
+/// fun Pair(a: Int, b: Int): String = "p.Pair"
+/// ```
+///
+/// ```kotlin
+/// import p.*
+///
+/// fun main() {
+///     println(List(2) { it })
+///     println(listOf(1, 2))
+///     println(Pair(1, 2))
+/// }
+/// ```
+///
+/// Every file imports the built-in class `kotlin.collections.List` by its name, and with the class the function of that name, before the
+/// stars of the file (`ImportingScopes.kt`, `FirJvmDefaultImportsProvider.kt`). `listOf` is no class, and `kotlin.Pair` is none of the
+/// built-in ones. The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log has what every file imports by the name of a built-in class before the stars of the file" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let classes = classpath.open(classpath.find_jdk()?, 0, arena.Row.of<arena.Bytes>([classpath.find_stdlib()?]), arena.Row<arena.Bytes> {})?
+            defer { classes.close() }
+            let package = "package p\n\nfun <T> List(size: Int, init: (Int) -> T): List<T> { println(\"p.List\"); return listOf() }\nfun <T> listOf(vararg e: T): List<T> { println(\"p.listOf\"); return emptyList() }\nfun Pair(a: Int, b: Int): String = \"p.Pair\"\n"
+            let source = "import p.*\n\nfun main() {\n    println(List(2) { it })\n    println(listOf(1, 2))\n    println(Pair(1, 2))\n}\n"
+            let path = stats_temp_file("resolve-log-named")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_all_with_resolve_log([package, source], classes, path)
+            assert errors.len() == 0
+            let list = "kotlin/collections/CollectionsKt#List<T>(Int,kotlin/jvm/functions/Function1<Int, T>) @List(ILkotlin/jvm/functions/Function1;)Ljava/util/List;"
+            // The function of Kotlin is nearer than the one of the program, and the stars that every file has hold it too.
+            assert logged_at(lines, 4, 13) == "name\tList\t$list\tlib-top\tyes\tnamed\timport -:  | package :  | named -: $list | star -: p/P0Kt#List<T>(Int,kotlin/jvm/functions/Function1<Int, T>) @3:9 | default -: $list"
+            assert driven_at(lines, 4, 13) == "only\t$list\tnamed\t-"
+            // No class has the name, so the function of the program's star is the nearest.
+            assert columns_at(lines, 5, 13, 10, 11).starts_with("import -:  | package :  | named -:  | star -: p/P0Kt#listOf<T>([Ljava/lang/Object;<out T>) @4:9 | default -: kotlin/collections/CollectionsKt#listOf<T>(")
+            assert driven_at(lines, 5, 13) == "only\tp/P0Kt#listOf<T>([Ljava/lang/Object;<out T>) @4:9\tstar\t-"
+            // A class of the standard library that isn't built in is imported by the star of its package only.
+            assert logged_at(lines, 6, 13) == "name\tPair\tp/P0Kt#Pair(Int,Int) @5:5\tsrc-top\tyes\tstar\timport -:  | package :  | named -:  | star -: p/P0Kt#Pair(Int,Int) @5:5 | default -: "
+            assert driven_at(lines, 6, 13) == "only\tp/P0Kt#Pair(Int,Int) @5:5\tstar\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `ext`, `1` and `1`, each on its own line:
+///
+/// ```kotlin
+/// class Box
+/// fun Box.myExt() = "ext"
+/// fun <T : CharSequence> T.go() { if (this is String) println(Box().myExt()) }
+/// open class Shape { fun kind() = 1 }
+/// fun plain(s: Any) = if (s is Shape) s.kind() else 0
+/// fun Array<Int>.wide() = with(1) { toString() }
+/// fun main() {
+///     "a".go()
+///     println(plain(Shape()))
+///     println(arrayOf(3).wide())
+/// }
+/// ```
+///
+/// The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log keeps the mark of a list that may lack a function, and marks no line for a list that lacks none" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class Box\nfun Box.myExt() = \"ext\"\nfun <T : CharSequence> T.go() { if (this is String) println(Box().myExt()) }\nopen class Shape { fun kind() = 1 }\nfun plain(s: Any) = if (s is Shape) s.kind() else 0\nfun Array<Int>.wide() = with(1) { toString() }\nfun main() {\n    \"a\".go()\n    println(plain(Shape()))\n    println(arrayOf(3).wide())\n}\n"
+            let (errors, lines) = check_with_library([source], [], "resolve-log-lacks")?
+            assert errors.len() == 0
+            // The members of a String can't be listed, so the level of `String & T` is partial, whatever is listed for its other part.
+            assert columns_at(lines, 3, 67, 10, 11).starts_with("receiver Box:  | implicit String & T cast from T partial:  | import -:  | package : MainKt#myExt(Box;) @2:9 | ")
+            assert driven_at(lines, 3, 67) == "only\tMainKt#myExt(Box;) @2:9\tpackage, for receiver\tpartial"
+            // What Any declares is listed raw, and it has nothing of the name: that makes the members of Shape no less sure.
+            assert columns_at(lines, 5, 39, 10, 11).starts_with("receiver Shape cast from Any raw: Shape#kind() @4:24 | ")
+            assert driven_at(lines, 5, 39) == "only\tShape#kind() @4:24\treceiver\t-"
+            // An array gets the members of Any in the old rules' own list, which they didn't make here: the raw list has none.
+            assert columns_at(lines, 6, 35, 10, 11).starts_with("implicit Int partial:  | implicit Array<Int> partial:  | ")
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `top` and `base`, each on its own line:
+///
+/// ```kotlin
+/// fun p() = "top"
+/// open class Sup(val x: String)
+/// object Obj : Sup(p()) { fun p() = "obj" }
+/// open class Base { companion object { fun q() = "base" } }
+/// class Outer : Base() { companion object : Sup(q()) { fun q() = "own" } }
+/// fun main() {
+///     println(Obj.x)
+///     println(Outer.x)
+/// }
+/// ```
+///
+/// The arguments of the constructor of a supertype are in K2's `forConstructorHeader` (`BodyResolveContext.kt`), which has the statics of the
+/// class and of what is around it, and no receiver of the object itself. The old rules call the function of the object in both.
+test "resolve_log has no receiver of an object in the call of its supertype's constructor" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun p() = \"top\"\nopen class Sup(val x: String)\nobject Obj : Sup(p()) { fun p() = \"obj\" }\nopen class Base { companion object { fun q() = \"base\" } }\nclass Outer : Base() { companion object : Sup(q()) { fun q() = \"own\" } }\nfun main() {\n    println(Obj.x)\n    println(Outer.x)\n}\n"
+            let path = stats_temp_file("resolve-log-header")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // No level has the function of the object, and the search finds the one of the package.
+            assert logged_at(lines, 3, 18) == "name\tp\tObj#p() @3:29\tsrc-member\tno\t-\tstatic Obj:  | static Sup:  | import -:  | package : MainKt#p() @1:5 | named -:  | star -:  | default -: "
+            assert driven_at(lines, 3, 18) == "other\tMainKt#p() @1:5\tpackage\t-"
+            // The companion of the superclass of the class around is still a receiver.
+            assert logged_at(lines, 5, 47) == "name\tq\tOuter$$Companion#q() @5:58\tsrc-member\tno\t-\tstatic Outer$$Companion:  | static Sup:  | static Outer:  | static Base:  | object Base.Companion: Base$$Companion#q() @4:42 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 5, 47) == "other\tBase$$Companion#q() @4:42\tobject Base.Companion\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `top`, `base`, `base` and then `top` five times, each on its own line:
+///
+/// ```kotlin
+/// fun p() = "top"
+/// open class Sup(val x: String)
+/// open class Fun(val f: () -> String)
+/// object Obj : Sup(object { fun go() = p() }.go()) { fun p() = "obj" }
+/// open class Base { companion object { fun q() = "base" } }
+/// class Outer : Base() { companion object : Sup(object { fun go() = q() }.go()) { fun q() = "own" } }
+/// class Outer2 : Base() { companion object : Fun(object : () -> String { override fun invoke() = q() }) { fun q() = "own" } }
+/// object Lam : Sup({ p() }()) { fun p() = "obj" }
+/// object Anon : Sup((fun(): String { return p() })()) { fun p() = "obj" }
+/// object Loc : Sup({ class L { fun go() = p() }; L().go() }()) { fun p() = "obj" }
+/// object Deep : Sup(object : Sup(p()) {}.x) { fun p() = "obj" }
+/// interface I { fun i(): String }
+/// object By : I by (object : I { override fun i() = p() }) { fun p() = "obj" }
+/// fun main() {
+///     println(Obj.x)
+///     println(Outer.x)
+///     println(Outer2.f())
+///     println(Lam.x)
+///     println(Anon.x)
+///     println(Loc.x)
+///     println(Deep.x)
+///     println(By.i())
+/// }
+/// ```
+///
+/// It compiles this one too, which prints `obj` seven times:
+///
+/// ```kotlin
+/// fun p() = "top"
+/// open class Sup(val x: String)
+/// object Obj : Sup("s") {
+///     fun p() = "obj"
+///     val a = p()
+///     val b by lazy { p() }
+///     val c: String
+///     init { c = p() }
+///     fun d(v: String = p()) = v
+///     class N { fun go() = p() }
+///     val e = object { fun go() = p() }.go()
+///     val f = { p() }()
+/// }
+/// fun main() {
+///     println(Obj.a)
+///     println(Obj.b)
+///     println(Obj.c)
+///     println(Obj.d())
+///     println(Obj.N().go())
+///     println(Obj.e)
+///     println(Obj.f)
+/// }
+/// ```
+///
+/// The second program needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log has no receiver of an object anywhere in its header, and has it in its body" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun p() = \"top\"\nopen class Sup(val x: String)\nopen class Fun(val f: () -> String)\nobject Obj : Sup(object { fun go() = p() }.go()) { fun p() = \"obj\" }\nopen class Base { companion object { fun q() = \"base\" } }\nclass Outer : Base() { companion object : Sup(object { fun go() = q() }.go()) { fun q() = \"own\" } }\nclass Outer2 : Base() { companion object : Fun(object : () -> String { override fun invoke() = q() }) { fun q() = \"own\" } }\nobject Lam : Sup({ p() }()) { fun p() = \"obj\" }\nobject Anon : Sup((fun(): String { return p() })()) { fun p() = \"obj\" }\nobject Loc : Sup({ class L { fun go() = p() }; L().go() }()) { fun p() = \"obj\" }\nobject Deep : Sup(object : Sup(p()) {}.x) { fun p() = \"obj\" }\ninterface I { fun i(): String }\nobject By : I by (object : I { override fun i() = p() }) { fun p() = \"obj\" }\nfun main() {\n    println(Obj.x)\n    println(Outer.x)\n    println(Outer2.f())\n    println(Lam.x)\n    println(Anon.x)\n    println(Loc.x)\n    println(Deep.x)\n    println(By.i())\n}\n"
+            let path = stats_temp_file("resolve-log-header-deep")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // In an object that is an argument of the supertype's constructor: its own receiver, and none of the object around. The old
+            // rules call the function of that object in each of these.
+            assert logged_at(lines, 4, 38) == "name\tp\tObj#p() @4:56\tsrc-member\tno\t-\timplicit <anonymous object>:  | static Obj$$1:  | static Obj:  | static Sup:  | import -:  | package : MainKt#p() @1:5 | named -:  | star -:  | default -: "
+            assert driven_at(lines, 4, 38) == "other\tMainKt#p() @1:5\tpackage\t-"
+            // The same for a companion, with the companion of the superclass of its class still a receiver.
+            assert driven_at(lines, 6, 67) == "other\tBase$$Companion#q() @5:42\tobject Base.Companion\t-"
+            assert driven_at(lines, 7, 96) == "other\tBase$$Companion#q() @5:42\tobject Base.Companion\t-"
+            // In a lambda, an anonymous function and a local class there.
+            assert driven_at(lines, 8, 20) == "other\tMainKt#p() @1:5\tpackage\t-"
+            assert driven_at(lines, 9, 43) == "other\tMainKt#p() @1:5\tpackage\t-"
+            assert driven_at(lines, 10, 41) == "other\tMainKt#p() @1:5\tpackage\t-"
+            // In the header of an object that is itself in the header, and in an object after `by`.
+            assert driven_at(lines, 11, 32) == "other\tMainKt#p() @1:5\tpackage\t-"
+            assert driven_at(lines, 13, 51) == "other\tMainKt#p() @1:5\tpackage\t-"
+            // The body of the object has its receiver: an initializer, a lambda of `lazy`, an `init`, a default value, an object and a
+            // lambda as `this`, and a nested class as the object around it.
+            let body = "fun p() = \"top\"\nopen class Sup(val x: String)\nobject Obj : Sup(\"s\") {\n    fun p() = \"obj\"\n    val a = p()\n    val b by lazy { p() }\n    val c: String\n    init { c = p() }\n    fun d(v: String = p()) = v\n    class N { fun go() = p() }\n    val e = object { fun go() = p() }.go()\n    val f = { p() }()\n}\nfun main() {\n    println(Obj.a)\n    println(Obj.b)\n    println(Obj.c)\n    println(Obj.d())\n    println(Obj.N().go())\n    println(Obj.e)\n    println(Obj.f)\n}\n"
+            let (none, logged) = check_with_library([body], [], "resolve-log-body")?
+            assert none.len() == 0
+            assert columns_at(logged, 5, 13, 11, 14) == "only\tObj#p() @4:9\timplicit Obj"
+            assert columns_at(logged, 6, 21, 11, 14) == "only\tObj#p() @4:9\timplicit Obj"
+            assert columns_at(logged, 8, 16, 11, 14) == "only\tObj#p() @4:9\timplicit Obj"
+            assert columns_at(logged, 9, 23, 11, 14) == "only\tObj#p() @4:9\timplicit Obj"
+            assert columns_at(logged, 10, 26, 11, 14) == "only\tObj#p() @4:9\tobject Obj"
+            assert columns_at(logged, 11, 33, 11, 14) == "only\tObj#p() @4:9\timplicit Obj"
+            assert columns_at(logged, 12, 15, 11, 14) == "only\tObj#p() @4:9\timplicit Obj"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `1`:
+///
+/// ```kotlin
+/// open class Shape { fun kind() = 1 }
+/// fun safe(s: Any?) = if (s is Shape?) s?.kind() else null
+/// fun main() { println(safe(Shape())) }
+/// ```
+///
+/// That the receiver after `?.` is no smart cast is K2's `FirCheckedSafeCallSubject`, which `MemberScopeTowerLevel` doesn't ask for the
+/// members of a type before. // from K2's code, not run
+test "resolve_log describes no smart cast of the receiver of a safe call" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Shape { fun kind() = 1 }\nfun safe(s: Any?) = if (s is Shape?) s?.kind() else null\nfun main() { println(safe(Shape())) }\n"
+            let path = stats_temp_file("resolve-log-safe")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            assert logged_at(lines, 2, 41) == "safe\tkind\tShape#kind() @1:24\tsrc-member\tyes\treceiver\treceiver Shape?: Shape#kind() @1:24 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 2, 41) == "only\tShape#kind() @1:24\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `sub base int sub`, `base`, `both` and `up string`, each on its own line:
+///
+/// ```kotlin
+/// class K
+/// interface I { fun K.f(): String }
+/// open class Base : I {
+///     override fun K.f() = "base"
+///     open fun K.e() = "base"
+///     open fun K.e(x: Int) = "base int"
+/// }
+/// class Sub : Base() {
+///     override fun K.e() = "sub"
+///     override fun K.f() = "sub"
+///     fun go() = K().e() + " " + K().e(1) + " " + K().f()
+/// }
+/// class By(i: I) : I by i { fun go() = K().f() }
+/// interface J { fun K.m() = "J" }
+/// interface L { fun K.m() = "L" }
+/// class Both : J, L {
+///     override fun K.m() = "both"
+///     fun go() = K().m()
+/// }
+/// open class Up {
+///     open fun h(x: Int) = "up int"
+///     fun h(x: String) = "up string"
+/// }
+/// class Down : Up() { override fun h(x: Int) = "down" }
+/// fun main() {
+///     println(Sub().go())
+///     println(By(Base()).go())
+///     println(Both().go())
+///     println(Down().h("a"))
+/// }
+/// ```
+///
+/// The extensions are members that a level lists as the classes declare them, with those that are overridden.
+test "resolve_log hides only the member that a function was made to call, and isn't sure of an override" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class K\ninterface I { fun K.f(): String }\nopen class Base : I {\n    override fun K.f() = \"base\"\n    open fun K.e() = \"base\"\n    open fun K.e(x: Int) = \"base int\"\n}\nclass Sub : Base() {\n    override fun K.e() = \"sub\"\n    override fun K.f() = \"sub\"\n    fun go() = K().e() + \" \" + K().e(1) + \" \" + K().f()\n}\nclass By(i: I) : I by i { fun go() = K().f() }\ninterface J { fun K.m() = \"J\" }\ninterface L { fun K.m() = \"L\" }\nclass Both : J, L {\n    override fun K.m() = \"both\"\n    fun go() = K().m()\n}\nopen class Up {\n    open fun h(x: Int) = \"up int\"\n    fun h(x: String) = \"up string\"\n}\nclass Down : Up() { override fun h(x: Int) = \"down\" }\nfun main() {\n    println(Sub().go())\n    println(By(Base()).go())\n    println(Both().go())\n    println(Down().h(\"a\"))\n}\n"
+            let path = stats_temp_file("resolve-log-sure")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // Base has one function of the shape of Sub's `override fun K.e()`, which that overrides. The log has the two apart and isn't
+            // sure. The one with a parameter has another shape, which the log doesn't ask: it isn't sure of that one either.
+            assert columns_at(lines, 11, 20, 10, 11).starts_with("receiver K:  | implicit Sub raw unsure=BKK,BKK: Sub#e(K;) @9:20 ;; Base#e(K;) @5:16 ;; Base#e(K;Int) @6:16 | ")
+            assert driven_at(lines, 11, 20) == "among\tSub#e(K;) @9:20 ;; Base#e(K;) @5:16 ;; Base#e(K;Int) @6:16\timplicit Sub, for receiver\tpartial+unsure"
+            // Above Sub's `f` are the one of Base and the one of I: one member in K2, three functions apart here.
+            assert columns_at(lines, 11, 53, 10, 11).starts_with("receiver K:  | implicit Sub raw unsure=BKK,BKK: Sub#f(K;) @10:20 ;; Base#f(K;) @4:20 ;; I#f(K;) @2:21 | ")
+            assert driven_at(lines, 11, 53) == "among\tSub#f(K;) @10:20 ;; Base#f(K;) @4:20 ;; I#f(K;) @2:21\timplicit Sub, for receiver\tpartial+unsure"
+            // The function that the compiler makes for `by` says that it calls the one of I, which is hidden behind it: `one` tells that,
+            // and `X` is for a function that is made.
+            assert columns_at(lines, 13, 42, 10, 11).starts_with("receiver K:  | implicit By raw one=BXK: By#f(K;) @made for I#f(K;) @2:21 | ")
+            assert driven_at(lines, 13, 42) == "only\tBy#f(K;) @made for I#f(K;) @2:21\timplicit By, for receiver\tpartial"
+            // Both's `m` overrides the one of J and the one of L. K2 has one member.
+            assert columns_at(lines, 18, 20, 10, 11).starts_with("receiver K:  | implicit Both raw unsure=BKK,BKK: Both#m(K;) @17:20 ;; J#m(K;) @14:21 ;; L#m(K;) @15:21 | ")
+            assert driven_at(lines, 18, 20) == "among\tBoth#m(K;) @17:20 ;; J#m(K;) @14:21 ;; L#m(K;) @15:21\timplicit Both, for receiver\tpartial+unsure"
+            // Up declares two functions of the shape of Down's override, and the old rules list only the one that Down doesn't override:
+            // two members, which the log isn't sure of.
+            assert columns_at(lines, 29, 20, 6, 7) == "Up#h(String) @22:9"
+            assert columns_at(lines, 29, 20, 10, 11).starts_with("receiver Down unsure=BKK: Down#h(Int) @24:34 ;; Up#h(String) @22:9 | ")
+            assert driven_at(lines, 29, 20) == "among\tDown#h(Int) @24:34 ;; Up#h(String) @22:9\treceiver\tunsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `b`:
+///
+/// ```kotlin
+/// open class Base(val n: String) {
+///     protected open fun f() = n
+///     fun a(d: Derived) = with(d) { f() }
+/// }
+/// open class Derived(n: String) : Base(n) { override fun f() = "D" + n }
+/// inline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()
+/// fun main() { println(Base("b").a(Derived("d"))) }
+/// ```
+///
+/// Kotlin calls the function on the `this` of Base, because the override isn't visible there. The test has no library, so the program has
+/// a `with` of its own.
+///
+/// It compiles this one too, which prints `b`:
+///
+/// ```kotlin
+/// open class Base<T>(val n: String) { protected open fun f(x: T) = n }
+/// open class Mid(n: String) : Base<String>(n) { fun a(d: Derived) = with(d) { f("hi") } }
+/// open class Derived(n: String) : Mid(n) { override fun f(x: String) = "D$n:$x" }
+/// inline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()
+/// fun main() { println(Mid("b").a(Derived("d"))) }
+/// ```
+///
+/// And this one, which prints `impl`:
+///
+/// ```kotlin
+/// interface I { fun f(): String }
+/// class Impl : I { override fun f() = "impl" }
+/// open class By(i: I) : I by i
+/// fun <T> g(t: T) where T : I, T : By = t.f()
+/// fun main() { println(g(By(Impl()))) }
+/// ```
+test "resolve_log takes an override that is found on another receiver for another call than the old choice" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Base(val n: String) {\n    protected open fun f() = n\n    fun a(d: Derived) = with(d) { f() }\n}\nopen class Derived(n: String) : Base(n) { override fun f() = \"D\" + n }\ninline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()\nfun main() { println(Base(\"b\").a(Derived(\"d\"))) }\n"
+            let path = stats_temp_file("resolve-log-other-receiver")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The old rules choose the function of Base, which the second receiver has. The search stops at the override on the first,
+            // while every candidate fits. That the override stands for the function of Base for sure doesn't make the two calls one.
+            assert logged_at(lines, 3, 35) == "name\tf\tBase#f() @2:24\tsrc-member\tyes\timplicit\timplicit Derived: Derived#f() @5:56 | implicit Base: Base#f() @2:24 | static Base:  | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 3, 35) == "other\tDerived#f() @5:56\timplicit Derived\t-"
+            // With a class between that gives the function's type parameter a type, the old rules list the function of Base beside the
+            // override for a Derived. The search has both on the first receiver, and the line isn't known.
+            let generic = "open class Base<T>(val n: String) { protected open fun f(x: T) = n }\nopen class Mid(n: String) : Base<String>(n) { fun a(d: Derived) = with(d) { f(\"hi\") } }\nopen class Derived(n: String) : Mid(n) { override fun f(x: String) = \"D$$n:$$x\" }\ninline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()\nfun main() { println(Mid(\"b\").a(Derived(\"d\"))) }\n"
+            let other = stats_temp_file("resolve-log-other-receiver-generic")
+            defer { let _ = try disk.remove(other.view()) }
+            let (none, logged) = check_with_resolve_log(generic, other)
+            assert none.len() == 0
+            assert columns_at(logged, 2, 77, 6, 7) == "Base#f(T) @1:56"
+            assert columns_at(logged, 2, 77, 10, 11).starts_with("implicit Derived unsure=BKK: Derived#f(String) @3:55 ;; Base#f(T) @1:56 | implicit Mid: Base#f(T) @1:56 | ")
+            assert driven_at(logged, 2, 77) == "among\tDerived#f(String) @3:55 ;; Base#f(T) @1:56\timplicit Derived\tunsure"
+            // The old rules choose the function of I for a T, whose level has it hidden behind the function that the compiler made for
+            // By to call it. The search finds that one, which isn't the old choice: nothing stands for the old choice.
+            let made = "interface I { fun f(): String }\nclass Impl : I { override fun f() = \"impl\" }\nopen class By(i: I) : I by i\nfun <T> g(t: T) where T : I, T : By = t.f()\nfun main() { println(g(By(Impl()))) }\n"
+            let third = stats_temp_file("resolve-log-other-made")
+            defer { let _ = try disk.remove(third.view()) }
+            let (no_errors, written) = check_with_resolve_log(made, third)
+            assert no_errors.len() == 0
+            assert logged_at(written, 4, 41) == "member\tf\tI#f() @1:19\tsrc-member\tyes\treceiver\treceiver T one=BXK: By#f() @made for I#f() @1:19 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(written, 4, 41) == "other\tBy#f() @made for I#f() @1:19\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles the first program, and it prints `up down`:
+///
+/// ```kotlin
+/// open class Up { open fun String.h(x: Int) = "up" }
+/// class Down : Up() {
+///     fun String.h(x: String) = "down"
+///     fun go() = "a".h(1) + " " + "a".h("b")
+/// }
+/// fun main() { println(Down().go()) }
+/// ```
+///
+/// It refuses the second with `Main.kt:3:16: error: 'h' hides member of supertype 'Up' and needs an 'override' modifier.`:
+///
+/// ```kotlin
+/// open class Up { open fun String.h() = "up" }
+/// class Down : Up() {
+///     fun String.h() = "down"
+///     fun go() = "a".h()
+/// }
+/// fun main() { println(Down().go()) }
+/// ```
+test "resolve_log isn't sure that a function which doesn't say override is a member of its own" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Up { open fun String.h(x: Int) = \"up\" }\nclass Down : Up() {\n    fun String.h(x: String) = \"down\"\n    fun go() = \"a\".h(1) + \" \" + \"a\".h(\"b\")\n}\nfun main() { println(Down().go()) }\n"
+            let path = stats_temp_file("resolve-log-new")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The two have one shape. The one of Down doesn't say `override` and overrides nothing here, which the word doesn't tell
+            // for sure: the level has the mark.
+            assert columns_at(lines, 4, 20, 10, 11).starts_with("receiver String partial:  | implicit Down raw unsure=BKK: Down#h(String;String) @3:16 ;; Up#h(String;Int) @1:33 | ")
+            assert driven_at(lines, 4, 20) == "among\tDown#h(String;String) @3:16 ;; Up#h(String;Int) @1:33\timplicit Down, for receiver\tpartial+unsure"
+            let refused = "open class Up { open fun String.h() = \"up\" }\nclass Down : Up() {\n    fun String.h() = \"down\"\n    fun go() = \"a\".h()\n}\nfun main() { println(Down().go()) }\n"
+            let other = stats_temp_file("resolve-log-new-refused")
+            defer { let _ = try disk.remove(other.view()) }
+            let (reported, logged) = check_with_resolve_log(refused, other)
+            // The old rules report the missing word too. K2's scope has one member here, and the log has the two functions, not sure.
+            assert reported.len() == 1
+            assert columns_at(logged, 4, 20, 10, 11).starts_with("receiver String partial:  | implicit Down raw unsure=BKK: Down#h(String;) @3:16 ;; Up#h(String;) @1:33 | ")
+            assert driven_at(logged, 4, 20) == "among\tDown#h(String;) @3:16 ;; Up#h(String;) @1:33\timplicit Down, for receiver\tpartial+unsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program with these Java classes, and it prints `arr` and `vararg` three times, then `Java 2.0`, `Box null`,
+/// `Primitive 2.0`, `Box null`, `KBody 3.0`, `JavaBox null`, `int`, `Integer`, `int` and `T`, each on its own line:
+///
+/// ```kotlin
+/// import VaObj.va2 as va2Imp
+/// import l.*
+/// class VaClass {
+///     @JvmName("vaArr") fun va2(x: IntArray) = "arr"
+///     fun va2(vararg x: Int) = "vararg"
+/// }
+/// object VaObj {
+///     @JvmName("vaArr") fun va2(x: IntArray) = "arr"
+///     fun va2(vararg x: Int) = "vararg"
+/// }
+/// open class Primitive { open fun setX(v: Double) { println("Primitive $v") } }
+/// interface KBody { fun setX(v: Double) { println("KBody $v") } }
+/// class A : Java(), Box
+/// class B : Primitive(), Box
+/// class R : JavaBox(), KBody
+/// fun test(x: JavaA) { if (x is JavaB) { x.f(listOf("a")); x.f(listOf(1)) } }
+/// fun main() {
+///     println(VaClass().va2(intArrayOf(1)))
+///     println(VaClass().va2(1))
+///     println(VaObj.va2(intArrayOf(1)))
+///     println(VaObj.va2(1))
+///     println(va2Imp(intArrayOf(1)))
+///     println(va2Imp(1))
+///     A().setX(2.0)
+///     A().setX(null)
+///     B().setX(2.0)
+///     B().setX(null)
+///     R().setX(3.0)
+///     R().setX(null)
+///     println(Two().f(1))
+///     println(Two().f(null))
+///     println(Gen<Int>().f(1))
+///     println(Gen<Int>().f(null))
+/// }
+/// ```
+///
+/// ```java
+/// package l;
+/// public interface Box { default void setX(Double v) { System.out.println("Box " + v); } }
+/// public class Java { public void setX(double v) { System.out.println("Java " + v); } }
+/// public class JavaBox { public void setX(Double v) { System.out.println("JavaBox " + v); } }
+/// public interface JavaA { String f(java.util.List<String> x); }
+/// public interface JavaB { String f(java.util.List<Integer> x); }
+/// public class Two { public String f(int x) { return "int"; } public String f(Integer x) { return "Integer"; } }
+/// public class Gen<T> { public String f(T x) { return "T"; } public String f(int x) { return "int"; } }
+/// ```
+///
+/// Each Java class is a file of its own. The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log keeps the functions apart that take types which only a comparison of types tells apart" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import VaObj.va2 as va2Imp\nimport l.*\nclass VaClass {\n    @JvmName(\"vaArr\") fun va2(x: IntArray) = \"arr\"\n    fun va2(vararg x: Int) = \"vararg\"\n}\nobject VaObj {\n    @JvmName(\"vaArr\") fun va2(x: IntArray) = \"arr\"\n    fun va2(vararg x: Int) = \"vararg\"\n}\nopen class Primitive { open fun setX(v: Double) { println(\"Primitive $$v\") } }\ninterface KBody { fun setX(v: Double) { println(\"KBody $$v\") } }\nclass A : Java(), Box\nclass B : Primitive(), Box\nclass R : JavaBox(), KBody\nfun test(x: JavaA) { if (x is JavaB) { x.f(listOf(\"a\")); x.f(listOf(1)) } }\nfun main() {\n    println(VaClass().va2(intArrayOf(1)))\n    println(VaClass().va2(1))\n    println(VaObj.va2(intArrayOf(1)))\n    println(VaObj.va2(1))\n    println(va2Imp(intArrayOf(1)))\n    println(va2Imp(1))\n    A().setX(2.0)\n    A().setX(null)\n    B().setX(2.0)\n    B().setX(null)\n    R().setX(3.0)\n    R().setX(null)\n    println(Two().f(1))\n    println(Two().f(null))\n    println(Gen<Int>().f(1))\n    println(Gen<Int>().f(null))\n}\n"
+            let java = [
+                "l/Box.java", "package l;\npublic interface Box { default void setX(Double v) { System.out.println(\"Box \" + v); } }\n",
+                "l/Java.java", "package l;\npublic class Java { public void setX(double v) { System.out.println(\"Java \" + v); } }\n",
+                "l/JavaBox.java", "package l;\npublic class JavaBox { public void setX(Double v) { System.out.println(\"JavaBox \" + v); } }\n",
+                "l/JavaA.java", "package l;\nimport java.util.List;\npublic interface JavaA { String f(List<String> x); }\n",
+                "l/JavaB.java", "package l;\nimport java.util.List;\npublic interface JavaB { String f(List<Integer> x); }\n",
+                "l/Two.java", "package l;\npublic class Two { public String f(int x) { return \"int\"; } public String f(Integer x) { return \"Integer\"; } }\n",
+                "l/Gen.java", "package l;\npublic class Gen<T> { public String f(T x) { return \"T\"; } public String f(int x) { return \"int\"; } }\n",
+            ]
+            let (errors, lines) = check_with_library([source], java, "resolve-log-apart")?
+            assert errors.len() == 0
+            // Two functions of one class are two members, whatever they take: in a class, in an object and through an import.
+            assert columns_at(lines, 18, 23, 10, 11).starts_with("receiver VaClass: VaClass#va2([I) @4:27 ;; VaClass#va2([I) @5:9 | ")
+            assert columns_at(lines, 18, 23, 11, 15) == "among\tVaClass#va2([I) @4:27 ;; VaClass#va2([I) @5:9\treceiver\t-"
+            assert columns_at(lines, 19, 23, 11, 12) == "among"
+            assert columns_at(lines, 20, 19, 11, 15) == "among\tVaObj#va2([I) @8:27 ;; VaObj#va2([I) @9:9\treceiver\t-"
+            assert columns_at(lines, 21, 19, 11, 12) == "among"
+            assert columns_at(lines, 22, 13, 11, 15) == "among\tVaObj#va2([I) @8:27 ;; VaObj#va2([I) @9:9\timport\t-"
+            assert columns_at(lines, 23, 13, 11, 12) == "among"
+            assert columns_at(lines, 30, 19, 10, 11).starts_with("receiver Two: l/Two#f(Int) ")
+            assert columns_at(lines, 30, 19, 11, 12) == "among"
+            assert columns_at(lines, 31, 19, 11, 12) == "among"
+            assert columns_at(lines, 32, 24, 10, 11).starts_with("receiver Gen<Int>: l/Gen#f(")
+            assert columns_at(lines, 32, 24, 11, 12) == "among"
+            assert columns_at(lines, 33, 24, 11, 12) == "among"
+            // Java's primitive beside its box, from two supertypes of which neither is below the other: the two are apart, and the lines
+            // aren't known. `J` is for a function of Java.
+            assert columns_at(lines, 24, 9, 10, 11).starts_with("receiver A unsure=MJJ: l/Java#setX(Double) ")
+            assert columns_at(lines, 24, 9, 11, 12) == "among"
+            assert columns_at(lines, 24, 9, 14, 15) == "unsure"
+            assert columns_at(lines, 25, 9, 14, 15) == "unsure"
+            assert columns_at(lines, 26, 9, 10, 11).starts_with("receiver B unsure=MKJ: Primitive#setX(Double) @11:33 ;; l/Box#setX(Double!) ")
+            assert columns_at(lines, 26, 9, 14, 15) == "unsure"
+            assert columns_at(lines, 27, 9, 14, 15) == "unsure"
+            assert columns_at(lines, 28, 9, 10, 11).starts_with("receiver R unsure=MJK: l/JavaBox#setX(Double!) ")
+            assert columns_at(lines, 28, 9, 14, 15) == "unsure"
+            assert columns_at(lines, 29, 9, 14, 15) == "unsure"
+            // Two interfaces of Java that take a list of another type each, which meet in a smart cast.
+            assert columns_at(lines, 16, 42, 10, 11).starts_with("receiver JavaB & JavaA cast from JavaA unsure=MJJ: l/JavaB#f(java/util/List<Int!>!) @f(Ljava/util/List;)Ljava/lang/String; ;; l/JavaA#f(java/util/List<String!>!) ")
+            assert columns_at(lines, 16, 42, 11, 12) == "among"
+            assert columns_at(lines, 16, 42, 14, 15) == "unsure"
+            assert columns_at(lines, 16, 60, 14, 15) == "unsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 refuses the first program, with this Java interface, for both interfaces that it declares. It prints this, and the same at
+/// `Main.kt:4:11` with `BothJK`:
+///
+/// ```
+/// Main.kt:3:11: error: inherited platform declarations clash: The following declarations have the same JVM signature (foo(Ljava/lang/Object;)Ljava/lang/String;):
+///     fun <T> foo(x: T): String defined in BothKJ
+///     fun foo(p0: Any?): String? defined in BothKJ
+/// ```
+///
+/// ```kotlin
+/// import j.JavaI
+/// interface KotlinI { fun <T> foo(x: T): String }
+/// interface BothKJ : KotlinI, JavaI
+/// interface BothJK : JavaI, KotlinI
+/// fun useKJ(b: BothKJ) = b.foo("a")
+/// fun useJK(b: BothJK) = b.foo("a")
+/// fun main() { println("ok") }
+/// ```
+///
+/// ```java
+/// package j;
+/// public interface JavaI { String foo(Object x); }
+/// ```
+///
+/// It compiles the second, which prints `down`:
+///
+/// ```kotlin
+/// open class Up { private fun f() = "up" }
+/// class Down : Up() { fun f() = "down" }
+/// fun main() { println(Down().f()) }
+/// ```
+///
+/// The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log lists of the functions of a name what the old rules kept of them" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import j.JavaI\ninterface KotlinI { fun <T> foo(x: T): String }\ninterface BothKJ : KotlinI, JavaI\ninterface BothJK : JavaI, KotlinI\nfun useKJ(b: BothKJ) = b.foo(\"a\")\nfun useJK(b: BothJK) = b.foo(\"a\")\nfun main() { println(\"ok\") }\n"
+            let (errors, lines) = check_with_library([source], ["j/JavaI.java", "package j;\npublic interface JavaI { String foo(Object x); }\n"], "resolve-log-kept")?
+            // The old rules report the clash for both interfaces, as Kotlin does.
+            assert errors.len() == 2
+            // The level has both if Kotlin's comes first, apart and not sure. Kotlin takes them for two members here, which is what it
+            // reports.
+            assert columns_at(lines, 5, 26, 10, 11).starts_with("receiver BothKJ unsure=MKJ: KotlinI#foo<T>(T) @2:29 ;; j/JavaI#foo(Any!) ")
+            assert columns_at(lines, 5, 26, 11, 12) == "among"
+            assert columns_at(lines, 5, 26, 14, 15) == "unsure"
+            // If Java's comes first, the old rules have dropped Kotlin's before the log sees it: they keep one function of a name for
+            // each list of parameters, and skip the second from another supertype.
+            assert columns_at(lines, 6, 26, 10, 11).starts_with("receiver BothJK: j/JavaI#foo(Any!) ")
+            assert !columns_at(lines, 6, 26, 10, 11).contains("KotlinI#foo")
+            assert columns_at(lines, 6, 26, 11, 12) == "only"
+            // A private function of a superclass is dropped too if the subclass has one with the same parameters. K2's scope has both.
+            let other = "open class Up { private fun f() = \"up\" }\nclass Down : Up() { fun f() = \"down\" }\nfun main() { println(Down().f()) }\n"
+            let path = stats_temp_file("resolve-log-kept-private")
+            defer { let _ = try disk.remove(path.view()) }
+            let (none, logged) = check_with_resolve_log(other, path)
+            assert none.len() == 0
+            assert logged_at(logged, 3, 29) == "member\tf\tDown#f() @2:25\tsrc-member\tyes\treceiver\treceiver Down: Down#f() @2:25 | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(logged, 3, 29) == "only\tDown#f() @2:25\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `N`:
+///
+/// ```kotlin
+/// interface I { fun p(x: Any) = "I" }
+/// open class N {
+///     fun p(x: String) = "N"
+///     fun <T> g(t: T) where T : I, T : N = t.p("")
+/// }
+/// class L : N(), I
+/// fun main() { println(N().g(L())) }
+/// ```
+///
+/// That the members of all bounds are one level is K2's scope of a type parameter, the intersection of the scopes of its bounds
+/// (`ScopeUtils.kt`). // from K2's code, not run
+test "resolve_log lists the members of every bound of a type parameter in one level" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface I { fun p(x: Any) = \"I\" }\nopen class N {\n    fun p(x: String) = \"N\"\n    fun <T> g(t: T) where T : I, T : N = t.p(\"\")\n}\nclass L : N(), I\nfun main() { println(N().g(L())) }\n"
+            let path = stats_temp_file("resolve-log-bounds-of-one")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The two are of two classes of which neither is below the other, and have one shape: the log isn't sure that they are two.
+            assert logged_at(lines, 4, 44) == "member\tp\tN#p(String) @3:9\tsrc-member\tyes\treceiver\treceiver T unsure=MKK: I#p(Any) @1:19 ;; N#p(String) @3:9 | implicit N: N#p(String) @3:9 | static N:  | import -:  | package :  | named -:  | star -:  | default -: "
+            assert driven_at(lines, 4, 44) == "among\tI#p(Any) @1:19 ;; N#p(String) @3:9\treceiver\tunsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `list` and `1`, each on its own line:
+///
+/// ```kotlin
+/// interface I {
+///     fun f(x: List<Int>): String
+///     fun f(x: MutableList<Int>): Int
+/// }
+/// class Impl : I {
+///     override fun f(x: List<Int>) = "list"
+///     override fun f(x: MutableList<Int>) = 1
+/// }
+/// class By(i: I) : I by i
+/// fun main() {
+///     val by = By(Impl())
+///     val s: String = by.f(listOf(1))
+///     val n: Int = by.f(mutableListOf(1))
+///     println(s)
+///     println(n)
+/// }
+/// ```
+///
+/// The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log tells two functions apart that the compiler made for one class with one signature" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface I {\n    fun f(x: List<Int>): String\n    fun f(x: MutableList<Int>): Int\n}\nclass Impl : I {\n    override fun f(x: List<Int>) = \"list\"\n    override fun f(x: MutableList<Int>) = 1\n}\nclass By(i: I) : I by i\nfun main() {\n    val by = By(Impl())\n    val s: String = by.f(listOf(1))\n    val n: Int = by.f(mutableListOf(1))\n    println(s)\n    println(n)\n}\n"
+            let (errors, lines) = check_with_library([source], [], "resolve-log-made")?
+            assert errors.len() == 0
+            // The two take a list that Java writes alike. Each says which function of I it calls, so the level has two functions, the
+            // old choice of each call is one of them, and the search has both.
+            let (first, second) = ("By#f(java/util/List<Int>) @made for I#f(java/util/List<Int>) @2:9", "By#f(java/util/List<Int>) @made for I#f(java/util/List<Int>) @3:9")
+            assert columns_at(lines, 12, 24, 6, 7) == first
+            assert columns_at(lines, 13, 21, 6, 7) == second
+            assert columns_at(lines, 12, 24, 10, 11).starts_with("receiver By: $first ;; $second | ")
+            assert driven_at(lines, 12, 24) == "among\t$first ;; $second\treceiver\t-"
+            assert driven_at(lines, 13, 21) == "among\t$first ;; $second\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `a` and `MyI:hi`, each on its own line:
+///
+/// ```kotlin
+/// interface MyI { fun get(s: String): String = "MyI:$s" }
+/// class MyCS : CharSequence, MyI {
+///     override val length: Int get() = 1
+///     override fun get(index: Int): Char = 'a'
+///     override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = this
+/// }
+/// fun main() {
+///     val c = MyCS()
+///     println(c.get(0))
+///     println(c.get("hi"))
+/// }
+/// ```
+///
+/// The `get` of MyCS overrides the one of CharSequence, which the classes have under the name `charAt`. The test needs the standard library
+/// of KOTLIN_HOME and a JDK.
+test "resolve_log isn't sure what a function that says override overrides" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface MyI { fun get(s: String): String = \"MyI:$$s\" }\nclass MyCS : CharSequence, MyI {\n    override val length: Int get() = 1\n    override fun get(index: Int): Char = 'a'\n    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = this\n}\nfun main() {\n    val c = MyCS()\n    println(c.get(0))\n    println(c.get(\"hi\"))\n}\n"
+            let (errors, lines) = check_with_library([source], [], "resolve-log-override")?
+            assert errors.len() == 0
+            // The one function of the name and shape above the override is the `get` of MyI, which it doesn't override: the two are
+            // two members, apart and not sure, and each call has its own old choice.
+            assert columns_at(lines, 9, 15, 6, 7) == "MyCS#get(Int) @4:18"
+            assert columns_at(lines, 10, 15, 6, 7) == "MyI#get(String) @1:21"
+            assert columns_at(lines, 10, 15, 10, 11).starts_with("receiver MyCS unsure=BKK: MyCS#get(Int) @4:18 ;; MyI#get(String) @1:21 | ")
+            assert driven_at(lines, 9, 15) == "among\tMyCS#get(Int) @4:18 ;; MyI#get(String) @1:21\treceiver\tunsure"
+            assert driven_at(lines, 10, 15) == "among\tMyCS#get(Int) @4:18 ;; MyI#get(String) @1:21\treceiver\tunsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles these three programs. The first prints `12` and `false`, each on its own line:
+///
+/// ```kotlin
+/// class MyMap(private val inner: MutableMap<String, Int>) : MutableMap<String, Int> by inner {
+///     fun getOrDefault(k: String, d: Int): Int = d + 10
+///     fun remove(k: String, v: Int): Boolean = false
+/// }
+/// fun main() {
+///     val m = MyMap(mutableMapOf("a" to 1))
+///     println(m.getOrDefault("a", 2))
+///     println(m.remove("a", 1))
+/// }
+/// ```
+///
+/// The second prints `7`:
+///
+/// ```kotlin
+/// abstract class L1 : Map<String, Int> { fun getOrDefault(key: String, v: Int): Int = 7 }
+/// class L2 : L1() {
+///     override val size: Int get() = 0
+///     override val entries: Set<Map.Entry<String, Int>> get() = emptySet()
+///     override val keys: Set<String> get() = emptySet()
+///     override val values: Collection<Int> get() = emptyList()
+///     override fun containsKey(key: String) = false
+///     override fun containsValue(value: Int) = false
+///     override fun get(key: String): Int? = null
+///     override fun isEmpty() = true
+/// }
+/// fun use(m: L1) = m.getOrDefault("a", 1)
+/// fun main() { println(use(L2())) }
+/// ```
+///
+/// The third, with this Java class, prints `E3`:
+///
+/// ```kotlin
+/// import l.GP
+/// class E3 : GP<String>() { fun f(x: String) = "E3" }
+/// fun main() { println(E3().f("a")) }
+/// ```
+///
+/// ```java
+/// package l;
+/// public class GP<T> { String f(T s) { return "GP"; } }
+/// ```
+///
+/// That such a function overrides the one above without the word is K2's `overrideCanBeOmitted`
+/// (`FirOverridesBackwardCompatibilityHelper.kt`) and that `isOverriddenFunction` leaves out only what is private. // from K2's code, not run
+/// The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log isn't sure that a function which doesn't say override overrides nothing of Java or a library" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let map = "class MyMap(private val inner: MutableMap<String, Int>) : MutableMap<String, Int> by inner {\n    fun getOrDefault(k: String, d: Int): Int = d + 10\n    fun remove(k: String, v: Int): Boolean = false\n}\nfun main() {\n    val m = MyMap(mutableMapOf(\"a\" to 1))\n    println(m.getOrDefault(\"a\", 2))\n    println(m.remove(\"a\", 1))\n}\n"
+            let (errors, lines) = check_with_library([map], [], "resolve-log-map")?
+            assert errors.len() == 0
+            // Kotlin's Map has Java's `getOrDefault` and `remove`, which a class may override without the word. `L` is for a function
+            // of a library.
+            let or_default = "java/util/Map#getOrDefault(K,V) @getOrDefault(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+            assert columns_at(lines, 7, 15, 10, 11).starts_with("receiver MyMap unsure=BKL: MyMap#getOrDefault(String,Int) @2:9 ;; $or_default | ")
+            assert driven_at(lines, 7, 15) == "among\tMyMap#getOrDefault(String,Int) @2:9 ;; $or_default\treceiver\tunsure"
+            // The function that the compiler made for the other `remove` hides the one that it calls, and is of the same class as the
+            // declared one.
+            assert columns_at(lines, 8, 15, 10, 11).starts_with("receiver MyMap one=BXL unsure=BKL: MyMap#remove(String,Int) @3:9 ;; MyMap#remove(String) @made for java/util/Map#remove(K) @remove(Ljava/lang/Object;)Ljava/lang/Object; ;; java/util/Map#remove(K,V) @remove(Ljava/lang/Object;Ljava/lang/Object;)Z | ")
+            assert columns_at(lines, 8, 15, 11, 12) == "among"
+            assert columns_at(lines, 8, 15, 14, 15) == "unsure"
+            let abstract = "abstract class L1 : Map<String, Int> { fun getOrDefault(key: String, v: Int): Int = 7 }\nclass L2 : L1() {\n    override val size: Int get() = 0\n    override val entries: Set<Map.Entry<String, Int>> get() = emptySet()\n    override val keys: Set<String> get() = emptySet()\n    override val values: Collection<Int> get() = emptyList()\n    override fun containsKey(key: String) = false\n    override fun containsValue(value: Int) = false\n    override fun get(key: String): Int? = null\n    override fun isEmpty() = true\n}\nfun use(m: L1) = m.getOrDefault(\"a\", 1)\nfun main() { println(use(L2())) }\n"
+            let (none, logged) = check_with_library([abstract], [], "resolve-log-map-abstract")?
+            assert none.len() == 0
+            assert columns_at(logged, 12, 20, 10, 11).starts_with("receiver L1 unsure=BKL: L1#getOrDefault(String,Int) @1:44 ;; $or_default | ")
+            assert driven_at(logged, 12, 20) == "among\tL1#getOrDefault(String,Int) @1:44 ;; $or_default\treceiver\tunsure"
+            // A function of Java that the class can't see, in another package. `J` is for a function of Java.
+            let unseen = "import l.GP\nclass E3 : GP<String>() { fun f(x: String) = \"E3\" }\nfun main() { println(E3().f(\"a\")) }\n"
+            let (no_errors, written) = check_with_library([unseen], ["l/GP.java", "package l;\npublic class GP<T> { String f(T s) { return \"GP\"; } }\n"], "resolve-log-unseen")?
+            assert no_errors.len() == 0
+            assert columns_at(written, 3, 27, 10, 11).starts_with("receiver E3 unsure=BKJ: E3#f(String) @2:31 ;; l/GP#f(T!) @f(Ljava/lang/Object;)Ljava/lang/String; | ")
+            assert driven_at(written, 3, 27) == "among\tE3#f(String) @2:31 ;; l/GP#f(T!) @f(Ljava/lang/Object;)Ljava/lang/String;\treceiver\tunsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `up` and `top low`, each on its own line:
+///
+/// ```kotlin
+/// open class Up { fun h(x: Int) = "up" }
+/// class Down : Up() {
+///     fun h(x: Int, y: Int) = "two"
+///     fun <T> h(x: T, y: T, z: T) = "three"
+/// }
+/// open class Top { fun e(x: Int) = "top" }
+/// class Low : Top() {
+///     fun String.e(x: Int) = "low"
+///     fun go() = e(1) + " " + "a".e(2)
+/// }
+/// fun main() {
+///     println(Down().h(1))
+///     println(Low().go())
+/// }
+/// ```
+///
+/// That a Java class overrides a function with another number of type parameters, and one with a receiver by one that takes the receiver
+/// as a parameter, is K2's `JavaOverrideChecker.isOverriddenFunction`. // from K2's code, not run
+test "resolve_log isn't sure that two functions of two classes are two members, whatever their shapes" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Up { fun h(x: Int) = \"up\" }\nclass Down : Up() {\n    fun h(x: Int, y: Int) = \"two\"\n    fun <T> h(x: T, y: T, z: T) = \"three\"\n}\nopen class Top { fun e(x: Int) = \"top\" }\nclass Low : Top() {\n    fun String.e(x: Int) = \"low\"\n    fun go() = e(1) + \" \" + \"a\".e(2)\n}\nfun main() {\n    println(Down().h(1))\n    println(Low().go())\n}\n"
+            let path = stats_temp_file("resolve-log-shapes")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // Another number of parameters and of type parameters: the two of Down are two members, and the one of Up is apart from
+            // them without the log's being sure.
+            assert columns_at(lines, 12, 20, 10, 11).starts_with("receiver Down unsure=BKK: Down#h(Int,Int) @3:9 ;; Down#h<T>(T,T,T) @4:13 ;; Up#h(Int) @1:21 | ")
+            assert driven_at(lines, 12, 20) == "among\tDown#h(Int,Int) @3:9 ;; Down#h<T>(T,T,T) @4:13 ;; Up#h(Int) @1:21\treceiver\tunsure"
+            // A receiver or none: the same.
+            assert columns_at(lines, 9, 16, 10, 11).starts_with("implicit Low raw unsure=BKK: Top#e(Int) @6:22 ;; Low#e(String;Int) @8:16 | ")
+            assert driven_at(lines, 9, 16) == "only\tTop#e(Int) @6:22\timplicit Low\tpartial+unsure"
+            assert driven_at(lines, 9, 33) == "only\tLow#e(String;Int) @8:16\timplicit Low, for receiver\tpartial+unsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `string`:
+///
+/// ```kotlin
+/// interface P1 { fun f(x: Int) = "p1" }
+/// interface P2 { fun f(x: String) = "p2" }
+/// interface Both : P1, P2
+/// class Impl : Both {
+///     override fun f(x: Int) = "int"
+///     override fun f(x: String) = "string"
+/// }
+/// fun use(x: Both) = if (x is Impl) x.f("a") else ""
+/// fun main() { println(use(Impl())) }
+/// ```
+test "resolve_log isn't sure of a line whose list before a smart cast has two functions of two classes" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface P1 { fun f(x: Int) = \"p1\" }\ninterface P2 { fun f(x: String) = \"p2\" }\ninterface Both : P1, P2\nclass Impl : Both {\n    override fun f(x: Int) = \"int\"\n    override fun f(x: String) = \"string\"\n}\nfun use(x: Both) = if (x is Impl) x.f(\"a\") else \"\"\nfun main() { println(use(Impl())) }\n"
+            let path = stats_temp_file("resolve-log-unsure-before")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The list of Impl has its own two functions, which are two members: the old rules have dropped the ones above with the
+            // same parameters. The list of Both, the type before the cast, has those of P1 and P2, and only that one makes the line
+            // unsure.
+            assert columns_at(lines, 8, 37, 10, 11).starts_with("receiver Impl cast from Both unsure=MKK: Impl#f(Int) @5:18 ;; Impl#f(String) @6:18 ;; P1#f(Int) @1:20 ;; P2#f(String) @2:20 | ")
+            assert driven_at(lines, 8, 37) == "among\tP1#f(Int) @1:20 ;; P2#f(String) @2:20 ;; Impl#f(Int) @5:18 ;; Impl#f(String) @6:18\treceiver\tunsure"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `box`:
+///
+/// ```kotlin
+/// interface I { fun Int.toString(x: Int) = "ext" }
+/// class Box { fun toString(x: Int) = "box" }
+/// inline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()
+/// fun I.wide() = with(Box()) { toString(1) }
+/// class C : I
+/// fun main() { println(C().wide()) }
+/// ```
+///
+/// The test has no library, so the program has a `with` of its own.
+test "resolve_log keeps the mark of an interface's list that may lack a member of Any, beside its extensions" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface I { fun Int.toString(x: Int) = \"ext\" }\nclass Box { fun toString(x: Int) = \"box\" }\ninline fun <T, R> with(receiver: T, block: T.() -> R): R = receiver.block()\nfun I.wide() = with(Box()) { toString(1) }\nclass C : I\nfun main() { println(C().wide()) }\n"
+            let path = stats_temp_file("resolve-log-lacks-extensions")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The old rules find the function of Box and don't ask for the list of I, whose own list would have the members of Any.
+            // The level of I is partial for that, and the extension that I declares as a member doesn't make it raw.
+            assert columns_at(lines, 4, 30, 10, 11).starts_with("implicit Box: Box#toString(Int) @2:17 | implicit I partial: I#toString(Int;Int) @1:23 | ")
+            assert driven_at(lines, 4, 30) == "only\tBox#toString(Int) @2:17\timplicit Box\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program with this Java interface, and it prints `K:sc` and `K:this`, each on its own line:
+///
+/// ```kotlin
+/// interface K { fun f(s: String): String }
+/// class Impl : K { override fun f(s: String) = "K:$s" }
+/// open class By(k: K) : K by k {
+///     fun go() = if (this is X) f("this") else ""
+/// }
+/// class X(k: K) : J, By(k)
+/// fun sc(b: By) = if (b is X) b.f("sc") else ""
+/// fun main() { val x = X(Impl()); println(sc(x)); println(x.go()) }
+/// ```
+///
+/// ```java
+/// public interface J { String f(String s); }
+/// ```
+///
+/// The test needs the standard library of KOTLIN_HOME and a JDK.
+test "resolve_log lists a function that the compiler made once, also beside a copy of it with other types" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface K { fun f(s: String): String }\nclass Impl : K { override fun f(s: String) = \"K:$$s\" }\nopen class By(k: K) : K by k {\n    fun go() = if (this is X) f(\"this\") else \"\"\n}\nclass X(k: K) : J, By(k)\nfun sc(b: By) = if (b is X) b.f(\"sc\") else \"\"\nfun main() { val x = X(Impl()); println(sc(x)); println(x.go()) }\n"
+            let (errors, lines) = check_with_library([source], ["J.java", "public interface J { String f(String s); }\n"], "resolve-log-made-copy")?
+            assert errors.len() == 0
+            // X has the function that By got for `by` with the parameter types of J, which is written first: a copy of it with `String!`.
+            // It is the declaration that the type before the cast has, so the level lists it once, with the types that it was made with.
+            let made = "By#f(String) @made for K#f(String) @1:19"
+            assert columns_at(lines, 4, 31, 6, 7) == made
+            assert columns_at(lines, 4, 31, 10, 11).starts_with("implicit X cast from By: $made | ")
+            assert driven_at(lines, 4, 31) == "only\t$made\timplicit X cast from By\t-"
+            assert columns_at(lines, 7, 31, 6, 7) == made
+            assert columns_at(lines, 7, 31, 10, 11).starts_with("receiver X cast from By: $made | ")
+            assert driven_at(lines, 7, 31) == "only\t$made\treceiver\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `Ag` and `Bh`, each on its own line:
+///
+/// ```kotlin
+/// import A.g
+/// import B.h as g
+/// object A { fun g(x: Int) = "Ag" }
+/// object B { fun h(x: String) = "Bh" }
+/// fun main() { println(g(1)); println(g("a")) }
+/// ```
+///
+/// The test has no library, so `println` is the compiler's, which no level has.
+test "resolve_log is sure that the functions which two imports take from two objects are two" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import A.g\nimport B.h as g\nobject A { fun g(x: Int) = \"Ag\" }\nobject B { fun h(x: String) = \"Bh\" }\nfun main() { println(g(1)); println(g(\"a\")) }\n"
+            let path = stats_temp_file("resolve-log-two-objects")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // The two are of two classes, but no class has both: what an import takes from one object is no member of the other.
+            assert columns_at(lines, 5, 22, 10, 11).starts_with("import -: A#g(Int) @3:16 ;; B#h(String) @4:16 | ")
+            assert driven_at(lines, 5, 22) == "among\tA#g(Int) @3:16 ;; B#h(String) @4:16\timport\t-"
+            assert driven_at(lines, 5, 37) == "among\tA#g(Int) @3:16 ;; B#h(String) @4:16\timport\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `b:hi`:
+///
+/// ```kotlin
+/// import A.f
+/// import B.f
+/// interface I { fun Int.f() = "i:$this" }
+/// object A : I
+/// object B : I by A { fun String.f() = "b:$this" }
+/// fun main() { println("hi".f()) }
+/// ```
+///
+/// The test has no library, so `println` is the compiler's, which no level has.
+test "resolve_log hides a member behind a made function only in what one import takes from one object" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "import A.f\nimport B.f\ninterface I { fun Int.f() = \"i:$$this\" }\nobject A : I\nobject B : I by A { fun String.f() = \"b:$$this\" }\nfun main() { println(\"hi\".f()) }\n"
+            let path = stats_temp_file("resolve-log-one-object")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = check_with_resolve_log(source, path)
+            assert errors.len() == 0
+            // B has the function that the compiler made for `by`, which hides the extension of I in what the import takes from B. What
+            // the other import takes from A is that extension itself, and stays.
+            let made = "B#f(Int;) @made for I#f(Int;) @3:23"
+            assert columns_at(lines, 6, 27, 10, 11).starts_with("receiver String partial:  | import - raw one=BXK: I#f(Int;) @3:23 ;; B#f(String;) @5:32 ;; $made | ")
+            assert driven_at(lines, 6, 27) == "among\tI#f(Int;) @3:23 ;; B#f(String;) @5:32 ;; $made\timport, for receiver\tpartial"
+        }
+    }
+}

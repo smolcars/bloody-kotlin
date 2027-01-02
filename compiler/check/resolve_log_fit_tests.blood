@@ -1,0 +1,3088 @@
+/// Tests for the `fit` lines of `$KC_RESOLVE_LOG`: what `compiler/infer` says of the functions of a call, and that they change nothing that
+/// is reported.
+namespace check
+
+/// Checks `source` as `Main.kt` with the log at `log` and returns the errors and the `fit` lines, none if `log` is empty.
+priv fn fit_lines_of(source: str, log: arena.Bytes) -> (arena.Row<syntax.ErrorPtr>, Vec<str>) needs { arena.Memory } {
+    let (errors, _) = check_with_resolve_log(source, log)
+    if log.is_empty() { return (errors, []) }
+    let path = arena.Bytes.of("${log.to_str()}.fit")
+    let written = if disk.exists(path.view()) { std.text.from_utf8_lossy((try disk.read(path.view())).ok() ?? []) } else { "" }
+    let _ = try disk.remove(path.view())
+    (errors, [line.clone() for line in written.lines()])
+}
+
+/// `fit_lines_of` with Kotlin's standard library and the JDK, which are found as the compiler finds them (`KOTLIN_HOME`, `JAVA_HOME`).
+priv fn fit_lines_with_library(source: str, log: arena.Bytes) -> (arena.Row<syntax.ErrorPtr>, Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    fit_lines_with_options(source, [], 0, log)?
+}
+
+/// `fit_lines_with_library` with Java source files and language features.
+priv fn fit_lines_with_options(source: str, java: [(str, str)], features: u32, log: arena.Bytes) -> (arena.Row<syntax.ErrorPtr>, Vec<str>) needs { arena.Memory } fails { failures.Failure } {
+    check.RESOLVE_LOG.set(log)
+    check.RESOLVE_LOG_PLACES.set(arena.Table.new())
+    defer { check.RESOLVE_LOG.set(arena.Bytes {}) }
+    let (file, syntax_errors) = lower.parse(arena.text("Main.kt"), arena.Bytes.of(source))
+    assert syntax_errors.len() == 0 && file.get().errors.len() == 0
+    let library = classpath.open(classpath.find_jdk()?, 0, arena.Row.of<arena.Bytes>([classpath.find_stdlib()?]), arena.Row<arena.Bytes> {})?
+    defer { library.close() }
+    if java.len() > 0 {
+        let read: Vec<javasrc.SourceFile> = []
+        for (name, text) in java {
+            let (parsed, skipped) = javasrc.read(arena.Bytes.of(name), arena.Bytes.of(text))?
+            assert skipped.is_none()
+            read.push(parsed)
+        }
+        // As the driver: the Java sources see the class path and the Kotlin classes of the module.
+        let outside = javasrc.Outside.new()
+        outside.set_path(library)
+        outside.set_kotlin([file])
+        let set = javasrc.SourceSet.of(read, outside)
+        library.add_sources(arena.Row.of<classpath.Source>([classpath.Source.of(name, set) for name in set.names().view()]))
+    }
+    let errors = check.errors_of(arena.Row.of<syntax.FilePtr>([file]), check.new_library(library), 1, check.Options { features })
+    let path = arena.Bytes.of("${log.to_str()}.fit")
+    let written = if disk.exists(path.view()) { std.text.from_utf8_lossy((try disk.read(path.view())).ok() ?? []) } else { "" }
+    let _ = try disk.remove(path.view())
+    (errors, [line.clone() for line in written.lines()])
+}
+
+/// The columns after the name of the `fit` line of the call at `line` and `column`: whether the old choice fits, the functions of its level
+/// that fit, how many the level has, the most specific, the nearer ones that fit and all nearer ones, `approx`, the unknown ones, those that
+/// the mapping refuses, and the reason.
+priv fn fit_at(lines: Vec<str>, line: u64, column: u64) -> str {
+    let start = "fit\tMain.kt\t$line\t$column\t"
+    for logged in lines {
+        if logged.starts_with(start) {
+            let columns = logged.split("\t")
+            if columns.len() != 15 { return "${columns.len()} columns" }
+            return std.text.join(columns.slice(5, 15), "\t")
+        }
+    }
+    "not logged"
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `int`, `long`, `string` and `any`, each on its own line:
+///
+/// ```kotlin
+/// fun over(x: Int) = "int"
+/// fun over(x: Long) = "long"
+/// fun over(x: Any) = "any"
+/// fun over(x: String, y: Int = 0) = "string"
+/// fun main() {
+///     println(over(1))
+///     println(over(1L))
+///     println(over("s"))
+///     println(over(1.5))
+/// }
+/// ```
+test "fit lines list the functions of a level that take the arguments and find the old choice the most specific" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun over(x: Int) = \"int\"\nfun over(x: Long) = \"long\"\nfun over(x: Any) = \"any\"\nfun over(x: String, y: Int = 0) = \"string\"\nfun main() {\n    println(over(1))\n    println(over(1L))\n    println(over(\"s\"))\n    println(over(1.5))\n}\n"
+            let path = stats_temp_file("resolve-fit")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // An integer literal is still open: it fits an Int, a Long and an Any, and the Int is the most specific.
+            // A function is written as the `call` line has it: its signature, and after ` @` the line and column of its declaration.
+            assert fit_at(lines, 6, 13) == "yes\tMainKt#over(Int) @1:5 ;; MainKt#over(Long) @2:5 ;; MainKt#over(Any) @3:5\t4\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 7, 13) == "yes\tMainKt#over(Long) @2:5 ;; MainKt#over(Any) @3:5\t4\told\t0\t0\t-\t0\t0\t-"
+            // The String is more specific than the Any, though a parameter of its function gets a default value.
+            assert fit_at(lines, 8, 13) == "yes\tMainKt#over(Any) @3:5 ;; MainKt#over(String,Int) @4:5\t4\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 9, 13) == "yes\tMainKt#over(Any) @3:5\t4\told\t0\t0\t-\t0\t0\t-"
+            // One line for each call of `over`: `println` is the compiler's, which no level has.
+            assert lines.len() == 4
+            // Without the variable nothing is written, and the errors are the same.
+            let (unlogged, none) = fit_lines_of(source, arena.Bytes {})
+            assert unlogged.len() == 0 && none.is_empty() && !disk.exists(arena.Bytes.of(".fit").view())
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `h1`, `a`, `ext int`, `ext any`, `put` and `put2`, each on its own line:
+///
+/// ```kotlin
+/// fun interface Handler { fun handle(x: Int): String }
+/// fun take(h: Handler) = h.handle(1)
+/// fun take(f: (String) -> String) = f("a")
+/// fun String.ext(x: Int) = "ext int"
+/// fun String.ext(x: Any) = "ext any"
+/// class Box<T>(val v: T) {
+///     fun put(x: T) = "put"
+///     fun put(x: T, y: Int) = "put2"
+/// }
+/// fun main() {
+///     println(take { x: Int -> "h$x" })
+///     println(take { x: String -> x })
+///     println("a".ext(2))
+///     println("a".ext("b"))
+///     println(Box("s").put("t"))
+///     println(Box(1).put(2, 3))
+/// }
+/// ```
+test "fit lines judge a lambda by what is written of it, an extension by its receiver and a member by the type arguments of its class" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun interface Handler { fun handle(x: Int): String }\nfun take(h: Handler) = h.handle(1)\nfun take(f: (String) -> String) = f(\"a\")\nfun String.ext(x: Int) = \"ext int\"\nfun String.ext(x: Any) = \"ext any\"\nclass Box<T>(val v: T) {\n    fun put(x: T) = \"put\"\n    fun put(x: T, y: Int) = \"put2\"\n}\nfun main() {\n    println(take { x: Int -> \"h$$x\" })\n    println(take { x: String -> x })\n    println(\"a\".ext(2))\n    println(\"a\".ext(\"b\"))\n    println(Box(\"s\").put(\"t\"))\n    println(Box(1).put(2, 3))\n}\n"
+            let path = stats_temp_file("resolve-fit-shapes")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            assert fit_at(lines, 2, 26) == "yes\tHandler#handle(Int) @1:29\t1\told\t0\t0\t-\t0\t0\t-"
+            // The lambda that takes an Int is converted to the interface, whose method takes one, and doesn't fit the function of a String.
+            assert fit_at(lines, 11, 13) == "yes\tMainKt#take(Handler) @2:5\t2\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 12, 13) == "yes\tMainKt#take(kc/jvm/functions/Function1<String, String>) @3:5\t2\told\t0\t0\t-\t0\t0\t-"
+            // The receiver before the name is the first operand of an extension.
+            assert fit_at(lines, 13, 17) == "yes\tMainKt#ext(String;Int) @4:12 ;; MainKt#ext(String;Any) @5:12\t2\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 14, 17) == "yes\tMainKt#ext(String;Any) @5:12\t2\told\t0\t0\t-\t0\t0\t-"
+            // The `T` of a member is the String or the Int of its receiver. The other `put` is refused by the number of the arguments alone.
+            assert fit_at(lines, 15, 22) == "yes\tBox#put(T) @7:9\t2\told\t0\t0\t-\t0\t1\t-"
+            assert fit_at(lines, 16, 20) == "yes\tBox#put(T,Int) @8:9\t2\told\t0\t0\t-\t0\t1\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `top`, `int`, `1` and `top`, each on its own line:
+///
+/// ```kotlin
+/// class A {
+///     fun m(x: Int) = "member"
+///     fun go() = m("s")
+/// }
+/// fun m(x: String) = "top"
+/// fun <T> id(x: T) = x
+/// fun <T> first(x: T, y: T) = x
+/// fun pick(x: Int) = "int"
+/// fun pick(x: Any) = "any"
+/// fun run(f: () -> String) = f()
+/// fun main() {
+///     println(A().go())
+///     println(pick(id(3)))
+///     println(first<Any>(1, "a"))
+///     println(run(A()::go))
+/// }
+/// ```
+test "fit lines count the nearer functions that don't fit, mark an operand that K2 passes open and give the reason of an unknown fit" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class A {\n    fun m(x: Int) = \"member\"\n    fun go() = m(\"s\")\n}\nfun m(x: String) = \"top\"\nfun <T> id(x: T) = x\nfun <T> first(x: T, y: T) = x\nfun pick(x: Int) = \"int\"\nfun pick(x: Any) = \"any\"\nfun run(f: () -> String) = f()\nfun main() {\n    println(A().go())\n    println(pick(id(3)))\n    println(first<Any>(1, \"a\"))\n    println(run(A()::go))\n}\n"
+            let path = stats_temp_file("resolve-fit-unknown")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The member of the class around is nearer than the function of the package, and takes no String.
+            assert fit_at(lines, 3, 16) == "yes\tMainKt#m(String) @5:5\t1\told\t0\t1\t-\t0\t0\t-"
+            // The argument is the Int that `id(3)` became, where K2 passes a call whose `T` is open.
+            assert fit_at(lines, 13, 13) == "yes\tMainKt#pick(Int) @8:5 ;; MainKt#pick(Any) @9:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            // The `T` is the Any that is written in `<>`, which the Int and the String are.
+            assert fit_at(lines, 14, 13) == "yes\tMainKt#first<T>(T,T) @7:9\t1\told\t0\t0\t-\t0\t0\t-"
+            // The targets of a callable reference aren't known when the file is checked.
+            assert fit_at(lines, 15, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\treference"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `bounded`, `extension` and `extension`, each on its own line:
+///
+/// ```kotlin
+/// open class Num
+/// class Whole : Num()
+/// interface Base<T> { fun <U : T> g(x: U) = "bounded" }
+/// class Impl : Base<Num>
+/// class P { fun show() = "member" }
+/// fun P?.show() = "extension"
+/// fun main() {
+///     println(Impl().g(Whole()))
+///     val p: P? = P()
+///     println(p.show())
+///     println(p.both())
+/// }
+/// fun P?.both() = show()
+/// ```
+test "fit lines leave an inherited bounded member unknown and give no member to a receiver that may be null" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Num\nclass Whole : Num()\ninterface Base<T> { fun <U : T> g(x: U) = \"bounded\" }\nclass Impl : Base<Num>\nclass P { fun show() = \"member\" }\nfun P?.show() = \"extension\"\nfun main() {\n    println(Impl().g(Whole()))\n    val p: P? = P()\n    println(p.show())\n    println(p.both())\n}\nfun P?.both() = show()\n"
+            let path = stats_temp_file("resolve-fit-receivers")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The bound of `U` names the type parameter of `Base`, even on an `Impl`.
+            assert fit_at(lines, 8, 20) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // The member of `P` is nearer than the extension, and isn't called on a `P?`.
+            assert fit_at(lines, 10, 15) == "yes\tMainKt#show(P?;) @6:8\t1\told\t0\t1\t-\t0\t0\t-"
+            // Nor is it called on a `this` that is a `P?`, which no name stands before.
+            assert fit_at(lines, 13, 17) == "yes\tMainKt#show(P?;) @6:8\t1\told\t0\t1\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `4`, `A.string`, `A.string`, `C.string` and `A.string`, each on its own line:
+///
+/// ```kotlin
+/// interface Named { fun o(): Any = "named" }
+/// interface Loud { fun o(): String = "loud" }
+/// class Both : Named, Loud { override fun o() = "both" }
+/// open class A { fun m(x: String) = "A.string" }
+/// class B : A() { fun m(x: Any) = "B.any" }
+/// open class S { open fun over(x: String) = "S.string" }
+/// class C : S() { override fun over(x: String) = "C.string"; fun over(x: Any) = "C.any" }
+/// fun pick(a: Named) = if (a is Loud) a.o().length else -1
+/// fun f(a: A) = if (a is B) a.m("s") else "-"
+/// fun g(a: A?) = if (a != null) a.m("t") else "-"
+/// fun h(s: S) = if (s is C) s.over("u") else "-"
+/// fun <T : A?> i(t: T) = if (t != null) t.m("v") else "-"
+/// fun main() {
+///     println(pick(Both()))
+///     println(f(B()))
+///     println(g(A()))
+///     println(h(C()))
+///     println(i(A()))
+/// }
+/// ```
+test "fit lines judge a member of a receiver that is smart cast on the type that has it, before the cast or after it" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface Named { fun o(): Any = \"named\" }\ninterface Loud { fun o(): String = \"loud\" }\nclass Both : Named, Loud { override fun o() = \"both\" }\nopen class A { fun m(x: String) = \"A.string\" }\nclass B : A() { fun m(x: Any) = \"B.any\" }\nopen class S { open fun over(x: String) = \"S.string\" }\nclass C : S() { override fun over(x: String) = \"C.string\"; fun over(x: Any) = \"C.any\" }\nfun pick(a: Named) = if (a is Loud) a.o().length else -1\nfun f(a: A) = if (a is B) a.m(\"s\") else \"-\"\nfun g(a: A?) = if (a != null) a.m(\"t\") else \"-\"\nfun h(s: S) = if (s is C) s.over(\"u\") else \"-\"\nfun <T : A?> i(t: T) = if (t != null) t.m(\"v\") else \"-\"\nfun main() {\n    println(pick(Both()))\n    println(f(B()))\n    println(g(A()))\n    println(h(C()))\n    println(i(A()))\n}\n"
+            let path = stats_temp_file("resolve-fit-smart-casts")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The `o` of `Named` is of the type before the cast and the `o` of `Loud` of the type after it. Both take no argument, and the
+            // one after the cast is called: the result has a `length`.
+            assert fit_at(lines, 8, 39) == "yes\tLoud#o() @2:22 ;; Named#o() @1:23\t2\told\t0\t0\t-\t0\t0\t-"
+            // The `m` of `A` is of both types and is judged on the `A` before the cast. It is the more specific, so it wins.
+            assert fit_at(lines, 9, 29) == "yes\tB#m(Any) @5:21 ;; A#m(String) @4:20\t2\told\t0\t0\t-\t0\t0\t-"
+            // An `A?` before the cast has the `m` too, and can be null: the member is judged on the `A` after it.
+            assert fit_at(lines, 10, 33) == "yes\tA#m(String) @4:20\t1\told\t0\t0\t-\t0\t0\t-"
+            // The `over` of `S` and the one of `C` that overrides it take a String, and neither is the most specific of the three. Of the
+            // two after the cast the one that takes a String is.
+            assert fit_at(lines, 11, 29) == "yes\tC#over(String) @7:30 ;; C#over(Any) @7:64 ;; S#over(String) @6:25\t3\told\t0\t0\t-\t0\t0\t-"
+            // A `T` whose bound is an `A?` can be null before the cast too.
+            assert fit_at(lines, 12, 41) == "yes\tA#m(String) @4:20\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `int` and `string`, each on its own line:
+///
+/// ```kotlin
+/// @Suppress("OPT_IN_USAGE_ERROR")
+/// @OverloadResolutionByLambdaReturnType
+/// fun pick(f: () -> Int) = "int"
+/// @Suppress("OPT_IN_USAGE_ERROR")
+/// @OverloadResolutionByLambdaReturnType
+/// @JvmName("pickString")
+/// fun pick(f: () -> String) = "string"
+/// fun main() {
+///     println(pick { 1 })
+///     println(pick { "s" })
+/// }
+/// ```
+test "fit lines choose between functions that differ by the result of a lambda with the result that the old rules found, and say so" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "@Suppress(\"OPT_IN_USAGE_ERROR\")\n@OverloadResolutionByLambdaReturnType\nfun pick(f: () -> Int) = \"int\"\n@Suppress(\"OPT_IN_USAGE_ERROR\")\n@OverloadResolutionByLambdaReturnType\n@JvmName(\"pickString\")\nfun pick(f: () -> String) = \"string\"\nfun main() {\n    println(pick { 1 })\n    println(pick { \"s\" })\n}\n"
+            let path = stats_temp_file("resolve-fit-results")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // Both take a lambda without parameters. The body decides, which `infer` gets only as the type that the lambda has in the end.
+            assert fit_at(lines, 9, 13) == "yes\tMainKt#pick(kc/jvm/functions/Function0<Int>) @3:5 ;; MainKt#pick(kc/jvm/functions/Function0<String>) @7:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 10, 13) == "yes\tMainKt#pick(kc/jvm/functions/Function0<Int>) @3:5 ;; MainKt#pick(kc/jvm/functions/Function0<String>) @7:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `S` and `n`, each on its own line:
+///
+/// ```kotlin
+/// open class S { fun sub(x: String) = "S" }
+/// class C : S() { fun sub(x: Any) = "C" }
+/// interface W<T> { fun k(x: T): Any = "w" }
+/// interface N : W<Int> { override fun k(x: Int) = "n" }
+/// class D : N
+/// fun main() {
+///     println(C().sub("a"))
+///     println(D().k(1))
+/// }
+/// ```
+test "fit lines have one function for a member that another one overrides, and keep an overload of the superclass" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class S { fun sub(x: String) = \"S\" }\nclass C : S() { fun sub(x: Any) = \"C\" }\ninterface W<T> { fun k(x: T): Any = \"w\" }\ninterface N : W<Int> { override fun k(x: Int) = \"n\" }\nclass D : N\nfun main() {\n    println(C().sub(\"a\"))\n    println(D().k(1))\n}\n"
+            let path = stats_temp_file("resolve-fit-overrides")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The function of the superclass has as many parameters, and isn't overridden: it takes the String, and is the more specific.
+            assert fit_at(lines, 7, 17) == "yes\tC#sub(Any) @2:21 ;; S#sub(String) @1:20\t2\told\t0\t0\t-\t0\t0\t-"
+            // The `k` of `W` is the one that the `k` of `N` overrides: the two are one member of a `D`, which the level lists once.
+            assert fit_at(lines, 8, 17) == "yes\tN#k(Int) @4:37\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `1`, `1`, `generic`, `any`, `two` and `one`, each on its own line:
+///
+/// ```kotlin
+/// fun <T> first(x: T, y: T) = x
+/// fun pick(x: Any) = "any"
+/// fun <T> pick(x: T, y: Int = 0) = "generic"
+/// fun main() {
+///     println(first<Any>(1, "a"))
+///     println(first<_>(1, 2))
+///     println(pick<String>("s"))
+///     println(pick("s"))
+///     println(two<_, Int>("a", 1))
+///     println(two("a", 1))
+/// }
+/// fun <A, B> two(a: A, b: B) = "two"
+/// fun <A> two(a: A, b: Int) = "one"
+/// ```
+test "fit lines take the types that are written in angle brackets as the old rules resolved them" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun <T> first(x: T, y: T) = x\nfun pick(x: Any) = \"any\"\nfun <T> pick(x: T, y: Int = 0) = \"generic\"\nfun main() {\n    println(first<Any>(1, \"a\"))\n    println(first<_>(1, 2))\n    println(pick<String>(\"s\"))\n    println(pick(\"s\"))\n    println(two<_, Int>(\"a\", 1))\n    println(two(\"a\", 1))\n}\nfun <A, B> two(a: A, b: B) = \"two\"\nfun <A> two(a: A, b: Int) = \"one\"\n"
+            let path = stats_temp_file("resolve-fit-written")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            assert fit_at(lines, 5, 13) == "yes\tMainKt#first<T>(T,T) @1:9\t1\told\t0\t0\t-\t0\t0\t-"
+            // A `_` is left to `infer`, as a type parameter without a written type is.
+            assert fit_at(lines, 6, 13) == "yes\tMainKt#first<T>(T,T) @1:9\t1\told\t0\t0\t-\t0\t0\t-"
+            // A function without type parameters takes no written type, so only the generic one fits. Without `<>` both do.
+            assert fit_at(lines, 7, 13) == "yes\tMainKt#pick<T>(T,Int) @3:9\t2\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 8, 13) == "yes\tMainKt#pick(Any) @2:5 ;; MainKt#pick<T>(T,Int) @3:9\t2\told\t0\t0\t-\t0\t0\t-"
+            // Beside a `_` the `Int` is the `B`, and only a function of two type parameters takes the two. Without `<>` both fit, and
+            // the one that takes an Int is the more specific.
+            assert fit_at(lines, 9, 13) == "yes\tMainKt#two<A, B>(A,B) @12:12\t2\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 10, 13) == "yes\tMainKt#two<A, B>(A,B) @12:12 ;; MainKt#two<A>(A,Int) @13:9\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 refuses this program: `unresolved reference 'Missing'`.
+///
+/// ```kotlin
+/// fun <T> first(x: T, y: T) = x
+/// fun main() {
+///     println(first<Missing>(1, 2))
+/// }
+/// ```
+test "fit lines don't judge a call whose written type is an error" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-written-error")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of("fun <T> first(x: T, y: T) = x\nfun main() {\n    println(first<Missing>(1, 2))\n}\n", path)
+            assert errors.len() > 0
+            assert fit_at(lines, 3, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\ttype-arguments"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `<1>`, `<1>` and `2`, each on its own line:
+///
+/// ```kotlin
+/// class Shower<T>(val show: (T) -> String)
+/// class Saved<T>(val shower: Shower<T>, val value: T)
+/// class Box<T>(var v: T) { fun set(x: T) { v = x } }
+/// class Kept<T>(val v: T, val box: Box<T>)
+/// fun <T> one(s: Shower<T>, v: T) = s.show(v)
+/// fun <U> now(b: Box<U>, f: (Box<U>) -> Unit) { f(b) }
+/// fun star(v: Saved<*>) = one(v.shower, v.value)
+/// fun again(a: Saved<*>, b: Saved<*>): String {
+///     var v = a
+///     v = b
+///     return one(v.shower, v.value)
+/// }
+/// fun named(s: Kept<*>) { now(s.box) { x -> x.set(s.v) } }
+/// fun main() {
+///     val saved = Saved(Shower<Int> { "<$it>" }, 1)
+///     println(star(saved))
+///     println(again(saved, saved))
+///     val kept = Kept(2, Box(3))
+///     named(kept)
+///     println(kept.box.v)
+/// }
+/// ```
+test "fit lines give the arguments that read one value the same captured type, and say when they can't know that it is one value" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class Shower<T>(val show: (T) -> String)\nclass Saved<T>(val shower: Shower<T>, val value: T)\nclass Box<T>(var v: T) { fun set(x: T) { v = x } }\nclass Kept<T>(val v: T, val box: Box<T>)\nfun <T> one(s: Shower<T>, v: T) = s.show(v)\nfun <U> now(b: Box<U>, f: (Box<U>) -> Unit) { f(b) }\nfun star(v: Saved<*>) = one(v.shower, v.value)\nfun again(a: Saved<*>, b: Saved<*>): String {\n    var v = a\n    v = b\n    return one(v.shower, v.value)\n}\nfun named(s: Kept<*>) { now(s.box) { x -> x.set(s.v) } }\nfun main() {\n    val saved = Saved(Shower<Int> { \"<$$it>\" }, 1)\n    println(star(saved))\n    println(again(saved, saved))\n    val kept = Kept(2, Box(3))\n    named(kept)\n    println(kept.box.v)\n}\n"
+            let path = stats_temp_file("resolve-fit-captures")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The `*` of the `Saved` is captured once for both arguments, so the value is what the shower takes.
+            assert fit_at(lines, 7, 25) == "yes\tMainKt#one<T>(Shower<T>,T) @5:9\t1\told\t0\t0\t-\t0\t0\t-"
+            // K2 does the same for a `var` that is stable at the call, which isn't known when the file is checked.
+            assert fit_at(lines, 11, 12) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tunstable-value"
+            // The lambda has a name for the type that was captured from `s`, which its `x` is a box of. The lambdas around a call are gone too.
+            assert fit_at(lines, 13, 45) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tnamed-capture"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `own`:
+///
+/// ```kotlin
+/// fun interface Test<T> { fun test(x: T): Boolean }
+/// class Longer : (String) -> Boolean { override fun invoke(x: String) = x.length > 2 }
+/// open class Own<T> { fun with(t: Test<T>, f: () -> Unit) { println("own") } }
+/// class OfCompanion : Own<Int>() {
+///     companion object : Own<String>()
+///     fun callOwn() { with(Longer()) { println("library") } }
+/// }
+/// fun main() { OfCompanion().callOwn() }
+/// ```
+test "fit lines judge a member of several receivers on the nearest one that it fits" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun interface Test<T> { fun test(x: T): Boolean }\nclass Longer : (String) -> Boolean { override fun invoke(x: String) = x.length > 2 }\nopen class Own<T> { fun with(t: Test<T>, f: () -> Unit) { println(\"own\") } }\nclass OfCompanion : Own<Int>() {\n    companion object : Own<String>()\n    fun callOwn() { with(Longer()) { println(\"library\") } }\n}\nfun main() { OfCompanion().callOwn() }\n"
+            let path = stats_temp_file("resolve-fit-receivers-of-one")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // On `this` the function takes a `Test<Int>`, which a function of a String isn't converted to. On the companion it takes a
+            // `Test<String>`, and the first is a nearer function that doesn't fit.
+            assert fit_at(lines, 6, 21) == "yes\tOwn#with(Test<T>,kc/jvm/functions/Function0<Unit>) @3:25\t1\told\t0\t1\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `ext`, `ext`, `ext`, `member` and `1`, each on its own line:
+///
+/// ```kotlin
+/// class Box<T>(var v: T) { fun put(x: T) = "member"; fun size() = 1 }
+/// fun Box<*>.put(x: Any) = "ext"
+/// open class G<T> { fun n(x: T) = "G" }
+/// class H : G<String>()
+/// fun G<*>.n(x: Any) = "ext"
+/// fun a(b: Box<*>) = b.put(1)
+/// fun b(b: Box<out Any>) = b.put(1)
+/// fun k(g: G<*>) = if (g is H) g.n(1) else ""
+/// fun plain(b: Box<Int>) = b.put(1)
+/// fun count(b: Box<*>) = b.size()
+/// fun main() {
+///     println(a(Box("s")))
+///     println(b(Box(1.5)))
+///     println(k(H()))
+///     println(plain(Box(2)))
+///     println(count(Box(3)))
+/// }
+/// ```
+test "fit lines don't judge a member whose types name a type parameter that the receiver has a projection for" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class Box<T>(var v: T) { fun put(x: T) = \"member\"; fun size() = 1 }\nfun Box<*>.put(x: Any) = \"ext\"\nopen class G<T> { fun n(x: T) = \"G\" }\nclass H : G<String>()\nfun G<*>.n(x: Any) = \"ext\"\nfun a(b: Box<*>) = b.put(1)\nfun b(b: Box<out Any>) = b.put(1)\nfun k(g: G<*>) = if (g is H) g.n(1) else \"\"\nfun plain(b: Box<Int>) = b.put(1)\nfun count(b: Box<*>) = b.size()\nfun main() {\n    println(a(Box(\"s\")))\n    println(b(Box(1.5)))\n    println(k(H()))\n    println(plain(Box(2)))\n    println(count(Box(3)))\n}\n"
+            let path = stats_temp_file("resolve-fit-projected-receiver")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // K2 captures the `*` and the `out Any`, and the member takes nothing but what was captured. Here the member is the one nearer
+            // function, and it is unknown: the receiver isn't captured.
+            assert fit_at(lines, 6, 22) == "yes\tMainKt#put(Box<*>;Any) @2:12\t1\told\t0\t1\t-\t1\t0\tprojected-receiver"
+            assert fit_at(lines, 7, 28) == "yes\tMainKt#put(Box<*>;Any) @2:12\t1\told\t0\t1\t-\t1\t0\tprojected-receiver"
+            // The member of the `G<*>` before the smart cast is unknown too, and the one of the `H` takes a String.
+            assert fit_at(lines, 8, 32) == "yes\tMainKt#n(G<*>;Any) @5:10\t1\told\t0\t1\t-\t1\t0\tprojected-receiver"
+            // A receiver without a projection is judged, and so is a member that doesn't name the type parameter.
+            assert fit_at(lines, 9, 28) == "yes\tBox#put(T) @1:30\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 10, 26) == "yes\tBox#size() @1:56\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `top`, `top` and `member`, each on its own line. The old rules call the member of `P`
+/// in all three, which is why their choice doesn't fit the first two:
+///
+/// ```kotlin
+/// class P { fun String.e() = "member" }
+/// fun String.e() = "top"
+/// fun <T, R> on(x: T, f: T.() -> R) = x.f()
+/// fun P?.go() = "a".e()
+/// fun f(p: P?) = on(p) { "a".e() }
+/// fun P.sure() = "a".e()
+/// fun main() {
+///     println(P().go())
+///     println(f(P()))
+///     println(P().sure())
+/// }
+/// ```
+test "fit lines refuse a member that extends another receiver on an implicit receiver that can be null" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class P { fun String.e() = \"member\" }\nfun String.e() = \"top\"\nfun <T, R> on(x: T, f: T.() -> R) = x.f()\nfun P?.go() = \"a\".e()\nfun f(p: P?) = on(p) { \"a\".e() }\nfun P.sure() = \"a\".e()\nfun main() {\n    println(P().go())\n    println(f(P()))\n    println(P().sure())\n}\n"
+            let path = stats_temp_file("resolve-fit-member-extension-of-null")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            assert fit_at(lines, 4, 19) == "no\t\t1\tnone\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 5, 28) == "no\t\t1\tnone\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 6, 20) == "yes\tP#e(String;) @1:22\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `A` and `A`, each on its own line:
+///
+/// ```kotlin
+/// interface A<in T> { fun put(x: T) = "A" }
+/// class AnyA : A<Any>
+/// fun test1(a: A<String>) = if (a is AnyA) a.put(1) else "-"
+/// fun test2(a: A<String>) = if (a is AnyA) a.put("s") else "-"
+/// fun main() {
+///     println(test1(AnyA()))
+///     println(test2(AnyA()))
+/// }
+/// ```
+test "fit lines leave a member of a class with type parameters unknown on a receiver whose types before and after a smart cast both have it" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface A<in T> { fun put(x: T) = \"A\" }\nclass AnyA : A<Any>\nfun test1(a: A<String>) = if (a is AnyA) a.put(1) else \"-\"\nfun test2(a: A<String>) = if (a is AnyA) a.put(\"s\") else \"-\"\nfun main() {\n    println(test1(AnyA()))\n    println(test2(AnyA()))\n}\n"
+            let path = stats_temp_file("resolve-fit-cast-of-arguments")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The `put` of the `A<String>` doesn't take an Int, and the one of the `AnyA`, which is an `A<Any>`, does. Both take a String.
+            // Whether K2 has one candidate of the declaration there or two, the levels don't tell.
+            assert fit_at(lines, 3, 44) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+            assert fit_at(lines, 4, 44) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `base:hello`, `base:1` and `in`, each on its own line:
+///
+/// ```kotlin
+/// open class Base<T> { fun <U : T> g(x: U) = "base:$x" }
+/// class Sub : Base<Int>() {
+///     companion object : Base<String>()
+///     fun test() = g("hello")
+///     fun own() = g(1)
+/// }
+/// interface In<in T> { fun <U : T> h(x: U) = "in" }
+/// class AnyIn : In<Any>
+/// fun both(i: In<String>) = if (i is AnyIn) i.h("s") else "-"
+/// fun main() {
+///     println(Sub().test())
+///     println(Sub().own())
+///     println(both(AnyIn()))
+/// }
+/// ```
+test "fit lines leave a bounded member unknown on both the subclass and its companion" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Base<T> { fun <U : T> g(x: U) = \"base:$$x\" }\nclass Sub : Base<Int>() {\n    companion object : Base<String>()\n    fun test() = g(\"hello\")\n    fun own() = g(1)\n}\ninterface In<in T> { fun <U : T> h(x: U) = \"in\" }\nclass AnyIn : In<Any>\nfun both(i: In<String>) = if (i is AnyIn) i.h(\"s\") else \"-\"\nfun main() {\n    println(Sub().test())\n    println(Sub().own())\n    println(both(AnyIn()))\n}\n"
+            let path = stats_temp_file("resolve-fit-bounds-of-receivers")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // Neither receiver gives a known fit, so the log stays at the first level that has the declaration.
+            assert fit_at(lines, 4, 18) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 5, 17) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // Both types of the smart cast have the `h`, with a `U` of a String and one of an Any: a member of a class with type
+            // parameters on such a receiver isn't judged.
+            assert fit_at(lines, 9, 45) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `put` and `t`, each on its own line:
+///
+/// ```kotlin
+/// package p
+/// import p.O.put
+/// import p.O.over
+/// open class Base<T> { fun put(x: T) = "put"; fun over(x: T) = "t"; fun over(x: Any, y: Int = 0) = "any" }
+/// object O : Base<String>()
+/// fun main() {
+///     println(put("s"))
+///     println(over("s"))
+/// }
+/// ```
+test "fit lines judge a function that an import takes from an object as a member of that object" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "package p\nimport p.O.put\nimport p.O.over\nopen class Base<T> { fun put(x: T) = \"put\"; fun over(x: T) = \"t\"; fun over(x: Any, y: Int = 0) = \"any\" }\nobject O : Base<String>()\nfun main() {\n    println(put(\"s\"))\n    println(over(\"s\"))\n}\n"
+            let path = stats_temp_file("resolve-fit-import-from-object")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The `T` of the `Base` is the String of the object, so both `over` take the argument and the one of a `T` is the most specific.
+            assert fit_at(lines, 7, 13) == "yes\tp/Base#put(T) @4:26\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 8, 13) == "yes\tp/Base#over(T) @4:49 ;; p/Base#over(Any,Int) @4:71\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `B`:
+///
+/// ```kotlin
+/// fun interface Base { fun f() }
+/// fun interface Sub : Base
+/// open class A { fun m(x: Sub) = "A" }
+/// class B : A() { fun m(x: Base) = "B" }
+/// fun f(a: A) = if (a is B) a.m { } else "-"
+/// fun main() { println(f(B())) }
+/// ```
+test "fit lines don't choose between the functions of both types of a smart cast that convert a lambda" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun interface Base { fun f() }\nfun interface Sub : Base\nopen class A { fun m(x: Sub) = \"A\" }\nclass B : A() { fun m(x: Base) = \"B\" }\nfun f(a: A) = if (a is B) a.m { } else \"-\"\nfun main() { println(f(B())) }\n"
+            let path = stats_temp_file("resolve-fit-cast-and-conversion")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // K2 finds the function types of both the same and takes the `m` of the `B` for the smart cast, before it would find a `Sub`
+            // more specific than a `Base`. `infer` compares the interfaces at once, so the choice is unknown.
+            assert fit_at(lines, 5, 29) == "yes\tB#m(Base) @4:21 ;; A#m(Sub) @3:20\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `named` and `onlySam`, each on its own line:
+///
+/// ```kotlin
+/// interface Named
+/// interface Shown
+/// class Word : Named, Shown
+/// fun interface ShownSam { fun run(): Shown }
+/// fun takeRet(f: () -> Named) = "named"
+/// fun takeRet(s: ShownSam) = "sam"
+/// fun onlySam(s: ShownSam) = "onlySam"
+/// fun main() {
+///     println(takeRet(fun(): Word = Word()))
+///     println(onlySam(fun(): Word = Word()))
+/// }
+/// ```
+test "fit lines don't judge a call by the result type that is written for an anonymous function" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "interface Named\ninterface Shown\nclass Word : Named, Shown\nfun interface ShownSam { fun run(): Shown }\nfun takeRet(f: () -> Named) = \"named\"\nfun takeRet(s: ShownSam) = \"sam\"\nfun onlySam(s: ShownSam) = \"onlySam\"\nfun main() {\n    println(takeRet(fun(): Word = Word()))\n    println(onlySam(fun(): Word = Word()))\n}\n"
+            let path = stats_temp_file("resolve-fit-written-result")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // It gives a `Word`, which is a `Shown` too, and not the `Named` that the function of the old choice expects. The name can be
+            // a class of the code around it, which is gone when the line is written: unknown, for a function type and for a `ShownSam`.
+            assert fit_at(lines, 9, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 10, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `any`, `num` and `tied`, each on its own line:
+///
+/// ```kotlin
+/// open class Num
+/// class Whole : Num()
+/// interface Cmp<T>
+/// class Word : Cmp<Word>
+/// fun <A, B : Num> bounded(a: A, b: B) = "num"
+/// fun <A, B : Any> bounded(a: A, b: B) = "any"
+/// fun <A, B : Cmp<A>> tied(a: A, b: B) = "tied"
+/// fun main() {
+///     println(bounded<_, Word>("a", Word()))
+///     println(bounded<_, Whole>("a", Whole()))
+///     println(tied<_, Word>(Word(), Word()))
+/// }
+/// ```
+test "fit lines keep a type that is written beside a `_` within the bound of its type parameter" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "open class Num\nclass Whole : Num()\ninterface Cmp<T>\nclass Word : Cmp<Word>\nfun <A, B : Num> bounded(a: A, b: B) = \"num\"\nfun <A, B : Any> bounded(a: A, b: B) = \"any\"\nfun <A, B : Cmp<A>> tied(a: A, b: B) = \"tied\"\nfun main() {\n    println(bounded<_, Word>(\"a\", Word()))\n    println(bounded<_, Whole>(\"a\", Whole()))\n    println(tied<_, Word>(Word(), Word()))\n}\n"
+            let path = stats_temp_file("resolve-fit-written-bound")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // A `Word` is no `Num`, so the first `bounded` doesn't take it as its `B`.
+            assert fit_at(lines, 9, 13) == "yes\tMainKt#bounded<A, B : Any>(A,B) @6:18\t2\told\t0\t0\t-\t0\t0\t-"
+            // Both take a `Whole`. K2 finds the `B : Num` more specific, and with the `Whole` in place of both `B` they are the same here.
+            assert fit_at(lines, 10, 13) == "yes\tMainKt#bounded<A, B : Num>(A,B) @5:18 ;; MainKt#bounded<A, B : Any>(A,B) @6:18\t2\tunknown\t0\t0\t-\t0\t0\twritten-types"
+            // The bound names the `A` that is left to infer.
+            assert fit_at(lines, 11, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\twritten-bound"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `int`, `onlyLong`, `int?`, `int`, `onlyLong` and `int`, each on its own line:
+///
+/// ```kotlin
+/// fun numF(x: Int) = "int"
+/// fun numF(x: Long) = "long"
+/// fun onlyLong(x: Long) = "onlyLong"
+/// fun m(x: Long?) = "long?"
+/// fun m(x: Int?) = "int?"
+/// fun main() {
+///     val c = true
+///     println(numF(if (c) 1 else 2))
+///     println(onlyLong(if (c) 1 else 2))
+///     println(m(if (c) 1 else null))
+///     println(numF(when { c -> 1 else -> 2 }))
+///     println(onlyLong(try { 1 } finally { }))
+///     val n: Int? = null
+///     println(numF(n ?: 1))
+/// }
+/// ```
+test "fit lines mark an argument with branches, which K2 passes open" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "fun numF(x: Int) = \"int\"\nfun numF(x: Long) = \"long\"\nfun onlyLong(x: Long) = \"onlyLong\"\nfun m(x: Long?) = \"long?\"\nfun m(x: Int?) = \"int?\"\nfun main() {\n    val c = true\n    println(numF(if (c) 1 else 2))\n    println(onlyLong(if (c) 1 else 2))\n    println(m(if (c) 1 else null))\n    println(numF(when { c -> 1 else -> 2 }))\n    println(onlyLong(try { 1 } finally { }))\n    val n: Int? = null\n    println(numF(n ?: 1))\n}\n"
+            let path = stats_temp_file("resolve-fit-branches")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // The literals of the branches are still open for K2, so a Long takes them too. Here the `if` has the type that the old rules
+            // gave it, and the line says that this is approximate.
+            assert fit_at(lines, 8, 13) == "yes\tMainKt#numF(Int) @1:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 9, 13) == "yes\tMainKt#onlyLong(Long) @3:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 10, 13) == "yes\tMainKt#m(Int?) @5:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 11, 13) == "yes\tMainKt#numF(Int) @1:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 12, 13) == "yes\tMainKt#onlyLong(Long) @3:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 14, 13) == "yes\tMainKt#numF(Int) @1:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `top` twice. The old rules choose the members and reject both arguments.
+///
+/// ```kotlin
+/// fun interface Get<T> { fun get(): T }
+/// fun <T> mk(f: () -> T): Get<T> = Get(f)
+/// class W { fun take(x: Get<Int>) = "member"; fun take2(x: Get<Int>) = "member"
+///   fun go() { println(take(Get { "" })); println(take2(mk { "" })) } }
+/// fun take(x: Any) = "top"
+/// fun take2(x: Any) = "top"
+/// fun main() { W().go() }
+/// ```
+test "fit lines mark a generic SAM constructor like a generic factory even when the old choice fails" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-sam-factory")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun interface Get<T> { fun get(): T }\nfun <T> mk(f: () -> T): Get<T> = Get(f)\nclass W { fun take(x: Get<Int>) = \"member\"; fun take2(x: Get<Int>) = \"member\"\n  fun go() { println(take(Get { \"\" })); println(take2(mk { \"\" })) } }\nfun take(x: Any) = \"top\"\nfun take2(x: Any) = \"top\"\nfun main() { W().go() }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 2
+            assert fit_at(lines, 4, 22) == "yes\tW#take(Get<Int>) @3:15\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 4, 49) == "yes\tW#take2(Get<Int>) @3:49\t1\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `any` and `gen`. The final type of the first `Get` hides that the generic signature fits too.
+///
+/// ```kotlin
+/// fun interface Get<T> { fun get(): T }
+/// open class W
+/// class Sub : W()
+/// fun <T> b(x: Get<T>, y: T) = "gen"
+/// fun b(x: Any, y: Any, n: Int = 0) = "any"
+/// fun <T> only(x: Get<T>, y: T) = "gen"
+/// fun main() { println(b(Get { Sub() }, W())); println(only(Get { Sub() }, W())) }
+/// ```
+test "fit lines mark the final type of an inferred Kotlin SAM beside another argument" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-sam-kotlin")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun interface Get<T> { fun get(): T }\nopen class W\nclass Sub : W()\nfun <T> b(x: Get<T>, y: T) = \"gen\"\nfun b(x: Any, y: Any, n: Int = 0) = \"any\"\nfun <T> only(x: Get<T>, y: T) = \"gen\"\nfun main() { println(b(Get { Sub() }, W())); println(only(Get { Sub() }, W())) }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 7, 22) == "yes\tMainKt#b(Any,Any,Int) @5:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 7, 54) == "yes\tMainKt#only<T>(Get<T>,T) @6:9\t1\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `gen` and `anyA`.
+///
+/// ```kotlin
+/// import java.util.concurrent.Callable
+/// fun <T> onlyGen(c: Callable<T>, f: (T) -> Unit) = "gen"
+/// fun <T> runA(c: Callable<T>, f: (T) -> Unit) = "genA"
+/// fun runA(c: Any, f: (Long) -> Unit) = "anyA"
+/// fun main() {
+///     val fl: (Long) -> Unit = {}
+///     println(onlyGen(Callable { 1 }, fl))
+///     println(runA(Callable { 1 }, fl))
+/// }
+/// ```
+test "fit lines mark the final type of an inferred Java SAM beside a function value" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-sam-java")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "import java.util.concurrent.Callable\nfun <T> onlyGen(c: Callable<T>, f: (T) -> Unit) = \"gen\"\nfun <T> runA(c: Callable<T>, f: (T) -> Unit) = \"genA\"\nfun runA(c: Any, f: (Long) -> Unit) = \"anyA\"\nfun main() {\n    val fl: (Long) -> Unit = {}\n    println(onlyGen(Callable { 1 }, fl))\n    println(runA(Callable { 1 }, fl))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 7, 13) == "yes\tMainKt#onlyGen<T>(java/util/concurrent/Callable<T>,kotlin/jvm/functions/Function1<T, Unit>) @2:9\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 8, 13) == "yes\tMainKt#runA(Any,kotlin/jvm/functions/Function1<Long, Unit>) @4:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 rejects the two `Int` parameters, expecting `String!` and `String` respectively.
+///
+/// ```kotlin
+/// import java.util.concurrent.Callable
+/// fun <T> mkCall(f: () -> T): Callable<T> = Callable(f)
+/// fun <T> run2(c: Callable<T>, f: (T) -> Unit) { f(c.call()) }
+/// fun e1() { run2(Callable { "a" }) { x: Int -> println(x) } }
+/// fun e2() { run2(mkCall { "a" }) { x: Int -> println(x) } }
+/// ```
+test "fit lines mark a refusal with an inferred SAM like one with a generic factory" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-sam-refused")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "import java.util.concurrent.Callable\nfun <T> mkCall(f: () -> T): Callable<T> = Callable(f)\nfun <T> run2(c: Callable<T>, f: (T) -> Unit) { f(c.call()) }\nfun e1() { run2(Callable { \"a\" }) { x: Int -> println(x) } }\nfun e2() { run2(mkCall { \"a\" }) { x: Int -> println(x) } }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 2
+            for line in 4u64..=5 { assert fit_at(lines, line, 12) == "no\t\t1\tnone\t0\t0\tapprox\t0\t0\t-" }
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `ok` eight times.
+///
+/// ```kotlin
+/// import java.util.concurrent.Callable
+/// fun interface Box<T> { fun get(): T }
+/// typealias Alias<T> = Box<T>
+/// typealias Job<T> = Callable<T>
+/// fun take(x: Any) = "ok"
+/// fun main() {
+///     val fn: () -> Int = { 1 }
+///     val cmp: (Int, Int) -> Int = { a, b -> a - b }
+///     println(take(Box(fn)))
+///     println(take(Alias { 1 }))
+///     println(take(Job(fn)))
+///     println(take(x = (Callable { 1 })))
+///     println(take(Comparator(cmp)))
+///     println(take(Box<Int>(fn)))
+///     println(take(Callable<Int> { 1 }))
+///     println(take(Runnable {}))
+/// }
+/// ```
+test "fit lines mark only the SAM constructors with type arguments to infer, also through aliases" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-sam-alias")
+            defer { let _ = try disk.remove(path.view()) }
+            let declarations = "import java.util.concurrent.Callable\nfun interface Box<T> { fun get(): T }\ntypealias Alias<T> = Box<T>\ntypealias Job<T> = Callable<T>\nfun take(x: Any) = \"ok\"\n"
+            let main = "fun main() {\n    val fn: () -> Int = { 1 }\n    val cmp: (Int, Int) -> Int = { a, b -> a - b }\n    println(take(Box(fn)))\n    println(take(Alias { 1 }))\n    println(take(Job(fn)))\n    println(take(x = (Callable { 1 })))\n    println(take(Comparator(cmp)))\n    println(take(Box<Int>(fn)))\n    println(take(Callable<Int> { 1 }))\n    println(take(Runnable {}))\n}\n"
+            let (errors, lines) = fit_lines_with_library("$declarations$main", path)?
+            assert errors.len() == 0
+            for line in 9u64..=13 { assert fit_at(lines, line, 13) == "yes\tMainKt#take(Any) @5:5\t1\told\t0\t0\tapprox\t0\t0\t-" }
+            for line in 14u64..=16 { assert fit_at(lines, line, 13) == "yes\tMainKt#take(Any) @5:5\t1\told\t0\t0\t-\t0\t0\t-" }
+        }
+    }
+}
+
+/// kotlinc 2.5.0 warns that both results of `buildList` are unused and prints `any` and `gen`. The final type of `this` in the
+/// first builder hides that the generic signature fits too.
+///
+/// ```kotlin
+/// open class W
+/// class Sub : W()
+/// fun <T> addTo(x: MutableList<T>, y: T) = "gen"
+/// fun addTo(x: Any, y: Any, n: Int = 0) = "any"
+/// fun <T> only(x: MutableList<T>, y: T) = "gen"
+/// fun main() {
+///     buildList { add(Sub()); println(addTo(this, W())) }
+///     buildList { add(Sub()); println(only(this, W())) }
+/// }
+/// ```
+test "fit lines mark every call in a builder whose receiver may still contain a type variable" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-builder")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "open class W\nclass Sub : W()\nfun <T> addTo(x: MutableList<T>, y: T) = \"gen\"\nfun addTo(x: Any, y: Any, n: Int = 0) = \"any\"\nfun <T> only(x: MutableList<T>, y: T) = \"gen\"\nfun main() {\n    buildList { add(Sub()); println(addTo(this, W())) }\n    buildList { add(Sub()); println(only(this, W())) }\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 7, 37) == "yes\tMainKt#addTo(Any,Any,Int) @4:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 8, 37) == "yes\tMainKt#only<T>(java/util/List<T>,T) @5:9\t1\told\t0\t0\tapprox\t0\t0\t-"
+            for line in 7u64..=8 {
+                assert fit_at(lines, line, 17) == "unknown\t\t2\tunknown\t0\t0\tapprox\t1\t1\tparameter-type"
+                assert fit_at(lines, line, 29) == "yes\tkotlin/io/ConsoleKt#println(Any?) @println(Ljava/lang/Object;)V\t11\told\t0\t0\tapprox\t0\t1\t-"
+            }
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `ok` ten times and `9`.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "ok"
+/// fun <T> fill(f: (MutableList<T>) -> Unit): List<T> = mutableListOf<T>().also(f)
+/// fun main() {
+///     val a = buildList { add(1); val local = this; run { println(mark(local)) } }
+///     val b = buildMap { put(1, "a"); println(mark(this)) }
+///     val c = buildSet { add(1); println(mark(this)) }
+///     val d = sequence { yield(1); println(mark(this)) }
+///     val e = iterator { yield(1); println(mark(this)) }
+///     val f = fill { it.add(1); println(mark(it)) }
+///     val g: List<Int> = buildList { add(1); println(mark(this)) }
+///     val h = buildList<Int> { add(1); println(mark(this)) }
+///     val i = buildList { add(buildList { add(1); println(mark(this)) }); println(mark(this)) }
+///     println(a.size + b.size + c.size + d.count() + e.asSequence().count() + f.size + g.size + h.size + i.size)
+/// }
+/// ```
+test "fit lines mark calls in nested builders, also with an expected type, unless the type argument is written" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-builders")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"ok\"\nfun <T> fill(f: (MutableList<T>) -> Unit): List<T> = mutableListOf<T>().also(f)\nfun main() {\n"
+            source.push("    val a = buildList { add(1); val local = this; run { println(mark(local)) } }\n    val b = buildMap { put(1, \"a\"); println(mark(this)) }\n    val c = buildSet { add(1); println(mark(this)) }\n")
+            source.push("    val d = sequence { yield(1); println(mark(this)) }\n    val e = iterator { yield(1); println(mark(this)) }\n    val f = fill { it.add(1); println(mark(it)) }\n")
+            source.push("    val g: List<Int> = buildList { add(1); println(mark(this)) }\n    val h = buildList<Int> { add(1); println(mark(this)) }\n    val i = buildList { add(buildList { add(1); println(mark(this)) }); println(mark(this)) }\n")
+            source.push("    println(a.size + b.size + c.size + d.count() + e.asSequence().count() + f.size + g.size + h.size + i.size)\n}\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 4, 65) == marked
+            assert fit_at(lines, 5, 45) == marked
+            assert fit_at(lines, 6, 40) == marked
+            assert fit_at(lines, 7, 42) == marked
+            assert fit_at(lines, 8, 42) == marked
+            assert fit_at(lines, 9, 39) == marked
+            assert fit_at(lines, 10, 52) == marked
+            assert fit_at(lines, 11, 46) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 12, 57) == marked
+            assert fit_at(lines, 12, 81) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 warns that the result of `map` is unused and prints `1`, `[1]` four times, `2` and `3`.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = x
+/// fun <T> pinned(x: T, f: (T) -> Unit) = f(x)
+/// fun main() {
+///     val a = listOf(1)
+///     a.map { println(mark(it)) }
+///     a.let { println(mark(it)) }
+///     a.apply { println(mark(this)) }
+///     with(a) { println(mark(this)) }
+///     a.run { println(mark(this)) }
+///     run { println(mark(2)) }
+///     pinned(3) { println(mark(it)) }
+/// }
+/// ```
+test "fit lines stay plain when the receiver or a finished argument gives the lambda its inputs" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-fixed-lambdas")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = x\nfun <T> pinned(x: T, f: (T) -> Unit) = f(x)\nfun main() {\n    val a = listOf(1)\n    a.map { println(mark(it)) }\n    a.let { println(mark(it)) }\n    a.apply { println(mark(this)) }\n    with(a) { println(mark(this)) }\n    a.run { println(mark(this)) }\n    run { println(mark(2)) }\n    pinned(3) { println(mark(it)) }\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let plain = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 5, 21) == plain
+            assert fit_at(lines, 6, 21) == plain
+            assert fit_at(lines, 7, 23) == plain
+            assert fit_at(lines, 8, 23) == plain
+            assert fit_at(lines, 9, 21) == plain
+            assert fit_at(lines, 10, 19) == plain
+            assert fit_at(lines, 11, 25) == plain
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` five times and `[1]`. A bare type parameter, another open call and a second lambda all leave
+/// the mark. The literal in the first call of `pair` gives the lambda its input.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> pair(x: T, f: (T) -> Unit) = f(x)
+/// fun <T> both(f: (MutableList<T>) -> Unit, g: (MutableList<T>) -> Unit) = mutableListOf<T>().also(f).also(g)
+/// fun main() {
+///     val p: Pair<String, (Int) -> Unit> = "k" to { println(mark(it)) }
+///     p.second(1)
+///     pair(1) { println(mark(it)) }
+///     pair(listOf(1)) { println(mark(it)) }
+///     val a = both({ it.add(1); println(mark(it)) }) { println(mark(it)) }
+///     println(a)
+/// }
+/// ```
+test "fit lines mark a lambda for a bare parameter and one whose other argument can still be open" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-open-arguments")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> pair(x: T, f: (T) -> Unit) = f(x)\nfun <T> both(f: (MutableList<T>) -> Unit, g: (MutableList<T>) -> Unit) = mutableListOf<T>().also(f).also(g)\nfun main() {\n"
+            source.push("    val p: Pair<String, (Int) -> Unit> = \"k\" to { println(mark(it)) }\n    p.second(1)\n    pair(1) { println(mark(it)) }\n    pair(listOf(1)) { println(mark(it)) }\n")
+            source.push("    val a = both({ it.add(1); println(mark(it)) }) { println(mark(it)) }\n    println(a)\n}\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 5, 59) == marked
+            assert fit_at(lines, 7, 23) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 8, 31) == marked
+            assert fit_at(lines, 9, 39) == marked
+            assert fit_at(lines, 9, 62) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` six times and `5`.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> fill(f: (MutableList<T>) -> Unit): List<T> = mutableListOf<T>().also(f)
+/// fun <T> make(f: () -> (MutableList<T>) -> Unit): List<T> = mutableListOf<T>().also(f())
+/// fun <A, B> second(a: A, f: (MutableList<B>) -> Unit): List<B> = fill(f)
+/// fun main() {
+///     val a = fill(fun(x) { x.add(1); println(mark(x)) })
+///     val b = fill { list -> list.add("ok"); fun see() = mark(list)
+///         println(see()); println(object { fun f() = mark(list) }.f()) }
+///     val c = make { { it.add(1); println(mark(it)) } }
+///     val d = second<String, _>("x") { it.add(1); println(mark(it)) }
+///     val e = fill(f = { it.add(1); println(mark(it)) })
+///     println(a.size + b.size + c.size + d.size + e.size)
+/// }
+/// ```
+test "fit lines see an open input through an anonymous function, local declarations and a returned lambda" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-nested-lambdas")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> fill(f: (MutableList<T>) -> Unit): List<T> = mutableListOf<T>().also(f)\nfun <T> make(f: () -> (MutableList<T>) -> Unit): List<T> = mutableListOf<T>().also(f())\n"
+            source.push("fun <A, B> second(a: A, f: (MutableList<B>) -> Unit): List<B> = fill(f)\nfun main() {\n    val a = fill(fun(x) { x.add(1); println(mark(x)) })\n")
+            source.push("    val b = fill { list -> list.add(\"ok\"); fun see() = mark(list)\n        println(see()); println(object { fun f() = mark(list) }.f()) }\n    val c = make { { it.add(1); println(mark(it)) } }\n")
+            source.push("    val d = second<String, _>(\"x\") { it.add(1); println(mark(it)) }\n    val e = fill(f = { it.add(1); println(mark(it)) })\n    println(a.size + b.size + c.size + d.size + e.size)\n}\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 6, 45) == marked
+            assert fit_at(lines, 7, 56) == marked
+            assert fit_at(lines, 8, 52) == marked
+            assert fit_at(lines, 9, 41) == marked
+            assert fit_at(lines, 10, 57) == marked
+            assert fit_at(lines, 11, 43) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` four times and `4`.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// class Build<T>(f: (MutableList<T>) -> Unit) { val a = mutableListOf<T>().also(f) }
+/// typealias Alias<T> = Build<T>
+/// class Make { operator fun <T> invoke(f: (MutableList<T>) -> Unit) = Build(f) }
+/// fun interface Sink<T> { fun accept(x: MutableList<T>) }
+/// fun <T> use(f: Sink<T>) = Build<T>(f::accept)
+/// fun main() {
+///     val make = Make()
+///     val a = Build { it.add(1); println(mark(it)) }
+///     val b = Alias { it.add(2); println(mark(it)) }
+///     val c = make { it.add(3); println(mark(it)) }
+///     val d = use { it.add(4); println(mark(it)) }
+///     println(a.a.size + b.a.size + c.a.size + d.a.size)
+/// }
+/// ```
+test "fit lines mark builders called through a constructor, type alias, invoke or SAM conversion" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-builder-constructors")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nclass Build<T>(f: (MutableList<T>) -> Unit) { val a = mutableListOf<T>().also(f) }\ntypealias Alias<T> = Build<T>\n"
+            source.push("class Make { operator fun <T> invoke(f: (MutableList<T>) -> Unit) = Build(f) }\nfun interface Sink<T> { fun accept(x: MutableList<T>) }\nfun <T> use(f: Sink<T>) = Build<T>(f::accept)\n")
+            source.push("fun main() {\n    val make = Make()\n    val a = Build { it.add(1); println(mark(it)) }\n    val b = Alias { it.add(2); println(mark(it)) }\n    val c = make { it.add(3); println(mark(it)) }\n")
+            source.push("    val d = use { it.add(4); println(mark(it)) }\n    println(a.a.size + b.a.size + c.a.size + d.a.size)\n}\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 9, 40) == marked
+            assert fit_at(lines, 10, 40) == marked
+            assert fit_at(lines, 11, 39) == marked
+            assert fit_at(lines, 12, 38) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m`, `m`, `[x]` and `[x]`. The receiver or argument `null` gives no element type.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> builder(hint: List<T>?, f: (MutableList<T>) -> Unit) = mutableListOf<T>().also(f)
+/// fun <T> List<T>?.extension(f: (MutableList<T>) -> Unit) = mutableListOf<T>().also(f)
+/// fun main() {
+///     val a = builder(null) { it.add("x"); println(mark(it)) }
+///     val b = null.extension { it.add("x"); println(mark(it)) }
+///     println(a)
+///     println(b)
+/// }
+/// ```
+test "fit lines use the builder inference recorded for a lambda even with a finished argument or receiver" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-builder-null")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> builder(hint: List<T>?, f: (MutableList<T>) -> Unit) = mutableListOf<T>().also(f)\nfun <T> List<T>?.extension(f: (MutableList<T>) -> Unit) = mutableListOf<T>().also(f)\n"
+            source.push("fun main() {\n    val a = builder(null) { it.add(\"x\"); println(mark(it)) }\n    val b = null.extension { it.add(\"x\"); println(mark(it)) }\n    println(a)\n    println(b)\n}\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 5, 50) == marked
+            assert fit_at(lines, 6, 51) == marked
+        }
+    }
+}
+
+/// With the Java class below, kotlinc 2.5.0 prints `m` three times.
+///
+/// ```java
+/// import java.util.*;
+/// import java.util.function.Consumer;
+/// public class J<A> {
+///     public <T> J(A a, Consumer<List<T>> f) { f.accept(new ArrayList<T>()); }
+/// }
+/// ```
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun main() {
+///     J("s") { it.add(1); println(mark(it)) }
+///     J("s") { x: MutableList<Int> -> println(mark(x)) }
+///     J<String, Int>("s") { println(mark(it)) }
+/// }
+/// ```
+test "fit lines include a Java constructor's own type parameters after the class's" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-java-builder")
+            defer { let _ = try disk.remove(path.view()) }
+            let java = "import java.util.*;\nimport java.util.function.Consumer;\npublic class J<A> {\n    public <T> J(A a, Consumer<List<T>> f) { f.accept(new ArrayList<T>()); }\n}\n"
+            let source = "fun mark(x: Any?) = \"m\"\nfun main() {\n    J(\"s\") { it.add(1); println(mark(it)) }\n    J(\"s\") { x: MutableList<Int> -> println(mark(x)) }\n    J<String, Int>(\"s\") { println(mark(it)) }\n}\n"
+            let (errors, lines) = fit_lines_with_options(source, [("J.java", java)], 0, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 3, 33) == marked
+            assert fit_at(lines, 4, 45) == marked
+            assert fit_at(lines, 5, 35) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` four times. The SAM constructor and the branches get the mark even with written lambda
+/// parameter types.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun interface Sink<T> { fun take(x: T) }
+/// fun <T> out(vararg f: () -> T) = f[0]()
+/// fun <T> use(f: (T) -> Unit, x: T) = f(x)
+/// fun <T> pass(f: (T) -> Unit) = f
+/// fun main() {
+///     Sink { x: Int -> println(mark(x)) }.take(1)
+///     println(out({ mark(2) }))
+///     use(x = 3, f = { println(mark(it)) })
+///     pass(if (true) { { x: Int -> println(mark(x)) } } else { { _: Int -> } })(4)
+/// }
+/// ```
+test "fit lines find the declared inputs of a SAM, a vararg, a named lambda and a branch" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-builder-inputs")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun interface Sink<T> { fun take(x: T) }\nfun <T> out(vararg f: () -> T) = f[0]()\nfun <T> use(f: (T) -> Unit, x: T) = f(x)\nfun <T> pass(f: (T) -> Unit) = f\n"
+            source.push("fun main() {\n    Sink { x: Int -> println(mark(x)) }.take(1)\n    println(out({ mark(2) }))\n    use(x = 3, f = { println(mark(it)) })\n    pass(if (true) { { x: Int -> println(mark(x)) } } else { { _: Int -> } })(4)\n}\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            let plain = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 7, 30) == marked
+            assert fit_at(lines, 8, 19) == plain
+            assert fit_at(lines, 9, 30) == plain
+            assert fit_at(lines, 10, 42) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m`. The first argument is for the second parameter.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> runOne(n: Int, f: (T) -> Unit) = f
+/// fun main() {
+///     runOne(f = { x: Int -> println(mark(x)) }, n = 1)(2)
+/// }
+/// ```
+test "fit lines follow the mapping of a named lambda to its declared input" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-mapped-input")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> runOne(n: Int, f: (T) -> Unit) = f\nfun main() {\n    runOne(f = { x: Int -> println(mark(x)) }, n = 1)(2)\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 4, 36) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` five times. The written parameter types let the old rules check the lambdas without
+/// recording builder inference. Only the second call of `choose` supplies the input in the type argument list.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> make(f: () -> (T) -> Unit) = f()
+/// fun <A, T> choose(a: A, f: (T) -> Unit) = f
+/// fun <T> both(f: (T) -> Unit, g: (T) -> Unit) = f to g
+/// fun main() {
+///     val g = make { { x: Int -> println(mark(x)) } }
+///     g(1)
+///     choose<String, _>("s") { x: Int -> println(mark(x)) }(1)
+///     choose<_, Int>("s") { x -> println(mark(x)) }(2)
+///     val (a, b) = both({ x: Int -> println(mark(x)) }) { y: Int -> println(mark(y)) }
+///     a(1)
+///     b(2)
+/// }
+/// ```
+test "fit lines see an input of a returned lambda, a placeholder and an input shared by typed lambdas" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-typed-lambdas")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> make(f: () -> (T) -> Unit) = f()\nfun <A, T> choose(a: A, f: (T) -> Unit) = f\nfun <T> both(f: (T) -> Unit, g: (T) -> Unit) = f to g\nfun main() {\n    val g = make { { x: Int -> println(mark(x)) } }\n    g(1)\n    choose<String, _>(\"s\") { x: Int -> println(mark(x)) }(1)\n    choose<_, Int>(\"s\") { x -> println(mark(x)) }(2)\n    val (a, b) = both({ x: Int -> println(mark(x)) }) { y: Int -> println(mark(y)) }\n    a(1)\n    b(2)\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 6, 40) == marked
+            assert fit_at(lines, 8, 48) == marked
+            assert fit_at(lines, 9, 40) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 10, 43) == marked
+            assert fit_at(lines, 10, 75) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` four times. The second input of `take` mentions `T`. The conversion to `F` wraps the
+/// branch that contains the lambda. Only the last spread supplies a finished value.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> take(f: (Int, MutableList<T>) -> Unit) = f
+/// fun interface F<T> { fun act(t: T) }
+/// fun <T> use(f: F<T>) = f
+/// fun <T> many(vararg x: T, f: (T) -> Unit) = f(x[0])
+/// fun main() {
+///     val f = take { _: Int, x: MutableList<Int> -> println(mark(x)) }
+///     f(1, mutableListOf(2))
+///     use(if (true) { { x: Int -> println(mark(x)) } } else { { _: Int -> } }).act(1)
+///     many(*arrayOf(1)) { x: Int -> println(mark(x)) }
+///     val a = arrayOf(1)
+///     many(*a) { x: Int -> println(mark(x)) }
+/// }
+/// ```
+test "fit lines see a later lambda input and look through a SAM conversion and a spread" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-wrapped-inputs")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> take(f: (Int, MutableList<T>) -> Unit) = f\nfun interface F<T> { fun act(t: T) }\nfun <T> use(f: F<T>) = f\nfun <T> many(vararg x: T, f: (T) -> Unit) = f(x[0])\nfun main() {\n    val f = take { _: Int, x: MutableList<Int> -> println(mark(x)) }\n    f(1, mutableListOf(2))\n    use(if (true) { { x: Int -> println(mark(x)) } } else { { _: Int -> } }).act(1)\n    many(*arrayOf(1)) { x: Int -> println(mark(x)) }\n    val a = arrayOf(1)\n    many(*a) { x: Int -> println(mark(x)) }\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 7, 59) == marked
+            assert fit_at(lines, 9, 41) == marked
+            assert fit_at(lines, 10, 43) == marked
+            assert fit_at(lines, 12, 34) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` twice. The nullable functions have `T` in an input and only in the result, respectively.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> take(f: ((MutableList<T>) -> Unit)?) = f!!
+/// fun <T> out(f: (() -> T)?) = f!!()
+/// fun main() {
+///     val f = take { x: MutableList<Int> -> println(mark(x)) }
+///     f(mutableListOf(1))
+///     println(out { mark(2) })
+/// }
+/// ```
+test "fit lines distinguish inputs from results of nullable functions" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-nullable-inputs")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> take(f: ((MutableList<T>) -> Unit)?) = f!!\nfun <T> out(f: (() -> T)?) = f!!()\nfun main() {\n    val f = take { x: MutableList<Int> -> println(mark(x)) }\n    f(mutableListOf(1))\n    println(out { mark(2) })\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 5, 51) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 7, 19) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `m` twice. The Java parameters have platform types.
+///
+/// ```java
+/// import kotlin.jvm.functions.*;
+/// import kotlin.Unit;
+/// import java.util.*;
+/// public class Flexible {
+///     public static <T> void take(Function1<List<T>, Unit> f) { f.invoke(new ArrayList<T>()); }
+///     public static <T> T out(Function0<T> f) { return f.invoke(); }
+/// }
+/// ```
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun main() {
+///     Flexible.take { x: MutableList<Int> -> println(mark(x)) }
+///     println(Flexible.out { mark(1) })
+/// }
+/// ```
+test "fit lines distinguish inputs from results of function types from Java" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-platform-inputs")
+            defer { let _ = try disk.remove(path.view()) }
+            let java = "import kotlin.jvm.functions.*;\nimport kotlin.Unit;\nimport java.util.*;\npublic class Flexible {\n    public static <T> void take(Function1<List<T>, Unit> f) { f.invoke(new ArrayList<T>()); }\n    public static <T> T out(Function0<T> f) { return f.invoke(); }\n}\n"
+            let source = "fun mark(x: Any?) = \"m\"\nfun main() {\n    Flexible.take { x: MutableList<Int> -> println(mark(x)) }\n    println(Flexible.out { mark(1) })\n}\n"
+            let (errors, lines) = fit_lines_with_options(source, [("Flexible.java", java)], 0, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 3, 52) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 4, 28) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `any`, `log`, `gen`, `log`. The comparison of `List<T>` with `Any?` gives no constraint on `T`.
+///
+/// ```kotlin
+/// open class W
+/// class Sub : W()
+/// fun <T> addTo(x: MutableList<T>, y: T) = "gen"
+/// fun addTo(x: Any, y: Any, n: Int = 0) = "any"
+/// fun <T> only(x: MutableList<T>, y: T) = "gen"
+/// fun interface Sink<T> { fun put(x: List<T>) }
+/// fun <T> two(s: Sink<T>, f: (MutableList<T>) -> Unit, g: (MutableList<T>) -> Unit) { val l = mutableListOf<T>(); f(l); g(l); s.put(l) }
+/// fun main() {
+///     val log: (Any?) -> Unit = { println("log") }
+///     two(log, { it.add(Sub()) }, { println(addTo(it, W())) })
+///     two(log, { it.add(Sub()) }, { println(only(it, W())) })
+/// }
+/// ```
+/// With this class and `main` in place of the one above, kotlinc prints `any`, `sub`, `any`, `sub`.
+///
+/// ```kotlin
+/// class Concrete : Sink<Sub> { override fun put(x: List<Sub>) { println("sub") } }
+/// fun main() {
+///     val s: Sink<Sub> = Concrete()
+///     two(s, { it.add(Sub()) }, { println(addTo(it, W())) })
+///     val c = Concrete()
+///     two(c, { it.add(Sub()) }, { println(addTo(it, W())) })
+/// }
+/// ```
+test "fit lines distinguish a function converted to a SAM from the interface and its subtype" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-sam-seed")
+            defer { let _ = try disk.remove(path.view()) }
+            let header = "open class W\nclass Sub : W()\nfun <T> addTo(x: MutableList<T>, y: T) = \"gen\"\nfun addTo(x: Any, y: Any, n: Int = 0) = \"any\"\nfun <T> only(x: MutableList<T>, y: T) = \"gen\"\nfun interface Sink<T> { fun put(x: List<T>) }\nfun <T> two(s: Sink<T>, f: (MutableList<T>) -> Unit, g: (MutableList<T>) -> Unit) { val l = mutableListOf<T>(); f(l); g(l); s.put(l) }\n"
+            let source = "${header}fun main() {\n    val log: (Any?) -> Unit = { println(\"log\") }\n    two(log, { it.add(Sub()) }, { println(addTo(it, W())) })\n    two(log, { it.add(Sub()) }, { println(only(it, W())) })\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 10, 43) == "yes\tMainKt#addTo(Any,Any,Int) @4:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 11, 43) == "yes\tMainKt#only<T>(java/util/List<T>,T) @5:9\t1\told\t0\t0\tapprox\t0\t0\t-"
+            let fixed = "${header}class Concrete : Sink<Sub> { override fun put(x: List<Sub>) { println(\"sub\") } }\nfun main() {\n    val s: Sink<Sub> = Concrete()\n    two(s, { it.add(Sub()) }, { println(addTo(it, W())) })\n    val c = Concrete()\n    two(c, { it.add(Sub()) }, { println(addTo(it, W())) })\n}\n"
+            let (more, calls) = fit_lines_with_library(fixed, path)?
+            assert more.len() == 0
+            let plain = "yes\tMainKt#addTo(Any,Any,Int) @4:5\t2\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(calls, 11, 41) == plain
+            assert fit_at(calls, 13, 41) == plain
+        }
+    }
+}
+
+/// kotlinc 2.5.0 reports an unresolved reference to `missing`.
+///
+/// ```kotlin
+/// fun mark(x: Any?) = "m"
+/// fun <T> bad(x: T, f: (T) -> Unit) {}
+/// fun main() {
+///     bad(missing) { x: Int -> println(mark(x)) }
+/// }
+/// ```
+test "fit lines keep an input open when the other argument has an invalid type" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-invalid-seed")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun mark(x: Any?) = \"m\"\nfun <T> bad(x: T, f: (T) -> Unit) {}\nfun main() {\n    bad(missing) { x: Int -> println(mark(x)) }\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 1
+            assert fit_at(lines, 4, 38) == "yes\tMainKt#mark(Any?) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// In the tests below the `if` gives the old solver a fork. Its builder record then only covers the first lambda.
+/// kotlinc 2.5.0 prints `fork:any`, `forkO:gen`, `1 1`. The call of `only` shows that the generic signature fits.
+///
+/// ```kotlin
+/// open class W
+/// class Sub : W()
+/// fun <T> addTo(x: MutableList<T>, y: T) = "gen"
+/// fun addTo(x: Any, y: Any, n: Int = 0) = "any"
+/// fun <T> only(x: MutableList<T>, y: T) = "gen"
+/// interface I<out T>
+/// interface J : I<Sub>
+/// interface K : I<W>
+/// class Buildee<T> { val list = mutableListOf<T>(); fun addI(i: I<T>) {} }
+/// fun <T> buildTwo(seed: List<T>?, f: (Buildee<T>) -> Unit, g: (Buildee<T>) -> Unit): List<T> =
+///     Buildee<T>().also(f).also(g).list
+/// fun test(x: Any) {
+///     val r1 = buildTwo(null, { if (x is J && x is K) it.addI(x); it.list.add(Sub()) }, { println("fork:" + addTo(it.list, W())) })
+///     val r2 = buildTwo(null, { if (x is J && x is K) it.addI(x); it.list.add(Sub()) }, { println("forkO:" + only(it.list, W())) })
+///     println("${r1.size} ${r2.size}")
+/// }
+/// fun main() { test("hello") }
+/// ```
+priv fn forked_builder(declaration: str, body: str, start: str, main: str) -> str {
+    let source = "open class W\nclass Sub : W()\nfun <T> addTo(x: MutableList<T>, y: T) = \"gen\"\nfun addTo(x: Any, y: Any, n: Int = 0) = \"any\"\nfun <T> only(x: MutableList<T>, y: T) = \"gen\"\n"
+    source.push("interface I<out T>\ninterface J : I<Sub>\ninterface K : I<W>\nclass Buildee<T> { val list = mutableListOf<T>(); fun addI(i: I<T>) {} }\n")
+    source.push("${declaration}f: (Buildee<T>) -> Unit, g: (Buildee<T>) -> Unit): List<T> =\n    Buildee<T>().also(f).also(g).list\n$body\n")
+    source.push("    val r1 = $start{ if (x is J && x is K) it.addI(x); it.list.add(Sub()) }, { println(\"fork:\" + addTo(it.list, W())) })\n")
+    source.push("    val r2 = $start{ if (x is J && x is K) it.addI(x); it.list.add(Sub()) }, { println(\"forkO:\" + only(it.list, W())) })\n")
+    source.push("    println(\"$${r1.size} $${r2.size}\")\n}\n$main\n")
+    source
+}
+
+priv fn check_second_lambda(source: str, line: u64, column: u64, path: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
+    let (errors, lines) = fit_lines_with_library(source, path)?
+    assert errors.len() == 0
+    assert fit_at(lines, line, column) == "yes\tMainKt#addTo(Any,Any,Int) @4:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+    assert fit_at(lines, line + 1, column + 1) == "yes\tMainKt#only<T>(java/util/List<T>,T) @5:9\t1\told\t0\t0\tapprox\t0\t0\t-"
+}
+
+/// In `forked_builder`, use `class Outer<out X> { inner class Inner }` and `val i1 = Outer<Sub>().Inner()`.
+/// With `seed: Outer<@NoInfer T>.Inner` and `buildTwo(i1, ...)`, or `Outer<@NoInfer T>.Inner.extTwo` and
+/// `i1.extTwo(...)`, kotlinc 2.5.0 warns about suppressing `INVISIBLE_REFERENCE` and prints `fork:any`, `forkO:gen`, `1 1`.
+/// The same holds for `A<@NoInfer T>.B.C` with two inner classes. For `Outer<String>.Inner<T>` and
+/// `Outer<String>().Inner<Sub>()`, kotlinc refuses `W` in `only` because it expects `Sub`.
+test "fit lines count an inner class's own type arguments and leave outer arguments open" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-outer-seed")
+            defer { let _ = try disk.remove(path.view()) }
+            let imports = "@file:Suppress(\"INVISIBLE_REFERENCE\", \"INVISIBLE_MEMBER\")\nimport kotlin.internal.NoInfer\n"
+            let outer = "class Outer<out X> { inner class Inner }\n"
+            let body = "fun test(x: Any) {\n    val i1 = Outer<Sub>().Inner()"
+            let main = "fun main() { test(\"hello\") }"
+            let argument = forked_builder("${outer}fun <T> buildTwo(seed: Outer<@NoInfer T>.Inner, ", body, "buildTwo(i1, ", main)
+            let receiver = forked_builder("${outer}fun <T> Outer<@NoInfer T>.Inner.extTwo(", body, "i1.extTwo(", main)
+            let nested = "class A<out X> { inner class B { inner class C } }\nfun <T> buildTwo(seed: A<@NoInfer T>.B.C, "
+            let deep = forked_builder(nested, "fun test(x: Any) {\n    val i1 = A<Sub>().B().C()", "buildTwo(i1, ", main)
+            // The old rules miss the outer annotation and reject W in all three programs.
+            for (source, col) in [(argument, 105u64), (receiver, 102u64), (deep, 105u64)] {
+                let (errors, lines) = fit_lines_with_library("$imports$source", path)?
+                assert errors.len() == 1
+                assert fit_at(lines, 17, col) == "yes\tMainKt#addTo(Any,Any,Int) @6:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+                assert fit_at(lines, 18, col + 1) == "no\t\t1\tnone\t0\t0\tapprox\t0\t0\t-"
+            }
+            let own = "class Outer<out X> { inner class Inner<out Y> }\nfun <T> buildTwo(seed: Outer<String>.Inner<T>, "
+            let fixed = forked_builder(own, "fun test(x: Any) {\n    val i1 = Outer<String>().Inner<Sub>()", "buildTwo(i1, ", main)
+            let (errors, lines) = fit_lines_with_library("$imports$fixed", path)?
+            assert errors.len() == 1
+            assert fit_at(lines, 17, 105) == "yes\tMainKt#addTo(Any,Any,Int) @6:5\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// The old checker rejects both seeds, but still checks the calls in the second lambda.
+priv fn check_bottom_seed(source: str, col: u64, path: arena.Bytes) needs { arena.Memory } fails { failures.Failure } {
+    let (errors, lines) = fit_lines_with_library(source, path)?
+    assert errors.len() == 2
+    assert fit_at(lines, 13, col) == "yes\tMainKt#addTo(Any,Any,Int) @4:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+    assert fit_at(lines, 14, col + 1) == "yes\tMainKt#only<T>(java/util/List<T>,T) @5:9\t1\told\t0\t0\tapprox\t0\t0\t-"
+}
+
+/// In `forked_builder`, `fun <A : Nothing?, B : A> test(b: B, x: Any)` passes `b` to `buildTwo` in both calls.
+/// On kotlinc 2.5.0, `fun main() { test<Nothing?, Nothing?>(null, "hello") }` prints `fork:any`, `forkO:gen`, `1 1`.
+test "fit lines follow an input through two upper bounds to Nothing" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-bottom-bound")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = forked_builder("fun <T> buildTwo(seed: List<T>?, ", "fun <A : Nothing?, B : A> test(b: B, x: Any) {", "buildTwo(b, ", "fun main() { test<Nothing?, Nothing?>(null, \"hello\") }")
+            check_bottom_seed(source, 104, path)?
+        }
+    }
+}
+
+/// In `forked_builder` with `vararg seed: List<T>?`, `fun <E : Nothing?> test(x: Any, arr: Array<E>)` calls
+/// `buildTwo(*arr, f = { ... }, g = { ... })` or `buildTwo(seed = arr, f = { ... }, g = { ... })` both times.
+/// kotlinc 2.5.0 accepts both programs with `fun main() {}` and prints nothing.
+test "fit lines check the element of a spread or named vararg for a Nothing bound" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-bottom-spread")
+            defer { let _ = try disk.remove(path.view()) }
+            let program = forked_builder("fun <T> buildTwo(vararg seed: List<T>?, ", "fun <E : Nothing?> test(x: Any, arr: Array<E>) {", "buildTwo(*arr, f = ", "fun main() {}")
+            let spread = program.replace("}, { println(", "}, g = { println(")
+            check_bottom_seed(spread, 115, path)?
+            check_bottom_seed(spread.replace("*arr", "seed = arr"), 121, path)?
+        }
+    }
+}
+
+/// The program of `forked_builder` and `null.extTwo(...)` with `fun <T> List<T>?.extTwo(f: ..., g: ...)` both print
+/// `fork:any`, `forkO:gen`, `1 1` on kotlinc 2.5.0. With `fun nope(): Nothing = throw RuntimeException()`, a non-null
+/// `List<T>` parameter and `buildTwo(nope(), ...)` behind `if (!cond) return`, `test("hello", false)` prints nothing.
+test "fit lines mark the second builder lambda when the argument or extension receiver is null or Nothing" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-second-lambda")
+            defer { let _ = try disk.remove(path.view()) }
+            let body = "fun test(x: Any) {"
+            let main = "fun main() { test(\"hello\") }"
+            check_second_lambda(forked_builder("fun <T> buildTwo(seed: List<T>?, ", body, "buildTwo(null, ", main), 13, 107, path)?
+            check_second_lambda(forked_builder("fun <T> List<T>?.extTwo(", body, "null.extTwo(", main), 13, 104, path)?
+            let throwing = "fun nope(): Nothing = throw RuntimeException()\nfun <T> buildTwo(seed: List<T>, "
+            let guarded = "fun test(x: Any, cond: Boolean) {\n    if (!cond) return"
+            check_second_lambda(forked_builder(throwing, guarded, "buildTwo(nope(), ", "fun main() { test(\"hello\", false) }"), 15, 109, path)?
+        }
+    }
+}
+
+/// Variants of `forked_builder`. Each prints `fork:any`, `forkO:gen`, `1 1` on kotlinc 2.5.0.
+/// `class Child : Middle<Sub>()` inherits `Parent<Nothing>` via `open class Middle<X> : Parent<Nothing>`.
+/// `None : Option<Nothing>()` supplies `Option<List<T>>`, `empty: List<Nothing>` supplies `List<List<T>>` as both an
+/// argument and a receiver, and `fn: () -> Nothing` supplies `() -> List<T>`.
+test "fit lines keep a builder input open when Nothing meets a whole type containing its parameter" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-nested-nothing")
+            defer { let _ = try disk.remove(path.view()) }
+            let main = "fun main() { test(\"hello\") }"
+            let option = "open class Option<out T>\nobject None : Option<Nothing>()\nfun <T> buildTwo(seed: Option<List<T>>, "
+            check_second_lambda(forked_builder(option, "fun test(x: Any) {", "buildTwo(None, ", main), 15, 107, path)?
+            let parent = "interface Parent<out T>\nopen class Middle<X> : Parent<Nothing>\nclass Child : Middle<Sub>()\nfun <T> buildTwo(seed: Parent<List<T>>, "
+            check_second_lambda(forked_builder(parent, "fun test(x: Any) {", "buildTwo(Child(), ", main), 16, 110, path)?
+            let empty = "fun test(x: Any) {\n    val empty: List<Nothing> = listOf()"
+            check_second_lambda(forked_builder("fun <T> buildTwo(seed: List<List<T>>, ", empty, "buildTwo(empty, ", main), 14, 108, path)?
+            check_second_lambda(forked_builder("fun <T> List<List<T>>.extTwo(", empty, "empty.extTwo(", main), 14, 105, path)?
+            let function = "fun nope(): Nothing = throw RuntimeException()\nfun <T> buildTwo(seed: () -> List<T>, "
+            check_second_lambda(forked_builder(function, "fun test(x: Any) {\n    val fn: () -> Nothing = ::nope", "buildTwo(fn, ", main), 15, 105, path)?
+        }
+    }
+}
+
+/// With `seed: @NoInfer T` and `buildTwo(Sub(), ...)`, or `fun <T> (@NoInfer T).extTwo(...)` and `Sub().extTwo(...)`
+/// in `forked_builder`, kotlinc 2.5.0 warns about suppressing `INVISIBLE_REFERENCE` and prints `fork:any`, `forkO:gen`, `1 1`.
+/// So do `val v = listOf(Sub())` for `seed: S<T>` and `S<T>.extTwo` with `typealias S<A> = List<@NoInfer A>`, for
+/// `seed: List<@NI T>` with `import kotlin.internal.NoInfer as NI`, and `val fn: () -> Sub = { Sub() }` for `seed: () -> @NoInfer T`.
+test "fit lines keep a builder input open when the parameter or receiver forbids inference" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-no-infer-builder")
+            defer { let _ = try disk.remove(path.view()) }
+            let imports = "@file:Suppress(\"INVISIBLE_REFERENCE\", \"INVISIBLE_MEMBER\")\nimport kotlin.internal.NoInfer\n"
+            let body = "fun test(x: Any) {"
+            let main = "fun main() { test(\"hello\") }"
+            let argument = forked_builder("fun <T> buildTwo(seed: @NoInfer T, ", body, "buildTwo(Sub(), ", main)
+            let receiver = forked_builder("fun <T> (@NoInfer T).extTwo(", body, "Sub().extTwo(", main)
+            let (errors, lines) = fit_lines_with_library("$imports$argument", path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#addTo(Any,Any,Int) @6:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 15, 108) == marked
+            let (more, calls) = fit_lines_with_library("$imports$receiver", path)?
+            assert more.len() == 0
+            assert fit_at(calls, 15, 105) == marked
+            // The same result on kotlinc when an alias hides the annotation. The old rules miss it and reject W.
+            let alias = "typealias S<A> = List<@NoInfer A>\n"
+            let seed = "fun test(x: Any) {\n    val v = listOf(Sub())"
+            let hidden = forked_builder("${alias}fun <T> buildTwo(seed: S<T>, ", seed, "buildTwo(v, ", main)
+            let (wrong, through_alias) = fit_lines_with_library("$imports$hidden", path)?
+            assert wrong.len() == 1
+            assert fit_at(through_alias, 17, 104) == marked
+            let extension = forked_builder("${alias}fun <T> S<T>.extTwo(", seed, "v.extTwo(", main)
+            let (also_wrong, extended) = fit_lines_with_library("$imports$extension", path)?
+            assert also_wrong.len() == 1
+            assert fit_at(extended, 17, 101) == marked
+            // A renamed annotation on a direct argument and an annotated result have the same effect.
+            let renamed = "@file:Suppress(\"INVISIBLE_REFERENCE\", \"INVISIBLE_MEMBER\")\nimport kotlin.internal.NoInfer as NI\n"
+            let inner = forked_builder("fun <T> buildTwo(seed: List<@NI T>, ", seed, "buildTwo(v, ", main)
+            let (renamed_errors, renamed_lines) = fit_lines_with_library("$renamed$inner", path)?
+            assert renamed_errors.len() == 1
+            assert fit_at(renamed_lines, 16, 104) == marked
+            let factory = "fun test(x: Any) {\n    val fn: () -> Sub = { Sub() }"
+            let result = forked_builder("fun <T> buildTwo(seed: () -> @NoInfer T, ", factory, "buildTwo(fn, ", main)
+            let (result_errors, result_lines) = fit_lines_with_library("$imports$result", path)?
+            assert result_errors.len() == 1
+            assert fit_at(result_lines, 16, 105) == marked
+        }
+    }
+}
+
+/// kotlinc 2.5.0 warns about suppressing `INVISIBLE_REFERENCE` and prints `m` twice.
+///
+/// ```kotlin
+/// @file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+/// import kotlin.internal.NoInfer
+/// typealias S<A> = List<@NoInfer A>
+/// fun mark(x: Any?) = "m"
+/// class Group<T>(seed: S<T>, f: (T) -> Unit) { init { f(seed.first()) } }
+/// class Fixed<T>(seed: List<T>, f: (T) -> Unit) { init { f(seed.first()) } }
+/// fun main() {
+///     val seed = listOf(1)
+///     Group(seed) { x: Int -> println(mark(x)) }
+///     Fixed(seed) { x: Int -> println(mark(x)) }
+/// }
+/// ```
+test "fit lines distinguish a constructor argument that hides NoInfer from one that supplies the input" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-constructor-seed")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "@file:Suppress(\"INVISIBLE_REFERENCE\", \"INVISIBLE_MEMBER\")\nimport kotlin.internal.NoInfer\ntypealias S<A> = List<@NoInfer A>\nfun mark(x: Any?) = \"m\"\nclass Group<T>(seed: S<T>, f: (T) -> Unit) { init { f(seed.first()) } }\nclass Fixed<T>(seed: List<T>, f: (T) -> Unit) { init { f(seed.first()) } }\nfun main() {\n    val seed = listOf(1)\n    Group(seed) { x: Int -> println(mark(x)) }\n    Fixed(seed) { x: Int -> println(mark(x)) }\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 9, 37) == "yes\tMainKt#mark(Any?) @4:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 10, 37) == "yes\tMainKt#mark(Any?) @4:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 reports a `String` instead of an `Int` at the first `it`, and a receiver of the wrong type at both
+/// calls of `myExt`. The first lambda can fix `R` through its result in the second example. The log only sees the
+/// `null` hint and two lambdas, so it marks both.
+///
+/// ```kotlin
+/// fun List<Int>.myExt() {}
+/// fun <R> b(hint: List<R>?, first: () -> List<R>, second: (List<R>) -> Unit) {}
+/// fun test() {
+///     b(null, { buildList { add("") } }) { it.myExt() }
+///     b(null, { listOf("") }) { it.myExt() }
+/// }
+/// ```
+test "fit lines keep a recorded open input from an earlier builder even when the receiver is wrong" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-earlier-builder")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun List<Int>.myExt() {}\nfun <R> b(hint: List<R>?, first: () -> List<R>, second: (List<R>) -> Unit) {}\nfun test() {\n    b(null, { buildList { add(\"\") } }) { it.myExt() }\n    b(null, { listOf(\"\") }) { it.myExt() }\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 3
+            assert fit_at(lines, 4, 45) == "no\t\t1\tnone\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 5, 34) == "no\t\t1\tnone\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `second`.
+///
+/// ```kotlin
+/// class C<T> { fun <V, U : T> take(v: V, x: U) = "second" }
+/// fun main() {
+///     val c = C<Int>()
+///     println(c.take("s", 1))
+/// }
+/// ```
+test "fit lines check the bounds of the second type parameter of a member" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-second-bound")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "class C<T> { fun <V, U : T> take(v: V, x: U) = \"second\" }\nfun main() {\n    val c = C<Int>()\n    println(c.take(\"s\", 1))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 4, 15) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `nested`.
+///
+/// ```kotlin
+/// class C<T> { fun <U : List<T>> take(x: U) = "nested" }
+/// fun main() {
+///     val c = C<Int>()
+///     val xs = listOf(1)
+///     println(c.take(xs))
+/// }
+/// ```
+test "fit lines see a class type parameter inside a type argument of a member bound" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-nested-bound")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "class C<T> { fun <U : List<T>> take(x: U) = \"nested\" }\nfun main() {\n    val c = C<Int>()\n    val xs = listOf(1)\n    println(c.take(xs))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 5, 15) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `2`.
+///
+/// ```kotlin
+/// class C(val n: Int) { fun f() = show(n) }
+/// fun show(x: Int) = x
+/// fun main() { println(C(2).f()) }
+/// ```
+///
+/// The same with an extension property also prints `2`. Its implicit receiver stays on the name as a member.
+///
+/// ```kotlin
+/// val String.sizeOf: Int get() = length
+/// fun String.f() = show(sizeOf)
+/// fun show(x: Int) = x
+/// fun main() { println("ok".f()) }
+/// ```
+test "fit lines keep an implicit member with a non-generic getter plain" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-implicit-getter")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "class C(val n: Int) { fun f() = show(n) }\nfun show(x: Int) = x\nfun main() { println(C(2).f()) }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 1, 33) == "yes\tMainKt#show(Int) @2:5\t1\told\t0\t0\t-\t0\t0\t-"
+            let extension = "val String.sizeOf: Int get() = length\nfun String.f() = show(sizeOf)\nfun show(x: Int) = x\nfun main() { println(\"ok\".f()) }\n"
+            let (more, calls) = fit_lines_with_library(extension, path)?
+            assert more.len() == 0
+            assert fit_at(calls, 2, 18) == "yes\tMainKt#show(Int) @3:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// With collection literals disabled, kotlinc 2.5.0 reports `Array<Int>` where `IntArray` was expected, an unsupported
+/// array literal outside an annotation and the disabled feature.
+///
+/// ```kotlin
+/// fun take(x: IntArray) = x[0]
+/// fun main() { println(take([1])) }
+/// ```
+test "fit lines recognize a collection literal before conversion to its factory" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-original-literal")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun take(x: IntArray) = x[0]\nfun main() { println(take([1])) }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 3
+            assert fit_at(lines, 2, 22) == "unknown\t\t1\tunknown\t0\t0\tapprox\t1\t0\tcollection-literal"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 warns that both assertions are unnecessary and prints `any`, `any` and `maker`. The old rules print `maker` three times.
+///
+/// ```kotlin
+/// open class Word
+/// fun interface Maker { fun make(): Word }
+/// fun sam(m: Maker) = "maker"
+/// fun sam(m: Any, n: Int = 0) = "any"
+/// fun main() {
+///     println(sam((fun(): Word = Word())!!))
+///     println(sam((fun() = Word())!!))
+///     println(sam(fun() = Word()))
+/// }
+/// ```
+test "fit lines see the written result through !! and mark the final type of an asserted function" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-asserted-functions")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "open class Word\nfun interface Maker { fun make(): Word }\nfun sam(m: Maker) = \"maker\"\nfun sam(m: Any, n: Int = 0) = \"any\"\nfun main() {\n    println(sam((fun(): Word = Word())!!))\n    println(sam((fun() = Word())!!))\n    println(sam(fun() = Word()))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 6, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 7, 13) == "yes\tMainKt#sam(Maker) @3:5 ;; MainKt#sam(Any,Int) @4:5\t2\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 8, 13) == "yes\tMainKt#sam(Maker) @3:5 ;; MainKt#sam(Any,Int) @4:5\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 warns of the unnecessary `!!` on line 6 and prints `1`, `2` and `3`.
+///
+/// ```kotlin
+/// fun one(f: () -> Int) = f()
+/// fun use(vararg x: Int) = x[0]
+/// fun main() {
+///     val c = true
+///     println(one(f = (if (c) { val x = 1; fun(): Int = x } else null)!!))
+///     println(one(if (c) { (fun(): Int = 2)!! } else { { 0 } }))
+///     println(use(*(if (c) intArrayOf(3) else null)!!))
+/// }
+/// ```
+test "fit lines see !! on either side of a branch and under a named argument or a spread" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-asserted-branches")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun one(f: () -> Int) = f()\nfun use(vararg x: Int) = x[0]\nfun main() {\n    val c = true\n    println(one(f = (if (c) { val x = 1; fun(): Int = x } else null)!!))\n    println(one(if (c) { (fun(): Int = 2)!! } else { { 0 } }))\n    println(use(*(if (c) intArrayOf(3) else null)!!))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 5, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 6, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 7, 13) == "yes\tMainKt#use([I) @2:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `1`, `2`, `3`, `4`, `5`, `6`, `6`, `7`, `8` and `3`.
+///
+/// ```kotlin
+/// class P {
+///     operator fun <T> get(x: T) = x
+///     operator fun <T> plus(x: T) = x
+/// }
+/// class C<T>(val v: T)
+/// operator fun <T> C<T>.unaryMinus() = v
+/// val <T> C<T>.value: T get() = v
+/// fun <A, B> pair(a: A, b: B) = b
+/// fun show(x: Any?) = x
+/// fun C<Int>.use() = show(value)
+/// fun main() {
+///     val p = P()
+///     val a: C<Int>? = C(6)
+///     println(show(p[1]))
+///     println(show(p + 2))
+///     println(show(-C(3)))
+///     println(show(pair<String, _>("s", 4)))
+///     println(show(C(5).value))
+///     println(show(a?.value))
+///     println(show(a?.v))
+///     println(C(7).use())
+///     println(show(pair<String, Int>("s", 8)))
+///     println(show(1 + 2))
+/// }
+/// ```
+test "fit lines mark generic operators, calls with a missing type argument and generic getters" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-open-calls")
+            defer { let _ = try disk.remove(path.view()) }
+            let declarations = "class P {\n    operator fun <T> get(x: T) = x\n    operator fun <T> plus(x: T) = x\n}\nclass C<T>(val v: T)\noperator fun <T> C<T>.unaryMinus() = v\nval <T> C<T>.value: T get() = v\nfun <A, B> pair(a: A, b: B) = b\nfun show(x: Any?) = x\nfun C<Int>.use() = show(value)\n"
+            let main = "fun main() {\n    val p = P()\n    val a: C<Int>? = C(6)\n    println(show(p[1]))\n    println(show(p + 2))\n    println(show(-C(3)))\n    println(show(pair<String, _>(\"s\", 4)))\n    println(show(C(5).value))\n    println(show(a?.value))\n    println(show(a?.v))\n    println(C(7).use())\n    println(show(pair<String, Int>(\"s\", 8)))\n    println(show(1 + 2))\n}\n"
+            let (errors, lines) = fit_lines_with_library("$declarations$main", path)?
+            assert errors.len() == 0
+            let marked = "yes\tMainKt#show(Any?) @9:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 10, 20) == marked
+            for line in 14u64..=19 { assert fit_at(lines, line, 13) == marked }
+            let plain = "yes\tMainKt#show(Any?) @9:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 20, 13) == plain
+            assert fit_at(lines, 22, 13) == plain
+            assert fit_at(lines, 23, 13) == plain
+        }
+    }
+}
+
+/// With `-Xcontext-sensitive-resolution -Xcollection-literals`, kotlinc 2.5.0 prints `1`, `2`, `RED`, `RED` and `obj`.
+///
+/// ```kotlin
+/// enum class Color { RED }
+/// object O
+/// fun color(x: Color) = x.name
+/// fun obj(x: O) = "obj"
+/// fun f(x: List<Int>) = x[0]
+/// fun main() {
+///     val xs: List<Int> = [1]
+///     println(f(xs)); println(f([2]))
+///     println(color(RED)); println(color(Color.RED)); println(obj(O))
+/// }
+/// ```
+test "fit lines leave a collection literal unknown and mark a name resolved by its expected type" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-postponed")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "enum class Color { RED }\nobject O\nfun color(x: Color) = x.name\nfun obj(x: O) = \"obj\"\nfun f(x: List<Int>) = x[0]\nfun main() {\n    val xs: List<Int> = [1]\n    println(f(xs)); println(f([2]))\n    println(color(RED)); println(color(Color.RED)); println(obj(O))\n}\n"
+            let csr = langfeat.set_with(0, langfeat.ContextSensitiveResolutionUsingExpectedType, true)
+            let (errors, lines) = fit_lines_with_options(source, [], langfeat.set_with(csr, langfeat.CollectionLiterals, true), path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 8, 13) == "yes\tMainKt#f(java/util/List<Int>) @5:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 8, 29) == "unknown\t\t1\tunknown\t0\t0\tapprox\t1\t0\tcollection-literal"
+            assert fit_at(lines, 9, 13) == "yes\tMainKt#color(Color) @3:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            assert fit_at(lines, 9, 34) == "yes\tMainKt#color(Color) @3:5\t1\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 9, 61) == "yes\tMainKt#obj(O) @4:5\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `yes`.
+///
+/// ```kotlin
+/// class C<T>(val v: T) { fun <U> get(u: U): T = v }
+/// fun take(a: Any?, b: Any?) = "yes"
+/// fun run(c: C<*>) = take(c.get(1), c.v)
+/// fun main() { println(run(C(1))) }
+/// ```
+test "fit lines mark an open call even when the argument shares a captured type" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-captured-call")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "class C<T>(val v: T) { fun <U> get(u: U): T = v }\nfun take(a: Any?, b: Any?) = \"yes\"\nfun run(c: C<*>) = take(c.get(1), c.v)\nfun main() { println(run(C(1))) }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 3, 20) == "yes\tMainKt#take(Any?,Any?) @2:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `true` four times.
+///
+/// ```kotlin
+/// fun test(x: Boolean) = x
+/// fun main() {
+///     val i = 1
+///     val a = Any()
+///     println(test(i == 1))
+///     println(test(i != 2))
+///     println(test(a === a))
+///     println(test(a !== Any()))
+/// }
+/// ```
+test "fit lines mark the operators that can stand for the synthetic equality call" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-equality")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "fun test(x: Boolean) = x\nfun main() {\n    val i = 1\n    val a = Any()\n    println(test(i == 1))\n    println(test(i != 2))\n    println(test(a === a))\n    println(test(a !== Any()))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            for line in 5u64..=8 {
+                assert fit_at(lines, line, 13) == "yes\tMainKt#test(Boolean) @1:5\t1\told\t0\t0\tapprox\t0\t0\t-"
+            }
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `one`, `ints`, `member` and `any`, each on its own line:
+///
+/// ```kotlin
+/// class Q { fun w(x: Int) = "member" }
+/// fun d(x: Int, y: Int = 0) = "two"
+/// fun d(x: Int) = "one"
+/// fun v(vararg x: Int) = "ints"
+/// fun v(x: Any) = "any"
+/// @Deprecated("gone", level = DeprecationLevel.HIDDEN) fun h(x: Int) = "hidden"
+/// fun h(x: Any) = "any"
+/// fun spread(a: IntArray) = v(*a)
+/// fun safe(q: Q?) = q?.w(1)
+/// fun main() {
+///     println(d(1))
+///     println(spread(IntArray(1)))
+///     println(safe(Q()))
+///     println(h(1))
+/// }
+/// ```
+test "fit lines count default values, take a spread as the array, a receiver after `?.` without null, and no hidden function" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let source = "class Q { fun w(x: Int) = \"member\" }\nfun d(x: Int, y: Int = 0) = \"two\"\nfun d(x: Int) = \"one\"\nfun v(vararg x: Int) = \"ints\"\nfun v(x: Any) = \"any\"\n@Deprecated(\"gone\", level = DeprecationLevel.HIDDEN) fun h(x: Int) = \"hidden\"\nfun h(x: Any) = \"any\"\nfun spread(a: IntArray) = v(*a)\nfun safe(q: Q?) = q?.w(1)\nfun main() {\n    println(d(1))\n    println(spread(IntArray(1)))\n    println(safe(Q()))\n    println(h(1))\n}\n"
+            let path = stats_temp_file("resolve-fit-decisions")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            // Both `d` take the Int, and the one that needs no default value is the most specific.
+            assert fit_at(lines, 11, 13) == "yes\tMainKt#d(Int,Int) @2:5 ;; MainKt#d(Int) @3:5\t2\told\t0\t0\t-\t0\t0\t-"
+            // The spread is the array of the `vararg`, and no element of it. The old rules' mapping refuses a spread for the `Any`.
+            assert fit_at(lines, 8, 27) == "yes\tMainKt#v([I) @4:5\t2\told\t0\t0\t-\t0\t1\t-"
+            // After `?.` the receiver isn't null, so the member is called on it.
+            assert fit_at(lines, 9, 22) == "yes\tQ#w(Int) @1:15\t1\told\t0\t0\t-\t0\t0\t-"
+            // The hidden `h` would be the most specific. It is one of the two of the level, and it doesn't fit.
+            assert fit_at(lines, 14, 13) == "yes\tMainKt#h(Any) @7:5\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `base:hello`, `rec:s`, `q:1` and `base:1base:s`, each on its own line:
+///
+/// ```kotlin
+/// open class Base<T> {
+///     fun <U : T> g(x: U) = "base:$x"
+///     companion object : Base<String>()
+///     fun testSelf() = g("hello")
+/// }
+/// open class Rec<T> {
+///     fun <U : T> r(x: U, y: Any?): String = if (y == null) r("s", x) else "rec:$x"
+///     fun <U : T> q(x: U, y: Any?): String = if (y == null) q(x, "s") else "q:$x"
+///     companion object : Rec<String>()
+/// }
+/// class Sub : Base<Int>() { fun sub() = g(1) + g("s") }
+/// fun main() {
+///     println(Base<Int>().testSelf())
+///     println(Rec<Int>().r(1, null))
+///     println(Rec<Int>().q(1, null))
+///     println(Sub().sub())
+/// }
+/// ```
+test "fit lines leave bounded members unknown inside the class and in a subclass" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let base = "open class Base<T> {\n    fun <U : T> g(x: U) = \"base:$$x\"\n    companion object : Base<String>()\n    fun testSelf() = g(\"hello\")\n}\n"
+            let rec = "open class Rec<T> {\n    fun <U : T> r(x: U, y: Any?): String = if (y == null) r(\"s\", x) else \"rec:$$x\"\n    fun <U : T> q(x: U, y: Any?): String = if (y == null) q(x, \"s\") else \"q:$$x\"\n    companion object : Rec<String>()\n}\n"
+            let main = "class Sub : Base<Int>() { fun sub() = g(1) + g(\"s\") }\nfun main() {\n    println(Base<Int>().testSelf())\n    println(Rec<Int>().r(1, null))\n    println(Rec<Int>().q(1, null))\n    println(Sub().sub())\n}\n"
+            let path = stats_temp_file("resolve-fit-bounds-inside")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$base$rec$main", path)?
+            assert errors.len() == 0
+            // Both `this` and the companion inherit the same declaration.
+            assert fit_at(lines, 4, 22) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 11, 46) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 11, 39) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // In the function itself an argument has the type of its type parameter, whose bound `infer` would take from the receiver.
+            assert fit_at(lines, 7, 59) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 8, 59) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program with a warning for the `?.` of lines 3 and 10, and it prints `box`, `box`, `D` and `A`, each on its
+/// own line:
+///
+/// ```kotlin
+/// open class Box<T> { fun put(x: T) = "box" }
+/// class IntBox : Box<Int>()
+/// fun f(b: Box<*>?) = if (b is IntBox) b?.put(1) else "-"
+/// fun f2(b: Box<*>?) = if (b is IntBox) b.put(1) else "-"
+/// open class D<T> { fun d(x: T) = "D"; fun d(x: Any, y: Int = 0) = "D2" }
+/// class E : D<Int>()
+/// fun h(a: D<Int>) = if (a is E) a.d(1) else "-"
+/// interface A<out T> { fun put(x: @UnsafeVariance T) = "A" }
+/// class StrA : A<String>
+/// fun n(a: A<Any>?) = if (a is StrA) a?.put("s") else "-"
+/// fun main() {
+///     println(f(IntBox()))
+///     println(f2(IntBox()))
+///     println(h(E()))
+///     println(n(StrA()))
+/// }
+/// ```
+///
+/// With `a?.put(1)` in `n` kotlinc refuses it: "argument type mismatch: actual type is 'Int', but 'String' was expected". For an
+/// `open class A<T> { fun m(x: Int, y: Any) = "A" }`, an `interface I { fun m(x: Any, y: Int) = "I" }` and a `class C : A<Int>(), I`,
+/// kotlinc compiles `fun g(a: A<Int>) = if (a is I) a.m(1, 2) else "-"`, which gives `I`, and refuses the same with `a is C`:
+/// "overload resolution ambiguity".
+test "fit lines leave a member of a class with type parameters unknown too where the type before a smart cast can be null or has the same type arguments" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let boxes = "open class Box<T> { fun put(x: T) = \"box\" }\nclass IntBox : Box<Int>()\nfun f(b: Box<*>?) = if (b is IntBox) b?.put(1) else \"-\"\nfun f2(b: Box<*>?) = if (b is IntBox) b.put(1) else \"-\"\n"
+            let same = "open class D<T> { fun d(x: T) = \"D\"; fun d(x: Any, y: Int = 0) = \"D2\" }\nclass E : D<Int>()\nfun h(a: D<Int>) = if (a is E) a.d(1) else \"-\"\n"
+            let other = "interface A<out T> { fun put(x: @UnsafeVariance T) = \"A\" }\nclass StrA : A<String>\nfun n(a: A<Any>?) = if (a is StrA) a?.put(\"s\") else \"-\"\n"
+            let main = "fun main() {\n    println(f(IntBox()))\n    println(f2(IntBox()))\n    println(h(E()))\n    println(n(StrA()))\n}\n"
+            let path = stats_temp_file("resolve-fit-cast-once")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$boxes$same$other$main", path)?
+            assert errors.len() == 0
+            // The type before the cast can be null, also after `?.`: the class of `put` is above both types.
+            assert fit_at(lines, 3, 41) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+            assert fit_at(lines, 4, 41) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+            assert fit_at(lines, 10, 39) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+            // A `D<Int>` that is an `E` has each `d` with the same types on both. K2's scopes tell if it has them twice.
+            assert fit_at(lines, 7, 34) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `A-pub` and `A-priv`, each on its own line:
+///
+/// ```kotlin
+/// open class A<T> {
+///     private fun put(x: T) = "A-priv"
+///     fun put(x: Any, y: Int = 0) = "A-pub"
+///     fun go(s: Sub) = s.put("s")
+///     fun own(a: A<String>) = a.put("s")
+/// }
+/// class Sub : A<String>()
+/// fun main() {
+///     println(A<Int>().go(Sub()))
+///     println(A<Int>().own(Sub()))
+/// }
+/// ```
+///
+/// Without the public `put`, kotlinc refuses `s.put("s")`: "argument type mismatch: actual type is 'String', but 'T (of class A<T>)'
+/// was expected". For an `open class A<in T>` with that private `put`, a `class AnyA : A<Any>()` and an `a: A<String>`, it refuses
+/// `if (a is AnyA) a.put(1) else "-"` the same way.
+test "fit lines leave a private member of a class with type parameters on a receiver of another class unknown" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let class = "open class A<T> {\n    private fun put(x: T) = \"A-priv\"\n    fun put(x: Any, y: Int = 0) = \"A-pub\"\n    fun go(s: Sub) = s.put(\"s\")\n    fun own(a: A<String>) = a.put(\"s\")\n}\nclass Sub : A<String>()\n"
+            let main = "fun main() {\n    println(A<Int>().go(Sub()))\n    println(A<Int>().own(Sub()))\n}\n"
+            let path = stats_temp_file("resolve-fit-private-member")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$class$main", path)?
+            assert errors.len() == 0
+            // On a `Sub` K2 has the private `put` with the `T` of `A`, and not with the String of an `A<String>`.
+            assert fit_at(lines, 4, 24) == "yes\tA#put(Any,Int) @3:9\t2\tunknown\t0\t0\t-\t1\t0\tprivate-member"
+            // On an `A<String>` it takes a String.
+            assert fit_at(lines, 5, 31) == "yes\tA#put(T) @2:17 ;; A#put(Any,Int) @3:9\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `true`, `null`, `1`, `put`, `box`, `box`, `true`, `2`, `true`, `true` and `true`,
+/// each on its own line:
+///
+/// ```kotlin
+/// class Bus<E> { val hs = mutableListOf<E>(); fun register(h: E): Int { hs.add(h); return hs.size } }
+/// class Box<T>(var v: T) { fun put(x: T) = "put"; fun put(x: Any, y: Int = 0) = "any" }
+/// open class Box2<T> { fun run(x: T) = "box" }
+/// class Host { companion object : Box2<suspend () -> Int>() }
+/// class Susp : ArrayList<suspend () -> Unit>() { fun go(g: () -> Unit) = add(g) }
+/// class V<T> { fun all(vararg xs: T) = xs.size }
+/// fun nul(l: MutableList<suspend () -> Unit>?, g: () -> Unit) = l?.add(g)
+/// fun cast(a: MutableCollection<suspend () -> Unit>, g: () -> Unit) = if (a is MutableList) a.add(g) else false
+/// fun main() {
+///     val g: () -> Unit = {}
+///     val h: () -> Int = { 1 }
+///     val handler: (String) -> Unit = {}
+///     println(mutableListOf<suspend () -> Unit>().add(g))
+///     println(mutableMapOf<String, suspend () -> Unit>().put("a", g))
+///     ArrayDeque<suspend () -> Unit>().addLast(g)
+///     println(Bus<suspend (String) -> Unit>().register(handler))
+///     println(Box<suspend () -> Int>({ 1 }).put(h))
+///     println(Box2<suspend () -> Int>().run(h))
+///     println(Host.run(h))
+///     println(Susp().go(g))
+///     println(V<suspend () -> Unit>().all(g, g))
+///     println(nul(mutableListOf(), g))
+///     println(cast(mutableListOf(), g))
+///     println(mutableListOf<suspend () -> Unit>().add({}))
+/// }
+/// ```
+///
+/// kotlinc refuses `take<suspend () -> Unit>(g)` for a `fun <T> take(x: T)` and `mutableListOf<suspend () -> Unit>().addIt(g)` for a
+/// `fun <T> MutableList<T>.addIt(x: T)`: "argument type mismatch: actual type is '() -> Unit', but 'suspend () -> Unit' was expected".
+test "fit lines leave a function value for a suspending parameter of the receiver's type arguments unknown" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let classes = "class Bus<E> { val hs = mutableListOf<E>(); fun register(h: E): Int { hs.add(h); return hs.size } }\nclass Box<T>(var v: T) { fun put(x: T) = \"put\"; fun put(x: Any, y: Int = 0) = \"any\" }\nopen class Box2<T> { fun run(x: T) = \"box\" }\nclass Host { companion object : Box2<suspend () -> Int>() }\nclass Susp : ArrayList<suspend () -> Unit>() { fun go(g: () -> Unit) = add(g) }\nclass V<T> { fun all(vararg xs: T) = xs.size }\n"
+            let functions = "fun nul(l: MutableList<suspend () -> Unit>?, g: () -> Unit) = l?.add(g)\nfun cast(a: MutableCollection<suspend () -> Unit>, g: () -> Unit) = if (a is MutableList) a.add(g) else false\n"
+            let values = "fun main() {\n    val g: () -> Unit = {}\n    val h: () -> Int = { 1 }\n    val handler: (String) -> Unit = {}\n"
+            let members = "    println(mutableListOf<suspend () -> Unit>().add(g))\n    println(mutableMapOf<String, suspend () -> Unit>().put(\"a\", g))\n    ArrayDeque<suspend () -> Unit>().addLast(g)\n    println(Bus<suspend (String) -> Unit>().register(handler))\n    println(Box<suspend () -> Int>({ 1 }).put(h))\n    println(Box2<suspend () -> Int>().run(h))\n"
+            let others = "    println(Host.run(h))\n    println(Susp().go(g))\n    println(V<suspend () -> Unit>().all(g, g))\n    println(nul(mutableListOf(), g))\n    println(cast(mutableListOf(), g))\n    println(mutableListOf<suspend () -> Unit>().add({}))\n}\n"
+            let path = stats_temp_file("resolve-fit-suspend-members")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$classes$functions$values$members$others", path)?
+            assert errors.len() == 0
+            // The `add(e: E)` of a list of suspending functions takes the function value converted, which `infer` can't say.
+            assert fit_at(lines, 13, 49) == "unknown\t\t2\tunknown\t0\t0\t-\t1\t1\tsuspend-conversion"
+            assert fit_at(lines, 14, 56) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            assert fit_at(lines, 15, 38) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            assert fit_at(lines, 16, 45) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            // The `put(x: Any, y: Int = 0)` beside it takes the value as it is.
+            assert fit_at(lines, 17, 43) == "unknown\tBox#put(Any,Int) @2:53\t2\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            assert fit_at(lines, 18, 39) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            // The same on a companion object, on the `this` of a subclass, after `?.`, after a smart cast and for a `vararg`.
+            assert fit_at(lines, 19, 18) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            assert fit_at(lines, 5, 72) == "unknown\t\t2\tunknown\t0\t0\t-\t1\t1\tsuspend-conversion"
+            assert fit_at(lines, 7, 66) == "unknown\t\t2\tunknown\t0\t0\t-\t1\t1\tsuspend-conversion"
+            assert fit_at(lines, 8, 93) == "unknown\t\t3\tunknown\t0\t0\t-\t2\t1\tsuspend-conversion"
+            assert fit_at(lines, 21, 37) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+            // A lambda is no function value: it is a suspending one from the start.
+            assert fit_at(lines, 24, 49) == "yes\tjava/util/List#add(E) @add(Ljava/lang/Object;)Z\t2\told\t0\t0\t-\t0\t1\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `B`, `B`, `B2`, `B2`, `IB.base`, `G` and `A`, each on its own line:
+///
+/// ```kotlin
+/// fun interface Base { fun f() }
+/// fun interface Sub : Base
+/// open class A { fun m(x: Sub) = "A" }
+/// class B : A() { fun m(x: Base) = "B" }
+/// fun f2(a: A, r: () -> Unit) = if (a is B) a.m(r) else "-"
+/// fun f3(a: A) = if (a is B) a.m({}) else "-"
+/// open class A2 { fun m(x: Base) = "A2" }
+/// class B2 : A2() { fun m(x: Sub) = "B2" }
+/// fun g2(a: A2, r: () -> Unit) = if (a is B2) a.m(r) else "-"
+/// fun g3(a: A2) = if (a is B2) a.m({}) else "-"
+/// interface IA { fun f(x: Sub) = "IA.sub" }
+/// interface IB { fun f(x: Base) = "IB.base" }
+/// class Both : IA, IB
+/// fun h2(a: IA, r: () -> Unit) = if (a is IB) a.f(r) else "-"
+/// open class G<T> { fun m(x: T) = "G" }
+/// class H : G<Sub>() { fun m(x: Base) = "H" }
+/// fun k2(a: G<Sub>, r: () -> Unit) = if (a is H) a.m(r) else "-"
+/// fun k3(a: A, s: Sub) = if (a is B) a.m(s) else "-"
+/// fun main() {
+///     println(f2(B(), {}))
+///     println(f3(B()))
+///     println(g2(B2(), {}))
+///     println(g3(B2()))
+///     println(h2(Both(), {}))
+///     println(k2(H(), {}))
+///     println(k3(B(), Sub {}))
+/// }
+/// ```
+test "fit lines leave the choice across a smart cast open for a function value that is converted too" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let classes = "fun interface Base { fun f() }\nfun interface Sub : Base\nopen class A { fun m(x: Sub) = \"A\" }\nclass B : A() { fun m(x: Base) = \"B\" }\nfun f2(a: A, r: () -> Unit) = if (a is B) a.m(r) else \"-\"\nfun f3(a: A) = if (a is B) a.m({}) else \"-\"\n"
+            let reversed = "open class A2 { fun m(x: Base) = \"A2\" }\nclass B2 : A2() { fun m(x: Sub) = \"B2\" }\nfun g2(a: A2, r: () -> Unit) = if (a is B2) a.m(r) else \"-\"\nfun g3(a: A2) = if (a is B2) a.m({}) else \"-\"\n"
+            let interfaces = "interface IA { fun f(x: Sub) = \"IA.sub\" }\ninterface IB { fun f(x: Base) = \"IB.base\" }\nclass Both : IA, IB\nfun h2(a: IA, r: () -> Unit) = if (a is IB) a.f(r) else \"-\"\n"
+            let generic = "open class G<T> { fun m(x: T) = \"G\" }\nclass H : G<Sub>() { fun m(x: Base) = \"H\" }\nfun k2(a: G<Sub>, r: () -> Unit) = if (a is H) a.m(r) else \"-\"\nfun k3(a: A, s: Sub) = if (a is B) a.m(s) else \"-\"\n"
+            let main = "fun main() {\n    println(f2(B(), {}))\n    println(f3(B()))\n    println(g2(B2(), {}))\n    println(g3(B2()))\n    println(h2(Both(), {}))\n    println(k2(H(), {}))\n    println(k3(B(), Sub {}))\n}\n"
+            let path = stats_temp_file("resolve-fit-converted-value")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$classes$reversed$interfaces$generic$main", path)?
+            assert errors.len() == 0
+            // A function value is converted as a lambda is: kotlinc takes the `m` of `B`, and `choose` would take the `Sub` of `A`.
+            assert fit_at(lines, 5, 45) == "yes\tB#m(Base) @4:21 ;; A#m(Sub) @3:20\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+            assert fit_at(lines, 6, 30) == "yes\tB#m(Base) @4:21 ;; A#m(Sub) @3:20\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+            assert fit_at(lines, 9, 47) == "yes\tB2#m(Sub) @8:23 ;; A2#m(Base) @7:21\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+            assert fit_at(lines, 14, 47) == "yes\tIB#f(Base) @12:20 ;; IA#f(Sub) @11:20\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+            // The `m(x: T)` of a `G<Sub>` takes a `Sub`, and K2 may have it on the `H` too: kotlinc takes it, not the `m` of `H`. Its
+            // class is above both types, so it is unknown itself.
+            assert fit_at(lines, 17, 50) == "yes\tH#m(Base) @16:26\t2\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+            // A `Sub` is passed as it is, and the `m` that takes a `Sub` is the most specific.
+            assert fit_at(lines, 18, 38) == "yes\tB#m(Base) @4:21 ;; A#m(Sub) @3:20\t2\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `true`, `[1, 1, 2, 2]` and `plain`, each on its own line:
+///
+/// ```kotlin
+/// fun both(f: suspend () -> Unit, n: Int) = "both"
+/// fun both(f: () -> Unit, s: String) = "plain"
+/// fun main() {
+///     val l = java.util.ArrayList<Int>()
+///     l.add(1)
+///     l.add(2)
+///     println(l.removeIf { it > 1 })
+///     println(listOf(1, 2).flatMap { listOf(it, it) })
+///     val g: () -> Unit = {}
+///     println(both(g, "x"))
+/// }
+/// ```
+test "fit lines judge the functions of a library: a method of Java, a marked function and a suspending parameter" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let functions = "fun both(f: suspend () -> Unit, n: Int) = \"both\"\nfun both(f: () -> Unit, s: String) = \"plain\"\n"
+            let main = "fun main() {\n    val l = java.util.ArrayList<Int>()\n    l.add(1)\n    l.add(2)\n    println(l.removeIf { it > 1 })\n    println(listOf(1, 2).flatMap { listOf(it, it) })\n    val g: () -> Unit = {}\n    println(both(g, \"x\"))\n}\n"
+            let path = stats_temp_file("resolve-fit-library")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$functions$main", path)?
+            assert errors.len() == 0
+            // A method of Java takes a lambda for its `Predicate`, which is no `fun interface` of Kotlin.
+            assert fit_at(lines, 7, 15) == "yes\tjava/util/ArrayList#removeIf(java/util/function/Predicate<in E>) @removeIf(Ljava/util/function/Predicate;)Z\t1\told\t0\t0\t-\t0\t0\t-"
+            // Both `flatMap` of the library take the lambda, and the one without `@OverloadResolutionByLambdaReturnType` takes its result.
+            let marked = fit_at(lines, 8, 26)
+            assert marked.starts_with("yes\tkotlin/collections/CollectionsKt#flatMap<T, R>(java/lang/Iterable<T>;kotlin/jvm/functions/Function1<T, java/lang/Iterable<R>>)")
+            assert marked.contains(" ;; kotlin/collections/CollectionsKt#flatMap<T, R>(java/lang/Iterable<T>;kotlin/jvm/functions/Function1<T, kotlin/sequences/Sequence<R>>)")
+            assert marked.ends_with("\t21\told\t0\t0\tapprox\t0\t0\t-")
+            // The function value fits the `both` that takes it as it is, and the other one would convert it to a suspending one.
+            assert fit_at(lines, 10, 13) == "yes\tMainKt#both(kotlin/jvm/functions/Function0<Unit>,String) @2:5\t2\tunknown\t0\t0\t-\t1\t0\tsuspend-conversion"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `shown`, `named`, `only`, `sam`, `Base`, `Base`, `nested`, `any`, `int` and `only`,
+/// each on its own line:
+///
+/// ```kotlin
+/// interface Shown
+/// interface Named
+/// class Word : Named
+/// fun interface ShownSam { fun run(): Shown }
+/// fun only(s: ShownSam) = "only"
+/// fun two(f: () -> Named) = "named"
+/// fun two(s: ShownSam) = "sam"
+/// class Host {
+///     class Word : Shown
+///     fun go() = only(fun(): Word = Word())
+///     fun go2() = two(fun(): Word = Word())
+/// }
+/// open class Base
+/// class T : Base()
+/// @JvmName("takeTClass") fun takeT(f: () -> T) = "classT"
+/// fun takeT(f: () -> Base) = "Base"
+/// fun <T : Base> useT(x: T) = takeT(fun(): T = x)
+/// class Unrel
+/// fun takeU(f: () -> Base) = "Base"
+/// fun <Unrel : Base> useU(x: Unrel) = takeU(fun(): Unrel = x)
+/// class Inner
+/// class Outer {
+///     class Inner
+///     fun takeIn(f: () -> Outer.Inner) = "nested"
+///     fun go() = takeIn(fun(): Inner = Inner())
+/// }
+/// fun takeI(f: () -> Int) = "int"
+/// @JvmName("takeIAny") fun takeI(f: () -> Any) = "any"
+/// fun <Int : Any> useI(x: Int) = takeI(fun(): Int = x)
+/// fun plain() = takeI(fun(): Int = 1)
+/// fun local(): String {
+///     class Word : Shown
+///     return only(fun(): Word = Word())
+/// }
+/// fun takeL(f: () -> List<Named>) = "named"
+/// @JvmName("takeLShown") fun takeL(f: () -> List<Shown>) = "shown"
+/// class Gen { class Word : Shown; fun go() = takeL(fun(): List<Word> = listOf(Word())) }
+/// fun takeN(f: () -> Named?) = "named"
+/// fun nul() = takeN(fun(): Word? = null)
+/// fun main() {
+///     println(Gen().go())
+///     println(nul())
+///     println(Host().go())
+///     println(Host().go2())
+///     println(useT(Base()))
+///     println(useU(Base()))
+///     println(Outer().go())
+///     println(useI("s"))
+///     println(plain())
+///     println(local())
+/// }
+/// ```
+test "fit lines don't read a written result type again, whose name can mean another class where the function stands" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let named = "interface Shown\ninterface Named\nclass Word : Named\nfun interface ShownSam { fun run(): Shown }\nfun only(s: ShownSam) = \"only\"\nfun two(f: () -> Named) = \"named\"\nfun two(s: ShownSam) = \"sam\"\nclass Host {\n    class Word : Shown\n    fun go() = only(fun(): Word = Word())\n    fun go2() = two(fun(): Word = Word())\n}\n"
+            let parameters = "open class Base\nclass T : Base()\n@JvmName(\"takeTClass\") fun takeT(f: () -> T) = \"classT\"\nfun takeT(f: () -> Base) = \"Base\"\nfun <T : Base> useT(x: T) = takeT(fun(): T = x)\nclass Unrel\nfun takeU(f: () -> Base) = \"Base\"\nfun <Unrel : Base> useU(x: Unrel) = takeU(fun(): Unrel = x)\n"
+            let nested = "class Inner\nclass Outer {\n    class Inner\n    fun takeIn(f: () -> Outer.Inner) = \"nested\"\n    fun go() = takeIn(fun(): Inner = Inner())\n}\n"
+            let built_in = "fun takeI(f: () -> Int) = \"int\"\n@JvmName(\"takeIAny\") fun takeI(f: () -> Any) = \"any\"\nfun <Int : Any> useI(x: Int) = takeI(fun(): Int = x)\nfun plain() = takeI(fun(): Int = 1)\nfun local(): String {\n    class Word : Shown\n    return only(fun(): Word = Word())\n}\n"
+            let arguments = "fun takeL(f: () -> List<Named>) = \"named\"\n@JvmName(\"takeLShown\") fun takeL(f: () -> List<Shown>) = \"shown\"\nclass Gen { class Word : Shown; fun go() = takeL(fun(): List<Word> = listOf(Word())) }\nfun takeN(f: () -> Named?) = \"named\"\nfun nul() = takeN(fun(): Word? = null)\n"
+            let main = "fun main() {\n    println(Gen().go())\n    println(nul())\n    println(Host().go())\n    println(Host().go2())\n    println(useT(Base()))\n    println(useU(Base()))\n    println(Outer().go())\n    println(useI(\"s\"))\n    println(plain())\n    println(local())\n}\n"
+            let path = stats_temp_file("resolve-fit-result-names")
+            defer { let _ = try disk.remove(path.view()) }
+            let (errors, lines) = fit_lines_with_library("$named$parameters$nested$built_in$arguments$main", path)?
+            assert errors.len() == 0
+            // `Word` is the nested class, which is a `Shown`. When the file is checked the name is the top-level one, which isn't.
+            assert fit_at(lines, 10, 16) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 11, 17) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            // A type parameter beside a class of its name, which is a `Base` or not.
+            assert fit_at(lines, 17, 29) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 20, 37) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            // A nested class, a local one and one that is a type argument.
+            assert fit_at(lines, 25, 16) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 33, 12) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 37, 44) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            // A type parameter with the name of a built-in type, which has no record, as the built-in type has none.
+            assert fit_at(lines, 29, 32) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            // The built-in type itself, and the top-level class that the name means everywhere: the kind is unknown as a whole.
+            assert fit_at(lines, 30, 15) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 39, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles these three programs. The first prints `json`, the second `node` twice, and the third `host`, `shown` and
+/// `hostL`, each on its own line:
+///
+/// ```kotlin
+/// sealed class Json {
+///     class String(val v: kotlin.String) : Json()
+///     fun a() = use(fun(): String = String("x"))
+/// }
+/// fun use(make: () -> Json) = "json"
+/// fun main() { println(Json.String("").a()) }
+/// ```
+///
+/// ```kotlin
+/// open class Tree<K> { inner class Node(val k: K); fun find(f: () -> Tree<K>.Node) = "node"; fun find(f: () -> Any, n: Int = 0) = "any" }
+/// class IntTree : Tree<Int>() { fun go() = find(fun(): Node = Node(1)) }
+/// class StrTree : Tree<String>() { fun go() = find(fun(): Node = Node("")) }
+/// fun main() { println(IntTree().go()); println(StrTree().go()) }
+/// ```
+///
+/// ```kotlin
+/// class Host {
+///     class String
+///     fun take(f: () -> Host.String) = "host"
+///     @JvmName("takeKt") fun take(f: () -> kotlin.String) = "kotlin"
+///     fun go() = take(fun(): String = String())
+/// }
+/// interface Shown
+/// fun takeS(f: () -> Shown) = "shown"
+/// @JvmName("takeSKt") fun takeS(f: () -> kotlin.String) = "kt"
+/// fun localBuiltin(): kotlin.String {
+///     class String : Shown
+///     return takeS(fun(): String = String())
+/// }
+/// class Host3 {
+///     class Int
+///     fun takeL(f: () -> List<Host3.Int>) = "hostL"
+///     @JvmName("takeKtL") fun takeL(f: () -> List<kotlin.Int>) = "ktL"
+///     fun go() = takeL(fun(): List<Int> = listOf(Int()))
+/// }
+/// fun main() { println(Host().go()); println(localBuiltin()); println(Host3().go()) }
+/// ```
+test "fit lines leave a call unknown whose argument is an anonymous function with a written result type" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-typed-function")
+            defer { let _ = try disk.remove(path.view()) }
+            // A nested class with the name of a built-in type.
+            let nested = "sealed class Json {\n    class String(val v: kotlin.String) : Json()\n    fun a() = use(fun(): String = String(\"x\"))\n}\nfun use(make: () -> Json) = \"json\"\nfun main() { println(Json.String(\"\").a()) }\n"
+            let (errors, lines) = fit_lines_with_library(nested, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 3, 15) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            // A class in a class with type parameters, which each subclass has for other type arguments.
+            let inner = "open class Tree<K> { inner class Node(val k: K); fun find(f: () -> Tree<K>.Node) = \"node\"; fun find(f: () -> Any, n: Int = 0) = \"any\" }\nclass IntTree : Tree<Int>() { fun go() = find(fun(): Node = Node(1)) }\nclass StrTree : Tree<String>() { fun go() = find(fun(): Node = Node(\"\")) }\nfun main() { println(IntTree().go()); println(StrTree().go()) }\n"
+            let (inner_errors, inner_lines) = fit_lines_with_library(inner, path)?
+            assert inner_errors.len() == 0
+            assert fit_at(inner_lines, 2, 42) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(inner_lines, 3, 45) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            // A nested and a local class with the name of a built-in type beside a function that takes the built-in one, and one as a type argument.
+            let host = "class Host {\n    class String\n    fun take(f: () -> Host.String) = \"host\"\n    @JvmName(\"takeKt\") fun take(f: () -> kotlin.String) = \"kotlin\"\n    fun go() = take(fun(): String = String())\n}\ninterface Shown\nfun takeS(f: () -> Shown) = \"shown\"\n@JvmName(\"takeSKt\") fun takeS(f: () -> kotlin.String) = \"kt\"\n"
+            let local = "fun localBuiltin(): kotlin.String {\n    class String : Shown\n    return takeS(fun(): String = String())\n}\nclass Host3 {\n    class Int\n    fun takeL(f: () -> List<Host3.Int>) = \"hostL\"\n    @JvmName(\"takeKtL\") fun takeL(f: () -> List<kotlin.Int>) = \"ktL\"\n    fun go() = takeL(fun(): List<Int> = listOf(Int()))\n}\nfun main() { println(Host().go()); println(localBuiltin()); println(Host3().go()) }\n"
+            let (host_errors, host_lines) = fit_lines_with_library("$host$local", path)?
+            assert host_errors.len() == 0
+            assert fit_at(host_lines, 5, 16) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(host_lines, 12, 12) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(host_lines, 18, 16) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `word`, `word`, `n`, `v`, `word`, `word`, `word`, `word`, `l`, `r`, `sam`, `g`,
+/// `word` and `word`, each on its own line:
+///
+/// ```kotlin
+/// class Word
+/// fun take(f: () -> Word) = "word"
+/// fun take(f: () -> Any, n: Int = 0) = "any"
+/// fun takeV(vararg f: () -> Word) = "v"
+/// fun takeN(n: Int = 0, f: () -> Word) = "n"
+/// fun interface Maker { fun make(): Word }
+/// fun takeSam(m: Maker) = "sam"
+/// fun <T> takeG(f: () -> T) = "g"
+/// fun takeR(f: Word.() -> Word) = "r"
+/// fun takeL(f: () -> () -> Word) = "l"
+/// fun main() {
+///     val c = true
+///     val n: (() -> Word)? = null
+///     println(take((fun(): Word = Word())))
+///     println(take(l@ fun(): Word { return@l Word() }))
+///     println(takeN(f = fun(): Word = Word()))
+///     println(takeV(fun(): Word = Word(), fun(): Word = Word()))
+///     println(take(if (c) fun(): Word = Word() else fun(): Word = Word()))
+///     println(take(when { c -> fun(): Word = Word(); else -> fun(): Word = Word() }))
+///     println(take(n ?: fun(): Word = Word()))
+///     println(take(try { fun(): Word = Word() } catch (e: Exception) { fun(): Word = Word() }))
+///     println(takeL { fun(): Word = Word() })
+///     println(takeR(fun Word.(): Word = this))
+///     println(takeSam(fun(): Word = Word()))
+///     println(takeG(fun(): Word = Word()))
+///     println(take(fun() = Word()))
+///     println(take { Word() })
+/// }
+/// ```
+test "fit lines find an anonymous function with a written result type wherever it is the value of an argument" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-typed-function-places")
+            defer { let _ = try disk.remove(path.view()) }
+            let declared = "class Word\nfun take(f: () -> Word) = \"word\"\nfun take(f: () -> Any, n: Int = 0) = \"any\"\nfun takeV(vararg f: () -> Word) = \"v\"\nfun takeN(n: Int = 0, f: () -> Word) = \"n\"\nfun interface Maker { fun make(): Word }\nfun takeSam(m: Maker) = \"sam\"\nfun <T> takeG(f: () -> T) = \"g\"\nfun takeR(f: Word.() -> Word) = \"r\"\nfun takeL(f: () -> () -> Word) = \"l\"\n"
+            let written = "fun main() {\n    val c = true\n    val n: (() -> Word)? = null\n    println(take((fun(): Word = Word())))\n    println(take(l@ fun(): Word { return@l Word() }))\n    println(takeN(f = fun(): Word = Word()))\n    println(takeV(fun(): Word = Word(), fun(): Word = Word()))\n"
+            let branches = "    println(take(if (c) fun(): Word = Word() else fun(): Word = Word()))\n    println(take(when { c -> fun(): Word = Word(); else -> fun(): Word = Word() }))\n    println(take(n ?: fun(): Word = Word()))\n    println(take(try { fun(): Word = Word() } catch (e: Exception) { fun(): Word = Word() }))\n    println(takeL { fun(): Word = Word() })\n"
+            let expected = "    println(takeR(fun Word.(): Word = this))\n    println(takeSam(fun(): Word = Word()))\n    println(takeG(fun(): Word = Word()))\n    println(take(fun() = Word()))\n    println(take { Word() })\n}\n"
+            let (errors, lines) = fit_lines_with_library("$declared$written$branches$expected", path)?
+            assert errors.len() == 0
+            // In parentheses, with a label, as a named argument and as an element of a `vararg`.
+            assert fit_at(lines, 14, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 15, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 16, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 17, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            // What a branch of an `if`, a `when` or a `try` ends with, a side of `?:`, and what a lambda ends with.
+            assert fit_at(lines, 18, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 19, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 20, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 21, 13) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tlambda-type"
+            assert fit_at(lines, 22, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            // With a receiver, for a functional interface and for a type parameter.
+            assert fit_at(lines, 23, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 24, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            assert fit_at(lines, 25, 13) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tlambda-type"
+            // Without a written result type, and a lambda: they are judged.
+            assert fit_at(lines, 26, 13) == "yes\tMainKt#take(kotlin/jvm/functions/Function0<Word>) @2:5 ;; MainKt#take(kotlin/jvm/functions/Function0<Any>,Int) @3:5\t2\told\t0\t0\t-\t0\t0\t-"
+            assert fit_at(lines, 27, 13) == "yes\tMainKt#take(kotlin/jvm/functions/Function0<Word>) @2:5\t2\told\t0\t0\t-\t0\t1\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles these two programs, each with its Java class, and each prints `put:null`:
+///
+/// ```kotlin
+/// open class KA<T> { fun put(x: T) = "put:$x" }
+/// fun castToJava(a: KA<String>) = if (a is JStrBox) a.put(null) else "-"
+/// fun main() { println(castToJava(JStrBox())) }
+/// ```
+///
+/// ```java
+/// public class JStrBox extends KA<String> {}
+/// ```
+///
+/// ```kotlin
+/// open class KA2<T> { fun put(x: T) = "put:$x"; fun put(x: Any?, y: Int = 0) = "any:$x" }
+/// class KStrBox2 : KA2<String>()
+/// fun testKa(): String { val a = JFactory2.makeKa(); return if (a is KStrBox2) a.put(null) else "-" }
+/// fun main() { println(testKa()) }
+/// ```
+///
+/// ```java
+/// public class JFactory2 { public static KA2<String> makeKa() { return new KStrBox2(); } }
+/// ```
+test "fit lines leave a member of a class with type parameters unknown across a smart cast to or from a type of Java" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-cast-java")
+            defer { let _ = try disk.remove(path.view()) }
+            // The class of Java has the `put` with a `String!`, which takes the null.
+            let to_java = "open class KA<T> { fun put(x: T) = \"put:$$x\" }\nfun castToJava(a: KA<String>) = if (a is JStrBox) a.put(null) else \"-\"\nfun main() { println(castToJava(JStrBox())) }\n"
+            let (errors, lines) = fit_lines_with_options(to_java, [("JStrBox.java", "public class JStrBox extends KA<String> {}\n")], 0, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 2, 53) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+            // The value of Java is a `KA2<String!>!`, which isn't null for the cast: the `put` of that type takes the null too.
+            let from_java = "open class KA2<T> { fun put(x: T) = \"put:$$x\"; fun put(x: Any?, y: Int = 0) = \"any:$$x\" }\nclass KStrBox2 : KA2<String>()\nfun testKa(): String { val a = JFactory2.makeKa(); return if (a is KStrBox2) a.put(null) else \"-\" }\nfun main() { println(testKa()) }\n"
+            let factory = "public class JFactory2 { public static KA2<String> makeKa() { return new KStrBox2(); } }\n"
+            let (factory_errors, factory_lines) = fit_lines_with_options(from_java, [("JFactory2.java", factory)], 0, path)?
+            assert factory_errors.len() == 0
+            assert fit_at(factory_lines, 3, 80) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `mid`. The scope of `Mid` lists its override in place of the first `Gen.put`. The other takes two arguments.
+///
+/// ```kotlin
+/// open class Gen<T> { open fun put(x: T) = "gen"; fun put(x: T, y: Int) = "two" }
+/// class Mid : Gen<String>() { override fun put(x: String) = "mid" }
+/// fun use(g: Gen<String>) = if (g is Mid) g.put("s") else "-"
+/// fun main() { println(use(Mid())) }
+/// ```
+test "fit lines leave both the overridden member and the one of wrong arity unknown across a smart cast" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-cast-override")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "open class Gen<T> { open fun put(x: T) = \"gen\"; fun put(x: T, y: Int) = \"two\" }\nclass Mid : Gen<String>() { override fun put(x: String) = \"mid\" }\nfun use(g: Gen<String>) = if (g is Mid) g.put(\"s\") else \"-\"\nfun main() { println(use(Mid())) }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 3, 43) == "yes\tMid#put(String) @2:42\t3\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `g`. Both scopes list `G.put`, but from `Last` it takes 51 steps to reach `G`, one past the limit of `as_super`.
+///
+/// ```kotlin
+/// open class G<T> { fun put(x: Int) = "g" }
+/// open class A1 : G<Int>(); open class A2 : A1(); open class A3 : A2(); open class A4 : A3(); open class A5 : A4()
+/// open class A6 : A5(); open class A7 : A6(); open class A8 : A7(); open class A9 : A8(); open class A10 : A9()
+/// open class A11 : A10(); open class A12 : A11(); open class A13 : A12(); open class A14 : A13(); open class A15 : A14()
+/// open class A16 : A15(); open class A17 : A16(); open class A18 : A17(); open class A19 : A18(); open class A20 : A19()
+/// open class A21 : A20(); open class A22 : A21(); open class A23 : A22(); open class A24 : A23(); open class A25 : A24()
+/// open class A26 : A25(); open class A27 : A26(); open class A28 : A27(); open class A29 : A28(); open class A30 : A29()
+/// open class A31 : A30(); open class A32 : A31(); open class A33 : A32(); open class A34 : A33(); open class A35 : A34()
+/// open class A36 : A35(); open class A37 : A36(); open class A38 : A37(); open class A39 : A38(); open class A40 : A39()
+/// open class A41 : A40(); open class A42 : A41(); open class A43 : A42(); open class A44 : A43(); open class A45 : A44()
+/// open class A46 : A45(); open class A47 : A46(); open class A48 : A47(); open class A49 : A48(); open class A50 : A49()
+/// class Last : A50()
+/// fun use(g: A50) = if (g is Last) g.put(1) else "-"
+/// fun main() { println(use(Last())) }
+/// ```
+test "fit lines leave a member listed on both sides of a smart cast unknown beyond the supertype search limit" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-cast-deep")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "open class G<T> { fun put(x: Int) = \"g\" }\nopen class A1 : G<Int>()"
+            for i in 2..=50 {
+                source.push(if i % 5 == 1 { "\n" } else { "; " })
+                source.push("open class A$i : A${i - 1}()")
+            }
+            source.push("\nclass Last : A50()\nfun use(g: A50) = if (g is Last) g.put(1) else \"-\"\nfun main() { println(use(Last())) }\n")
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 13, 36) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tcast-scope"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program with a warning for the `?.` of line 13, and it prints `A.put` seven times, `I.get`, `ext` and
+/// `show`, each on its own line:
+///
+/// ```kotlin
+/// open class A<T> {
+///     fun put(x: T) = "A.put"
+///     fun put(x: Any?, n: Int = 0) = "A.any"
+///     val show: (T) -> String = { "show" }
+///     fun viaThis() = if (this is StrA) put("s") else "-"
+/// }
+/// class StrA : A<String>()
+/// interface I<T> { fun get(x: T) = "I.get"; fun get(x: Any?, n: Int = 0) = "I.any" }
+/// open class B<T> : I<T>
+/// class StrB : B<String>()
+/// fun <T> A<T>.ext(x: T) = "ext"
+/// fun viaWith(a: A<String>) = with(a) { if (this is StrA) put("s") else "-" }
+/// fun safe(a: A<String>?) = if (a is StrA) a?.put("s") else "-"
+/// fun viaWhen(a: A<String>) = when (a) { is StrA -> a.put("s"); else -> "-" }
+/// fun viaAs(a: A<String>): String { a as StrA; return a.put("s") }
+/// fun notNull(a: A<String>?) = if (a != null) a.put("s") else "-"
+/// fun two(a: Any) = if (a is A<*> && a is StrA) a.put("s") else "-"
+/// fun viaInterface(b: I<String>) = if (b is StrB) b.get("s") else "-"
+/// fun extension(a: A<String>) = if (a is StrA) a.ext("s") else "-"
+/// fun property(a: A<String>) = if (a is StrA) a.show("s") else "-"
+/// fun main() {
+///     println(StrA().viaThis()); println(viaWith(StrA())); println(safe(StrA())); println(viaWhen(StrA())); println(viaAs(StrA()))
+///     println(notNull(StrA())); println(two(StrA())); println(viaInterface(StrB())); println(extension(StrA())); println(property(StrA()))
+/// }
+/// ```
+test "fit lines find a member of a class with type parameters on both types of a smart cast, however the receiver is cast" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-cast-places")
+            defer { let _ = try disk.remove(path.view()) }
+            let classes = "open class A<T> {\n    fun put(x: T) = \"A.put\"\n    fun put(x: Any?, n: Int = 0) = \"A.any\"\n    val show: (T) -> String = { \"show\" }\n    fun viaThis() = if (this is StrA) put(\"s\") else \"-\"\n}\nclass StrA : A<String>()\ninterface I<T> { fun get(x: T) = \"I.get\"; fun get(x: Any?, n: Int = 0) = \"I.any\" }\nopen class B<T> : I<T>\nclass StrB : B<String>()\nfun <T> A<T>.ext(x: T) = \"ext\"\n"
+            let casts = "fun viaWith(a: A<String>) = with(a) { if (this is StrA) put(\"s\") else \"-\" }\nfun safe(a: A<String>?) = if (a is StrA) a?.put(\"s\") else \"-\"\nfun viaWhen(a: A<String>) = when (a) { is StrA -> a.put(\"s\"); else -> \"-\" }\nfun viaAs(a: A<String>): String { a as StrA; return a.put(\"s\") }\nfun notNull(a: A<String>?) = if (a != null) a.put(\"s\") else \"-\"\n"
+            let others = "fun two(a: Any) = if (a is A<*> && a is StrA) a.put(\"s\") else \"-\"\nfun viaInterface(b: I<String>) = if (b is StrB) b.get(\"s\") else \"-\"\nfun extension(a: A<String>) = if (a is StrA) a.ext(\"s\") else \"-\"\nfun property(a: A<String>) = if (a is StrA) a.show(\"s\") else \"-\"\n"
+            let main = "fun main() {\n    println(StrA().viaThis()); println(viaWith(StrA())); println(safe(StrA())); println(viaWhen(StrA())); println(viaAs(StrA()))\n    println(notNull(StrA())); println(two(StrA())); println(viaInterface(StrB())); println(extension(StrA())); println(property(StrA()))\n}\n"
+            let (errors, lines) = fit_lines_with_library("$classes$casts$others$main", path)?
+            assert errors.len() == 0
+            // The `this` of the class and the receiver of `with`, which aren't written before the name.
+            assert fit_at(lines, 5, 39) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            assert fit_at(lines, 12, 57) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            // After `?.`, in a `when`, after `as`, and where only the null is gone.
+            assert fit_at(lines, 13, 45) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            assert fit_at(lines, 14, 53) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            assert fit_at(lines, 15, 55) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            assert fit_at(lines, 16, 47) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            // A class that is above both types by way of an interface.
+            assert fit_at(lines, 18, 51) == "unknown\t\t2\tunknown\t0\t0\t-\t2\t0\tcast-scope"
+            // The type before the two casts is an Any, which the class isn't above: only the type after has the member.
+            assert fit_at(lines, 17, 49) == "yes\tA#put(T) @2:9 ;; A#put(Any?,Int) @3:9\t2\told\t0\t0\t-\t0\t0\t-"
+            // An extension is no member of the receiver.
+            assert fit_at(lines, 19, 48) == "yes\tMainKt#ext<T>(A<T>;T) @11:14\t1\told\t0\t0\t-\t0\t0\t-"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles these three programs. The first and the second print `any`, and the third `fallback` and `b3-fallback`, each on
+/// its own line:
+///
+/// ```kotlin
+/// open class Bag<T> {
+///     fun <U : T> make(n: Int, o: Bag<String>): String = if (n > 0) o.make<U>(n - 1, o) else "typed"
+///     fun <V> make(n: Number, o: Any) = "any"
+/// }
+/// fun main() { println(Bag<Int>().make<Int>(1, Bag())) }
+/// ```
+///
+/// ```kotlin
+/// open class Bag<T> {
+///     fun <U : T> add(x: U, to: Bag<String>?): String {
+///         fun <W : U> again(w: W) = to!!.add(w, null)
+///         return if (to != null) again(x) else "typed"
+///     }
+///     fun add(x: Any?, to: Any?) = "any"
+/// }
+/// fun main() { println(Bag<Int>().add(1, Bag())) }
+/// ```
+///
+/// ```kotlin
+/// open class Base1<T> {
+///     fun <U : T> g(y: String): String = if (y == "") Base1<String>().g<U>("done") else "base"
+///     fun <U : Any?> g(y: String, z: Int = 0): String = "fallback"
+/// }
+/// open class Base3<T> {
+///     fun <U : T> g(x: U): String = if (x == 1) Base3<U>().g("s") else "b3:$x"
+///     fun <V : Any?> g(x: V, z: Int = 0): String = "b3-fallback"
+/// }
+/// fun main() { println(Base1<Int>().g<Int>("")); println(Base3<Int>().g(1)) }
+/// ```
+test "fit lines leave a member whose type parameter is bounded by its class's unknown for a call in its own declaration" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-own-declaration")
+            defer { let _ = try disk.remove(path.view()) }
+            // The `U` is written for the `make` of a `Bag<String>`, where it has to be a String. In `make` it is only a `T`.
+            let written = "open class Bag<T> {\n    fun <U : T> make(n: Int, o: Bag<String>): String = if (n > 0) o.make<U>(n - 1, o) else \"typed\"\n    fun <V> make(n: Number, o: Any) = \"any\"\n}\nfun main() { println(Bag<Int>().make<Int>(1, Bag())) }\n"
+            let (errors, lines) = fit_lines_with_library(written, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 2, 69) == "yes\tBag#make<V>(java/lang/Number,Any) @3:13\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // The bounded member is unknown outside the declaration too. Its overload still fits.
+            assert fit_at(lines, 5, 33) == "unknown\tBag#make<V>(java/lang/Number,Any) @3:13\t2\tunknown\t0\t0\tapprox\t1\t0\tmember-bounds"
+            // A type parameter of a local function that is bounded by the `U`.
+            let local = "open class Bag<T> {\n    fun <U : T> add(x: U, to: Bag<String>?): String {\n        fun <W : U> again(w: W) = to!!.add(w, null)\n        return if (to != null) again(x) else \"typed\"\n    }\n    fun add(x: Any?, to: Any?) = \"any\"\n}\nfun main() { println(Bag<Int>().add(1, Bag())) }\n"
+            let (local_errors, local_lines) = fit_lines_with_library(local, path)?
+            assert local_errors.len() == 0
+            assert fit_at(local_lines, 3, 40) == "yes\tBag#add(Any?,Any?) @6:9\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // The `U` written for another receiver, and as the type argument of the receiver.
+            let receivers = "open class Base1<T> {\n    fun <U : T> g(y: String): String = if (y == \"\") Base1<String>().g<U>(\"done\") else \"base\"\n    fun <U : Any?> g(y: String, z: Int = 0): String = \"fallback\"\n}\nopen class Base3<T> {\n    fun <U : T> g(x: U): String = if (x == 1) Base3<U>().g(\"s\") else \"b3:$$x\"\n    fun <V : Any?> g(x: V, z: Int = 0): String = \"b3-fallback\"\n}\nfun main() { println(Base1<Int>().g<Int>(\"\")); println(Base3<Int>().g(1)) }\n"
+            let (receiver_errors, receiver_lines) = fit_lines_with_library(receivers, path)?
+            assert receiver_errors.len() == 0
+            assert fit_at(receiver_lines, 2, 69) == "yes\tBase1#g<U>(String,Int) @3:20\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(receiver_lines, 6, 58) == "yes\tBase3#g<V>(V,Int) @7:20\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(receiver_lines, 9, 35) == "unknown\tBase1#g<U>(String,Int) @3:20\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(receiver_lines, 9, 69) == "unknown\tBase3#g<V>(V,Int) @7:20\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `gggggg`, `hh`, `two`, `gggggg` and `g`, each on its own line:
+///
+/// ```kotlin
+/// open class Base<T> {
+///     open fun <U : T> g(x: U, n: Int = 0, d: String = if (n > 0) "d" else g(x, 1)): String {
+///         if (n > 0) return "g"
+///         fun local() = g(x, 1)
+///         val lam = { g(x, 1) }
+///         class Loc { fun m() = g(x, 1) }
+///         val obj = object { fun m() = g(x, 1) }
+///         return local() + lam() + Loc().m() + obj.m() + this.g(x, 1) + g<U>(x, 1)
+///     }
+///     fun <U : T> h(x: U, o: Base<T>, s: Sub?, n: Int = 0): String = if (n > 0) "h" else o.h(x, o, null, 1) + (s?.h(1, Sub(), null, 1) ?: "")
+///     fun <U : T, V : U> two(x: V, n: Int = 0): String = if (n > 0) "two" else two(x, 1)
+/// }
+/// class Sub : Base<Number>() {
+///     fun viaSub() = g(1)
+/// }
+/// open class Mid<T> : Base<T>() {
+///     override fun <U : T> g(x: U, n: Int, d: String): String = if (n > 0) "mid" else super.g(x, 1, "s")
+/// }
+/// fun main() {
+///     println(Base<Int>().g(1)); println(Base<Int>().h(1, Base(), Sub())); println(Base<Int>().two(1))
+///     println(Sub().viaSub()); println(Mid<Int>().g(1))
+/// }
+/// ```
+test "fit lines leave a bounded member unknown inside and outside its declaration" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-own-declaration-places")
+            defer { let _ = try disk.remove(path.view()) }
+            let own = "open class Base<T> {\n    open fun <U : T> g(x: U, n: Int = 0, d: String = if (n > 0) \"d\" else g(x, 1)): String {\n        if (n > 0) return \"g\"\n        fun local() = g(x, 1)\n        val lam = { g(x, 1) }\n        class Loc { fun m() = g(x, 1) }\n        val obj = object { fun m() = g(x, 1) }\n        return local() + lam() + Loc().m() + obj.m() + this.g(x, 1) + g<U>(x, 1)\n    }\n"
+            let others = "    fun <U : T> h(x: U, o: Base<T>, s: Sub?, n: Int = 0): String = if (n > 0) \"h\" else o.h(x, o, null, 1) + (s?.h(1, Sub(), null, 1) ?: \"\")\n    fun <U : T, V : U> two(x: V, n: Int = 0): String = if (n > 0) \"two\" else two(x, 1)\n}\nclass Sub : Base<Number>() {\n    fun viaSub() = g(1)\n}\n"
+            let outside = "open class Mid<T> : Base<T>() {\n    override fun <U : T> g(x: U, n: Int, d: String): String = if (n > 0) \"mid\" else super.g(x, 1, \"s\")\n}\nfun main() {\n    println(Base<Int>().g(1)); println(Base<Int>().h(1, Base(), Sub())); println(Base<Int>().two(1))\n    println(Sub().viaSub()); println(Mid<Int>().g(1))\n}\n"
+            let (errors, lines) = fit_lines_with_library("$own$others$outside", path)?
+            assert errors.len() == 0
+            // In a default value, a local function, a lambda, a local class and an object expression.
+            assert fit_at(lines, 2, 74) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 4, 23) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 5, 21) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 6, 31) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 7, 38) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // On `this`, with the `U` written, on another instance and on one of a subclass, which inherits the member.
+            assert fit_at(lines, 8, 61) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 8, 71) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 10, 90) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 10, 113) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // A second type parameter that is bounded by the first.
+            assert fit_at(lines, 11, 78) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            // Outside the declaration: in a subclass, which inherits the member, and in `main`.
+            assert fit_at(lines, 14, 20) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 20, 25) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 20, 94) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `one`.
+///
+/// ```kotlin
+/// class B<T> {
+///     fun <U : T> go(x: U, y: Int) = "two"
+///     fun go(x: Int) = "one"
+/// }
+/// fun main() { println(B<Int>().go(1)) }
+/// ```
+test "fit lines leave a bounded candidate unknown even when the arguments do not map" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-bounded-arity")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "class B<T> {\n    fun <U : T> go(x: U, y: Int) = \"two\"\n    fun go(x: Int) = \"one\"\n}\nfun main() { println(B<Int>().go(1)) }\n"
+            let (errors, lines) = fit_lines_of(source, path)
+            assert errors.len() == 0
+            assert fit_at(lines, 5, 31) == "yes\tB#go(Int) @3:9\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 prints `5` three times for the first program and `anyanyanyg` for the second.
+///
+/// ```kotlin
+/// class B<T> {
+///     private fun <U : T> g(x: U) = object { val v = x }
+///     private fun <U : T> h(x: U) = object { val v = x }
+///     fun a(): Any { val o = B<Int>().g(5); return B<Int>().g(o.v).v }
+///     fun b(): Any { val o = B<Int>().g(5); val i: Int = o.v; return B<Int>().g(i).v }
+///     fun c(): Any { val o = B<Int>().g(5); return B<Int>().h(o.v).v }
+/// }
+/// fun main() { println(B<Any>().a()); println(B<Any>().b()); println(B<Any>().c()) }
+/// ```
+///
+/// ```kotlin
+/// open class B<T> {
+///     private fun <U : T> g(x: U) = object { val v = x; fun w(): U = x; override fun toString() = "g" }
+///     private fun g(x: Any?, n: Int = 0) = "any"
+///     fun use(x: T): String { val o = g(x); return "" + B<String>().g(o.v) + B<String>().g(o.w()) + B<String>().g(x) + g(o.v) }
+/// }
+/// fun main() { println(B<Int>().use(1)) }
+/// ```
+test "fit lines leave a bounded member unknown when its type parameter reaches another call through an anonymous object" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-object-bounds")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "class B<T> {\n    private fun <U : T> g(x: U) = object { val v = x }\n    private fun <U : T> h(x: U) = object { val v = x }\n    fun a(): Any { val o = B<Int>().g(5); return B<Int>().g(o.v).v }\n    fun b(): Any { val o = B<Int>().g(5); val i: Int = o.v; return B<Int>().g(i).v }\n    fun c(): Any { val o = B<Int>().g(5); return B<Int>().h(o.v).v }\n}\nfun main() { println(B<Any>().a()); println(B<Any>().b()); println(B<Any>().c()) }\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 4, 59) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 5, 77) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 6, 59) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            let overload = "open class B<T> {\n    private fun <U : T> g(x: U) = object { val v = x; fun w(): U = x; override fun toString() = \"g\" }\n    private fun g(x: Any?, n: Int = 0) = \"any\"\n    fun use(x: T): String { val o = g(x); return \"\" + B<String>().g(o.v) + B<String>().g(o.w()) + B<String>().g(x) + g(o.v) }\n}\nfun main() { println(B<Int>().use(1)) }\n"
+            let (other_errors, other) = fit_lines_with_library(overload, path)?
+            assert other_errors.len() == 0
+            assert fit_at(other, 4, 67) == "yes\tB#g(Any?,Int) @3:17\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(other, 4, 88) == "yes\tB#g(Any?,Int) @3:17\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(other, 4, 111) == "yes\tB#g(Any?,Int) @3:17\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(other, 4, 118) == "unknown\tB#g(Any?,Int) @3:17\t2\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles this program, and it prints `same` twice:
+///
+/// ```kotlin
+/// interface G<T> { fun <U : T> same(x: U, d: DG<T>? = null): String = d?.same(x) ?: "same" }
+/// class Impl<T> : G<T>
+/// class DG<A>(g: G<A>) : G<A> by g
+/// fun main() {
+///     val d = DG(Impl<Any>())
+///     println(d.same("s"))
+///     println(Impl<Any>().same("s", d))
+/// }
+/// ```
+test "fit lines leave both the delegated bounded member and the original unknown" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-made-bounded-member")
+            defer { let _ = try disk.remove(path.view()) }
+            let source = "interface G<T> { fun <U : T> same(x: U, d: DG<T>? = null): String = d?.same(x) ?: \"same\" }\nclass Impl<T> : G<T>\nclass DG<A>(g: G<A>) : G<A> by g\nfun main() {\n    val d = DG(Impl<Any>())\n    println(d.same(\"s\"))\n    println(Impl<Any>().same(\"s\", d))\n}\n"
+            let (errors, lines) = fit_lines_with_library(source, path)?
+            assert errors.len() == 0
+            // The `same` of a `DG` is made for the delegation.
+            assert fit_at(lines, 1, 72) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 6, 15) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+            assert fit_at(lines, 7, 25) == "unknown\t\t1\tunknown\t0\t0\t-\t1\t0\tmember-bounds"
+        }
+    }
+}
+
+/// kotlinc 2.5.0 compiles these two programs. The first prints `true`, the second `I` twice:
+///
+/// ```kotlin
+/// import java.util.function.Function
+/// class L : java.util.ArrayList<Int>() {
+///     fun removeIf(f: Function<Int, Boolean>) = "kotlin"
+/// }
+/// fun main() {
+///     val l = L()
+///     l.add(1)
+///     l.add(2)
+///     println(l.removeIf { it > 1 })
+/// }
+/// ```
+///
+/// ```kotlin
+/// fun interface Base { fun f() }
+/// fun interface Sub : Base
+/// interface I { fun m(x: () -> Unit) = "I" }
+/// open class G<T> { fun m(x: T) = "G" }
+/// class GS : G<Sub>(), I
+/// fun k(a: I, r: () -> Unit) = if (a is GS) a.m(r) else "-"
+/// fun k2(a: I) = if (a is GS) a.m({}) else "-"
+/// fun main() {
+///     println(k(GS(), {}))
+///     println(k2(GS()))
+/// }
+/// ```
+test "fit lines tell a method of Java from a Kotlin function that converts a lambda, and a conversion by the type arguments of the receiver" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let path = stats_temp_file("resolve-fit-java-conversion")
+            defer { let _ = try disk.remove(path.view()) }
+            // Both take the lambda for an interface of Java. K2 puts a Kotlin function that does last, so the method of Java is chosen.
+            let java = "import java.util.function.Function\nclass L : java.util.ArrayList<Int>() {\n    fun removeIf(f: Function<Int, Boolean>) = \"kotlin\"\n}\nfun main() {\n    val l = L()\n    l.add(1)\n    l.add(2)\n    println(l.removeIf { it > 1 })\n}\n"
+            let (errors, lines) = fit_lines_with_library(java, path)?
+            assert errors.len() == 0
+            assert fit_at(lines, 9, 15) == "yes\tL#removeIf(java/util/function/Function<Int, Boolean>) @3:9 ;; java/util/ArrayList#removeIf(java/util/function/Predicate<in E>) @removeIf(Ljava/util/function/Predicate;)Z\t2\told\t0\t0\t-\t0\t0\t-"
+            // The `m(x: T)` of a `G<Sub>` takes a `Sub`, which the function value and the lambda are converted to: the `T` alone
+            // doesn't tell that. Only the type after the cast has it, and the `m` of `I` is of the type before.
+            let converted = "fun interface Base { fun f() }\nfun interface Sub : Base\ninterface I { fun m(x: () -> Unit) = \"I\" }\nopen class G<T> { fun m(x: T) = \"G\" }\nclass GS : G<Sub>(), I\nfun k(a: I, r: () -> Unit) = if (a is GS) a.m(r) else \"-\"\nfun k2(a: I) = if (a is GS) a.m({}) else \"-\"\nfun main() {\n    println(k(GS(), {}))\n    println(k2(GS()))\n}\n"
+            let (converted_errors, converted_lines) = fit_lines_with_library(converted, path)?
+            assert converted_errors.len() == 0
+            assert fit_at(converted_lines, 6, 45) == "yes\tG#m(T) @4:23 ;; I#m(kotlin/jvm/functions/Function0<Unit>) @3:19\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+            assert fit_at(converted_lines, 7, 31) == "yes\tG#m(T) @4:23 ;; I#m(kotlin/jvm/functions/Function0<Unit>) @3:19\t2\tunknown\t0\t0\t-\t0\t0\tconverted-lambda"
+        }
+    }
+}

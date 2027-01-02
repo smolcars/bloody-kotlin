@@ -1,0 +1,393 @@
+// Follows K2's ConeInferenceContext.kt, ConeTypeContext.kt, ConeTypeUtils.kt,
+// TypeUtils.kt, AbstractStrictEqualityTypeChecker.kt, InferenceUtils.kt and
+// VariableFixationFinder.kt (extractProjectionsForAllCapturedTypes).
+namespace inference
+
+pub fn ConstraintArena.lower_bound(a: ConstraintArena, t: TypeId) -> TypeId {
+    if a.type_facts(t).flexible is .Some(b) { b.lower } else { t }
+}
+
+pub fn ConstraintArena.upper_bound(a: ConstraintArena, t: TypeId) -> TypeId {
+    if a.type_facts(t).flexible is .Some(b) { b.upper } else { t }
+}
+
+pub fn ConstraintArena.marked_or_flexibly_nullable(a: ConstraintArena, t: TypeId) -> bool {
+    a.node(a.upper_bound(t)).nullable
+}
+
+/// Resolved declaration bounds, including the implicit bound when present.
+/// Register separately because a bound can mention its own parameter.
+pub fn ConstraintArena.set_parameter_bounds(mut a: ConstraintArena, p: TypeParameterId, move bounds: Vec<TypeId>) {
+    assert !a.cones.bounds.contains(p)
+    a.cones.bounds.insert(p, bounds)
+}
+
+pub fn ConstraintArena.can_be_null(a: ConstraintArena, t: TypeId, consider_variable_bounds: bool) -> bool fails { UnknownType } {
+    let seen: Set<TypeKey> = Set.new()
+    a.nullable_internal(t, consider_variable_bounds, mut seen)?
+}
+
+priv fn ConstraintArena.nullable_internal(
+    a: ConstraintArena, t: TypeId, consider: bool, mut seen: Set<TypeKey>,
+) -> bool fails { UnknownType } {
+    if !seen.insert(a.type_facts(t).key) { return false }
+    let node = a.node(t)
+    match node.kind {
+        .Flexible(b, _) => a.nullable_internal(b.upper, consider, mut seen)?
+        .DefinitelyNotNull(_) => false
+        .TypeParameter(p) => {
+            if node.nullable { return true }
+            let .Some(bounds) = a.cones.bounds.get_view(p) else { fail .MissingBounds(p) }
+            for bound in bounds {
+                if !a.nullable_internal(bound, consider, mut seen)? { return false }
+            }
+            true
+        }
+        .Stub(stub) => node.nullable || a.nullable_internal(a.default_type(stub.variable), consider, mut seen)?
+        .Intersection(parts, _) => {
+            for part in parts {
+                if !a.nullable_internal(part, consider, mut seen)? { return false }
+            }
+            true
+        }
+        .Captured(index) => {
+            if node.nullable { return true }
+            let .Some(supers) = a.capture(index).supertypes else { return false }
+            for bound in supers {
+                if !a.nullable_internal(bound, consider, mut seen)? { return false }
+            }
+            true
+        }
+        .Error(e) => e.nullable != .Some(false)
+        .ClassLike(_) | .IntegerLiteral(_) => node.nullable
+        .Variable(v) => {
+            if node.nullable { return true }
+            if !consider { return false }
+            let .Parameter(p) = a.variable_origin(v) else { return true }
+            let .Some(bounds) = a.cones.bounds.get_view(p) else { fail .MissingBounds(p) }
+            // allBoundsAreNullableOrUnresolved starts a fresh visit per bound.
+            for bound in bounds {
+                if !a.can_be_null(bound, true)? { return false }
+            }
+            true
+        }
+    }
+}
+
+pub fn ConstraintArena.arguments(a: ConstraintArena, t: TypeId) -> [ConeProjection] from { a } {
+    a.node(a.lower_bound(t)).arguments.view_of()
+}
+
+pub fn ConstraintArena.type_depth(a: ConstraintArena, t: TypeId) -> i32 { a.entry(t).depth }
+
+// RigidTypeMarker.typeDepth reads the bound's own argument list. Only
+// the KotlinTypeMarker overload unwraps a definitely non-null type.
+priv fn ConstraintArena.rigid_depth(a: ConstraintArena, t: TypeId) -> i32 {
+    if a.node(t).kind is .DefinitelyNotNull(_) { 1 } else { a.type_depth(t) }
+}
+
+fn ConstraintArena.node_depth(a: ConstraintArena, t: ConeType) -> i32 {
+    if t.kind is .Flexible(b, _) { return std.num.max(a.rigid_depth(b.lower), a.rigid_depth(b.upper)) }
+    if t.kind is .DefinitelyNotNull(original) { return a.type_depth(original) }
+    let depth: i32 = 0
+    for p in t.arguments {
+        let d = if p.typ() is .Some(child) { a.type_depth(child) } else { 1 }
+        depth = std.num.max(depth, d)
+    }
+    depth + 1
+}
+
+pub fn ConstraintArena.type_depth_for_approximation(a: ConstraintArena, t: TypeId) -> i32 {
+    if a.node(t).kind is .Captured(i) && a.capture(i).projection.typ() is .Some(projected) {
+        return a.type_depth(projected)
+    }
+    a.type_depth(t)
+}
+
+// FIR's inference containsInternal already visits every captured projection
+// reached by the second pass in InferenceUtils. Compose the ordered sets
+// bottom up. Do not follow lower types, supertypes or approximation bounds.
+fn ConstraintArena.extract_all_containing_type_variables(
+    a: ConstraintArena, t: ConeType, constructor: TypeConstructorId,
+) -> Vec<TypeConstructorId> {
+    let children: Vec<TypeId> = []
+    match t.kind {
+        .Variable(_) => return [constructor]
+        .Stub(stub) => {
+            if stub.in_subtyping || stub.for_fixation { return [] }
+            return [a.constructor_of(a.default_type(stub.variable))]
+        }
+        .Flexible(b, trivial) => {
+            children.push(b.lower)
+            if !trivial { children.push(b.upper) }
+        }
+        .DefinitelyNotNull(original) => children.push(original)
+        .Intersection(parts, _) => children = parts.clone()
+        .Captured(i) => {
+            if a.capture(i).projection.typ() is .Some(projected) { children.push(projected) }
+        }
+        _ => {
+            for p in t.arguments {
+                if p.typ() is .Some(child) { children.push(child) }
+            }
+        }
+    }
+    let result: Vec<TypeConstructorId> = []
+    let seen: Set<TypeConstructorId> = Set.new()
+    for child in children {
+        for v in a.type_facts(child).containing_type_variables {
+            if seen.insert(v) { result.push(v) }
+        }
+    }
+    result
+}
+
+/// ConeTypeUtils.contains visits equal types only once, and stops at captures.
+pub fn ConstraintArena.cone_contains(a: ConstraintArena, root: TypeId, predicate: (TypeId) -> bool) -> bool {
+    a.contains_internal(root, false, predicate)
+}
+
+/// ConeInferenceContext.contains visits captured projections too. For a pure
+/// predicate a repeat of the same occurrence cannot change the answer.
+pub fn ConstraintArena.inference_contains(a: ConstraintArena, root: TypeId, predicate: (TypeId) -> bool) -> bool {
+    a.contains_internal(root, true, predicate)
+}
+
+priv fn ConstraintArena.contains_internal(
+    a: ConstraintArena, root: TypeId, inference: bool, predicate: (TypeId) -> bool,
+) -> bool {
+    let stack: Vec<TypeId> = [root]
+    let seen: Set<u32> = Set.new()
+    while !stack.is_empty() {
+        let t = stack.pop() ?? root
+        if !seen.insert(if inference { t.index } else { a.type_facts(t).key.raw }) { continue }
+        if predicate(t) { return true }
+        let node = a.node(t)
+        match node.kind {
+            .Flexible(b, trivial) => {
+                if !trivial { stack.push(b.upper) }
+                stack.push(b.lower)
+            }
+            .DefinitelyNotNull(original) => stack.push(original)
+            .Intersection(parts, _) => {
+                for i in 0..parts.len() { stack.push(parts[parts.len() - i - 1]) }
+            }
+            .Captured(i) => {
+                if inference && a.capture(i).projection.typ() is .Some(child) { stack.push(child) }
+            }
+            _ => {
+                for i in 0..node.arguments.len() {
+                    if node.arguments[node.arguments.len() - i - 1].typ() is .Some(child) { stack.push(child) }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The strict comparison used only to collapse flexible bounds. It ignores
+/// attributes and compares projection variance, including conflicting INV.
+/// It does not implement AbstractTypeChecker.equalTypes.
+pub fn ConstraintArena.strict_equal_types(a: ConstraintArena, left: TypeId, right: TypeId) -> bool {
+    let pending: Vec<(TypeId, TypeId)> = [(left, right)]
+    let seen: Set<(TypeId, TypeId)> = Set.new()
+    while !pending.is_empty() {
+        let (x, y) = pending.pop() ?? (left, right)
+        if x == y || !seen.insert((x, y)) { continue }
+        if a.type_facts(x).flexible is .Some(l) {
+            let .Some(r) = a.type_facts(y).flexible else { return false }
+            pending.push((l.upper, r.upper))
+            pending.push((l.lower, r.lower))
+            continue
+        }
+        if a.type_facts(y).flexible.is_some() { return false }
+        let l = a.node(x)
+        let r = a.node(y)
+        if l.arguments.len() != r.arguments.len() || l.nullable != r.nullable ||
+            (l.kind is .DefinitelyNotNull(_)) != (r.kind is .DefinitelyNotNull(_)) ||
+            a.constructor_of(x) != a.constructor_of(y) { return false }
+        for i in 0..l.arguments.len() {
+            let p = l.arguments[i]
+            let q = r.arguments[i]
+            if p == q { continue }
+            let .Some(t) = p.typ() else { return false }
+            let .Some(u) = q.typ() else { return false }
+            if (p is .In(_)) != (q is .In(_)) || (p is .Out(_)) != (q is .Out(_)) { return false }
+            pending.push((t, u))
+        }
+    }
+    true
+}
+
+fn ConstraintArena.flexible_type(mut a: ConstraintArena, lower: TypeId, upper: TypeId, trivial: bool) -> TypeId {
+    assert a.type_facts(lower).flexible.is_none() && a.type_facts(upper).flexible.is_none()
+    let b = FlexibleBounds { lower, upper }
+    let attributes = a.node(lower).attributes.clone()
+    let nullable = a.node(lower).nullable && a.node(upper).nullable
+    a.store_cone(ConeType { kind: .Flexible(b, trivial), attributes, nullable })
+}
+
+pub fn ConstraintArena.flexible_or_simple(mut a: ConstraintArena, lower: TypeId, upper: TypeId) -> TypeId {
+    let l = a.lower_bound(lower)
+    let u = a.upper_bound(upper)
+    if a.strict_equal_types(l, u) { return l }
+    a.flexible_type(l, u, false)
+}
+
+pub fn ConstraintArena.raw_type(mut a: ConstraintArena, lower: TypeId, upper: TypeId) -> TypeId fails { UnknownType } {
+    // shortcut: a raw error lower would require a ClassLikeTypeImpl with
+    // an error lookup tag, add it with Java error recovery.
+    if !(a.node(lower).kind is .ClassLike(_)) { fail .UnsupportedRawBound(lower) }
+    if !(a.node(upper).kind is .ClassLike(_) || a.node(upper).kind is .Error(_)) { fail .UnsupportedRawBound(upper) }
+    a.raw_class_bounds(lower, upper)
+}
+
+priv fn ConstraintArena.raw_class_bounds(mut a: ConstraintArena, lower: TypeId, upper: TypeId) -> TypeId {
+    let attributes = a.node(lower).attributes.clone()
+    let l = lower
+    if !attributes.raw {
+        attributes.raw = true
+        l = a.with_attributes(lower, attributes)
+    }
+    let b = FlexibleBounds { lower: l, upper }
+    let nullable = a.node(l).nullable && a.node(upper).nullable
+    a.store_cone(ConeType { kind: .Flexible(b, false), raw_flexible: true, attributes, nullable })
+}
+
+pub fn ConstraintArena.trivial_flexible_or_self(mut a: ConstraintArena, t: TypeId) -> TypeId {
+    if a.node(t).nullable || a.node(t).kind is .Error(_) || a.type_facts(t).flexible.is_some() { return t }
+    let upper = a.with_nullability(t, true)
+    a.flexible_type(t, upper, true)
+}
+
+/// A raw DNN node, for a known original. Substitution uses create with
+/// avoidComprehensiveCheck. Deciding if an arbitrary bound needs DNN is
+/// a separate question for the nullability checker.
+pub fn ConstraintArena.definitely_not_null(mut a: ConstraintArena, original: TypeId) -> TypeId {
+    let t = a.node(original)
+    assert !t.nullable
+    assert t.kind is .Variable(_) || t.kind is .TypeParameter(_) || t.kind is .Captured(_) || t.kind is .Error(_)
+    let attributes = t.attributes.clone()
+    a.store_cone(ConeType { kind: .DefinitelyNotNull(original), attributes })
+}
+
+/// Supply a new container, as produced by ConeAttributes.add. Only Empty
+/// is shared implicitly. This matters for errors with identity equality.
+pub fn ConstraintArena.with_attributes(mut a: ConstraintArena, id: TypeId, attributes: ConeAttributes) -> TypeId {
+    if (attributes == ConeAttributes {}) && a.node(id).attributes == attributes { return id }
+    match a.node(id).kind {
+        .Flexible(b, trivial) => {
+            let l = a.with_attributes(b.lower, attributes)
+            let u = a.with_attributes(b.upper, attributes)
+            if a.node(id).raw_flexible { return a.raw_class_bounds(l, u) }
+            a.flexible_type(l, u, trivial)
+        }
+        .DefinitelyNotNull(original) => {
+            let changed = a.with_attributes(original, attributes)
+            a.definitely_not_null(changed)
+        }
+        .Intersection(_, _) | .Stub(_) | .IntegerLiteral(_) => id
+        _ => {
+            let t = a.node(id).to_owned()
+            t.attributes = attributes.clone()
+            a.store_cone(t)
+        }
+    }
+}
+
+// ConeAttributes.transformTypesWith transforms embedded types, flattens
+// nested attributes with the same key, and keeps equal originals.
+@derive(Copy)
+enum EmbeddedType {
+    Abbreviated
+    Refined
+    Warning
+    Explicit
+}
+
+fn ConeAttributes.embedded(x: ConeAttributes, key: EmbeddedType) -> Option<TypeId> {
+    match key {
+        .Abbreviated => x.abbreviated
+        .Refined => x.refined_for_data_flow
+        .Warning => if x.warning is .Some(pair) { .Some(pair.0) } else { .None }
+        .Explicit => if x.explicit_argument is .Some(pair) { .Some(pair.0) } else { .None }
+    }
+}
+
+fn ConeAttributes.replace_embedded(
+    mut x: ConeAttributes, a: ConstraintArena, key: EmbeddedType, before: TypeId, after: TypeId,
+) {
+    if a.same_type(before, after) { return }
+    let t = a.node(after).attributes.embedded(key) ?? after
+    match key {
+        .Abbreviated => x.abbreviated = .Some(t)
+        .Refined => x.refined_for_data_flow = .Some(t)
+        .Warning => if x.warning is .Some(pair) { x.warning = .Some((t, pair.1)) }
+        .Explicit => if x.explicit_argument is .Some(pair) { x.explicit_argument = .Some((t, pair.1)) }
+    }
+}
+
+pub fn ConstraintArena.with_nullability(mut a: ConstraintArena, id: TypeId, nullable: bool) -> TypeId {
+    a.mark(id, nullable, .Transform)
+}
+
+enum NullabilityAttributes {
+    Transform
+    Preserve
+    Combined(ConeAttributes)
+}
+
+fn ConstraintArena.mark(mut a: ConstraintArena, id: TypeId, nullable: bool, mode: NullabilityAttributes) -> TypeId {
+    let attrs = if mode is .Combined(x) { x.clone() } else { a.node(id).attributes.clone() }
+    if mode is .Transform {
+        attrs.enhanced_nullability = false
+        attrs.explicit_argument = .None
+        for key in [EmbeddedType.Abbreviated, .Refined, .Warning] {
+            if attrs.embedded(key) is .Some(before) {
+                let after = a.with_nullability(before, nullable)
+                attrs.replace_embedded(a, key, before, after)
+            }
+        }
+    }
+    let lower = a.node(a.lower_bound(id))
+    // add returns a new container even when its contents are unchanged,
+    // except for the shared Empty. K2 compares these containers by identity.
+    let same_container = !(mode is .Combined(_)) || attrs == ConeAttributes {}
+    if lower.nullable == nullable && a.marked_or_flexibly_nullable(id) == nullable &&
+        same_container && lower.attributes == attrs && !(lower.kind is .Intersection(_, _)) { return id }
+    let t = a.node(id).to_owned()
+    let nested: NullabilityAttributes = if mode is .Transform { .Transform } else { .Preserve }
+    match t.kind {
+        .Flexible(b, trivial) => {
+            let l = a.mark(b.lower, nullable, nested)
+            if trivial { return l }
+            let u = a.mark(b.upper, nullable, nested)
+            return a.flexible_or_simple(l, u)
+        }
+        .Intersection(parts, upper) => {
+            if !nullable && parts.any({ p => !a.marked_or_flexibly_nullable(p) }) { return id }
+            let mapped: Vec<TypeId> = []
+            for part in parts { mapped.push(a.mark(part, nullable, nested)) }
+            let bound: Option<TypeId> = if upper is .Some(u) { .Some(a.mark(u, nullable, nested)) } else { .None }
+            return a.intersection(mapped, bound)
+        }
+        .DefinitelyNotNull(original) => {
+            if !nullable { return id }
+            return a.mark(original, true, nested)
+        }
+        .Error(e) => {
+            let error = e
+            error.nullable = .Some(nullable)
+            t.kind = .Error(error)
+        }
+        .IntegerLiteral(literal) => {
+            if literal.value.is_none() { t.kind = .IntegerLiteral(a.operator_literal(literal.unsigned)) }
+            attrs = ConeAttributes {}
+        }
+        .Stub(_) => attrs = ConeAttributes {}
+        _ => {}
+    }
+    t.nullable = nullable
+    t.attributes = attrs
+    a.store_cone(t)
+}

@@ -1,0 +1,194 @@
+// Follows K2's ConeIntegerLiteralType.kt, ConeIntegerLiteralTypeImpl.kt
+// and ConeIntegerLiteralIntersector.kt.
+namespace inference
+
+@derive(Copy)
+pub struct UnsignedClasses {
+    pub uint: Option<bool> = .None
+    pub ulong: Option<bool> = .None
+    pub ubyte: Option<bool> = .None
+    pub ushort: Option<bool> = .None
+}
+
+priv fn UnsignedClasses.present(classes: UnsignedClasses, class: ClassId) -> bool fails { UnknownType } {
+    let known = match class {
+        .UInt => classes.uint
+        .ULong => classes.ulong
+        .UByte => classes.ubyte
+        .UShort => classes.ushort
+        _ => { assert false; return false }
+    }
+    let .Some(found) = known else { fail .MissingUnsignedClass(class) }
+    found
+}
+
+@derive(Eq)
+pub struct IntegerLiteral {
+    /// None for ConeIntegerConstantOperatorType.
+    pub value: Option<i64>
+    pub unsigned: bool
+    pub possible_types: Vec<TypeId>
+    // create builds a List. Operator types and the result of intersect
+    // have a Set. A Kotlin Set and List with identical entries differ.
+    is_set: bool
+}
+
+priv fn ConstraintArena.literal(mut a: ConstraintArena, move literal: IntegerLiteral, nullable: bool) -> TypeId {
+    a.store_cone(ConeType { kind: .IntegerLiteral(literal), nullable })
+}
+
+/// As in FIR, an unsigned value is passed as the bits of a Long.
+pub fn ConstraintArena.integer_literal(
+    mut a: ConstraintArena, value: i64, unsigned: bool, classes: UnsignedClasses,
+) -> TypeId fails { UnknownType } {
+    let possible: Vec<ClassId> = []
+    if unsigned {
+        if value >= 0 && value <= 4294967295 { possible.push(.UInt) }
+        possible.push(.ULong)
+        if value >= 0 && value <= 255 { possible.push(.UByte) }
+        if value >= 0 && value <= 65535 { possible.push(.UShort) }
+        for class in possible {
+            if !classes.present(class)? {
+                return a.error_type(.UnsignedNumbersAreNotPresent, [], false, .None)
+            }
+        }
+    } else {
+        if value >= -2147483648 && value <= 2147483647 { possible.push(.Int) }
+        possible.push(.Long)
+        if value >= -128 && value <= 127 { possible.push(.Byte) }
+        if value >= -32768 && value <= 32767 { possible.push(.Short) }
+    }
+    if possible.len() == 1 { return a.simple_class(possible[0]) }
+    let types: Vec<TypeId> = []
+    for class in possible { types.push(a.simple_class(class)) }
+    a.literal(IntegerLiteral { value: .Some(value), unsigned, possible_types: types, is_set: false }, false)
+}
+
+pub fn ConstraintArena.integer_operator(mut a: ConstraintArena, unsigned: bool) -> TypeId {
+    let op = a.operator_literal(unsigned)
+    a.literal(op, false)
+}
+
+fn ConstraintArena.operator_literal(mut a: ConstraintArena, unsigned: bool) -> IntegerLiteral {
+    let first = a.simple_class(if unsigned { .UInt } else { .Int })
+    let second = a.simple_class(if unsigned { .ULong } else { .Long })
+    IntegerLiteral { value: .None, unsigned, possible_types: [first, second], is_set: true }
+}
+
+pub fn ConstraintArena.literal_supertypes(mut a: ConstraintArena, id: TypeId) -> Vec<TypeId> {
+    // K2 initializes supertypes lazily for each occurrence. An equal
+    // literal can have a different value in its Comparable projection.
+    if a.cones.literal_supertypes.lookup(id) is .Some(types) { return types }
+    let .IntegerLiteral(literal) = a.node(id).kind else { assert false; return [] }
+    let has_unsigned = literal.possible_types.any({ t =>
+        match a.node(t).kind {
+            .ClassLike(.UInt) | .ClassLike(.ULong) | .ClassLike(.UByte) | .ClassLike(.UShort) => true
+            _ => false
+        }
+    })
+    let comparable = a.class_like(.Comparable, [.In(id)], false, ConeAttributes {})
+    let types: Vec<TypeId> = if has_unsigned { [comparable] } else { [a.simple_class(.Number), comparable] }
+    a.cones.literal_supertypes.insert(id, types.clone())
+    types
+}
+
+fn ConstraintArena.possible_types_hash(a: ConstraintArena, literal: IntegerLiteral) -> i32 {
+    let hash: i32 = if literal.is_set { 0 } else { 1 }
+    for t in literal.possible_types {
+        let h = a.cone_hash(t)
+        hash = if literal.is_set { hash.wrapping_add(h) } else { mix_hash(hash, h) }
+    }
+    hash
+}
+
+priv fn ConstraintArena.possible(a: ConstraintArena, literal: IntegerLiteral, t: TypeId) -> bool {
+    literal.possible_types.any({ other => a.same_type(t, other) })
+}
+
+fn ConstraintArena.literals_equal(a: ConstraintArena, x: IntegerLiteral, y: IntegerLiteral) -> bool {
+    if x.value.is_some() != y.value.is_some() || x.unsigned != y.unsigned || x.is_set != y.is_set { return false }
+    if x.possible_types.len() != y.possible_types.len() { return false }
+    if x.is_set { return x.possible_types.all({ t => a.possible(y, t) }) }
+    for i in 0..x.possible_types.len() {
+        if !a.same_type(x.possible_types[i], y.possible_types[i]) { return false }
+    }
+    true
+}
+
+pub fn ConstraintArena.approximate_integer_literal(
+    mut a: ConstraintArena, id: TypeId, expected: Option<TypeId>,
+) -> TypeId fails { UnknownType } {
+    if a.node(id).kind is .Flexible(bounds, trivial) {
+        let lower = a.approximate_integer_literal(bounds.lower, expected)?
+        let upper = a.approximate_integer_literal(bounds.upper, expected)?
+        if lower == bounds.lower && upper == bounds.upper { return id }
+        return a.flexible_type(lower, upper, trivial)
+    }
+    let .IntegerLiteral(literal) = a.node(id).kind else { return id }
+    let .Some(first) = literal.possible_types.get_cloned(0) else {
+        // shortcut: K2 first() would throw for a disjoint constant fold,
+        // keep this unknown until the common type calculator guards it.
+        fail .NoPossibleIntegerType
+    }
+    let chosen = first
+    if expected is .Some(t) {
+        let lower = a.lower_bound(t)
+        if a.node(lower).kind is .ClassLike(class) && a.node(lower).arguments.is_empty() &&
+            literal.possible_types.any({ c => a.constructor_of(lower) == a.constructor_of(c) }) {
+            // A match selects the normalized expected class itself, which
+            // may be a fresh occurrence, not an element of possibleTypes.
+            chosen = if a.node(lower).nullable || (a.node(lower).attributes != ConeAttributes {}) {
+                a.simple_class(class)
+            } else { lower }
+        }
+    }
+    let nullable = a.node(id).nullable
+    a.with_nullability(chosen, nullable)
+}
+
+/// A null result means that the regular common supertype rules must run.
+pub fn ConstraintArena.literal_common_supertype(mut a: ConstraintArena, types: Vec<TypeId>) -> Option<TypeId> {
+    let .Some(first) = types.get_cloned(0) else { return .None }
+    let result = first
+    for i in 1..types.len() {
+        let .Some(next) = a.common_supertype_pair(result, types[i]) else { return .None }
+        result = next
+    }
+    .Some(result)
+}
+
+priv fn ConstraintArena.common_supertype_pair(mut a: ConstraintArena, left: TypeId, right: TypeId) -> Option<TypeId> {
+    let .IntegerLiteral(x) = a.node(left).kind else { return a.literal_and_regular(right, left) }
+    let .IntegerLiteral(y) = a.node(right).kind else { return a.literal_and_regular(left, right) }
+    if x.value.is_none() { return .Some(left) }
+    if y.value.is_none() { return .Some(right) }
+    let intersection = IntegerLiteral {
+        value: x.value, unsigned: x.unsigned, is_set: true,
+        possible_types: [t for t in x.possible_types if a.possible(y, t)],
+    }
+    let nullable = a.node(left).nullable
+    .Some(a.literal(intersection, nullable))
+}
+
+pub fn ConstraintArena.literal_intersection(a: ConstraintArena, types: Vec<TypeId>) -> Option<TypeId> {
+    let .Some(first) = types.get_cloned(0) else { return .None }
+    let result = first
+    for i in 1..types.len() {
+        let .Some(next) = a.intersection_pair(result, types[i]) else { return .None }
+        result = next
+    }
+    .Some(result)
+}
+
+priv fn ConstraintArena.intersection_pair(a: ConstraintArena, left: TypeId, right: TypeId) -> Option<TypeId> {
+    let .IntegerLiteral(x) = a.node(left).kind else { return a.literal_and_regular(right, left) }
+    let .IntegerLiteral(y) = a.node(right).kind else { return a.literal_and_regular(left, right) }
+    if y.possible_types.all({ t => a.possible(x, t) }) { return .Some(right) }
+    if x.possible_types.all({ t => a.possible(y, t) }) { return .Some(left) }
+    .None
+}
+
+priv fn ConstraintArena.literal_and_regular(a: ConstraintArena, id: TypeId, regular: TypeId) -> Option<TypeId> {
+    if a.node(id).kind is .IntegerLiteral(literal) && a.possible(literal, regular) { return .Some(regular) }
+    .None
+}

@@ -284,7 +284,7 @@ entry asks in the same:
 | Expression | When |
 | --- | --- |
 | `ContinuedQualifier`, `RootPartOfQualifier` | The qualifier that the caller made for its answer. K2 returns it before it makes a reference |
-| `ResolvedQualifierForClass` | The reference is to a class or a type alias: an object, a class with a companion, or a class with its error. It says if K2 adds `ConeResolutionResultOverridesOtherToPreserveCompatibility` |
+| `ResolvedQualifierForClass` | The reference is to a class or a type alias: an object, a class with a companion, or a class with its error. It says if K2 adds `ConeResolutionResultOverridesOtherToPreserveCompatibility`. The caller marks a receiver that is a qualifier first, as the text after this table says |
 | `ResolvedReifiedParameterReference` | The reference is to a reified type parameter and has no error |
 | `QualifiedAccess` | Everything else: the access with the reference as its callee |
 
@@ -292,6 +292,33 @@ What K2 does there with sources and types is the caller's: the diagnostics of th
 qualifiers that it makes, the receivers of the single candidate, and the type of the
 access. So is K2's `markNotUsedAsExpression` of a receiver that it continued as a
 qualifier.
+
+So is K2's mark on an explicit receiver that is a qualifier, also behind a smart cast,
+that it isn't used as an expression. K2 sets it for the last three expressions of the
+table, so for a class as a value too: no candidate of the result stays, or one of them
+doesn't use the qualifier as a value. A candidate uses it if the qualifier is
+its chosen extension receiver, or its dispatch receiver and the callable isn't static.
+The caller reads both receivers of each `Kept` of the result, and knows K2's `isStatic` of
+the symbol, which it said as `Found.is_static`. Without the mark a qualifier stays
+resolved to its companion:
+
+```kotlin
+class Outer {
+    @Deprecated("nc", level = DeprecationLevel.ERROR)
+    companion object {
+        val x = 1
+    }
+
+    object Obj
+}
+
+val a = Outer.Obj
+
+val control = Outer
+```
+
+kotlinc 2.5.0 refuses only `control`: `[DEPRECATION_ERROR] 'companion object Companion :
+Any' is deprecated. nc.`
 
 ### A callable reference
 
@@ -387,8 +414,9 @@ These limits are marked `shortcut:` in the code:
   `Declaration` has those facts.
 - A function call is never copied as an implicit `invoke` call. That comes with the search
   for `invoke`.
-- K2's marks that a qualifier isn't used as an expression, on the receiver of a call or
-  of an access that K2 returns and on its parent, are the caller's.
+- K2's marks that a qualifier isn't used as an expression are the caller's: on the
+  receiver of a function call and on its parent, and on the receiver of a name that is
+  read, whichever expression K2 returns for it after its two steps for a qualifier.
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
 - A single candidate of a search with success that isn't successful keeps the checks that
   it has. K2 runs them to their end for the error reference.

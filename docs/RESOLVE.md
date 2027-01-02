@@ -539,18 +539,27 @@ containing call and its type as that of the reference.
 
 Start `ConstructorCall.resolve_delegating_constructor_call` for `this(...)`, `super(...)`
 or a superclass with arguments, including an enum entry and an object literal. Give the
-place with the class whose constructor makes the call as its innermost receiver, the
-arguments in order, a `DelegatedType`, the `CallSite` and features. For `this` use the
-class's default type. For `super` use the abbreviation of the expanded type if present.
-With no constructed type give none. The entry then returns `UnresolvedSupertype`
-without a search.
+arguments in order, a `DelegatedType`, the `CallSite` and features. Resolve the
+arguments in the constructor header, where the instance being constructed is
+unavailable. For the call itself give the regular place with that class as its
+innermost receiver.
+
+For `this` use the class's default type. In a secondary constructor, resolve an
+omitted delegation as an implicit `super()`. For `super` with an implicit target,
+take the first resolved supertype whose declaration has kind `class`, or `Any`
+if there is none. Skip external classes for the implicit delegation.
+
+For `super` give no constructed type if the supertype is an error type or isn't
+class-like. The entry then returns `UnresolvedSupertype` before constructor lookup.
+Otherwise fully expand the type and use its abbreviation if present.
 
 - Give the number of type arguments and the number of the immediate symbol's own
   type parameters. Count only declarations of type parameters, zero for a missing
   symbol. The entry takes that many arguments at most. Keep those projections for
   the checks. The call is `<init>` of kind `DelegatingConstructorCall` without an
   explicit receiver. Set the two supertype flags of `CallSite` only for a super
-  reference to an interface or an expect class.
+  reference to an interface or an expect class. For an alias read both flags
+  from the class it expands to.
 - Give the expanded class's `ConstructedType` facts. Answer `DelegatingConstructors`
   with the constructors in declared order for the type as written. For an alias give
   its constructors, with `is_type_alias_constructor`, no dispatch receiver type and

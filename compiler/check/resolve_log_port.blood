@@ -742,3 +742,73 @@ priv fn name_of_diagnostic(diagnostic: resolve.ConeDiagnostic) -> str {
         .ConeInapplicableCandidateError { .. } => "ConeInapplicableCandidateError"
     }
 }
+
+/// With the standard library as a friend, kotlinc 2.5.0 compiles
+/// `fun main() { println(kotlin.internal.InlineOnly::class.java.name) }` and it prints
+/// kotlin.internal.InlineOnly. Without friendship Kotlin reports INVISIBLE_REFERENCE.
+test "port visibility puts internal declarations of a friend jar in the friend module" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let jars = arena.Row.of<arena.Bytes>([classpath.find_stdlib()?])
+            let path = classpath.open(classpath.find_jdk()?, 0, jars, jars)?
+            defer { path.close() }
+            let (file, _) = lower.parse(arena.text("Main.kt"), arena.text("class User"))
+            let (_, checkers) = check.signatures(arena.Row.of<syntax.FilePtr>([file]), check.new_library(path), check.Options {})
+            let c = checkers.at(0)
+            let owner = arena.text("kotlin/internal/InlineOnly")
+            assert path.is_friend(owner)
+            assert c.visibility_module(true, syntax.INTERNAL, owner).raw == 2
+            assert c.visibility_module(true, syntax.PUBLIC, owner).raw == 1
+        }
+    }
+}
+
+/// With an empty symbol table the first use of each class records the order in which
+/// the adapter gives containing declarations to the visibility checker.
+test "port visibility supplies the outermost class first" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (file, _) = lower.parse(arena.text("Main.kt"), arena.text("class Outer\nclass Inner"))
+            let (_, checkers) = check.signatures(arena.Row.of<syntax.FilePtr>([file]), check.new_library(classpath.Path {}), check.Options {})
+            let c = checkers.at(0)
+            let classes = c.get().pkg.classes
+            if classes.find(arena.text("Outer")) is .Some(outer) && classes.find(arena.text("Inner")) is .Some(inner) {
+                inner.update { it => it.outer = .Some(outer) }
+                c.update { it => it.state.class = .Some(inner) }
+                let symbols = Symbols {}
+                let access = resolve.Access { declaration: resolve.MemberDeclaration { kind: .Class, visibility: .Public, module_data: resolve.ModuleId { raw: 0 } } }
+                assert c.visible_access(move access, types.Type {}, .None, mut symbols) == .Some(true)
+                assert symbols.classes.len() == 2 && symbols.classes[0] == outer && symbols.classes[1] == inner
+            } else { assert false }
+        }
+    }
+}
+
+/// Model a local dispatch class with a private outer class in another file.
+/// The outer class identifies the local's context but is not a parent to check.
+test "port visibility stops the parent walk at a local class" {
+    provide { std.Unsafe, rt.System } {
+        let t = rt.boot(process.BYTES)
+        provide { rt.Thread.Live(t) } {
+            compiler.prepare()
+            let (file, _) = lower.parse(arena.text("Main.kt"), arena.text("class Local { fun f() = 1 }"))
+            let (other, _) = lower.parse(arena.text("Other.kt"), arena.text("private class Outer"))
+            let (_, checkers) = check.signatures(arena.Row.of<syntax.FilePtr>([file, other]), check.new_library(classpath.Path {}), check.Options {})
+            let c = checkers.at(0)
+            let classes = c.get().pkg.classes
+            if classes.find(arena.text("Outer")) is .Some(outer) && classes.find(arena.text("Local")) is .Some(local) {
+                local.update { it => it.outer = .Some(outer); it.local = true }
+                let symbols = Symbols {}
+                let f = local.get().methods.get(arena.text("f")).at(0)
+                let candidate = resolve.Candidate { symbol: symbols.function(f), explicit_receiver_kind: .DispatchReceiver, dispatch_receiver: .Some(.Class(symbols.class(local))) }
+                assert c.invisible_parent(candidate, .DispatchReceiver, [], mut symbols) is .Some(parent) && parent.is_none()
+                local.update { it => it.local = false }
+                assert c.invisible_parent(candidate, .DispatchReceiver, [], mut symbols) is .Some(parent) && parent == .Some(symbols.class(outer))
+            } else { assert false }
+        }
+    }
+}

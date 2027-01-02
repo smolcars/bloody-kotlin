@@ -188,7 +188,7 @@ K2 compares types or walks its scopes, the choice asks:
 | `StrictlyDerivedFrom` | `strictlyDerivedFrom` of `JvmPlatformOverloadsConflictResolver.kt` |
 | `Overridden` | `processOverriddenFunctions` or `processOverriddenProperties` of the scope that a candidate comes from |
 | `MaximallySpecificCall` | `findMaximallySpecificCall` for two candidates or more |
-| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType`. It changes the candidates, so the answer has for each one what K2 reported for it and whether its system has a contradiction afterwards |
+| `AnalyzeLambda` | The analysis of the lambda of a call for `@OverloadResolutionByLambdaReturnType`. It changes the candidates, so the answer has for each one what K2 reported for it and whether its system has a contradiction afterwards. An answer of none, where K2 gives up before the analysis, can't say that the completion up to the lambda left a contradiction in a candidate. Only the error of that candidate in the ambiguity would show it, so this limit is marked `shortcut:` |
 
 | Part | K2 source |
 | --- | --- |
@@ -218,7 +218,8 @@ asks one of its own:
 | `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter` |
 | `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know. Asked after the search and the second run of the checks, for every best candidate as soon as there are two. K2 reads these of fewer candidates: only of those that stay after it has grouped them and taken the candidates of one symbol as one | `ChoiceFacts` |
 | `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` | `Choice` |
-| `Outcome` | An `OutcomeQuestion`. Only a `FunctionCall` asks it | `Outcome` |
+| `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess` and a `CallableReference` ask it | `Outcome` |
+| `Qualifier` | A step of K2 for a part of a qualified name: `ContinueQualifier` or `RootPartOfQualifier`. Only a `VariableAccess` asks it | `Qualifier` with the applicability of what the caller found, or none |
 
 An answer of another kind than its question is refused. For a `Stage` the caller reads
 `candidate()`: the candidate whose checks run, with what they wrote down so far.
@@ -236,18 +237,123 @@ gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to ea
 it again for the name as a value: the same call with the kind `VariableAccess`, for which
 `call_kind()` says so. What that finds are K2's expected candidates. Then the outcome
 follows. The caller reads `resolved()`: the `ResolutionResult` of the first search, the
-reference, and the expected candidates. While a question is open it reads `candidate()`,
+reference, the expected candidates, and K2's condition for
+`ConeResolvedToCompanionObjectWasRecentlyFixed`: the reference has a candidate that isn't
+from the type of the companion of the qualifier that is the receiver. An error reference
+without the candidate of the result counts as one. The caller appends that diagnostic to
+a receiver that is a qualifier. Such a receiver can stand behind a smart cast, where the
+search takes it as an expression. The caller then says with `CompanionBehindSmartCast`
+that it is a class with a companion, and whether its type after the cast is still that of
+the companion, as after `A !is I`. After `A is I` it isn't, and only a member that the
+type before the cast has is from the companion: K2 gives that candidate the qualifier
+before the cast. While a question is open it reads `candidate()`,
 `stops_on_first_error()` and `best_candidates()` of the search that runs, as of a
 `CallResolver`. An answer of another kind than the open question is refused here too,
 also while the outcome asks. What K2 does there with sources and types is the caller's:
 the sources of the receivers of the candidate, and the type of a call whose callee gives
 an error type.
 
+### A name that is read
+
+`VariableAccess.resolve_variable_access_and_select_candidate` is K2's entry for a name
+that is read, as `x`, `a.x` or the `kotlin` of `kotlin.collections`. Its call has the kind
+`VariableAccess`. What K2 reads of the access beside the call goes in as an `AccessSite`:
+the access is the explicit receiver of the next name or stands before `::class` (K2's
+`isUsedAsReceiver`, "before a dot" below), the explicit receiver is a qualifier behind a
+smart cast, the access is made for a destructuring by name, and the `CallSite` of the
+outcome. The caller reads `resolved()`: which expression
+K2 returns, and with an access or a class the `ResolutionResult` and the reference.
+
+A name can be a value or a part of a qualified name. K2 decides in this order, and the
+entry asks in the same:
+
+1. A name before a dot whose receiver is a qualifier asks `ContinueQualifier` first: the
+   package or the nested class of the name in that qualifier. If the caller finds one that
+   is `Resolved`, it is the expression, and nothing is searched.
+2. Else the name is searched as a value, without the type arguments of the access. K2
+   searches first if no dot follows, and then asks `ContinueQualifier` only if the search
+   didn't succeed. A qualifier that isn't `Resolved` is taken only then too.
+3. A name without a receiver asks `RootPartOfQualifier` if the search didn't succeed, or
+   if a dot follows and every candidate is a class: the class of the name at the place,
+   and else the package. It is taken under the same condition as in step 2.
+4. If the search found nothing, the name is searched as a function, with the type
+   arguments, and `call_kind()` says so. If that finds something, it is the result, and the
+   outcome gets `Function` as the expected kind. A destructuring by name skips this step.
+5. The outcome follows. Its reference decides the expression.
+
+| Expression | When |
+| --- | --- |
+| `ContinuedQualifier`, `RootPartOfQualifier` | The qualifier that the caller made for its answer. K2 returns it before it makes a reference |
+| `ResolvedQualifierForClass` | The reference is to a class or a type alias: an object, a class with a companion, or a class with its error. It says if K2 adds `ConeResolutionResultOverridesOtherToPreserveCompatibility`. The caller marks a receiver that is a qualifier first, as the text after this table says |
+| `ResolvedReifiedParameterReference` | The reference is to a reified type parameter and has no error |
+| `QualifiedAccess` | Everything else: the access with the reference as its callee |
+
+What K2 does there with sources and types is the caller's: the diagnostics of the
+qualifiers that it makes, the receivers of the single candidate, and the type of the
+access. So is K2's `markNotUsedAsExpression` of a receiver that it continued as a
+qualifier.
+
+So is K2's mark on an explicit receiver that is a qualifier, also behind a smart cast,
+that it isn't used as an expression. K2 sets it for the last three expressions of the
+table, so for a class as a value too: no candidate of the result stays, or one of them
+doesn't use the qualifier as a value. A candidate uses it if the qualifier is
+its chosen extension receiver, or its dispatch receiver and the callable isn't static.
+The caller reads both receivers of each `Kept` of the result, and knows K2's `isStatic` of
+the symbol, which it said as `Found.is_static`. Without the mark a qualifier stays
+resolved to its companion:
+
+```kotlin
+class Outer {
+    @Deprecated("nc", level = DeprecationLevel.ERROR)
+    companion object {
+        val x = 1
+    }
+
+    object Obj
+}
+
+val a = Outer.Obj
+
+val control = Outer
+```
+
+kotlinc 2.5.0 refuses only `control`: `[DEPRECATION_ERROR] 'companion object Companion :
+Any' is deprecated. nc.`
+
+### A callable reference
+
+`CallableReference.resolve_callable_reference` is K2's entry for `::f`, `A::f` or `a::f`.
+Its call has the kind `CallableReference`, no arguments and no type arguments. The search
+runs, and then `reduceCandidates` without the step for a lambda. The choice doesn't
+prefer a function without type parameters there, since a reference can't write type
+arguments. The caller reads `resolved()`:
+
+| Candidates that stay | Reference | Can succeed |
+| --- | --- | --- |
+| None, or one of them failed | An error reference, see [the outcome](#the-outcome) | No |
+| Several, and all fit | None the first time: K2 postpones the reference and resolves it again when it knows more of the expected type. The caller then starts the entry again and says so, and the reference is a `ConeAmbiguityError` without an error for any candidate | The first time |
+| One that fits | `NamedReferenceWithCandidate`, also for a property | Yes |
+
+`resolved()` also has the `ResolutionResult` and K2's condition for
+`ConeResolvedToCompanionObjectWasRecentlyFixed`: no candidate stays, or one of them isn't
+from the type of the companion of the qualifier on the left. The caller appends that
+diagnostic to a receiver that is a qualifier, and says `CompanionBehindSmartCast` for one
+behind a smart cast, as for [a function call](#a-function-call). K2 can resolve one
+reference several times, once for each candidate of the call that it is an argument of,
+and a diagnostic that it has appended stays. K2's checkers of deprecations and of opt-ins
+read it.
+
+What K2 does there with types and constraint systems is the caller's: the expected type
+of the reference, which the caller's check of it reads, the tower data context of the
+reference, the system of the containing call that each candidate starts from, and for the
+one candidate that fits its sources, its context arguments, its system as that of the
+containing call and its type as that of the reference.
+
 ### The outcome
 
 `Outcome.create_resolved_named_reference` is K2's `createResolvedNamedReference`, which
-every entry ends with. It takes K2's parameters as an `OutcomeOf` and gives a
-`NamedReference`:
+every entry ends with for a call that can have a reference without an error. It takes
+K2's parameters as an `OutcomeOf` and gives a `NamedReference`:
 
 | Reference | When |
 | --- | --- |
@@ -266,6 +372,17 @@ every entry ends with. It takes K2's parameters as an `OutcomeOf` and gives a
 | `ConeFunctionCallExpectedError` | A function is expected: the name was read as a value. It has the diagnostic that the call has without that |
 | `ConeResolutionToClassifierError` | The single expected candidate is a class, also behind a type alias |
 | What K2's `createConeDiagnosticForCandidateWithError` gives | One candidate that failed: `ConeHiddenCandidateError`, `ConeVisibilityError`, `ConeInapplicableWrongReceiver`, `ConeNoCompanionObject`, `ConeTypeParameterInQualifiedAccess`, and else `ConeInapplicableCandidateError` with its applicability |
+
+`Outcome.error_of_callable_reference` is the error reference of a callable reference
+whose candidates don't all fit. It never has a candidate: K2 makes one without a symbol
+for it.
+
+| Diagnostic | When |
+| --- | --- |
+| `ConeUnsupported` | The applicability is `K2Unsupported`: the reference is to a variable or to an enum entry. It has the candidate that says which |
+| `ConeAmbiguityError` | Several candidates, with an error for every one, also for one that fits |
+| What K2's `createConeDiagnosticForCandidateWithError` gives | One candidate |
+| `ConeUnresolvedReferenceError` | No candidate |
 
 A candidate failed if it isn't successful as K2's `isSuccessful` says: one of its
 diagnostics is an error, or an answer has reported a contradiction of its system. That
@@ -297,7 +414,14 @@ These limits are marked `shortcut:` in the code:
   `Declaration` has those facts.
 - A function call is never copied as an implicit `invoke` call. That comes with the search
   for `invoke`.
-- The marks on a qualifier that is the receiver, and on its parent, are the caller's.
+- K2's marks that a qualifier isn't used as an expression are the caller's: on the
+  receiver of a function call and on its parent, and on the receiver of a name that is
+  read, whichever expression K2 returns for it after its two steps for a qualifier.
+- For `ConeResolvedToCompanionObjectWasRecentlyFixed` a class that is written with type
+  arguments never counts as its companion. K2 still gives it the type of the companion
+  unless it is named through a type alias. Only a companion extension has such a class as
+  its receiver, and Kotlin 2.5.0 has those off. It goes when `Qualifier` says K2's
+  `resolvedToCompanionObject`.
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
 - A single candidate of a search with success that isn't successful keeps the checks that
   it has. K2 runs them to their end for the error reference.
@@ -309,5 +433,5 @@ intersection override is read itself in both.
 
 | Part | K2 source |
 | --- | --- |
-| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates` and `resolveCallAndSelectCandidate`, in `FirCallResolver.kt` |
-| [outcome](../compiler/resolve/outcome.blood) | `createResolvedNamedReference` and `createErrorReferenceForSingleCandidate` in `FirCallResolver.kt`, `createConeDiagnosticForCandidateWithError` in `../ResolveUtils.kt`, `isVisible` for a candidate in `VisibilityUtils.kt`, and the diagnostics of `ConeDiagnostics.kt` in `compiler/fir/semantics` and of `ConeSimpleDiagnostic.kt` in `compiler/fir/tree` |
+| [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates`, `resolveCallAndSelectCandidate`, `resolveVariableAccessAndSelectCandidate` and `resolveCallableReference`, in `FirCallResolver.kt`, with `isFromCompanionObjectTypeScope` of `candidate/CandidateFactory.kt` |
+| [outcome](../compiler/resolve/outcome.blood) | `createResolvedNamedReference`, `createErrorReferenceForSingleCandidate` and the error reference of `resolveCallableReference` in `FirCallResolver.kt`, `createConeDiagnosticForCandidateWithError` in `../ResolveUtils.kt`, `isVisible` for a candidate in `VisibilityUtils.kt`, and the diagnostics of `ConeDiagnostics.kt` in `compiler/fir/semantics` and of `ConeSimpleDiagnostic.kt` in `compiler/fir/tree` |

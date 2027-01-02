@@ -1,0 +1,700 @@
+// Tests of whole accesses through `VariableAccess`: K2's
+// `resolveVariableAccessAndSelectCandidate`. A doc comment has the Kotlin program that
+// shows the rule and what kotlinc 2.5.0 printed for it with
+// `-Xrender-internal-diagnostic-names`. A world is one of the tests of the search.
+namespace resolve
+
+/// What a test answers to a step for a qualifier. A step without an answer finds nothing.
+@derive(Copy)
+priv struct QualifierSaid {
+    step: QualifierStep
+    applicability: CandidateApplicability
+}
+
+/// What a whole access gave and what it asked for it: `continue` and `root` for the steps
+/// for a qualifier, `as a function` where the second search begins, `> 10` for the
+/// declaration of symbol 10 before its checks, `facts 10` for what the choice reads of
+/// it, and the questions of the choice and of the outcome as their tests write them.
+priv struct VariableAccessRan {
+    /// None if a question stayed open.
+    expression: Option<AccessExpression>
+    reference: Option<NamedReference>
+    result: Option<ResolutionResult>
+    /// The symbols of the candidates of the result.
+    candidates: Vec<u32>
+    /// The symbols of the best candidates of the search that ran last.
+    best: Vec<u32>
+    /// The checks went on after a search without success.
+    went_on: bool
+    asked: Vec<str>
+}
+
+/// Runs an access to its end. Every symbol is a top-level callable of the sources.
+priv fn variable_access_run(world: World, qualifiers: Vec<QualifierSaid>, said: Vec<ChoiceSaid>, of_outcome: Vec<OutcomeSaid>, move place: Place, move call: Call, site: AccessSite) -> VariableAccessRan {
+    variable_access_run_with(world, qualifiers, said, of_outcome, place, call, site, Features {})
+}
+
+/// The same with language features that Kotlin 2.5.0 has off.
+priv fn variable_access_run_with(world: World, qualifiers: Vec<QualifierSaid>, said: Vec<ChoiceSaid>, of_outcome: Vec<OutcomeSaid>, move place: Place, move call: Call, site: AccessSite, features: Features) -> VariableAccessRan {
+    let resolver = VariableAccess.resolve_variable_access_and_select_candidate(place, call, site, features)
+    let asked: Vec<str> = []
+    let went_on = false
+    while resolver.question() is .Some(question) {
+        if resolver.call_kind() == .Function && !asked.contains("as a function") {
+            asked.push("as a function")
+        }
+        match question {
+            .Search(of_search) => {
+                if of_search is .Declaration(candidate) {
+                    asked.push("> ${candidate.symbol.raw}")
+                }
+                if of_search is .Stage { candidate, .. } {
+                    let checked: Option<Candidate> = if resolver.candidate() is .Some(kept) { .Some(kept.candidate) } else { .None }
+                    assert checked == .Some(candidate)
+                    went_on = went_on || !resolver.stops_on_first_error()
+                }
+                resolver.answered(call_answer(world, of_search))
+            }
+            .ChoiceFacts(candidate) => {
+                asked.push("facts ${candidate.symbol.raw}")
+                resolver.answered(.ChoiceFacts(ChoiceFacts { containing_class_lookup_tag: .None }))
+            }
+            .Choice(of_choice) => {
+                asked.push(choice_question_text(of_choice))
+                let answers: Vec<ChoiceAnswer> = [s.answer.clone() for s in said if s.question == of_choice]
+                let .Some(answer) = answers.get_cloned(0) else {
+                    asked.push("has no answer")
+                    break
+                }
+                resolver.answered(.Choice(answer))
+            }
+            .Outcome(question_of_outcome) => {
+                asked.push(outcome_question_text(question_of_outcome))
+                resolver.answered(.Outcome(outcome_answer(world, of_outcome, question_of_outcome)))
+            }
+            .Qualifier(step) => {
+                asked.push(if step == .ContinueQualifier { "continue" } else { "root" })
+                let answers: Vec<CandidateApplicability> = [s.applicability for s in qualifiers if s.step == step]
+                resolver.answered(.Qualifier(answers.get_cloned(0)))
+            }
+        }
+    }
+    let best = symbols_of(resolver.best_candidates())
+    let .Some(resolved) = resolver.resolved() else {
+        return VariableAccessRan { expression: .None, reference: .None, result: .None, candidates: [], best, went_on, asked }
+    }
+    let candidates: Vec<u32> = if resolved.result is .Some(result) { symbols_of(result.candidates) } else { [] }
+    VariableAccessRan { expression: .Some(resolved.expression), reference: resolved.name_reference, result: resolved.result, candidates, best, went_on, asked }
+}
+
+/// The same for an access that finds at most one candidate and asks the outcome only
+/// what a world knows.
+priv fn read(world: World, qualifiers: Vec<QualifierSaid>, move place: Place, move call: Call, site: AccessSite) -> VariableAccessRan {
+    variable_access_run(world, qualifiers, [], [], place, call, site)
+}
+
+/// The caller finds a qualifier with this applicability in the step.
+priv fn qualifier_found(step: QualifierStep, applicability: CandidateApplicability) -> Vec<QualifierSaid> {
+    [QualifierSaid { step, applicability }]
+}
+
+/// The access is the receiver of the next name, or stands before `::class`.
+priv fn as_receiver() -> AccessSite {
+    AccessSite { is_used_as_receiver: true }
+}
+
+/// The error reference of an access with its single candidate.
+priv fn error_with_candidate(move diagnostic: ConeDiagnostic, candidate: Candidate) -> Option<NamedReference> {
+    .Some(.ErrorReferenceWithCandidate { diagnostic, candidate: .Some(candidate) })
+}
+
+/// The candidate of the result of an access that has one.
+priv fn candidate_of(ran: VariableAccessRan) -> Candidate {
+    let .Some(result) = ran.result else {
+        assert false
+        return Candidate { symbol: sym(0), explicit_receiver_kind: .NoExplicitReceiver }
+    }
+    result.candidates[0].candidate
+}
+
+/// The call of the result of an access that has one: K2's `result.info`.
+priv fn info_of(ran: VariableAccessRan) -> Call {
+    let .Some(result) = ran.result else {
+        assert false
+        return call("", .CallableReference)
+    }
+    result.info.clone()
+}
+
+/// ```kotlin
+/// val x = 1
+///
+/// fun main() {
+///     println(x)
+/// }
+/// ```
+/// prints `1`.
+///
+/// ```kotlin
+/// val Int.x
+///     get() = this + 1
+///
+/// fun main() {
+///     println(1.x)
+/// }
+/// ```
+/// prints `2`. It only shows that the name resolves: no program of Kotlin prints which
+/// reference K2 made.
+test "a value that is read is the access with a reference to it" {
+    let world = World { declared: [at("s95 val", 50)], described: [describe(50, Declaration { kind: .Property, name: "x" })] }
+    let ran = read(world, [], place_in(small_file(), [], []), call("x", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.QualifiedAccess) && ran.reference == .Some(.ResolvedNamedReference)
+    assert ran.candidates == [50]
+    // Nothing is asked about a qualifier, and the name isn't searched as a function.
+    assert ran.asked == ["> 50", "outer cs 50"]
+
+    // The outcome reads the access: a value of an integer literal keeps its candidate.
+    let extension = World { declared: [ext("s95 val", 50)], described: [describe(50, Declaration { kind: .Property, name: "x", has_receiver_parameter: true })] }
+    let on_integer = AccessSite { site: CallSite { explicit_receiver_type_is_integer_literal: true } }
+    let ran = read(extension, [], place_in(small_file(), [], []), on_expression("x", .VariableAccess), on_integer)
+    assert ran.expression == .Some(.QualifiedAccess) && ran.reference == .Some(.NamedReferenceWithCandidate)
+    assert ran.candidates == [50]
+}
+
+/// ```kotlin
+/// object O {
+///     override fun toString() = "O"
+/// }
+///
+/// fun main() {
+///     println(O)
+/// }
+/// ```
+/// prints `O`. So does `println(T)` with `typealias T = O`.
+test "an object that is read is the qualifier of its class" {
+    let world = World { declared: [at("s95 class", 20)], described: [describe(20, Declaration { kind: .Class, name: "O" })] }
+    let ran = read(world, [], place_in(small_file(), [], []), call("O", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.ResolvedQualifierForClass(false)) && ran.reference == .Some(.NamedReferenceWithCandidate)
+    assert ran.candidates == [20] && ran.asked == ["> 20"]
+
+    let alias = World { declared: [at("s95 class", 21)], described: [describe(21, Declaration { kind: .TypeAlias, name: "T" })] }
+    let ran = read(alias, [], place_in(small_file(), [], []), call("T", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.ResolvedQualifierForClass(false)) && ran.candidates == [21]
+}
+
+/// ```kotlin
+/// class A
+///
+/// val a = A
+/// ```
+/// is refused: `[NO_COMPANION_OBJECT] Classifier 'class A : Any' does not have a companion
+/// object, so it cannot be used as an expression.` With `private class P` in another file
+/// and `val a = P` it is refused with `[INVISIBLE_REFERENCE] Cannot access 'class P : Any':
+/// it is private in file.` and the same `[NO_COMPANION_OBJECT]`. K2's checker of a
+/// qualifier that stands alone reports both, of the qualifier that the caller made.
+test "a class without a companion that is read is the class that the caller finds for the name" {
+    let class = Declaration { kind: .Class, name: "A", is_regular_class_without_companion: true }
+    let world = World { declared: [at("s95 class", 20)], described: [describe(20, class.clone())] }
+    let ran = read(world, qualifier_found(.RootPartOfQualifier, .Resolved), place_in(small_file(), [], []), call("A", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.RootPartOfQualifier)
+    // K2 returns the qualifier before it makes a reference.
+    assert ran.reference.is_none() && ran.result.is_none()
+    assert ran.asked == ["> 20", "root"]
+
+    // The search didn't succeed, so a class that the place doesn't see is taken too.
+    let invisible = World { declared: [at("s95 class", 20)], described: [describe(20, class.clone())], unseen: [Unseen { symbol: sym(20), receiver: .None }] }
+    let ran = read(invisible, qualifier_found(.RootPartOfQualifier, .K2VisibilityError), place_in(small_file(), [], []), call("P", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.RootPartOfQualifier) && ran.asked == ["> 20", "root"]
+
+    // from K2's code, not run: without a class of the caller the class of the search is
+    // the qualifier, with its error.
+    let ran = read(world, [], place_in(small_file(), [], []), call("A", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.ResolvedQualifierForClass(false))
+    assert ran.reference == error_with_candidate(.ConeNoCompanionObject(candidate_of(ran)), candidate_of(ran))
+    // The search found something, so the name isn't searched as a function.
+    assert ran.asked == ["> 20", "root"]
+}
+
+/// ```kotlin
+/// fun main() {
+///     val a = zzz
+/// }
+/// ```
+/// is refused: `[UNRESOLVED_REFERENCE] Unresolved reference 'zzz'.`
+///
+/// ```kotlin
+/// class P(val a: Int) {
+///     fun b() = 2
+/// }
+///
+/// fun main() {
+///     (val a, val b) = P(1)
+///     println(a)
+/// }
+/// ```
+/// is refused with `-Xname-based-destructuring=complete`: `[UNRESOLVED_REFERENCE] Unresolved
+/// reference 'b' on receiver of type 'P'.`
+test "a name that nothing has is searched as a function, but not for a destructuring by name" {
+    let ran = read(World {}, [], place_in(small_file(), [], []), call("zzz", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.QualifiedAccess)
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+    // The result is that of the search for a value.
+    assert info_of(ran).call_kind == .VariableAccess && ran.candidates.is_empty()
+    assert ran.asked == ["root", "as a function"]
+
+    let function_b = World { declared: [at("x fun", 10)], described: [describe(10, member([]))] }
+    let destructuring = AccessSite { is_desugared_name_based_destructuring: true }
+    let ran = read(function_b, [], place_in(small_file(), [], []), on_expression("b", .VariableAccess), destructuring)
+    assert ran.reference == error_without_candidate(.ConeUnresolvedNameError(true))
+    assert ran.asked.is_empty()
+
+    // from K2's code, not run: the same name after a `.` expects a call.
+    let ran = read(function_b, [], place_in(small_file(), [], []), on_expression("b", .VariableAccess), AccessSite {})
+    assert ran.reference == error_with_candidate(.ConeFunctionCallExpectedError { has_value_parameters: false, original_diagnostic: [] }, candidate_of(ran))
+    assert ran.asked == ["as a function", "> 10"]
+}
+
+/// ```kotlin
+/// fun f() = 1
+///
+/// val a = f
+/// ```
+/// is refused: `[FUNCTION_CALL_EXPECTED] Function invocation 'f()' expected.` With `fun
+/// f(a: Int) = a` it is `[FUNCTION_CALL_EXPECTED] Function invocation 'f(...)' expected.`
+/// and `[NO_VALUE_FOR_PARAMETER] No value passed for parameter 'a'.`
+test "a name that is only a function is found as one and expects a call" {
+    let world = World { declared: [at("s95 fun", 50)], described: [describe(50, function([]))] }
+    let ran = read(world, [], place_in(small_file(), [], []), call("f", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.QualifiedAccess)
+    assert ran.reference == error_with_candidate(.ConeFunctionCallExpectedError { has_value_parameters: false, original_diagnostic: [] }, candidate_of(ran))
+    // The result is that of the search for a function.
+    assert info_of(ran).call_kind == .Function && ran.candidates == [50]
+    assert ran.asked == ["root", "as a function", "> 50"]
+
+    let world = World { declared: [at("s95 fun", 50)], described: [describe(50, function([param("a")]))] }
+    let ran = read(world, [], place_in(small_file(), [], []), call("f", .VariableAccess), AccessSite {})
+    let original: ConeDiagnostic = .ConeInapplicableCandidateError { applicability: .InapplicableArgumentsMappingError, candidate: candidate_of(ran) }
+    assert ran.reference == error_with_candidate(.ConeFunctionCallExpectedError { has_value_parameters: true, original_diagnostic: [original] }, candidate_of(ran))
+}
+
+/// ```kotlin
+/// fun f() = 1
+///
+/// fun main() {
+///     val y = f<Int>
+/// }
+/// ```
+/// is refused: `[FUNCTION_CALL_EXPECTED] Function invocation 'f()' expected.`,
+/// `[EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS] Property access cannot have explicit type
+/// arguments.` and `[WRONG_NUMBER_OF_TYPE_ARGUMENTS] No type arguments expected for 'fun
+/// f(): Int'.`
+///
+/// ```kotlin
+/// val x = 1
+///
+/// fun main() {
+///     println(x<Int>)
+/// }
+/// ```
+/// is refused with `[EXPLICIT_TYPE_ARGUMENTS_IN_PROPERTY_ACCESS]` alone, which a checker
+/// reports: the value is found. `x<Int>()` is an `[INAPPLICABLE_CANDIDATE]`, because the
+/// search of a function call for the name as a value has the type arguments.
+///
+/// ```kotlin
+/// fun f() = 1
+///
+/// fun main() {
+///     println(f::class)
+/// }
+/// ```
+/// is refused: `[FUNCTION_CALL_EXPECTED] Function invocation 'f()' expected.`
+test "only the search for the name as a function has the type arguments of the access" {
+    let with_type_argument = Call { name: "f", call_kind: .VariableAccess, type_arguments: 1 }
+    let function = World { declared: [at("s95 fun", 50)], described: [describe(50, function([]))] }
+    let ran = read(function, [], place_in(small_file(), [], []), with_type_argument.clone(), AccessSite {})
+    assert info_of(ran).type_arguments == 1
+    let original: ConeDiagnostic = .ConeInapplicableCandidateError { applicability: .Inapplicable, candidate: candidate_of(ran) }
+    assert ran.reference == error_with_candidate(.ConeFunctionCallExpectedError { has_value_parameters: false, original_diagnostic: [original] }, candidate_of(ran))
+
+    let value = World { declared: [at("s95 val", 50)], described: [describe(50, Declaration { kind: .Property, name: "f" })] }
+    let ran = read(value, [], place_in(small_file(), [], []), with_type_argument, AccessSite {})
+    assert ran.reference == .Some(.ResolvedNamedReference)
+    assert info_of(ran).type_arguments == 0
+
+    // The search for a function isn't told that the name stands before `::class`.
+    let before_class = Call { name: "f", call_kind: .VariableAccess, is_used_as_get_class_receiver: true }
+    let ran = read(function, [], place_in(small_file(), [], []), before_class, as_receiver())
+    assert info_of(ran).call_kind == .Function && !info_of(ran).is_used_as_get_class_receiver
+    assert ran.reference == error_with_candidate(.ConeFunctionCallExpectedError { has_value_parameters: false, original_diagnostic: [] }, candidate_of(ran))
+}
+
+/// ```kotlin
+/// import D.*
+///
+/// class A {
+///     object B {
+///         override fun toString() = "A.B"
+///     }
+/// }
+///
+/// class D {
+///     object A {
+///         override fun toString() = "D.A"
+///     }
+/// }
+///
+/// fun main() {
+///     println(A)
+///     println(A.B)
+/// }
+/// ```
+/// prints `D.A` and `A.B`.
+test "a name before a dot that finds an object is the class that the caller finds for it" {
+    let class = Declaration { kind: .Class, name: "A", is_regular_class_without_companion: true }
+    let world = World { declared: [at("s95 class", 20), at("s94 class", 21)], described: [describe(20, class), describe(21, Declaration { kind: .Class, name: "A" })] }
+    let resolved = qualifier_found(.RootPartOfQualifier, .Resolved)
+    // Alone it is the object, and nothing is asked about a qualifier.
+    let alone = read(world, resolved, place_in(whole_file(), [], []), call("A", .VariableAccess), AccessSite {})
+    assert alone.expression == .Some(.ResolvedQualifierForClass(false)) && alone.candidates == [21]
+    assert alone.asked == ["> 20", "> 21"]
+
+    let before_dot = read(world, resolved, place_in(whole_file(), [], []), call("A", .VariableAccess), as_receiver())
+    assert before_dot.expression == .Some(.RootPartOfQualifier)
+    assert before_dot.asked == ["> 20", "> 21", "root"]
+
+    // from K2's code, not run: the object stays if the caller finds no class, or one
+    // that isn't `Resolved`.
+    let without = read(world, [], place_in(whole_file(), [], []), call("A", .VariableAccess), as_receiver())
+    assert without.expression == .Some(.ResolvedQualifierForClass(false)) && without.candidates == [21]
+    assert without.asked == ["> 20", "> 21", "root"]
+    let invisible = read(world, qualifier_found(.RootPartOfQualifier, .K2VisibilityError), place_in(whole_file(), [], []), call("A", .VariableAccess), as_receiver())
+    assert invisible.expression == .Some(.ResolvedQualifierForClass(false)) && invisible.asked == ["> 20", "> 21", "root"]
+}
+
+/// ```kotlin
+/// import D.*
+///
+/// class A {
+///     object B {
+///         override fun toString() = "A.B"
+///     }
+/// }
+///
+/// object Target {
+///     override fun toString() = "D.A"
+/// }
+///
+/// class D {
+///     typealias A = Target
+/// }
+///
+/// fun main() {
+///     println(A)
+///     println(A.B)
+/// }
+/// ```
+/// prints `D.A` and `A.B`.
+test "a name before a dot that finds a type alias of an object is the class of the caller too" {
+    let class = Declaration { kind: .Class, name: "A", is_regular_class_without_companion: true }
+    let world = World { declared: [at("s95 class", 20), at("s94 class", 21)], described: [describe(20, class), describe(21, Declaration { kind: .TypeAlias, name: "A" })] }
+    let resolved = qualifier_found(.RootPartOfQualifier, .Resolved)
+    let alone = read(world, resolved, place_in(whole_file(), [], []), call("A", .VariableAccess), AccessSite {})
+    assert alone.expression == .Some(.ResolvedQualifierForClass(false)) && alone.candidates == [21]
+    assert alone.asked == ["> 20", "> 21"]
+
+    // A type alias is a class for K2's question whether every candidate is one.
+    let before_dot = read(world, resolved, place_in(whole_file(), [], []), call("A", .VariableAccess), as_receiver())
+    assert before_dot.expression == .Some(.RootPartOfQualifier)
+    assert before_dot.asked == ["> 20", "> 21", "root"]
+}
+
+/// ```kotlin
+/// fun main() {
+///     val kotlin = "s"
+///     println(kotlin.length)
+/// }
+/// ```
+/// prints `1`. Without the variable, `println(kotlin.collections.listOf(1))` prints `[1]`,
+/// and `val a = kotlin` is refused: `[EXPRESSION_EXPECTED_PACKAGE_FOUND] Expression
+/// expected, but package name found.`
+test "a value before a dot stays a value, and a name that finds nothing is the package of the caller" {
+    let world = World { declared: [at("s1 val", 5)], described: [describe(5, Declaration { kind: .LocalProperty, name: "kotlin" })] }
+    let package = qualifier_found(.RootPartOfQualifier, .Resolved)
+    let ran = read(world, package, place_in(small_file(), [], [local(1)]), call("kotlin", .VariableAccess), as_receiver())
+    assert ran.expression == .Some(.QualifiedAccess) && ran.reference == .Some(.ResolvedNamedReference)
+    // A value is no class, so the root of a qualified name isn't asked.
+    assert ran.asked == ["> 5", "outer cs 5"]
+
+    let before_dot = read(World {}, package, place_in(small_file(), [], []), call("kotlin", .VariableAccess), as_receiver())
+    assert before_dot.expression == .Some(.RootPartOfQualifier) && before_dot.asked == ["root"]
+    let alone = read(World {}, package, place_in(small_file(), [], []), call("kotlin", .VariableAccess), AccessSite {})
+    assert alone.expression == .Some(.RootPartOfQualifier) && alone.asked == ["root"]
+}
+
+/// ```kotlin
+/// class Outer {
+///     class Inner {
+///         companion object {
+///             val x = 1
+///         }
+///     }
+/// }
+///
+/// fun main() {
+///     println(Outer.Inner.x)
+/// }
+/// ```
+/// prints `1`. With `class Inner` alone in `Outer`, `val a = Outer.Inner` is refused:
+/// `[NO_COMPANION_OBJECT] Classifier 'class Inner : Any' does not have a companion object,
+/// so it cannot be used as an expression.` With `private class X` in `Outer`, `val a =
+/// Outer.X` is refused with `[INVISIBLE_REFERENCE] Cannot access 'class X : Any': it is
+/// private in 'Outer'.` and the same `[NO_COMPANION_OBJECT]` for `X`.
+test "a name between dots continues the qualifier before anything is searched" {
+    let inner = Declaration { kind: .Class, name: "Inner", is_regular_class_without_companion: true }
+    let world = World { declared: [at("s31 class", 22)], described: [describe(22, inner)] }
+    let nested = qualifier_found(.ContinueQualifier, .Resolved)
+    let between = read(world, nested, place_in(small_file(), [], []), on_qualifier("Inner", .VariableAccess, class_qualifier()), as_receiver())
+    assert between.expression == .Some(.ContinuedQualifier)
+    assert between.reference.is_none() && between.result.is_none()
+    assert between.asked == ["continue"]
+
+    // At the end it is searched as a value first. That fails, so the qualifier is taken.
+    let last = read(world, nested, place_in(small_file(), [], []), on_qualifier("Inner", .VariableAccess, class_qualifier()), AccessSite {})
+    assert last.expression == .Some(.ContinuedQualifier) && last.asked == ["> 22", "continue"]
+    // So is a nested class that the place doesn't see.
+    let invisible = read(world, qualifier_found(.ContinueQualifier, .K2VisibilityError), place_in(small_file(), [], []), on_qualifier("X", .VariableAccess, class_qualifier()), AccessSite {})
+    assert invisible.expression == .Some(.ContinuedQualifier) && invisible.asked == ["> 22", "continue"]
+
+    // from K2's code, not run: a receiver that is a qualifier behind a smart cast is an
+    // expression for the search, and is continued as a qualifier.
+    let cast = Call { name: "Inner", call_kind: .VariableAccess, explicit_receiver: .Expression(.Some(SmartCast {})) }
+    let behind_cast = AccessSite { is_used_as_receiver: true, explicit_receiver_is_qualifier_behind_smart_cast: true }
+    let ran = read(World {}, qualifier_found(.ContinueQualifier, .Resolved), place_in(small_file(), [], []), cast.clone(), behind_cast)
+    assert ran.expression == .Some(.ContinuedQualifier) && ran.asked == ["continue"]
+    // An expression that is none isn't continued, and has no root of a qualified name.
+    let ran = read(World {}, qualifier_found(.ContinueQualifier, .Resolved), place_in(small_file(), [], []), cast, as_receiver())
+    assert ran.expression == .Some(.QualifiedAccess) && ran.asked == ["as a function"]
+}
+
+/// ```kotlin
+/// class Outer {
+///     private class PrivateInner {
+///         companion object {
+///             val x = 1
+///         }
+///     }
+/// }
+///
+/// fun main() {
+///     println(Outer.PrivateInner.x)
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'class PrivateInner : Any': it is
+/// private in 'Outer'.` twice, on `PrivateInner` and on `x`.
+test "a name between dots that the place doesn't see is the qualifier if the search fails too" {
+    let world = World { declared: [at("s31 class", 22)], described: [describe(22, Declaration { kind: .Class, name: "PrivateInner" })], unseen: [Unseen { symbol: sym(22) }, Unseen { symbol: sym(22), skip_check_for_containing_class_visibility: true }] }
+    let invisible = qualifier_found(.ContinueQualifier, .K2VisibilityError)
+    let ran = read(world, invisible, place_in(small_file(), [], []), on_qualifier("PrivateInner", .VariableAccess, class_qualifier()), as_receiver())
+    // The qualifier has an error, so K2 searches the name as a value before it takes it.
+    assert ran.expression == .Some(.ContinuedQualifier) && ran.reference.is_none() && ran.result.is_none()
+    assert ran.asked == ["continue", "> 22", "> 22"] && ran.best == [22] && ran.went_on
+}
+
+/// ```kotlin
+/// class Outer {
+///     companion object {
+///         val x = "s"
+///     }
+/// }
+///
+/// fun main() {
+///     println(Outer.x.length)
+///     println(Outer.x)
+/// }
+/// ```
+/// prints `1` and `s`.
+///
+/// ```kotlin
+/// class Outer {
+///     private class X {
+///         companion object {
+///             val length = 7
+///         }
+///     }
+///
+///     companion object {
+///         val X = "s"
+///     }
+/// }
+///
+/// fun main() {
+///     println(Outer.X.length)
+/// }
+/// ```
+/// prints `1`.
+test "a value after a qualifier is the access, unless the qualifier continues without an error" {
+    let with_companion = Qualifier { is_value: true, ..class_qualifier() }
+    let x = Declaration { kind: .Property, name: "x", has_dispatch_receiver_type: true }
+    let world = World { declared: [at("x val", 60)], described: [describe(60, x)] }
+    let between = read(world, [], place_in(small_file(), [], []), on_qualifier("x", .VariableAccess, with_companion), as_receiver())
+    assert between.expression == .Some(.QualifiedAccess) && between.reference == .Some(.ResolvedNamedReference)
+    // The caller finds no nested class `x`, and only then the value is searched.
+    assert between.asked == ["continue", "> 60", "outer cs 60"]
+
+    // At the end the value is found first, and the qualifier isn't asked.
+    let last = read(world, [], place_in(small_file(), [], []), on_qualifier("x", .VariableAccess, with_companion), AccessSite {})
+    assert last.expression == .Some(.QualifiedAccess) && last.asked == ["> 60", "outer cs 60"]
+
+    // A nested class that the place doesn't see loses against the value.
+    let invisible = read(world, qualifier_found(.ContinueQualifier, .K2VisibilityError), place_in(small_file(), [], []), on_qualifier("X", .VariableAccess, with_companion), as_receiver())
+    assert invisible.expression == .Some(.QualifiedAccess) && invisible.candidates == [60]
+    assert invisible.asked == ["continue", "> 60", "outer cs 60"]
+
+    // from K2's code, not run: one that it sees wins between dots.
+    let visible = read(world, qualifier_found(.ContinueQualifier, .Resolved), place_in(small_file(), [], []), on_qualifier("X", .VariableAccess, with_companion), as_receiver())
+    assert visible.expression == .Some(.ContinuedQualifier) && visible.asked == ["continue"]
+}
+
+/// ```kotlin
+/// inline fun <reified T> f() = T::class
+///
+/// fun main() {
+///     println(f<String>().simpleName)
+/// }
+/// ```
+/// prints `String`. Without `inline` and `reified` it is refused:
+/// `[TYPE_PARAMETER_AS_REIFIED] Cannot use 'T' as reified type parameter. Use a class
+/// instead.` And `inline fun <reified T> f(): Any? = T` is refused:
+/// `[TYPE_PARAMETER_IS_NOT_AN_EXPRESSION] Type parameter 'T' is not an expression.`
+test "a reified type parameter before `::class` is a reference to it" {
+    let before_class = Call { name: "T", call_kind: .VariableAccess, is_used_as_get_class_receiver: true }
+    let reified = World { declared: [at("s95 class", 7)], described: [describe(7, Declaration { kind: .TypeParameter, name: "T", is_reified: true })] }
+    let ran = read(reified, [], place_in(small_file(), [], []), before_class.clone(), as_receiver())
+    assert ran.expression == .Some(.ResolvedReifiedParameterReference) && ran.reference == .Some(.NamedReferenceWithCandidate)
+    assert ran.asked == ["> 7"]
+
+    let plain = World { declared: [at("s95 class", 7)], described: [describe(7, Declaration { kind: .TypeParameter, name: "T" })] }
+    let ran = read(plain, [], place_in(small_file(), [], []), before_class, as_receiver())
+    assert ran.expression == .Some(.QualifiedAccess)
+    assert ran.reference == error_with_candidate(.ConeTypeParameterInQualifiedAccess(sym(7)), candidate_of(ran))
+    // The checks of a search without success go on to their end, then K2 looks for a class.
+    assert ran.asked == ["> 7", "> 7", "root"]
+
+    // A reified one that is read is an error too: the reference has a diagnostic.
+    let ran = read(reified, [], place_in(small_file(), [], []), call("T", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.QualifiedAccess)
+    assert ran.reference == error_with_candidate(.ConeTypeParameterInQualifiedAccess(sym(7)), candidate_of(ran))
+}
+
+/// ```kotlin
+/// // a.kt
+/// package a
+///
+/// val x = 1
+///
+/// // b.kt
+/// package b
+///
+/// val x = 2
+///
+/// // main.kt
+/// import a.*
+/// import b.*
+///
+/// fun main() {
+///     println(x)
+/// }
+/// ```
+/// is refused: `[OVERLOAD_RESOLUTION_AMBIGUITY] Overload resolution ambiguity between
+/// candidates:` with both values. With `object O` in both packages and `println(O)` it is
+/// the same error with both objects.
+test "two values that no rule separates are an ambiguity of the access" {
+    let x = Declaration { kind: .Property, name: "x" }
+    let world = World { declared: [at("s94 val", 50), at("s94 val", 51)], described: [describe(50, x.clone()), describe(51, x)] }
+    let ran = variable_access_run(world, [], choice_no_winner([0, 1]), [], place_in(whole_file(), [], []), call("x", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.QualifiedAccess) && ran.candidates == [50, 51]
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Resolved, candidates_with_errors: [.None, .None] })
+
+    // The reference to two objects has no class: it stays the access, with the error.
+    let object = Declaration { kind: .Class, name: "O" }
+    let world = World { declared: [at("s94 class", 20), at("s94 class", 21)], described: [describe(20, object.clone()), describe(21, object)] }
+    let ran = variable_access_run(world, [], choice_no_winner([0, 1]), [], place_in(whole_file(), [], []), call("O", .VariableAccess), AccessSite {})
+    assert ran.expression == .Some(.QualifiedAccess) && ran.candidates == [20, 21]
+    assert ran.reference == error_without_candidate(.ConeAmbiguityError { applicability: .Resolved, candidates_with_errors: [.None, .None] })
+}
+
+// from K2's code, not run. The search never makes this mark (the `shortcut:` of its
+// collector), so this is the decision alone.
+test "a class that wins over a candidate of lower priority says so on its qualifier" {
+    let object = Declaration { kind: .Class, name: "O" }
+    let overrides_other = outcome_candidate(20, object.clone(), [.ResolutionResultOverridesOtherToPreserveCompatibility])
+    assert access_expression(.NamedReferenceWithCandidate, [overrides_other]) == .ResolvedQualifierForClass(true)
+    assert access_expression(.NamedReferenceWithCandidate, [outcome_candidate(20, object, [])]) == .ResolvedQualifierForClass(false)
+}
+
+// from K2's code, not run
+test "a value that is only visible by itself before a smart cast is read without the cast" {
+    let cast = Call { name: "f", call_kind: .VariableAccess, explicit_receiver: .Expression(.Some(SmartCast {})) }
+    let unseen: Vec<Unseen> = [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), receiver: .WithoutSmartCast }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }]
+    let world = World { declared: [at("x val", 10)], described: [describe(10, Declaration { kind: .Property, name: "f", has_dispatch_receiver_type: true })], unseen }
+    let ran = read(world, [], place_in(small_file(), [], []), cast, AccessSite {})
+    assert ran.reference == error_with_candidate(.ConeVisibilityError { candidate: candidate_of(ran), symbol: .Declaration }, candidate_of(ran))
+    let .Some(result) = ran.result else {
+        assert false
+        return
+    }
+    // K2 changes the candidate while it explains the error: the access gets the
+    // receiver without its cast.
+    assert result.candidates[0].dispatch_receiver_lost_smart_cast
+}
+
+/// ```kotlin
+/// class A {
+///     private val p = 1
+/// }
+///
+/// fun main() {
+///     println(A().p)
+/// }
+/// ```
+/// is refused: `[INVISIBLE_REFERENCE] Cannot access 'val p: Int': it is private in 'A'.`
+test "a caller of an access reads the search that runs from it" {
+    let p = Declaration { kind: .Property, name: "p", has_dispatch_receiver_type: true }
+    let world = World { declared: [at("x val", 10)], described: [describe(10, p.clone())], unseen: [Unseen { symbol: sym(10) }, Unseen { symbol: sym(10), skip_check_for_containing_class_visibility: true }] }
+    let ran = read(world, [], place_in(small_file(), [], []), on_expression("p", .VariableAccess), AccessSite {})
+    assert ran.reference == error_with_candidate(.ConeVisibilityError { candidate: candidate_of(ran), symbol: .Declaration }, candidate_of(ran))
+    // The second `> 10` is the run of its checks to their end after the search, where a
+    // caller gives every diagnostic of a check.
+    assert ran.asked == ["> 10", "> 10", "visible 10 alone"] && ran.went_on && ran.best == [10]
+
+    // A search with success stops each check at its first error.
+    let seen = World { declared: [at("x val", 10)], described: [describe(10, p)] }
+    let ran = read(seen, [], place_in(small_file(), [], []), on_expression("p", .VariableAccess), AccessSite {})
+    assert ran.reference == .Some(.ResolvedNamedReference) && !ran.went_on && ran.best == [10]
+
+    // K2's `basicResult` is lazy. While the access asks for a qualifier first, no search
+    // has begun.
+    let resolver = VariableAccess.resolve_variable_access_and_select_candidate(place_in(small_file(), [], []), on_qualifier("Inner", .VariableAccess, class_qualifier()), as_receiver(), Features {})
+    assert resolver.question() == .Some(.Qualifier(.ContinueQualifier))
+    assert resolver.candidate().is_none() && resolver.stops_on_first_error() && resolver.best_candidates().is_empty()
+}
+
+// from K2's code, not run: Kotlin 2.5.0 has CompanionExtensions off.
+test "the language features reach both searches of a name that is read" {
+    let on = Features { companion_extensions: true }
+    // A companion extension is only found with the feature, on the class that is the
+    // qualifier. Here it is a property, which the search for a value finds.
+    let property = World { declared: [companion_extension("s95 val", 60)], described: [describe(60, Declaration { kind: .Property, name: "f", has_receiver_parameter: true })] }
+    let ran = variable_access_run_with(property, [], [], [], place_in(small_file(), [], []), on_qualifier("f", .VariableAccess, class_qualifier()), AccessSite {}, on)
+    assert ran.expression == .Some(.QualifiedAccess) && ran.candidates == [60] && !ran.asked.contains("as a function")
+    let ran = read(property, [], place_in(small_file(), [], []), on_qualifier("f", .VariableAccess, class_qualifier()), AccessSite {})
+    assert ran.candidates == [] && ran.asked.contains("as a function")
+
+    // Here it is a function, which only the second search finds.
+    let function = World { declared: [companion_extension("s95 fun", 60)] }
+    let ran = variable_access_run_with(function, [], [], [], place_in(small_file(), [], []), on_qualifier("f", .VariableAccess, class_qualifier()), AccessSite {}, on)
+    assert ran.candidates == [60] && ran.asked.contains("as a function")
+    assert ran.reference == error_with_candidate(.ConeFunctionCallExpectedError { has_value_parameters: false, original_diagnostic: [] }, candidate_of(ran))
+    let ran = read(function, [], place_in(small_file(), [], []), on_qualifier("f", .VariableAccess, class_qualifier()), AccessSite {})
+    assert ran.candidates == [] && ran.reference == error_without_candidate(.ConeUnresolvedNameError(false))
+}

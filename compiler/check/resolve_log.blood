@@ -1,0 +1,741 @@
+/// The log for `$KC_RESOLVE_LOG`: where each call is, as K2's tower sees the place, and which declaration the old rules chose for it. It only
+/// reads. The order of the levels follows `FirTowerResolveTask.kt` (`TowerDataElementsForName`, `enumerateTowerLevels`), the elements
+/// `ImplicitReceiverUtils.kt` (`FirTowerDataContext`) and `BodyResolveContext.kt`, and the scopes of a file `ImportingScopes.kt`.
+namespace check
+
+/// Whether `$KC_RESOLVE_LOG` is set. When off, `CheckerPtr.call`, `errors_of` and `start_checker` pay this check and nothing else of the log runs.
+@inline(always)
+fn resolve_log_on() -> bool needs { arena.Memory } { !check.RESOLVE_LOG.get().is_empty() }
+
+/// A local scope that has the name of a call, as it was when the call was reached: the scope itself gets more names later.
+@derive(Copy)
+struct LocalNames {
+    functions: arena.Row<types.FunSymPtr>
+    variable: Option<types.VarSymPtr> = .None
+}
+
+/// Where a call is: what is gone or changed when the file is checked.
+@derive(Copy)
+struct PlaceOfCall {
+    name: arena.Bytes
+    /// Whether the name is written after a receiver, `r.f()`, and after `?.`.
+    has_receiver: bool
+    is_safe: bool
+    /// What the checker knew of the place: the class and the function around the call and its receivers. The `port` line asks the old
+    /// rules with it what the code sees there.
+    state: rt.Ptr<State>
+    /// The local scopes that have the name, from the innermost.
+    locals: arena.Row<LocalNames>
+    /// The implicit receivers and the static scopes of the classes around, from the innermost.
+    around: arena.Row<Around>
+    /// The arguments as they are written: the old rules change those of the call later.
+    arguments: arena.Row<WrittenArgument>
+}
+
+/// An element of K2's tower between the local scopes and the file: an implicit receiver, or the static scope of a class.
+@derive(Copy)
+struct Around {
+    /// The type of an implicit receiver. No type for a static scope.
+    t: types.Type = types.Type {}
+    /// The type that the receiver had before a smart cast, if it is known
+    before: types.Type = types.Type {}
+    /// Whether the receiver is an object or a companion, which the code is in without its being `this`
+    is_object: bool = false
+    /// The class of a static scope
+    static: Option<types.ClassSymPtr> = .None
+    /// Whether the static scope is the one of a superclass of a class around the code
+    is_of_superclass: bool = false
+}
+
+/// Notes where the call `x` is, on its way into `CheckerPtr.call` and before anything is looked up. The last note of a call counts. A trial
+/// checks a copy, which the file's tree never has, so `flush_resolve_log` doesn't find the note of one.
+/// shortcut: the notes stay until the process ends, remove those of a file after its flush when a server that lives long writes the log
+fn CheckerPtr.note_call_place(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Memory } {
+    let callee = syntax.node(x.get().fun)
+    let (name, has_receiver, is_safe) = if callee is .Ident(written) { (written.get().name, false, false) }
+        // One that isn't written is a name that the old rules put on an implicit receiver, before they check the call again: its place is noted.
+        else if callee is .Member(member) && member.get().written { (member.get().name, true, member.get().safe) }
+        else { return }
+    let locals = arena.Row<LocalNames> {}
+    let scope = c.get().state.r#scope
+    while !scope.is_empty() {
+        let functions = scope.own_functions(name)
+        let variables = scope.vars()
+        let variable: Option<types.VarSymPtr> = .None
+        for i in 0..variables.len() { if variables.at(i).get().name.eq(name) { variable = .Some(variables.at(i)) } }
+        if functions.len() > 0 || variable.is_some() { locals.push(LocalNames { functions, variable }) }
+        scope = scope.parent()
+    }
+    let around = arena.Row.of<Around>(c.elements_around(x))
+    let lock = check.RESOLVE_LOG_MU
+    lock.lock()
+    defer { lock.unlock() }
+    // The old rules can check a call once more after they changed its arguments: those of its first note are the written ones.
+    let earlier: Option<arena.Ref<PlaceOfCall>> = if check.RESOLVE_LOG_PLACES.get().find(x) is .Some(h) { arena.Ref.of_handle<PlaceOfCall>(h) } else { .None }
+    let arguments = if earlier is .Some(first) { first.get().arguments } else { written_arguments(x) }
+    let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, state: rt.Ptr.new(c.get().state), locals, around, arguments })
+    check.RESOLVE_LOG_PLACES.get().set(x, place.handle())
+}
+
+/// The elements between the local scopes and the file for the call `x`, the nearest first: the receivers of the functions and lambdas
+/// around the call, and between them what K2's `withScopesForClass` adds for each class around it (`BodyResolveContext.kt`). Which
+/// receiver is of which class is told as the old rules tell it for `::name`.
+/// shortcut: a lambda has the receiver that the old rules' choice for the call around it gives, so the place is wrong where that choice
+/// is: in the header of an object the old rules take a bare `run { }` for `T.run` on the object, and a call in the lambda has the
+/// object as a receiver, which K2 doesn't have there. The line of such a call has no mark for it. Take the receiver of a lambda from
+/// what the port chooses for the call around it when it chooses.
+/// shortcut: `class_of_type` can load `java/lang/Object` and `kotlin/Unit` before the old rules ask for them, and `scope_objects` calls
+/// `ensure` on the superclass of each class around, which can read it before they do. Take the classes from the types and from what is
+/// loaded when the outputs with and without the log differ.
+priv fn CheckerPtr.elements_around(c: CheckerPtr, x: syntax.CallPtr) -> Vec<Around> needs { arena.Memory } {
+    let elements: Vec<Around> = []
+    let around = c.enclosing_classes()
+    // K2 has a companion that the code can't see too: what is found in it doesn't fit.
+    let objects = c.scope_objects().duplicate().remove_matching({ object => c.get().state.class == .Some(object) })
+    // The classes whose `this` is a receiver of the place
+    let with_this: Vec<types.ClassSymPtr> = []
+    for receiver in c.get().state.receivers.view() { if receiver.class && c.class_of_type(receiver.sym.get().type.non_null()) is .Some(class) { with_this.push(class) } }
+    // How many of these classes are done
+    let count = 0i64
+    let i = c.get().state.receivers.len() - 1
+    while i >= 0 && !c.get().state.receivers.at(i).outer {
+        elements.push(Around { t: c.get().state.r#scope.narrowed(c.get().state.receivers.at(i).sym), before: c.get().state.receivers.at(i).sym.get().type })
+        i -= 1
+    }
+    if c.get().state.class is .Some(own) { elements.push(Around { t: c.narrowed_this() ?? own.this(), before: own.this() }) }
+    if around.len() > 0 {
+        add_class_elements(around, 0, objects, with_this, x, mut elements)
+        count = 1
+    }
+    while i >= 0 {
+        let receiver = c.get().state.receivers.at(i)
+        let t = c.get().state.r#scope.narrowed(receiver.sym)
+        let place: Option<i64> = .None
+        if receiver.class && c.class_of_type(t.non_null()) is .Some(class) { place = around.from(count).find_index({ other => other == class }) }
+        let end = if place is .Some(place) { count + place } else { count }
+        for k in count..end { add_class_elements(around, k, objects, with_this, x, mut elements) }
+        count = end
+        elements.push(Around { t, before: receiver.sym.get().type })
+        if place.is_some() {
+            add_class_elements(around, count, objects, with_this, x, mut elements)
+            count += 1
+        }
+        i -= 1
+    }
+    for k in count..around.len() { add_class_elements(around, k, objects, with_this, x, mut elements) }
+    elements
+}
+
+/// Adds what K2's `collectTowerDataElementsForClass` has of the class `around[k]` besides its receiver, for the call `x`, the nearest
+/// first (`ImplicitReceiverUtils.kt`): its static scope and its companion, then the static scope and the companion of each superclass. An
+/// object around the code comes before them: K2 keeps its receiver for the classes in it (`forNestedClasses` in `BodyResolveContext.kt`),
+/// once, so not if it is a receiver of the place already, which `with_this` tells. The code in a companion has the static scopes of its
+/// class and not the companion's receiver again (`forCompanionObject`). The code in the header of an object has no receiver of that
+/// object (`forConstructorHeader`), as `is_in_header_of` tells.
+/// shortcut: a receiver that K2 keeps only to report its use, of the class around a nested class or in the header of a class, is left out:
+/// what is found on one doesn't fit (`CandidateFactory.kt`), so it only moves the depth. Add them when the depth is compared. The same
+/// for three scopes that have no function, the static scope of a companion, the type parameters of a class and the context parameters,
+/// and for a superclass without anything static or an anonymous object, which have a static scope here and none in K2.
+/// shortcut: `ensure` can load a superclass of a library before the old rules do, take the superclasses from what is loaded when the outputs
+/// with and without the log differ
+priv fn add_class_elements(around: arena.Row<types.ClassSymPtr>, k: i64, objects: arena.Row<types.ClassSymPtr>, with_this: Vec<types.ClassSymPtr>, x: syntax.CallPtr, mut elements: Vec<Around>) needs { arena.Memory } {
+    let class = around.at(k)
+    if class.get().object && objects.any_match({ object => object == class }) && !with_this.contains(class) && !is_in_header_of(class, x) { elements.push(Around { t: class.this(), is_object: true }) }
+    let next: Option<types.ClassSymPtr> = .Some(class)
+    while next is .Some(current) {
+        current.ensure()
+        elements.push(Around { static: .Some(current), is_of_superclass: current != class })
+        let is_entered = current == class && k > 0 && current.get().companion == .Some(around.at(k - 1))
+        if !is_entered && current.get().companion is .Some(companion) && objects.any_match({ object => object == companion }) { elements.push(Around { t: companion.this(), is_object: true }) }
+        next = current.get().super
+    }
+}
+
+/// Whether the call `x` is written in the header of `class`: in the call of a supertype's constructor or in the expression after `by`,
+/// also in a lambda, an object or a local class there. K2 resolves all of that without the receiver of the class, in the mode
+/// `CONSTRUCTOR_HEADER` (`forConstructor` and `withField` in `BodyResolveContext.kt`). It is read from the declaration and not from what
+/// the old rules are checking: a class in the header has a header of its own, and they can check another declaration from inside one.
+priv fn is_in_header_of(class: types.ClassSymPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
+    let .ClassDecl(declared) = syntax.node(class.get().decl) else { return false }
+    let is_found = false
+    for supertype in declared.get().supers.view() {
+        let written: Option<syntax.Node> = if supertype.get().call is .Some(call) { .Some(call.as_node()) } else { supertype.get().delegate }
+        walk_node(written, { node =>
+            if syntax.node(node) is .Call(inner) && inner == x { is_found = true }
+            !is_found
+        })
+    }
+    is_found
+}
+
+/// A function of a level, and the object or class that an import of its name takes it from.
+@derive(Copy)
+struct Listed {
+    f: types.FunSymPtr
+    from: Option<types.ClassSymPtr> = .None
+    /// Whether another function of the list stands for it, as `settled_members` tells: the line and the search leave it out.
+    is_hidden: bool = false
+}
+
+/// One level of the tower for a name: what kind of scope it is and the callables of the name that it has.
+struct LoggedLevel {
+    /// `receiver`, `local`, `implicit`, `object`, `static`, `import`, `package`, `named`, `star` or `default`
+    kind: str
+    /// The type of the receiver or the class of the static scope
+    of: str
+    /// ` partial` if `callables` may lack a function, ` raw` if it lists what the classes declare and not what the old rules saw. The line
+    /// has the worse of this and `lacks_before`.
+    lacks: str
+    callables: Vec<Listed>
+    /// A local variable of the name, as the line has it
+    variable: str = ""
+    /// The type of the receiver of a `receiver`, `implicit` or `object` level
+    t: types.Type = types.Type {}
+    /// The class of a `static` level
+    class: Option<types.ClassSymPtr> = .None
+    /// Whether that is a superclass of a class around the call
+    is_of_superclass: bool = false
+    /// The type that a receiver had before a smart cast, the members of that type and what their list lacks
+    type_before: types.Type = types.Type {}
+    before: Vec<Listed> = []
+    lacks_before: str = ""
+    /// The smart cast of a receiver, as `compiler/resolve` wants it described
+    smart_cast: Option<resolve.SmartCast> = .None
+    /// The kinds that `settled_members` tells: of the functions that are hidden in `callables` or `before`, of those that `callables` has
+    /// apart without being sure that they are two members, and of those that `before` has so
+    one: Vec<str> = []
+    unsure: Vec<str> = []
+    unsure_before: Vec<str> = []
+}
+
+/// The functions of a level: for a receiver that is smart cast those of its type, then those of the type before.
+fn LoggedLevel.functions(level: LoggedLevel) -> Vec<Listed> {
+    let all = level.callables.clone()
+    for listed in level.before { all.push(listed) }
+    all
+}
+
+/// The marks of a level as the line has them, after what the level is of: the worse of what its two lists lack, ` one=` and the kinds of
+/// the functions that another one stands for, and ` unsure=` and the kinds of those that are listed apart without being sure.
+fn LoggedLevel.marks(level: LoggedLevel) -> str {
+    let marks = worse_of(level.lacks, level.lacks_before)
+    if !level.one.is_empty() { marks.push(" one=${std.text.join(level.one, ",")}") }
+    let unsure = level.unsure.clone()
+    for kind in level.unsure_before { unsure.push(kind.clone()) }
+    if !unsure.is_empty() { marks.push(" unsure=${std.text.join(unsure, ",")}") }
+    marks
+}
+
+/// The callables of a level as the line has them, each as `logged_function` writes it and each declaration once, without the hidden ones.
+fn LoggedLevel.signatures(level: LoggedLevel) -> Vec<str> needs { arena.Memory } {
+    let signatures: Vec<str> = []
+    let identities: Vec<str> = []
+    for listed in level.functions() {
+        let identity = logged_identity(listed.f)
+        if listed.is_hidden || identities.contains(identity) { continue }
+        identities.push(identity)
+        signatures.push(logged_function(listed.f))
+    }
+    if !level.variable.is_empty() { signatures.push(level.variable.clone()) }
+    signatures
+}
+
+priv fn listed(functions: arena.Row<types.FunSymPtr>) -> Vec<Listed> needs { arena.Memory } { [Listed { f } for f in functions.view()] }
+
+/// The worse of two marks of what a list lacks: ` partial` before ` raw`, and that before none.
+priv fn worse_of(a: str, b: str) -> str { if a == " partial" || b.is_empty() { a.clone() } else { b.clone() } }
+
+/// Writes a line for each call in the code of the file to `$KC_RESOLVE_LOG`, when the file is checked. The columns are separated by tabs:
+/// `call`, the file, the line, the column, the form, the name, what the old rules chose (`none` if nothing), where that was declared, whether
+/// a level has it (`yes`, `no`, or `-` if the form has no levels), the kind of the first level that has it, and the levels from the nearest,
+/// separated by ` | `. A level is its kind, what it is of and its marks, as `LoggedLevel.marks` has them, then `: ` and its callables,
+/// separated by ` ;; `. Four columns follow for what `compiler/resolve` finds, as `Driven` has them: the last is `partial`, `unsure`,
+/// `partial+unsure` or `-`. A function is written as `logged_function` has it, and two are the same declaration by what `logged_identity`
+/// tells.
+/// A call whose old choice is in a level gets a second line, in `$KC_RESOLVE_LOG.port`, as `CheckerPtr.log_port` writes it. Those
+/// lines are made after all `call` lines of the file: what they ask the old rules fills the old rules' list of methods and can load
+/// a class, and a level reads both.
+/// shortcut: the `port` lines of a file are made before the `call` lines of the files after it, so a level of those can lose a mark
+/// ` raw` or ` partial` by them. Make the `call` lines of all files first when `errors_of` gives the log its files in one call.
+pub fn CheckerPtr.flush_resolve_log(c: CheckerPtr) needs { arena.Memory } {
+    let out = std.bytes.Bytes.new()
+    let waiting: Vec<PortedCall> = []
+    let seen = arena.Table.new<syntax.CallPtr, bool>()
+    walk_code(c.get().file.get().decls, { node =>
+        if syntax.node(node) is .Call(x) && !seen.has(x) {
+            seen.set(x, true)
+            c.log_call(x, mut out, mut waiting)
+        }
+        true
+    })
+    if out.is_empty() { return }
+    let port = std.bytes.Bytes.new()
+    let typed = std.bytes.Bytes.new()
+    // Measurement and typed search can load classes. Finish every control in this file first.
+    for call in waiting { c.log_port(call, mut port) }
+    for call in waiting {
+        let mark = c.log_fit(call.x, call.noted.name.to_str(), call.levels, call.at)
+        c.log_typed(call, mark, mut typed)
+    }
+    let lock = check.RESOLVE_LOG_MU
+    lock.lock()
+    defer { lock.unlock() }
+    disk.append(check.RESOLVE_LOG.get().view(), out.view_of()) catch { e => disk.print(.Errors, e.message()) }
+    if !port.is_empty() { disk.append(std.bytes.of_str("${check.RESOLVE_LOG.get().to_str()}.port"), port.view_of()) catch { e => disk.print(.Errors, e.message()) } }
+    if !typed.is_empty() { disk.append(std.bytes.of_str("${check.RESOLVE_LOG.get().to_str()}.typed"), typed.view_of()) catch { e => disk.print(.Errors, e.message()) } }
+}
+
+priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes.Bytes, mut waiting: Vec<PortedCall>) needs { arena.Memory } {
+    let call = x.get()
+    let noted: Option<arena.Ref<PlaceOfCall>> = if check.RESOLVE_LOG_PLACES.get().find(x) is .Some(h) { arena.Ref.of_handle<PlaceOfCall>(h) } else { .None }
+    let place: Option<PlaceOfCall> = if noted is .Some(known) { .Some(known.get()) } else { .None }
+    let receiver: Option<syntax.Node> = if syntax.node(call.fun) is .Member(member) && member.get().written { member.get().x } else { .None }
+    let form = c.form_of(call, place, receiver)
+    // The name and where it is written, or the place of the call itself if it has none.
+    let (called, at_name) = if syntax.node(call.fun) is .Member(member) { (member.get().name.to_str(), member.get().expr_base.p) }
+        else if syntax.node(call.fun) is .Ident(written) { (written.get().name.to_str(), written.get().expr_base.p) }
+        else { ("-", call.expr_base.p) }
+    // The name that is written: the old rules put `.invoke` after the name of a value that they call.
+    let name = if place is .Some(p) { p.name.to_str() } else { called }
+    let (chosen, declared) = if call.sym is .Some(f) { (logged_function(f), declared_where(f)) }
+        else if call.builtin != .None { ("builtin:${call.builtin.index()}", "builtin") }
+        else { ("none", "-") }
+    // What the old choice is compared by: the identity of its declaration.
+    let old = if call.sym is .Some(f) { logged_identity(f) } else { chosen.clone() }
+    let levels: Vec<LoggedLevel> = []
+    let driven = Driven {}
+    if place is .Some(p) && (form == "name" || form == "member" || form == "safe") {
+        if receiver is .Some(r) {
+            let t = syntax.node(r).type()
+            // K2's receiver after `?.` is a `FirCheckedSafeCallSubject`, which is no smart cast: the type before isn't asked for its members.
+            levels.push(c.receiver_level("receiver", t, if p.is_safe { t } else { type_before_cast(r, t) }, p.name))
+        }
+        c.add_levels_around(p, mut levels)
+        for i in 0..levels.len() {
+            let (callables, one, unsure) = settled_members(levels[i].callables)
+            let (before, one_before, unsure_before) = settled_members(levels[i].before)
+            for kind in one_before { one.push(kind.clone()) }
+            levels[i].callables = callables
+            levels[i].before = before
+            levels[i].one = one
+            levels[i].unsure = unsure
+            levels[i].unsure_before = unsure_before
+        }
+        driven = c.drive_resolve(p.name, levels, old, call.sym)
+    }
+    let has = if levels.is_empty() || chosen == "none" { "-" } else { "no" }
+    let at = "-"
+    for i in 0..levels.len() {
+        if has == "no" && levels[i].functions().any({ listed => logged_identity(listed.f) == old }) {
+            has = "yes"
+            at = levels[i].kind.clone()
+        }
+    }
+    let p = if at_name.line > 0 { at_name } else { call.expr_base.p }
+    out.push_str("call\t${c.get().file.get().path.to_str()}\t${p.line}\t${p.col}\t$form\t$name\t$chosen\t$declared\t$has\t$at\t")
+    for i in 0..levels.len() {
+        if i > 0 { out.push_str(" | ") }
+        out.push_str("${levels[i].kind} ${levels[i].of}${levels[i].marks()}: ${std.text.join(levels[i].signatures(), " ;; ")}")
+    }
+    let mark = if driven.is_partial && driven.is_unsure { "partial+unsure" } else if driven.is_unsure { "unsure" } else if driven.is_partial { "partial" } else { "-" }
+    out.push_str("\t${driven.result}\t${std.text.join(driven.best, " ;; ")}\t${driven.found_at}\t$mark\n")
+    if has == "yes" && place is .Some(noted) { waiting.push(PortedCall { x, noted, levels, chosen: old, at: p, head: "${c.get().file.get().path.to_str()}\t${p.line}\t${p.col}\t$name\t$chosen" }) }
+}
+
+/// The form of a call, by what the old rules made of it: `name` for `f()`, `member` for `r.f()` and `safe` for `r?.f()` on a value, or one of the
+/// forms that the log has no levels for yet.
+priv fn CheckerPtr.form_of(c: CheckerPtr, call: syntax.Call, place: Option<PlaceOfCall>, receiver: Option<syntax.Node>) -> str needs { arena.Memory } {
+    if call.ctor.is_some() { return "constructor" }
+    if call.from_ref { return "reference" }
+    if call.operator { return "operator" }
+    if call.literal || call.cl { return "literal" }
+    if call.invoke { return "invoke" }
+    let noted = place ?? { return "other" }
+    // A value or an object that the old rules call by putting `.invoke` after its name, or a call that a plugin puts on another member: the
+    // member has another name than the noted one. It is a call of the name if an import gives the member that name.
+    if syntax.node(call.fun) is .Member(member) && !member.get().name.eq(noted.name) && !c.member_imports_of(noted.name).any_match({ imported => !imported.star && imported.name.eq(member.get().name) }) { return "invoke" }
+    if !noted.has_receiver { return "name" }
+    let before = receiver ?? { return "other" }
+    if syntax.node(before) is .Super(_) { return "super" }
+    // A class or a package before the dot has no type.
+    if syntax.node(before).type().kind == .Invalid { return "qualifier" }
+    if noted.is_safe { "safe" } else { "member" }
+}
+
+/// Adds the levels that a name without a receiver has, and a name after a receiver has for its extensions: the local scopes, then each implicit
+/// receiver and static scope from the innermost, then the scopes of the file.
+priv fn CheckerPtr.add_levels_around(c: CheckerPtr, place: PlaceOfCall, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
+    for i in 0..place.locals.len() {
+        let local = place.locals.at(i)
+        let variable = if local.variable is .Some(v) { "var ${v.get().name.to_str()}: ${v.get().type.string().to_str()}" } else { "" }
+        levels.push(LoggedLevel { kind: "local", of: "$i", lacks: "", callables: listed(local.functions), variable })
+    }
+    for level in place.around.view() {
+        if level.static is .Some(class) {
+            let functions = if is_java_class(class) { java_statics(class, place.name) } else { class.get().statics.get(place.name) }
+            levels.push(LoggedLevel { kind: "static", of: class.get().name.to_str(), lacks: "", callables: listed(functions), class: .Some(class), is_of_superclass: level.is_of_superclass })
+            continue
+        }
+        levels.push(c.receiver_level(if level.is_object { "object" } else { "implicit" }, level.t, level.before, place.name))
+    }
+    c.add_levels_of_file(place.name, mut levels)
+}
+
+/// The level of a receiver of the type `t` for a name. If a smart cast gave it that type and it had `before`, the level has the members of
+/// both, as K2's `MemberScopeTowerLevel` asks for them (`TowerLevels.kt`), and says ` cast from ` and the type before.
+priv fn CheckerPtr.receiver_level(c: CheckerPtr, kind: str, t: types.Type, before: types.Type, name: arena.Bytes) -> LoggedLevel needs { arena.Memory } {
+    let (members, lacks) = c.logged_members(t, name)
+    let level = LoggedLevel { kind: kind.clone(), of: t.string().to_str(), lacks, callables: listed(members), t }
+    if before.kind == .Invalid || t.kind == .Invalid || types.Type.same(before, t) { return level }
+    let (members_before, lacks_before) = c.logged_members(before, name)
+    level.of = "${level.of} cast from ${before.string().to_str()}"
+    level.type_before = before
+    level.before = listed(members_before)
+    level.lacks_before = lacks_before
+    // K2's `canBeNull()`: a type of Java can, and so can a type parameter whose bounds all can.
+    level.smart_cast = .Some(resolve.SmartCast { is_nullable_nothing: t.kind == .Null, original_can_be_null: before.is_platform || can_be_null(before, 0) })
+    level
+}
+
+/// The type that the receiver `r` of a call, which has the type `t`, had before a smart cast: the declared one of the variable that it names,
+/// or of `this`.
+/// shortcut: another receiver, as `a.b`, counts as not cast, because the tree keeps only its type after the cast. Note the type before at the
+/// entry when a call on one differs.
+/// shortcut: a smart cast that isn't stable, as of a `var` that a lambda changes, isn't described: the old rules leave such a receiver its
+/// declared type. K2's level has the members of the type after the cast alone (`getOriginalReceiverExpressionIfStableSmartCast` in
+/// `TowerLevels.kt`) and refuses the ones that need the cast later (`UnstableSmartCast`). Note such a cast at the entry when a call on
+/// one differs.
+priv fn type_before_cast(r: syntax.Node, t: types.Type) -> types.Type needs { arena.Memory } {
+    match syntax.node(r) {
+        .Ident(x) => if x.get().sym is .Some(v) && (v.get().kind == .Local || v.get().kind == .Param) { v.get().type } else { t }
+        .This(x) => if x.get().recv is .Some(v) { v.get().type } else { t }
+        _ => t
+    }
+}
+
+/// Adds the scopes of the file in K2's order, the nearest first: what is imported by name, the package, what every file imports by name
+/// (`named`), the imports with a star and those that every file has. Of K2's two scopes of default imports by name, the one of low priority
+/// has nothing on the JVM, whose only such import is `java.lang.*`, so it is no level.
+/// shortcut: a function that two imports take from two objects which both inherit it is one function of the line. K2 has a candidate
+/// for each object, as for `import A.f` and `import B.f` of `object A : Base<Int>()` and `object B : Base<String>()`, and the search
+/// gives both back. But the line writes a declaration once, in its level and among the best candidates, so it says `only` where K2
+/// has two candidates, and it has no mark for it. Tell the two apart by the object, in the texts of the line and in what its result
+/// counts, when the old rules compile such a program.
+/// shortcut: besides the symbols named below, `star_pkgs` fills `imports.packages` and keeps a `PkgRef`, `default_refs` fills
+/// `default_packages`, `pkg_funs_where_in` raises the counters that `-time` reads, and `java_statics` calls `ensure` on the superclasses
+/// of a Java class that is loaded. All of that a call of the name does too. Read the library's index when the outputs with and without
+/// the log differ.
+fn CheckerPtr.add_levels_of_file(c: CheckerPtr, name: arena.Bytes, mut levels: Vec<LoggedLevel>) needs { arena.Memory } {
+    let imports = c.get().imports
+    let imported = listed(arena.Row.joined<types.FunSymPtr>([imports.functions.get(name), imports.library_functions.get(name)]))
+    let of_package = listed(c.funs_of(c.get().pkg, name))
+    let of_stars: Vec<Listed> = []
+    let of_named: Vec<Listed> = []
+    let of_defaults: Vec<Listed> = []
+    // What the list of an imported class's members lacks
+    let (lacks_imported, lacks_stars) = ("", "")
+    for member in c.member_imports_of(name).view() {
+        // The name that the owner declares: an import can give it another.
+        let declared = if member.star { name } else { member.name }
+        let (methods, lacks) = c.logged_methods(member.owner, declared)
+        // `java_statics` reads the class, which `logged_methods` doesn't do for one that isn't loaded.
+        let statics = if is_loaded(member.owner) { java_statics(member.owner, declared) } else { arena.Row<types.FunSymPtr> {} }
+        let functions = if member.owner.get().object { statics.with_all(methods) } else { statics }
+        for f in functions.view() { if member.star { of_stars.push(Listed { f, from: .Some(member.owner) }) } else { imported.push(Listed { f, from: .Some(member.owner) }) } }
+        // A class that isn't loaded gives nothing, whether it is an object or not. Of one that is loaded only an object's methods are listed.
+        if lacks == " partial" || member.owner.get().object && !lacks.is_empty() { if member.star { lacks_stars = worse_of(lacks_stars, lacks) } else { lacks_imported = worse_of(lacks_imported, lacks) } }
+    }
+    for i in 0..imports.program_packages.len() { for f in c.funs_of(imports.program_packages.at(i), name).view() { of_stars.push(Listed { f }) } }
+    let library = c.get().u.get().library.classes
+    if library.has_kotlin() {
+        // shortcut: `pkg_funs_where_in` makes and keeps the library's symbols of the functions of the name in these packages, as a call of the
+        // name does, list them from the library's index when it can be read without that
+        for package in c.star_pkgs().view() {
+            if c.renamed_away(package.get().name, name) { continue }
+            let is_own = package.get().name.eq(c.get().file.get().package)
+            for f in library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any).view() { if is_own { of_package.push(Listed { f }) } else { of_stars.push(Listed { f }) } }
+        }
+        for package in library.default_refs().view() {
+            if c.renamed_away(package.get().name, name) { continue }
+            let is_named = is_named_by_default(library, package, name)
+            for f in library.pkg_funs_where_in(package, name, false, ALL_FUNS, .Any).view() {
+                of_defaults.push(Listed { f })
+                if is_named { of_named.push(Listed { f }) }
+            }
+        }
+    }
+    levels.push(LoggedLevel { kind: "import", of: "-", lacks: lacks_imported, callables: imported })
+    levels.push(LoggedLevel { kind: "package", of: c.get().file.get().package.to_str(), lacks: "", callables: of_package })
+    levels.push(LoggedLevel { kind: "named", of: "-", lacks: "", callables: of_named })
+    levels.push(LoggedLevel { kind: "star", of: "-", lacks: lacks_stars, callables: of_stars })
+    levels.push(LoggedLevel { kind: "default", of: "-", lacks: "", callables: of_defaults })
+}
+
+/// Whether every file imports the name from the package by itself and not only with the package's star, as `FirJvmDefaultImportsProvider.kt`
+/// has it: a top-level class of that name is built in, in one of `StandardClassIds.builtInsPackagesWithDefaultNamedImport`. Such an import
+/// gives the functions of the name too.
+/// shortcut: the built-in classes are those of the class path, which are kotlinc's own with the standard library of 2.5.0, and reading them
+/// keeps their table and raises a counter that `-time` reads, write kotlinc's names down when a class path with another library is logged
+priv fn is_named_by_default(library: ClassTable, package: PkgRefPtr, name: arena.Bytes) -> bool needs { arena.Memory } {
+    let of = package.get()
+    let is_with_names = of.name.is("kotlin") || of.name.is("kotlin.collections") || of.name.is("kotlin.ranges") || of.name.is("kotlin.annotation")
+    is_with_names && library.builtin(of.path.concat(arena.text("/")).concat(name)) is .Some(_)
+}
+
+/// The functions of a name that a value of the type `t` has as members, and what the list lacks. The members of numbers, strings and the like
+/// are no declarations here.
+/// shortcut: `class_of_type` can load `java/lang/Object` and `kotlin/Unit` before the old rules ask for them, as in `elements_around`
+fn CheckerPtr.logged_members(c: CheckerPtr, t: types.Type, name: arena.Bytes) -> (arena.Row<types.FunSymPtr>, str) needs { arena.Memory } {
+    let found = arena.Row<types.FunSymPtr> {}
+    let lacks = ""
+    let parts: Vec<types.Type> = []
+    add_parts_of(t, 0, mut parts)
+    for part in parts {
+        let class = c.class_of_type(part) ?? {
+            lacks = " partial"
+            continue
+        }
+        let (methods, lacks_here) = c.logged_methods(class, name)
+        found.push_all(methods)
+        lacks = worse_of(lacks, lacks_here)
+    }
+    (found, lacks)
+}
+
+/// Adds the types whose members a receiver of the type `t` has in one level: the parts of an intersection and the bounds of a type
+/// parameter, each bound for its own parts, or `t` itself. K2's scope of a type parameter is the one of the intersection of its bounds
+/// (`ScopeUtils.kt`). `depth` ends the walk at a type parameter that is its own bound.
+fn add_parts_of(t: types.Type, depth: u64, mut parts: Vec<types.Type>) needs { arena.Memory } {
+    let whole = t.non_null()
+    if depth > 16 || !whole.is_param() || whole.param().get().bounds.len() == 0 {
+        parts.push(whole)
+        return
+    }
+    for bound in whole.param().get().bounds.view() { add_parts_of(bound, depth + 1, mut parts) }
+}
+
+/// The methods of a name that a class has with those of its supertypes: what the old rules kept of them if they asked, as `java_methods` does,
+/// which isn't called, because it changes the methods it finds. Else what the classes declare, and nothing for a class that isn't loaded.
+/// The extensions that the classes have as members come after them, as declared: `member_ext_methods` changes them too.
+/// shortcut: the old rules have dropped functions from the two lists of methods before the log sees them, by a comparison of types of
+/// their own, and a line whose list lacks one has no mark for it. There are three kinds. The first is a private function of a
+/// superclass if the subclass has one with the same parameters: the `private fun f()` of `open class Up` is missing beside the
+/// `fun f()` of `class Down : Up()`, where K2's scope has both. The second is the second function of a name that comes from another
+/// supertype, if the parameters of the two have the same types on the JVM: the old rules key the methods of a name by these, whatever
+/// the functions return. They put the second back only where their comparison of types tells it apart from a function of the
+/// program, or from one of a class compiled by Kotlin if the second is of a Java interface (`with_unlike_types`), and where a class
+/// compiled by Kotlin hides it by its erasure without overriding it (`with_not_overridden`). Kotlin compiles programs in which the
+/// list lacks a member so, and calls that member. Of Java's `String f(List<Integer> x)` in `class JBase` and
+/// `fun f(x: List<String>): Int` in `interface KI`, the level of `class KSub : JBase(), KI` has only Java's, also for
+/// `f(listOf("a"))`. The same is shown for Java's `String f(Object x)` beside `fun <T> f(x: T): Int`, for two Java interfaces with
+/// `f(List<Integer>)` and `f(List<String>)`, and for two supertypes of a library, a class with
+/// `@JvmName("saveAny") fun save(x: String?)` and an interface with `fun save(x: String)`. The third is a member that the classes
+/// above declare under another name: the `get(Int)` of `CharSequence`, which Java has as `charAt`, is missing beside a `get` with
+/// other parameters, as Java's `String get(Object)` in a class below `CharSequence` or the `get(String)` of an interface beside it,
+/// and Kotlin calls it for `get(0)`. Mark a list `partial` if a supertype declares a function of the name that isn't listed and whose
+/// class is neither above nor below the class of a listed one, or list what K2's scopes list (`JavaClassUseSiteMemberScope.kt`,
+/// `FirTypeIntersectionScopeContext.kt`), before an agreement on such a line counts for the port. That mark covers the second kind
+/// alone. The private function is of a class above the class of a listed one. So is `CharSequence` for the `get` of a class below
+/// it, and beside the `get` of an interface no supertype declares a `get` that isn't listed: the missing one is `charAt` there.
+/// shortcut: whether the old rules asked for the list of a class of the library can differ between two runs of one program, and with it
+/// the marks ` raw` and ` partial` of that list and the `partial` of its line: the compiles of one server process share the library's
+/// cache, which has what an earlier compile asked. Write the log with a process for each compile when the marks of two runs are compared.
+priv fn CheckerPtr.logged_methods(c: CheckerPtr, class: types.ClassSymPtr, name: arena.Bytes) -> (arena.Row<types.FunSymPtr>, str) needs { arena.Memory } {
+    if !is_loaded(class) { return (arena.Row<types.FunSymPtr> {}, " partial") }
+    let is_program = !class.get().external && !class.get().global
+    let kept = (if is_program { c.get().u.get().caches } else { c.get().u.get().library.classes.caches() }).methods
+    let (methods, lacks) = if kept.find((class, name)) is .Some(known) { (known, "") } else { (methods_of_name(class, name), " raw") }
+    // The old rules' own list gives an interface or an array whose supertypes end without `Any` the members of `Object` (`find_methods`).
+    // Nothing else is in that list and not in a raw one that is empty.
+    if lacks == " raw" && methods.len() == 0 && (class.get().interface || class.get().array) && is_member_of_any(name) { lacks = " partial" }
+    let extensions = arena.Row<types.FunSymPtr> {}
+    // shortcut: this walk and the one of `methods_of_name` can load a supertype of a library that the old rules didn't read, and
+    // `supertypes` fills `ClassSymPtr.order`, stop at those when the outputs with and without the log differ
+    class.supertypes({ above =>
+        extensions.push_all(above.get().ext_methods.get(name))
+        true
+    })
+    (methods.with_all(extensions), if extensions.len() == 0 { lacks } else { worse_of(lacks, " raw") })
+}
+
+/// A list of a level with the functions hidden that are the same member as another one of the list, then the kind of each that is hidden
+/// behind a function that was made, and the kind of each that is listed apart from one before it without being sure that the two are
+/// two members. Which functions are one member K2's member scopes tell by the types, as the receiver sees them
+/// (`AbstractFirUseSiteMemberScope.kt`, `FirTypeIntersectionScopeContext.kt`, `JavaClassUseSiteMemberScope.kt`). Nothing here decides
+/// that, and the old choice counts for nothing:
+/// - A copy of a declaration is that declaration: it is listed once, and has no kind.
+/// - The member of a supertype that the compiler made a function to call, as `called_member` tells, is hidden behind that function.
+/// - Two functions of one class are two members.
+/// - Two functions of two classes are listed apart and are not sure: the line of a search that reads the list is `unsure`. The word
+///   `override` tells nothing for sure. A function that says it can override one that the classes above don't list under its name, as
+///   `CharSequence.get`, which they have as `charAt`. One that doesn't say it can override one too, as `Map.getOrDefault`, or one of
+///   Java that it can't see. Their shapes tell nothing for sure either: for a Kotlin class K2 asks the numbers of parameters and of
+///   type parameters and the receiver before it compares a type (`FirStandardOverrideChecker.isOverriddenFunction`), but for a Java
+///   class it doesn't ask the number of type parameters and counts the receiver as a parameter (`JavaOverrideChecker.kt`).
+/// What an import takes from an object is compared with what it takes from the same object. A kind is `B` if the class of one function
+/// is below the other's, with that function first, else `M`, and then where the two are from, as `source_of` tells.
+/// shortcut: `is_subclass_of` fills `ClassSym.order`, as a call of the old rules does, compare what is loaded when the outputs with and
+/// without the log differ
+priv fn settled_members(members: Vec<Listed>) -> (Vec<Listed>, Vec<str>, Vec<str>) needs { arena.Memory } {
+    let settled = members.clone()
+    let one: Vec<str> = []
+    let unsure: Vec<str> = []
+    let identities = [logged_identity(listed.f) for listed in members]
+    let called = [called_member(listed.f) for listed in members]
+    for i in 0..settled.len() {
+        for k in 0..settled.len() {
+            if settled[i].is_hidden || k == i || settled[k].from != settled[i].from { continue }
+            if k < i && identities[k] == identities[i] {
+                settled[i].is_hidden = true
+            } else if called[k] == identities[i] {
+                settled[i].is_hidden = true
+                one.push(kind_of_pair(settled[k].f, settled[i].f))
+            }
+        }
+    }
+    for i in 0..settled.len() {
+        let is_told = settled[i].is_hidden
+        for k in 0..i {
+            if is_told || settled[k].is_hidden || !is_apart_unsure(settled[k], settled[i]) { continue }
+            is_told = true
+            unsure.push(kind_of_pair(settled[k].f, settled[i].f))
+        }
+    }
+    (settled, one, unsure)
+}
+
+/// The identity of the member of a supertype that the compiler made `f` to call, for `by` or for the body of an interface's function, or
+/// no text for another function. The class of `f` has that member as `f` and not beside it: K2 has a delegated member there, or the
+/// member of the interface itself.
+priv fn called_member(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    if syntax.node(f.get().decl) is .Delegated(made) { logged_identity(made.get().target) } else { "" }
+}
+
+/// Whether two functions that a list has apart may still be one member: they are of two classes. A function of a file has no class.
+priv fn is_apart_unsure(a: Listed, b: Listed) -> bool needs { arena.Memory } {
+    let (x, y) = (a.f.get(), b.f.get())
+    a.from == b.from && x.owner.is_some() && y.owner.is_some() && x.owner != y.owner
+}
+
+/// The kind of two functions of a list, as `settled_members` has it.
+priv fn kind_of_pair(a: types.FunSymPtr, b: types.FunSymPtr) -> str needs { arena.Memory } {
+    if is_of_class_below(b, a) { return "B${source_of(b)}${source_of(a)}" }
+    "${if is_of_class_below(a, b) { "B" } else { "M" }}${source_of(a)}${source_of(b)}"
+}
+
+/// Where a function is from, as the letter of a kind: `K` for the program's Kotlin, `X` for one that the compiler made, `J` for Java and
+/// `L` for the Kotlin of a library.
+priv fn source_of(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    if declared_at(f).line > 0 { "K" } else if f.get().desc.is_empty() { "X" } else if f.get().owner is .Some(class) && is_java_class(class) { "J" } else { "L" }
+}
+
+/// Whether `f` is a member of a class below the one of `g`.
+priv fn is_of_class_below(f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } { f.get().owner is .Some(class) && is_below(class, g.get().owner) }
+
+/// Whether the members of a class are read, without reading them as `ClassSymPtr.ensure` does.
+fn is_loaded(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+    if class.get().load == .None { return true }
+    let gate = rt.Ptr<parallel.Gate> { h: class.part { it => rt.place(mut it.once) } }
+    (rt.shared.Flag { h: gate.part { it => rt.place(mut it.complete) } }).read()
+}
+
+/// A function as a line has it, for a choice and in a level: a signature for reading, and after ` @` what tells its declaration from
+/// every other of its class or file. For a function of the program that is the line and column of its declaration, and the signature is
+/// the one of the declaration, also for a copy that the old rules made of it with other types. For one of the class path it is its name on
+/// the JVM and its descriptor. A function that the compiler makes has neither and says `made`. One that it makes to call a member of a
+/// supertype, for `by` or for the body of an interface's function, says ` for ` and that member after it: a class can have two of one
+/// signature, as for `fun f(x: List<Int>)` and `fun f(x: MutableList<Int>)` of an interface that it delegates. Its signature is the one
+/// that it was made with, also for a copy that the old rules made of it with other types.
+/// shortcut: two files of one facade can declare two functions of one signature at one line and column, add the file when a program with
+/// `@JvmMultifileClass` has two that the log takes for one
+fn logged_function(f: types.FunSymPtr) -> str needs { arena.Memory } { function_text(f, 0) }
+
+/// `logged_function`, where `depth` counts the functions that call one another: it ends the text in a program whose classes are above
+/// themselves.
+priv fn function_text(f: types.FunSymPtr, depth: u64) -> str needs { arena.Memory } {
+    let at = declared_at(f)
+    if at.line > 0 { return "${logged_signature(declared_symbol(f))} @${at.line}:${at.col}" }
+    if !f.get().desc.is_empty() { return "${logged_signature(f)} @${f.jvm().to_str()}${f.get().desc.to_str()}" }
+    if depth < 8 && syntax.node(f.get().decl) is .Delegated(made) { return "${logged_signature(declared_symbol(f))} @made for ${function_text(made.get().target, depth + 1)}" }
+    "${logged_signature(f)} @made"
+}
+
+/// What two functions are the same declaration by. For a function of the class path that is its class, its name on the JVM and its
+/// descriptor: in a line the text before `#` and the text after ` @`, since a copy can have other types in its signature. For every
+/// other function it is its whole text in a line, which is the one of its declaration, and for one that the compiler made to call a
+/// member has that member in it.
+fn logged_identity(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    if declared_at(f).line == 0 && !f.get().desc.is_empty() { "${home_of(f)} @${f.jvm().to_str()}${f.get().desc.to_str()}" } else { logged_function(f) }
+}
+
+/// Where the program declares a function, or the zero position for one that it doesn't declare.
+fn declared_at(f: types.FunSymPtr) -> syntax.Pos needs { arena.Memory } {
+    if syntax.node(f.get().decl) is .LocalFun(local) { local.get().decl.get().p } else { decl_name_pos(f.get().decl) }
+}
+
+/// The symbol that the declaration of a function has itself: the function can be a copy of it with other types. So can a copy of a
+/// function that the compiler made to call a member, whose node keeps the function that it was made as. A declaration that several
+/// functions are made from, as a class, has no symbol of a function.
+priv fn declared_symbol(f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Memory } {
+    match syntax.node(f.get().decl) {
+        .FunDecl(d) => d.get().sym ?? f
+        .LocalFun(local) => local.get().decl.get().sym ?? f
+        .Delegated(made) => made.get().sym ?? f
+        _ => f
+    }
+}
+
+/// Where a function is declared: its class, the facade of its file, or `local`.
+fn home_of(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    let d = f.get()
+    if d.owner is .Some(class) { class.get().name.to_str() } else if !d.facade.is_empty() { d.facade.to_str() } else if syntax.node(d.decl) is .LocalFun(_) { "local" } else { "?" }
+}
+
+/// The signature of a function, for reading: where it is declared, then its name, its type parameters with their bounds, and in parentheses
+/// the types of its context parameters after `context`, the type of its extension receiver, each before a `;`, and the types of its
+/// parameters. Two declarations can have one signature, so nothing is compared by it.
+fn logged_signature(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    let d = f.get()
+    let out = "${home_of(f)}#${d.name.to_str()}"
+    let parameters: Vec<str> = []
+    for parameter in d.type_params.view() {
+        let count = parameters.len()
+        for bound in parameter.get().bounds.view() { if !types.Type.same(bound, types.NULLABLE_ANY) { parameters.push("${parameter.get().name.to_str()} : ${logged_type(bound)}") } }
+        if parameters.len() == count { parameters.push(parameter.get().name.to_str()) }
+    }
+    if !parameters.is_empty() { out.push("<${std.text.join(parameters, ", ")}>") }
+    out.push("(")
+    if d.contexts.len() > 0 { out.push("context ${std.text.join([logged_type(context.get().type) for context in d.contexts.view()], ", ")};") }
+    if d.ext { out.push("${logged_type(d.recv)};") }
+    out.push(std.text.join([logged_type(parameter.get().type) for parameter in d.params.view()], ","))
+    out.push(")")
+    out
+}
+
+/// A type in a signature: as Kotlin writes it, but a class by its full name and a function type as its class, so that `a.X` and `b.X` differ.
+priv fn logged_type(t: types.Type) -> str needs { arena.Memory } {
+    let arguments = t.args.list()
+    if t.kind != .Class && arguments.len() == 0 { return t.string().to_str() }
+    let out = if t.kind == .Class {
+        let class = t.class_symbol().get()
+        "${if class.composable { "@Composable " } else { "" }}${if class.suspend { "suspend " } else { "" }}${class.name.to_str()}"
+    } else { types.kind_name(t.kind).to_str() }
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        out.push("${if i == 0 { "<" } else { ", " }}${types.variance_string(argument.variance).to_str()}")
+        if argument.variance != .Star { out.push("${if argument.variance == .Invariant { "" } else { " " }}${logged_type(argument.t)}") }
+    }
+    if arguments.len() > 0 { out.push(">") }
+    out.push(if t.is_platform { "!" } else if t.is_nullable { "?" } else { "" })
+    out
+}
+
+/// Where a function is declared, `src`, `java`, `lib` or `made` for one that the compiler makes, and as what. One without a class, a file
+/// and a declaration is a function that the old rules know by themselves, as `arrayOf`.
+priv fn declared_where(f: types.FunSymPtr) -> str needs { arena.Memory } {
+    let d = f.get()
+    if d.owner.is_none() && d.facade.is_empty() && d.decl.is_none() { return "made-known" }
+    let origin = if d.decl.is_some() { "src" } else if d.owner is .Some(class) && is_java_class(class) { "java" } else if d.lib.is_some() || !d.desc.is_empty() { "lib" } else { "made" }
+    let shape = if d.owner.is_some() { if d.ext { "memberext" } else if d.static { "static" } else { "member" } } else if d.facade.is_empty() { "local" } else if d.ext { "ext" } else { "top" }
+    "$origin-$shape"
+}

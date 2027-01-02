@@ -21,10 +21,15 @@ struct PlaceOfCall {
     /// Whether the name is written after a receiver, `r.f()`, and after `?.`.
     has_receiver: bool
     is_safe: bool
+    /// What the checker knew of the place: the class and the function around the call and its receivers. The `port` line asks the old
+    /// rules with it what the code sees there.
+    state: rt.Ptr<State>
     /// The local scopes that have the name, from the innermost.
     locals: arena.Row<LocalNames>
     /// The implicit receivers and the static scopes of the classes around, from the innermost.
     around: arena.Row<Around>
+    /// The arguments as they are written: the old rules change those of the call later.
+    arguments: arena.Row<WrittenArgument>
 }
 
 /// An element of K2's tower between the local scopes and the file: an implicit receiver, or the static scope of a class.
@@ -61,10 +66,14 @@ fn CheckerPtr.note_call_place(c: CheckerPtr, x: syntax.CallPtr) needs { arena.Me
         if functions.len() > 0 || variable.is_some() { locals.push(LocalNames { functions, variable }) }
         scope = scope.parent()
     }
-    let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, locals, around: arena.Row.of<Around>(c.elements_around(x)) })
+    let around = arena.Row.of<Around>(c.elements_around(x))
     let lock = check.RESOLVE_LOG_MU
     lock.lock()
     defer { lock.unlock() }
+    // The old rules can check a call once more after they changed its arguments: those of its first note are the written ones.
+    let earlier: Option<arena.Ref<PlaceOfCall>> = if check.RESOLVE_LOG_PLACES.get().find(x) is .Some(h) { arena.Ref.of_handle<PlaceOfCall>(h) } else { .None }
+    let arguments = if earlier is .Some(first) { first.get().arguments } else { written_arguments(x) }
+    let place = arena.Ref.new(PlaceOfCall { name, has_receiver, is_safe, state: rt.Ptr.new(c.get().state), locals, around, arguments })
     check.RESOLVE_LOG_PLACES.get().set(x, place.handle())
 }
 
@@ -243,24 +252,33 @@ priv fn worse_of(a: str, b: str) -> str { if a == " partial" || b.is_empty() { a
 /// separated by ` ;; `. Four columns follow for what `compiler/resolve` finds, as `Driven` has them: the last is `partial`, `unsure`,
 /// `partial+unsure` or `-`. A function is written as `logged_function` has it, and two are the same declaration by what `logged_identity`
 /// tells.
+/// A call whose old choice is in a level gets a second line, in `$KC_RESOLVE_LOG.port`, as `CheckerPtr.log_port` writes it. Those
+/// lines are made after all `call` lines of the file: what they ask the old rules fills the old rules' list of methods and can load
+/// a class, and a level reads both.
+/// shortcut: the `port` lines of a file are made before the `call` lines of the files after it, so a level of those can lose a mark
+/// ` raw` or ` partial` by them. Make the `call` lines of all files first when `errors_of` gives the log its files in one call.
 pub fn CheckerPtr.flush_resolve_log(c: CheckerPtr) needs { arena.Memory } {
     let out = std.bytes.Bytes.new()
+    let waiting: Vec<PortedCall> = []
     let seen = arena.Table.new<syntax.CallPtr, bool>()
     walk_code(c.get().file.get().decls, { node =>
         if syntax.node(node) is .Call(x) && !seen.has(x) {
             seen.set(x, true)
-            c.log_call(x, mut out)
+            c.log_call(x, mut out, mut waiting)
         }
         true
     })
     if out.is_empty() { return }
+    let port = std.bytes.Bytes.new()
+    for call in waiting { c.log_port(call, mut port) }
     let lock = check.RESOLVE_LOG_MU
     lock.lock()
     defer { lock.unlock() }
     disk.append(check.RESOLVE_LOG.get().view(), out.view_of()) catch { e => disk.print(.Errors, e.message()) }
+    if !port.is_empty() { disk.append(std.bytes.of_str("${check.RESOLVE_LOG.get().to_str()}.port"), port.view_of()) catch { e => disk.print(.Errors, e.message()) } }
 }
 
-priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes.Bytes) needs { arena.Memory } {
+priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes.Bytes, mut waiting: Vec<PortedCall>) needs { arena.Memory } {
     let call = x.get()
     let noted: Option<arena.Ref<PlaceOfCall>> = if check.RESOLVE_LOG_PLACES.get().find(x) is .Some(h) { arena.Ref.of_handle<PlaceOfCall>(h) } else { .None }
     let place: Option<PlaceOfCall> = if noted is .Some(known) { .Some(known.get()) } else { .None }
@@ -314,6 +332,7 @@ priv fn CheckerPtr.log_call(c: CheckerPtr, x: syntax.CallPtr, mut out: std.bytes
     }
     let mark = if driven.is_partial && driven.is_unsure { "partial+unsure" } else if driven.is_unsure { "unsure" } else if driven.is_partial { "partial" } else { "-" }
     out.push_str("\t${driven.result}\t${std.text.join(driven.best, " ;; ")}\t${driven.found_at}\t$mark\n")
+    if has == "yes" && place is .Some(noted) { waiting.push(PortedCall { x, noted, levels, chosen: old, head: "${c.get().file.get().path.to_str()}\t${p.line}\t${p.col}\t$name\t$chosen" }) }
 }
 
 /// The form of a call, by what the old rules made of it: `name` for `f()`, `member` for `r.f()` and `safe` for `r?.f()` on a value, or one of the
@@ -479,7 +498,7 @@ priv fn CheckerPtr.logged_members(c: CheckerPtr, t: types.Type, name: arena.Byte
 /// Adds the types whose members a receiver of the type `t` has in one level: the parts of an intersection and the bounds of a type
 /// parameter, each bound for its own parts, or `t` itself. K2's scope of a type parameter is the one of the intersection of its bounds
 /// (`ScopeUtils.kt`). `depth` ends the walk at a type parameter that is its own bound.
-priv fn add_parts_of(t: types.Type, depth: u64, mut parts: Vec<types.Type>) needs { arena.Memory } {
+fn add_parts_of(t: types.Type, depth: u64, mut parts: Vec<types.Type>) needs { arena.Memory } {
     let whole = t.non_null()
     if depth > 16 || !whole.is_param() || whole.param().get().bounds.len() == 0 {
         parts.push(whole)
@@ -607,7 +626,7 @@ priv fn source_of(f: types.FunSymPtr) -> str needs { arena.Memory } {
 priv fn is_of_class_below(f: types.FunSymPtr, g: types.FunSymPtr) -> bool needs { arena.Memory } { f.get().owner is .Some(class) && is_below(class, g.get().owner) }
 
 /// Whether the members of a class are read, without reading them as `ClassSymPtr.ensure` does.
-priv fn is_loaded(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
+fn is_loaded(class: types.ClassSymPtr) -> bool needs { arena.Memory } {
     if class.get().load == .None { return true }
     let gate = rt.Ptr<parallel.Gate> { h: class.part { it => rt.place(mut it.once) } }
     (rt.shared.Flag { h: gate.part { it => rt.place(mut it.complete) } }).read()
@@ -643,7 +662,7 @@ fn logged_identity(f: types.FunSymPtr) -> str needs { arena.Memory } {
 }
 
 /// Where the program declares a function, or the zero position for one that it doesn't declare.
-priv fn declared_at(f: types.FunSymPtr) -> syntax.Pos needs { arena.Memory } {
+fn declared_at(f: types.FunSymPtr) -> syntax.Pos needs { arena.Memory } {
     if syntax.node(f.get().decl) is .LocalFun(local) { local.get().decl.get().p } else { decl_name_pos(f.get().decl) }
 }
 
@@ -660,7 +679,7 @@ priv fn declared_symbol(f: types.FunSymPtr) -> types.FunSymPtr needs { arena.Mem
 }
 
 /// Where a function is declared: its class, the facade of its file, or `local`.
-priv fn home_of(f: types.FunSymPtr) -> str needs { arena.Memory } {
+fn home_of(f: types.FunSymPtr) -> str needs { arena.Memory } {
     let d = f.get()
     if d.owner is .Some(class) { class.get().name.to_str() } else if !d.facade.is_empty() { d.facade.to_str() } else if syntax.node(d.decl) is .LocalFun(_) { "local" } else { "?" }
 }

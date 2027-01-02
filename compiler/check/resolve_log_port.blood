@@ -1,0 +1,400 @@
+/// Drives the entry of `compiler/resolve` for a function call, K2's `FirCallResolver.resolveCallAndSelectCandidate` (`FirCallResolver.kt`),
+/// for the lines of `$KC_RESOLVE_LOG.port`. The call is described as `candidate/CallInfo.kt` has it, and a candidate as the checks of
+/// `stages/ResolutionStages.kt`, the mapper of `stages/FirArgumentsToParametersMapper.kt` and the choice of `reduceCandidates` with
+/// `overloads/ConeEquivalentCallConflictResolver.kt` read it. Every answer comes from the old rules' model. An answer that the model
+/// doesn't give ends the drive, and the line says `unknown` and why: nothing here decides what K2's scopes or its type work decide.
+namespace check
+
+/// An argument of a call as it is written, which is how K2's mapper reads it.
+@derive(Copy)
+struct WrittenArgument {
+    /// The name of a named argument, or no text
+    name: arena.Bytes
+    is_spread: bool
+    /// Whether it is the lambda after the parentheses
+    is_trailing_lambda: bool
+}
+
+/// The arguments of the call `x` as they are now.
+fn written_arguments(x: syntax.CallPtr) -> arena.Row<WrittenArgument> needs { arena.Memory } {
+    let call = x.get()
+    let arguments: Vec<WrittenArgument> = []
+    for i in 0..call.args.len() { arguments.push(WrittenArgument { name: x.name(i), is_spread: is_spread(call.args.at(i)), is_trailing_lambda: call.trailing && i == call.args.len() - 1 }) }
+    arena.Row.of<WrittenArgument>(arguments)
+}
+
+/// What the entry gave for a call: the columns of its `port` line after the old choice.
+struct Ported {
+    /// `same` if K2's reference has no error and its candidate is the old choice itself, `other` if it is another declaration,
+    /// `ambiguous`, `error`, or `unknown` if an answer that the entry asked for isn't known
+    result: str = "unknown"
+    /// `with` or `without` the old choice among the candidates of an ambiguity, the name of K2's diagnostic of an error, the reason of
+    /// an `unknown`, and else `-`
+    detail: str = "-"
+    /// The candidates of K2's result, each as `logged_function` writes it
+    candidates: Vec<str> = []
+    /// Where the first of them is from, as `found_at` tells
+    found_at: str = "-"
+    /// Whether a candidate may have one of K2's marks of a hidden member, which the model doesn't have, see `declaration_of`
+    has_hidden_doubt: bool = false
+}
+
+/// A call that gets a `port` line, with what its `call` line was made of.
+struct PortedCall {
+    x: syntax.CallPtr
+    noted: PlaceOfCall
+    levels: Vec<LoggedLevel>
+    /// The identity of the old choice
+    chosen: str
+    /// The first columns of the line after `port`: the file, the line, the column, the name and the old choice
+    head: str
+}
+
+/// Writes the `port` line of a call: its `head`, the columns of `Ported`, and then the marks of the line, joined by `+`: `untyped`
+/// while no check of types is answered, `hidden-mark` as `Ported.has_hidden_doubt` tells, and `cast-both` if a level lists one
+/// declaration for the type of a receiver before and after its smart cast. K2 has two symbols there for a member of a class with type
+/// parameters (`FirClassSubstitutionScope.kt`), and the entry takes the two candidates for one.
+/// The old rules are asked with the state that the checker had at the call, which is put back afterwards.
+fn CheckerPtr.log_port(c: CheckerPtr, call: PortedCall, mut out: std.bytes.Bytes) needs { arena.Memory } {
+    let state = c.get().state
+    c.update { it => it.state = call.noted.state.get() }
+    let ported = c.drive_port(call.x, call.noted, call.levels, call.chosen)
+    c.update { it => it.state = state }
+    let marks: Vec<str> = ["untyped"]
+    if ported.has_hidden_doubt { marks.push("hidden-mark") }
+    if call.levels.any({ level => level.callables.any({ after => !after.is_hidden && level.before.any({ before => !before.is_hidden && logged_identity(before.f) == logged_identity(after.f) }) }) }) { marks.push("cast-both") }
+    out.push_str("port\t${call.head}\t${ported.result}\t${ported.detail}\t${std.text.join(ported.candidates, " ;; ")}\t${ported.found_at}\t${std.text.join(marks, "+")}\n")
+}
+
+/// Runs the entry for the call `x` and answers its questions until there is none or one has no answer. The reasons of an `unknown`:
+/// `contexts` for a context parameter of the place or of a candidate, `qualifier` for a receiver that names a class, `type-without-class`
+/// as `is_without_class` tells of the type of a receiver, `class-of-name` and `value-of-name` as `has_class_of_name` and
+/// `has_value_of_name` tell, `list-partial` and `list-unsure` for a list of a level that the search read and that may lack a function or
+/// have one member twice, `overrides` where K2 reads what a candidate overrides, `visibility` as `is_seen` tells, `equivalent`,
+/// `choice` and `lambda-return` for questions of the choice among the best candidates, and `outcome` for a question of K2's
+/// diagnostic. The last two aren't asked yet: the first comes after an answer to `choice`, and the other is asked of a class, a type
+/// alias or a variable, which no level gives, or where nothing is found, and a level of the line has the old choice.
+/// shortcut: a receiver that names an object or a class with a companion is `unknown`. K2 searches the static scope and the nested
+/// classes of that class before the members of the object (`runResolverForQualifierReceiver` in `FirTowerResolver.kt`), and the levels
+/// don't have those two scopes. Describe K2's `FirResolvedQualifier` with them when the count of these lines says so.
+/// shortcut: the implicit values of the place aren't described. Without a context parameter they are its receivers, which K2 reads for
+/// a DSL marker: a violation of one only adds an error to the candidate that is chosen anyway. Describe them when a line differs by one.
+/// shortcut: four facts of K2's `CallInfo` have the value of a call without them. A receiver or an argument that is a `this` which
+/// can't be used where it stands, and a receiver whose type is a type variable: Kotlin refuses a program with one. A smart cast that
+/// isn't stable: the log doesn't describe it, see `type_before_cast`, and K2 takes no candidate that needs it. A call that the compiler
+/// made for `by`: the log has no line of one. Describe them when the calls of a program that Kotlin refuses are compared.
+priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCall, levels: [LoggedLevel], chosen: str) -> Ported needs { arena.Memory } {
+    let ported = Ported {}
+    let written: Option<syntax.Node> = if syntax.node(x.get().fun) is .Member(member) && member.get().written { member.get().x } else { .None }
+    if noted.state.get().context_parameters.len() > 0 { ported.detail = "contexts" }
+        else if written is .Some(r) && c.is_qualifier_receiver(r) { ported.detail = "qualifier" }
+        else if levels.any({ level => c.is_without_class(level.t) || c.is_without_class(level.type_before) }) { ported.detail = "type-without-class" }
+        else if c.has_class_of_name(noted.name, levels) { ported.detail = "class-of-name" }
+        else if c.has_value_of_name(noted, levels) { ported.detail = "value-of-name" }
+    if ported.detail != "-" { return ported }
+    let symbols = Symbols {}
+    let driven = Driven {}
+    let has_receiver = levels[0].kind == "receiver"
+    let is_integer_literal = written is .Some(r) && syntax.node(r) is .IntLit(literal) && !literal.get().suffix
+    let place = place_of_levels(levels, mut symbols)
+    for element in mut place.non_local_tower_data_elements {
+        if element.implicit_receiver is .Some(implicit) {
+            let i = implicit.id.raw.to_u64()
+            element.implicit_receiver = .Some(resolve.ImplicitReceiver { smart_cast: smart_cast_of(levels[i]), can_be_null: can_be_null(levels[i].t, 0), ..implicit })
+        }
+    }
+    let arguments: Vec<resolve.Argument> = []
+    for argument in noted.arguments.view() {
+        let name: Option<str> = if argument.name.is_empty() { .None } else { .Some(argument.name.to_str()) }
+        arguments.push(resolve.Argument { name, is_spread: argument.is_spread, is_trailing_lambda: argument.is_trailing_lambda })
+    }
+    let explicit_receiver = if has_receiver { resolve.ExplicitReceiver.Expression(smart_cast_of(levels[0])) } else { resolve.ExplicitReceiver.None }
+    let origin = if x.get().infix { resolve.FunctionCallOrigin.Infix } else { resolve.FunctionCallOrigin.Regular }
+    let type_arguments = if x.get().type_args is .Some(list) { list.len().to_u64() } else { 0 }
+    // The receiver of a safe call can't be null.
+    let call = resolve.Call { name: noted.name.to_str(), call_kind: .Function, arguments, explicit_receiver, function_call_origin: .Some(origin), type_arguments, explicit_receiver_can_be_null: has_receiver && !noted.is_safe && can_be_null(levels[0].t, 0) }
+    // shortcut: a string with a template counts as a literal, which K2 has as a call. Only a call of `invoke` that finds nothing reads it.
+    let site = resolve.CallSite { explicit_receiver_is_literal: written is .Some(r) && is_literal_receiver(r), explicit_receiver_type_is_unit: has_receiver && levels[0].t.kind == .Unit, explicit_receiver_type_is_integer_literal: is_integer_literal }
+    let resolver = resolve.FunctionCall.resolve_call_and_select_candidate(move place, move call, site, resolve.Features {})
+    let reason = ""
+    while reason.is_empty() && resolver.question() is .Some(question) {
+        match question {
+            .Search(asked) => match asked {
+                // A level has no class and no value of the name: a line that may have one is `unknown` before the entry runs.
+                .Scope { scope, what, extension_receiver } => {
+                    let given: Option<types.Type> = if extension_receiver is .Some(r) { type_of_receiver(levels, r) } else { .None }
+                    resolver.answered(.Found(if what == .Functions { c.found_in_level(levels, scope.raw.to_u64(), false, given, mut symbols, mut driven) } else { [] }))
+                }
+                .Members { receiver, of, what } => {
+                    // The members that stand for Java's getters are properties.
+                    let i = if of == .Synthetic { levels.len() } else { level_of_receiver(levels, receiver) }
+                    resolver.answered(.Found(if what == .Functions { c.found_in_level(levels, i, of == .WithoutSmartCast, .None, mut symbols, mut driven) } else { [] }))
+                }
+                .Declaration(candidate) => {
+                    let f = symbols.functions[candidate.symbol.raw.to_u64()]
+                    if f.get().contexts.len() > 0 { reason = "contexts" } else { resolver.answered(.Declared(c.declaration_of(f, candidate, levels, mut ported))) }
+                }
+                .OverriddenFunctions(_) => { reason = "overrides" }
+                .Visible { candidate, receiver, skip_check_for_containing_class_visibility, .. } => {
+                    if c.is_seen(symbols.functions[candidate.symbol.raw.to_u64()], candidate, receiver, skip_check_for_containing_class_visibility, levels) is .Some(holds) { resolver.answered(.Visible(holds)) } else { reason = "visibility" }
+                }
+                .Stage { .. } => resolver.answered(.Checked(checked_stage()))
+                .ContextArgument { .. } | .ReceiverShadowedByContextParameter { .. } => { reason = "contexts" }
+            }
+            .ChoiceFacts(candidate) => resolver.answered(.ChoiceFacts(choice_facts(symbols.functions[candidate.symbol.raw.to_u64()], mut symbols)))
+            .Choice(asked) => {
+                let best = resolver.best_candidates()
+                match asked {
+                    .OverrideEachOther { first, second } => {
+                        let (a, b) = (symbols.functions[best[first].candidate.symbol.raw.to_u64()], symbols.functions[best[second].candidate.symbol.raw.to_u64()])
+                        if override_each_other(a, b) is .Some(yes) { resolver.answered(.Choice(.Decided(yes))) } else { reason = "equivalent" }
+                    }
+                    .StrictlyDerivedFrom { class, other } => resolver.answered(.Choice(.Decided(is_below(symbols.classes[class.raw.to_u64() - CLASS_IDS], .Some(symbols.classes[other.raw.to_u64() - CLASS_IDS])))))
+                    // What K2's scope says that a candidate overrides is a decision about members.
+                    .Overridden(_) => { reason = "overrides" }
+                    .MaximallySpecificCall { .. } => { reason = "choice" }
+                    .AnalyzeLambda(_) => { reason = "lambda-return" }
+                }
+            }
+            .Outcome(asked) => match asked {
+                .Visible { candidate, receiver, skip_check_for_containing_class_visibility, .. } => {
+                    if c.is_seen(symbols.functions[candidate.symbol.raw.to_u64()], candidate, receiver, skip_check_for_containing_class_visibility, levels) is .Some(holds) { resolver.answered(.Outcome(.Holds(holds))) } else { reason = "visibility" }
+                }
+                _ => { reason = "outcome" }
+            }
+        }
+        if reason.is_empty() && driven.is_partial { reason = "list-partial" }
+        if reason.is_empty() && driven.is_unsure { reason = "list-unsure" }
+    }
+    if !reason.is_empty() {
+        ported.detail = reason
+        return ported
+    }
+    let .Some(resolved) = resolver.resolved() else { return ported }
+    let is_chosen = false
+    for kept in resolved.result.candidates {
+        let at = kept.candidate.symbol.raw.to_u64()
+        ported.candidates.push(logged_function(symbols.functions[at]))
+        if symbols.identities[at] == chosen { is_chosen = true }
+    }
+    if resolved.result.candidates.len() > 0 { ported.found_at = found_at(levels, resolved.result.candidates[0].candidate) }
+    match resolved.name_reference {
+        .ErrorReferenceWithCandidate { diagnostic, .. } => {
+            let name = name_of_diagnostic(diagnostic)
+            let is_ambiguity = name == "ConeAmbiguityError"
+            ported.result = if is_ambiguity { "ambiguous" } else { "error" }
+            ported.detail = if !is_ambiguity { name } else if is_chosen { "with" } else { "without" }
+        }
+        _ => { ported.result = if is_chosen { "same" } else { "other" } }
+    }
+    ported
+}
+
+/// The answer to a check of K2 that needs types, for every candidate and every check.
+/// shortcut: every candidate fits by its types, so each line says `untyped`. Ask the measurement of the inference here for the candidate
+/// where the search found it when it is merged: its `yes` is this answer with the facts that it gives, and its `unknown` ends the drive.
+priv fn checked_stage() -> resolve.StageAnswer { resolve.StageAnswer {} }
+
+/// Whether the receiver `r` names a class: the old rules marked it as the object that the name means as a value, or they find a class
+/// for it now. The scope of the noted state has the variables that are declared after the call too, so the mark is asked first.
+priv fn CheckerPtr.is_qualifier_receiver(c: CheckerPtr, r: syntax.Node) -> bool needs { arena.Memory } {
+    let is_marked = match syntax.node(r) {
+        .Ident(name) => name.get().object.is_some() || name.get().unit
+        .Member(member) => member.get().object.is_some()
+        _ => false
+    }
+    is_marked || c.class_ref(r).is_some()
+}
+
+/// Whether a receiver of the type `t` has members that the model has no declarations of: a part of the type has no class there, as a
+/// number, a string, a range, `Nothing` and the type of `null`. No type has none.
+/// shortcut: a line with such a receiver at any level is `unknown`. Read the members of the built-in class of the type from the
+/// library when the count of these lines says so.
+priv fn CheckerPtr.is_without_class(c: CheckerPtr, t: types.Type) -> bool needs { arena.Memory } {
+    if t.kind == .Invalid { return false }
+    let parts: Vec<types.Type> = []
+    add_parts_of(t, 0, mut parts)
+    parts.any({ part => c.class_of_type(part).is_none() })
+}
+
+/// Whether a level may have a class or a type alias of the name, whose constructors K2 has before the functions of the level
+/// (`processFunctionsAndConstructorsByName` in `TowerLevels.kt`): the old rules find one for the name at the place, or the class of a
+/// receiver has one nested or isn't known.
+/// shortcut: a line with a class of the name is `unknown` whatever the level of the class, describe its constructors when the count of
+/// these lines says so
+/// shortcut: `find_classifier` keeps what it finds for the file and can read a class of the class path by the name, as a use of the
+/// name as a type does. Ask the tables without it when the outputs with and without the log differ.
+priv fn CheckerPtr.has_class_of_name(c: CheckerPtr, name: arena.Bytes, levels: [LoggedLevel]) -> bool needs { arena.Memory } {
+    !c.find_classifier(name).is_none() || levels.any({ level => c.type_has_named(level.t, name, true) || c.type_has_named(level.type_before, name, true) })
+}
+
+/// Whether a level may have a variable or a property of the name, which K2 can call where the entry doesn't search yet: a local scope
+/// has one, the old rules find a property for the name at the place, or the type of a receiver has one as a member or as an
+/// extension, or its class isn't known.
+/// shortcut: `non_local_var`, `has_prop` and `has_extension_property` are the old rules' own lookups. They can read the classes that a
+/// property of the name is looked up in, and the last two check a name that they make and take the errors of that away again. Ask the
+/// tables without them when the outputs with and without the log differ.
+priv fn CheckerPtr.has_value_of_name(c: CheckerPtr, noted: PlaceOfCall, levels: [LoggedLevel]) -> bool needs { arena.Memory } {
+    for i in 0..noted.locals.len() { if noted.locals.at(i).variable.is_some() { return true } }
+    c.non_local_var(noted.name) || levels.any({ level => c.type_has_named(level.t, noted.name, false) || c.type_has_named(level.type_before, noted.name, false) || level.t.kind != .Invalid && c.has_extension_property(level.t, noted.name) })
+}
+
+/// Whether a value of the type `t` has a nested class (`is_class`) or else a property of the name as a member, or may have one: a
+/// class of the type isn't known or isn't read. No type has nothing.
+priv fn CheckerPtr.type_has_named(c: CheckerPtr, t: types.Type, name: arena.Bytes, is_class: bool) -> bool needs { arena.Memory } {
+    if t.kind == .Invalid { return false }
+    let parts: Vec<types.Type> = []
+    add_parts_of(t, 0, mut parts)
+    for part in parts {
+        let class = c.class_of_type(part) ?? { return true }
+        if !is_loaded(class) { return true }
+        let is_found = !is_class && c.has_prop(class, name)
+        if is_class {
+            class.supertypes({ above =>
+                is_found = is_found || above.get().nested.find(name).is_some() || above.get().aliases.find(name).is_some()
+                !is_found
+            })
+        }
+        if is_found { return true }
+    }
+    false
+}
+
+/// K2's `!isSubtypeOfAny` of a type: a value of it can be null. A type of Java that may be null or not can't, there. A type parameter
+/// can if each of its bounds can. `depth` ends the walk at a type parameter that is its own bound.
+priv fn can_be_null(t: types.Type, depth: u64) -> bool needs { arena.Memory } {
+    // The model has a type of Java as one that can be null and is of Java.
+    if t.is_platform { return false }
+    if t.is_nullable || t.kind == .Null { return true }
+    if depth > 16 || t.is_not_null || !t.is_param() || t.is_intersection() { return false }
+    !t.param().get().bounds.any_match({ bound => !can_be_null(bound, depth + 1) })
+}
+
+/// The smart cast of a level's receiver with what the checks of a candidate read of it, beside what the search reads.
+priv fn smart_cast_of(level: LoggedLevel) -> Option<resolve.SmartCast> needs { arena.Memory } {
+    let .Some(cast) = level.smart_cast else { return .None }
+    .Some(resolve.SmartCast { original_is_nullable: can_be_null(level.type_before, 0), type_can_be_null: level.t.is_platform || can_be_null(level.t, 0), is_only_nullability_enhancement: types.Type.same(level.type_before.non_null(), level.t), ..cast })
+}
+
+priv fn is_literal_receiver(r: syntax.Node) -> bool needs { arena.Memory } {
+    match syntax.node(r) {
+        .IntLit(_) | .DoubleLit(_) | .FloatLit(_) | .CharLit(_) | .BoolLit(_) | .NullLit(_) | .StringLit(_) => true
+        _ => false
+    }
+}
+
+/// The type of the dispatch receiver of a candidate: the one of its level, before the smart cast if the candidate is from there or
+/// `is_before`. No type for a candidate of a scope.
+priv fn type_of_dispatch(candidate: resolve.Candidate, is_before: bool, levels: [LoggedLevel]) -> types.Type {
+    let i = if candidate.dispatch_receiver is .Some(receiver) { level_of_receiver(levels, receiver) } else { levels.len() }
+    if i >= levels.len() { return types.Type {} }
+    if is_before || candidate.is_from_original_type_in_presence_of_smart_cast { levels[i].type_before } else { levels[i].t }
+}
+
+/// Whether the place of the call sees the function `f` of a candidate, with the dispatch receiver that K2's checker gets, or none if
+/// that isn't known. `is_alone` is K2's `skipCheckForContainingClassVisibility`: the classes around the declaration aren't asked.
+/// shortcut: the old rules' own check, `is_visible_in`, and not K2's. It has the classes around the declaration in it, so where it
+/// fails for one of them, what holds of the declaration alone isn't known. It reports nothing. `fun_visible` in it walks the classes
+/// above the class around the call, which are read by then. Connect the ported checker when the package has it.
+priv fn CheckerPtr.is_seen(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve.Candidate, receiver: resolve.VisibilityReceiver, is_alone: bool, levels: [LoggedLevel]) -> Option<bool> needs { arena.Memory } {
+    let t = if receiver == .None { types.Type {} } else { type_of_dispatch(candidate, receiver == .WithoutSmartCast, levels) }
+    let class: Option<types.ClassSymPtr> = if t.kind == .Invalid { .None } else { c.class_of_type(t.non_null()) }
+    let is_visible = c.is_visible_in(f, class)
+    let is_for_class = c.in_private_class(f.get().owner) || c.is_hidden_companion(f.get().owner) || c.is_hidden_companion(class)
+    if is_alone && !is_visible && is_for_class { .None } else { .Some(is_visible) }
+}
+
+/// K2's `symbol.fir` of a candidate as its checks read it, from the function `f` of the old rules. A level lists functions alone, so
+/// the facts of a constructor, a class, a property and a type parameter have the value of a function.
+/// - `is_substitution_or_intersection_override` is false only for a function that the class of the receiver's type declares itself, if
+///   that class has no type parameters: K2 makes no copy of it. Else it is true, and K2's question for what the function overrides,
+///   which it asks with a named argument, makes the line `unknown`.
+/// - `hidden_mark` and `overridden_hidden_marks` have the value of no mark. K2's scopes set one on a member of a Java class that Kotlin
+///   hides, as `getFirst` of a list (`JvmMappedScope.kt`, `JavaClassUseSiteMemberScope.kt`), and read it of what a function overrides.
+///   So the line of a member that the program doesn't declare, or declares with `override`, says `hidden-mark`.
+/// - `has_raw_dispatch_receiver_type` is false: the model has no raw types, and the package only hands the fact on.
+/// - `has_java_sam_type` and `overrides_java_function` are false: they are only read of a candidate with a SAM conversion, which an
+///   answer to a check of types gives, and none does yet.
+/// - `forbidden_named_arguments_target` is never `ExpectedClassMember`, and `is_companion_extension` is false: the old rules compile
+///   one module for the JVM, and Kotlin 2.5.0 has no companion extensions.
+priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve.Candidate, levels: [LoggedLevel], mut ported: Ported) -> resolve.Declaration needs { arena.Memory } {
+    let d = f.get()
+    let is_member = d.owner.is_some() && !d.static
+    let is_java = d.owner is .Some(owner) && is_java_class(owner)
+    let is_declared_here = syntax.node(d.decl) is .FunDecl(declared) && !declared.get().modifiers.override
+    if is_member && !is_declared_here { ported.has_hidden_doubt = true }
+    let t = type_of_dispatch(candidate, false, levels)
+    let of: Option<types.ClassSymPtr> = if t.kind == .Invalid { .None } else { c.class_of_type(t.non_null()) }
+    let is_own = of is .Some(class) && d.owner == .Some(class) && class.get().type_params.len() == 0 && class.get().outer_params == 0
+    let forbidden: Option<resolve.ForbiddenNamedArgumentsTarget> = if is_java { .Some(.NonKotlinFunction) } else if d.owner is .Some(owner) && owner.get().func && d.name.is("invoke") { .Some(.InvokeOnFunctionType) } else { .None }
+    let parameters: Vec<resolve.Parameter> = []
+    for i in 0..d.params.len() {
+        let parameter = d.params.at(i).get()
+        let name: Option<str> = if parameter.name.is_empty() { .None } else { .Some(parameter.name.to_str()) }
+        // A function that the compiler made to call a member has the defaults of that member.
+        let has_default = parameter.default || d.defaults_of is .Some(other) && i < other.get().params.len() && other.get().params.at(i).get().default
+        parameters.push(resolve.Parameter { name, is_vararg: parameter.vararg, declares_default_value: has_default })
+    }
+    resolve.Declaration {
+        kind: .NamedFunction, name: d.name.to_str(), value_parameters: parameters, is_operator: d.operator, is_infix: d.infix,
+        forbidden_named_arguments_target: forbidden, are_named_arguments_forbidden_ignoring_overridden: forbidden.is_some(),
+        is_substitution_or_intersection_override: candidate.scope.is_none() && is_member && !is_own, is_java_or_enhancement: is_java,
+        type_parameters: d.type_params.len().to_u64(), has_low_priority_annotation: d.low_priority, is_deprecated_hidden: deprecated_hidden(f),
+        has_dispatch_receiver_type: is_member, requires_companion_block_lf: d.companion_block, is_abstract: d.abstract,
+        has_receiver_parameter: d.ext, context_parameters: d.contexts.len().to_u64()
+    }
+}
+
+/// What K2's choice reads of the symbol of a best candidate, from the function `f` of the old rules.
+/// - `unwrapped_substitution_overrides` has none: a function has the number of its declaration, which is the original already.
+/// - `unwrapped_containing_class_lookup_tag` is only read of a property and a field.
+/// - `is_wrapped_integer_operator` is false: a call on an integer literal is `unknown` before the entry runs, see `is_without_class`.
+/// - `is_from_source`, `module_data` and `callable_id` are only read of a function without a class. Such a function is from the source
+///   if the program declares it. Its id is the package of its file and its name, or `local`.
+/// shortcut: the class path is one module, as K2 has one for all that isn't a friend. Give a friend its own when a program with two
+/// equal functions in a friend and a library is compared.
+/// shortcut: no function is `expect`: the old rules compile one module for the JVM. Read the modifier when a program with `expect`
+/// declarations is compared.
+priv fn choice_facts(f: types.FunSymPtr, mut symbols: Symbols) -> resolve.ChoiceFacts needs { arena.Memory } {
+    let d = f.get()
+    let class: Option<resolve.SymbolId> = if d.owner is .Some(owner) { .Some(symbols.class(owner)) } else { .None }
+    let is_from_source = declared_at(f).line > 0
+    let home = home_of(f).split("/")
+    let has_mark = if syntax.node(d.decl) is .FunDecl(declared) {
+        declared.modifiers().find(arena.Bytes {}, arena.text("OverloadResolutionByLambdaReturnType")).is_some() || declared.modifiers().find(arena.Bytes {}, arena.text("kotlin.OverloadResolutionByLambdaReturnType")).is_some()
+    } else { d.annotations.any_match({ name => name.is("Lkotlin/OverloadResolutionByLambdaReturnType;") }) }
+    resolve.ChoiceFacts { containing_class_lookup_tag: class, is_from_source, module_data: if is_from_source { 0 } else { 1 }, callable_id: "${std.text.join(home.slice(0, home.len() - 1), "/")}/${d.name.to_str()}", has_overload_resolution_by_lambda_return_type: has_mark }
+}
+
+/// K2's comparison of two functions without a class in `areEquivalentTopLevelCallables`: each overrides the other by its signature
+/// (`FirStandardOverrideChecker.isOverriddenFunction`). A private one, and two that differ in the number of their parameters or type
+/// parameters or in having a receiver, don't. Two that are written alike do. Two that aren't and have no type parameters don't: their
+/// types are of classes, whose full names the signature has. With type parameters the names of two equal signatures can differ, so it
+/// isn't known.
+priv fn override_each_other(a: types.FunSymPtr, b: types.FunSymPtr) -> Option<bool> needs { arena.Memory } {
+    let (first, second) = (a.get(), b.get())
+    if member_visibility(a) == syntax.PRIVATE || member_visibility(b) == syntax.PRIVATE || first.params.len() != second.params.len() || first.type_params.len() != second.type_params.len() || first.ext != second.ext { return .Some(false) }
+    let (x, y) = (logged_signature(a), logged_signature(b))
+    // The text after the place of the declaration
+    if x.split("#")[1] == y.split("#")[1] { return .Some(true) }
+    if first.type_params.len() == 0 { .Some(false) } else { .None }
+}
+
+/// The name of K2's class of a diagnostic.
+priv fn name_of_diagnostic(diagnostic: resolve.ConeDiagnostic) -> str {
+    match diagnostic {
+        .ConeUnresolvedNameError(_) => "ConeUnresolvedNameError"
+        .ConeFunctionExpectedError { .. } => "ConeFunctionExpectedError"
+        .ConeNoConstructorError => "ConeNoConstructorError"
+        .ConeNoImplicitDefaultConstructorOnExpectClass => "ConeNoImplicitDefaultConstructorOnExpectClass"
+        .ConeAmbiguityError { .. } => "ConeAmbiguityError"
+        .ConeFunctionCallExpectedError { .. } => "ConeFunctionCallExpectedError"
+        .ConeResolutionToClassifierError { .. } => "ConeResolutionToClassifierError"
+        .ConeHiddenCandidateError(_) => "ConeHiddenCandidateError"
+        .ConeVisibilityError { .. } => "ConeVisibilityError"
+        .ConeInapplicableWrongReceiver(_) => "ConeInapplicableWrongReceiver"
+        .ConeNoCompanionObject(_) => "ConeNoCompanionObject"
+        .ConeTypeParameterInQualifiedAccess(_) => "ConeTypeParameterInQualifiedAccess"
+        .ConeInapplicableCandidateError { .. } => "ConeInapplicableCandidateError"
+    }
+}

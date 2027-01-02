@@ -693,3 +693,78 @@ intersection override is read itself in both.
 | --- | --- |
 | [call_resolver](../compiler/resolve/call_resolver.blood) | `collectCandidates` with its `ResolutionResult`, the start of `reduceCandidates`, `resolveCallAndSelectCandidate`, `resolveVariableAccessAndSelectCandidate`, `resolveCallableReference`, `callInfoForDelegatingConstructorCall`, `resolveDelegatingConstructorCall`, `selectDelegatingConstructorCall`, `resolveAnnotationCall` and `runResolutionForGivenSymbol` in `FirCallResolver.kt`, with `isFromCompanionObjectTypeScope` of `candidate/CandidateFactory.kt` and `createErrorReferenceWithExistingCandidate` of `candidate/errorCandidateUtils.kt` |
 | [outcome](../compiler/resolve/outcome.blood) | `createResolvedNamedReference`, `createErrorReferenceForSingleCandidate` and the error reference of `resolveCallableReference` in `FirCallResolver.kt`, `createConeDiagnosticForCandidateWithError` in `../ResolveUtils.kt`, `isVisible` for a candidate in `VisibilityUtils.kt`, and the diagnostics of `ConeDiagnostics.kt` in `compiler/fir/semantics` and of `ConeSimpleDiagnostic.kt` in `compiler/fir/tree` |
+
+## The log and the two scores
+
+Nothing in the compiler calls the package. Four parts of `compiler/check` compare it with
+the compiler of today instead. Each runs only when `KC_RESOLVE_LOG` names a file, and each
+only reads: with the log on and off, all 6,251 compiles of `tests/cases` give the same
+class files, messages and exit codes.
+
+| Part | Its file | A line says |
+| --- | --- | --- |
+| The hook: [resolve_log](../compiler/check/resolve_log.blood), [resolve_log_drive](../compiler/check/resolve_log_drive.blood) | `$KC_RESOLVE_LOG` | `call`: where a call is, the levels of K2's tower at that place with the functions that the old rules list at each, and the declaration that the old rules chose |
+| The adapter: [resolve_log_port](../compiler/check/resolve_log_port.blood) | the name with `.port` | `port`: what the entry for a function call gives when every candidate counts as fitting by its types |
+| The measurement: [resolve_log_fit](../compiler/check/resolve_log_fit.blood) | the name with `.fit` | `fit`: whether the listed functions fit the arguments for `compiler/infer`, and which fitting one is the most specific by the types alone |
+| The typed drive: [resolve_log_typed](../compiler/check/resolve_log_typed.blood) | the name with `.typed` | `typed`: what the entry gives when the measurement answers its questions about types |
+
+The adapter answers the questions of the package from the model of the old rules. It
+has no rule of its own. A question that the model doesn't answer ends the drive, and the
+line says `unknown` and why.
+
+A `port` or a `typed` line has one result:
+
+- `same`: the entry resolves the call to the declaration that the old rules chose.
+- `other`: it resolves the call to another declaration, which the line names.
+- `error`: it gives one of K2's errors, which the line names. `no-fit` stands for an error
+  after a candidate that doesn't fit by its types: which of K2's diagnostics that is wasn't
+  measured.
+- `unknown`: the model lacks a fact, which the line names.
+
+A mark at the end of a line says that its answer rests on less:
+
+| Mark | Meaning |
+| --- | --- |
+| `untyped` | Every `port` line: no question about types was answered |
+| `approx` | The call is in a lambda whose input K2 may still have open, so the measurement's answer can be wrong. The rule that sets this mark was reviewed in three rounds, and each found one more rare form that it missed. None of those forms is in `tests/cases`. It is used with that limit, and no reviewer approved it as complete |
+| `hidden-mark` | A candidate is a member of a Java class that Kotlin may hide behind its own built-in class. K2's scopes mark such a member, and the model doesn't |
+| `cast-both` | A level lists one declaration on both types of a smart cast |
+| `suppressed` | The error is a visibility error that the source suppresses at that place. K2's resolution has the error all the same |
+
+### What was measured
+
+At fae157230, for the 66,673 distinct function calls of the 2,343 folders of `tests/cases`
+in which every compile succeeds. Constructor calls, property reads, operators, infix
+calls and callable references have no `port` or `typed` line yet.
+
+| Result | `typed`, no mark | `typed`, all | `port`, all |
+| --- | ---: | ---: | ---: |
+| `same` | 43,910 | 56,160 | 42,334 |
+| `other` | 0 | 18 | 450 |
+| `error` | 2 | 8 | 3 |
+| `unknown` | 7,154 | 10,487 | 23,886 |
+| Total | 51,066 | 66,673 | 66,673 |
+
+- All 18 `other` lines of the typed drive have `hidden-mark`: kotlinc calls an extension
+  where the old rules chose the member of the Java class.
+- The two `error` lines without a mark come from a fault of `compiler/infer` with Java's
+  `Nothing!` (#654). Three more have `approx` and three `suppressed`.
+- Most of the 450 `other` lines without types become `same` once the types are asked.
+
+Why a typed line without a mark is `unknown`:
+
+| Reason | Lines | What the model lacks |
+| --- | ---: | --- |
+| `type-without-class` | 1,610 | A class for the type of a receiver |
+| `equivalent` | 1,299 | Whether two candidates are one call for K2, which it asks before it compares them |
+| `reference` | 1,114 | The targets of a callable reference that is an argument |
+| `value-of-name` | 730 | Whether a value of the name can be called there |
+| `list-unsure`, `list-partial` | 830 | The whole list of a level: the list of the old rules may lack a function |
+| `qualifier` | 535 | The scopes of a receiver that names a class |
+| `contexts` | 527 | Context parameters |
+| 13 others | 509 | |
+
+So the two scores say how far the entry agrees with the old rules where the model can
+answer it. They don't say that the entry is right where the old rules are wrong: the
+candidates of each level still come from the lists of the old rules. The review records
+are in #1374.

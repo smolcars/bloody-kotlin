@@ -331,13 +331,11 @@ said about it. It is ported as one entry. Nothing outside the package calls it y
 The caller starts `CallResolver.collect_candidates` with the place and the call, answers
 each `question()` with `answered` and reads `result()`. The kind of the call is a
 `Function`, a `VariableAccess` or a `CollectionLiteral`. K2 resolves the other kinds
-elsewhere, and the entry refuses them. The entry hands on the questions of its parts and
-asks one of its own:
+elsewhere, and the entry refuses them. The entries hand on these questions:
 
 | Question | What it is | Its answer |
 | --- | --- | --- |
 | `Search` | A `Question` of the search, or of the checks that go on after it | `Found` to a `Scope` or a `Members`, `Declared` to a `Declaration`, `Overridden` to an `OverriddenFunctions`, `Visible` to a `Visible`, `Checked` to a `Stage`, `Compatible` to a `ContextArgument` or a `ReceiverShadowedByContextParameter`, `Described` to an `InvokeReceiver`. The search for a delegating constructor call, which no entry starts yet, also asks `DelegatingConstructors` for a `Found` and `OuterTypeReceiver` for a `Compatible` |
-| `ChoiceFacts` | What the choice reads of a best candidate and the search doesn't know. Asked after the search and the second run of the checks, for every best candidate as soon as there are two. K2 reads these of fewer candidates: only of those that stay after it has grouped them and taken the candidates of one symbol as one. Then for every value that is called which the best candidates name, as soon as they name two | `ChoiceFacts` |
 | `Choice` | A `ChoiceQuestion`. It names a candidate by its index in `best_candidates()` | `Choice` |
 | `Outcome` | An `OutcomeQuestion`. A `FunctionCall`, a `VariableAccess` and a `CallableReference` ask it | `Outcome` |
 | `Qualifier` | A step of K2 for a part of a qualified name: `ContinueQualifier` or `RootPartOfQualifier`. Only a `VariableAccess` asks it | `Qualifier` with the applicability of what the caller found, or none |
@@ -347,9 +345,8 @@ An answer of another kind than its question is refused. For a `Stage` the caller
 `stops_on_first_error()` is false while the checks of the best candidates go on after a
 search without success. The caller then gives all diagnostics of a check.
 
-The choice reads a candidate as the `Kept` of the search, the `Declaration` that the caller
-gave for its checks and those `ChoiceFacts`. So the entry keeps the answer to each
-`Question.Declaration`.
+The choice reads the `Kept` and `Declaration` that the search kept together. The outcome
+reads the same declaration by the candidate's index before the choice.
 
 ### A value that is called
 
@@ -372,8 +369,7 @@ never looks for a value, hands on what the caller needs for it:
 - If several `invoke` on several values fit, the choice compares the values first, and
   keeps the `invoke` on the best one. A `ChoiceQuestion` then names a value by a number
   that follows the best candidates: the number of `best_candidates()` plus the number
-  that `invoke_receiver` takes. `ChoiceFacts` is asked for those values too, after the
-  best candidates, with the candidate of the value.
+  that `invoke_receiver` takes. The choice reads the declaration kept with that value.
 - The outcome reads the smart cast of an explicit dispatch receiver from the call of the
   candidate. For an `invoke` that is the value, and not the receiver of the caller's call.
 
@@ -582,13 +578,9 @@ interface or to an `expect` class. What needs a symbol or a type is asked where 
 | `NearestInvisibleContainingDeclaration` | The first class around a declaration that the place doesn't see | `Symbol` |
 | `FullyExpandedClass` | The class that a type alias expands to | `Symbol` |
 | `IsSomeFunctionType` | The return type of a callable is a function type | `Holds` |
-| `UsedOuterCs` | The constraint system of a variable started from an outer one | `Holds` |
 
 These limits are marked `shortcut:` in the code:
 
-- `ChoiceFacts` is a question of the entry for every best candidate, and for the values
-  that are called which they name. It goes when the entry reads those facts of
-  `Declaration`, which has them now.
 - K2's marks that a qualifier isn't used as an expression are the caller's: on the
   receiver of a function call and on its parent, and on the receiver of a name that is
   read, whichever expression K2 returns for it after its two steps for a qualifier.

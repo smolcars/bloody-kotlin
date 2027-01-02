@@ -195,7 +195,8 @@ pub struct StageAnswer {
     pub yielded: bool = false
     /// K2's `system.hasContradiction` as it is after the stage, whatever caused it: also
     /// a contradiction that the system had from its start, from an argument of the
-    /// call. False while the constraint system of the candidate isn't initialized. It
+    /// call or from the inference session. False while the constraint system of the
+    /// candidate isn't initialized. It
     /// includes the forks of the system: with ConsiderForkPointsWhenCheckingContradictions
     /// K2 tries them at each `hasContradiction`. The package keeps a contradiction once
     /// an answer gave it, so a check that doesn't touch the system needn't repeat it.
@@ -214,6 +215,10 @@ pub struct StageAnswer {
     pub uses_numeric_class_conversion: bool = false
     pub uses_coercion_to_unit_in_lambda: bool = false
     pub has_postponed_atom_with_adaptation: bool = false
+    /// K2's `candidate.usedOuterCs` as it is after the stage: the system of the candidate
+    /// is initialized, and it started from an outer one. False while it isn't
+    /// initialized. The package keeps it once an answer gave it.
+    pub used_outer_cs: bool = false
 }
 
 /// K2's `processCandidate` at work on one candidate, with its `CheckerSinkImpl`.
@@ -302,7 +307,7 @@ fn ResolutionStageRunner.process_candidate(mut r: ResolutionStageRunner, call: C
             continue
         }
         if next_stage == .CheckShadowedImplicits {
-            if r.check_shadowed_implicits(place) is .Some(question) {
+            if r.check_shadowed_implicits(call, place) is .Some(question) {
                 return .Some(question)
             }
             continue
@@ -397,6 +402,9 @@ priv fn ResolutionStageRunner.is_hidden_for_this_call_site(mut r: ResolutionStag
     if !r.declaration.has_dispatch_receiver_type || r.declaration.kind != .NamedFunction {
         return false
     }
+    // K2 asks the call site, which is still `super.f()` in the call of the `invoke` of
+    // the value `super.f`. Here the receiver of that call is the value.
+    // shortcut: the `invoke` of a value behind `super` isn't taken as a super call, which no program shows as no Java member that Kotlin hides is named `invoke`, give the call its call site when one is
     let is_super_call = call.explicit_receiver == .Super
     if hidden_status_of_call(r.declaration.hidden_mark, is_super_call, false) == .Hidden {
         return true
@@ -549,8 +557,12 @@ priv fn ResolutionStageRunner.check_dispatch_receiver(mut r: ResolutionStageRunn
 /// asked for that: whether the type of the given extension receiver fits the type of the
 /// receiver parameter, K2's `resolvePlainArgumentType` with `isReceiver`. `checked` then
 /// chooses the receiver and yields.
-/// shortcut: no NoReceiverAllowed, which K2 reports first for an implicit `invoke` with an explicit receiver, add it with the search for `invoke` (step 5 of #1374)
 priv fn ResolutionStageRunner.check_extension_receiver(mut r: ResolutionStageRunner, call: Call) -> bool {
+    // K2's call site is a `FirImplicitInvokeCall` only for the call of the caller, and
+    // only that one says `is_call_with_explicit_receiver`.
+    if call.is_call_with_explicit_receiver && !r.is_invoke_from_extension_function_type(call) {
+        r.candidate.add_diagnostic(.NoReceiverAllowed)
+    }
     if !r.declaration.has_receiver_parameter {
         return false
     }
@@ -667,7 +679,6 @@ priv fn ResolutionStageRunner.map_type_arguments(mut r: ResolutionStageRunner, c
 }
 
 /// K2's `CheckCallModifiers`.
-/// shortcut: an implicit `invoke` isn't checked for `operator`, add it with the search for `invoke` (step 5 of #1374)
 priv fn ResolutionStageRunner.check_call_modifiers(mut r: ResolutionStageRunner, call: Call) {
     let .Some(origin) = call.function_call_origin else {
         return
@@ -677,7 +688,7 @@ priv fn ResolutionStageRunner.check_call_modifiers(mut r: ResolutionStageRunner,
         let is_eligible_operator = r.declaration.is_operator && call.name == r.declaration.name
         if origin == .Infix && !r.declaration.is_infix {
             r.candidate.add_diagnostic(.InfixCallOfNonInfixFunction)
-        } else if origin == .Operator && !is_eligible_operator {
+        } else if (origin == .Operator || call.is_implicit_invoke()) && !is_eligible_operator {
             r.candidate.add_diagnostic(.OperatorCallOfNonOperatorFunction)
         }
     } else if r.declaration.kind == .Constructor && origin == .Operator {
@@ -703,8 +714,8 @@ priv fn ResolutionStageRunner.type_parameter_as_callable(mut r: ResolutionStageR
 }
 
 /// K2's `CheckArguments`, with what the caller's `resolveArgument` reports for each
-/// argument.
-/// shortcut: no context arguments and no receiver among the arguments of an `invoke`, add them with the search for `invoke` (step 5 of #1374)
+/// argument. K2 passes over the context arguments of an `invoke`, which aren't among the
+/// arguments of the call.
 priv fn ResolutionStageRunner.check_arguments(mut r: ResolutionStageRunner, call: Call, argument_diagnostics: [Vec<ResolutionDiagnostic>]) {
     for argument in 0..call.arguments.len() {
         if call.arguments[argument].inaccessible is .Some(kind) {
@@ -754,12 +765,14 @@ priv fn implicits_grouped_by_scope(place: Place) -> Vec<Vec<SymbolId>> {
 /// context parameter. None when the check is over. Kotlin 2.5.0 has ContextParameters on,
 /// so UnsupportedContextualDeclarationCall is never reported, and ExplicitContextArguments
 /// off, so the mapper gives no context parameter an argument by its name.
-/// shortcut: no context parameters of an `invoke` on a function type, add them with the search for `invoke` (step 5 of #1374)
 priv fn ResolutionStageRunner.check_context_arguments(mut r: ResolutionStageRunner, place: Place) -> Option<Question> {
     // K2's `isSubtypeConstraintCompatible` is false for every value once the system has a
     // contradiction, so no group has a value that fits.
     let groups: Vec<Vec<SymbolId>> = if r.candidate.has_contradiction { [] } else { implicits_grouped_by_scope(place) }
-    while r.context_search.context_parameter < r.declaration.context_parameters {
+    // K2's `obtainInvokeContextParametersOrNull`: the first value parameters of an
+    // `invoke` of a function type with context parameters. Else those of the declaration.
+    let context_symbols = r.candidate.expected_context_parameter_count_for_invoke ?? r.declaration.context_parameters
+    while r.context_search.context_parameter < context_symbols {
         let context_parameter = r.context_search.context_parameter
         // K2's `findClosestMatchingContextArguments`: the closest group with a value that fits.
         if r.context_search.group < groups.len() {
@@ -868,9 +881,8 @@ priv fn is_dsl_scope_violation(place: Place, bound_symbol_of_receiver_to_check: 
 
 /// K2's `CheckShadowedImplicits` up to its next question: whether a context parameter
 /// fits the type of a receiver. None when the check is over. It reports and never yields.
-/// shortcut: the arguments of an implicit `invoke` aren't checked, add them with the search for `invoke` (step 5 of #1374)
 /// shortcut: ReceiverShadowedByContextParameter doesn't say which context parameters shadow the receiver, add them when a caller writes its message (#1374)
-priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRunner, place: Place) -> Option<Question> {
+priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRunner, call: Call, place: Place) -> Option<Question> {
     while r.shadow_search.receiver < 2 {
         let is_dispatch_receiver = r.shadow_search.receiver == 0
         let receiver_value_to_check = if is_dispatch_receiver { r.candidate.candidate.dispatch_receiver } else { r.candidate.chosen_extension_receiver }
@@ -902,10 +914,23 @@ priv fn ResolutionStageRunner.check_shadowed_implicits(mut r: ResolutionStageRun
         r.shadow_search = ShadowSearch { receiver: r.shadow_search.receiver + 1 }
     }
     // K2's `contextArguments` is null after an error of `CheckContextArguments`: none is
-    // checked then.
+    // checked then. Those of an `invoke` are its first arguments, and after such an error
+    // each is an error expression, which isn't checked either.
     if !r.candidate.context_arguments.contains(.None) {
         for context_argument in r.candidate.context_arguments {
             if context_argument is .Some(value) && is_dsl_scope_violation(place, value, false) {
+                r.candidate.add_diagnostic(.DslScopeViolation)
+            }
+        }
+    }
+    // For a value of an extension function type that is called with an implicit receiver,
+    // the receiver is an argument of the `invoke`. K2 checks each argument that is an
+    // implicit value, and no argument that is written is one. Its check for a context
+    // parameter that shadows the receiver returns: it reads the type of the receiver
+    // parameter, and an `invoke` that takes the receiver as an argument has none.
+    if call.is_implicit_invoke() {
+        for argument in call.arguments {
+            if argument.implicit_receiver is .Some(id) && implicitly_referenced_symbol(place, .Some(.Implicit(id))) is .Some(bound_symbol_of_receiver_to_check) && is_dsl_scope_violation(place, bound_symbol_of_receiver_to_check, false) {
                 r.candidate.add_diagnostic(.DslScopeViolation)
             }
         }
@@ -950,6 +975,7 @@ fn ResolutionStageRunner.checked(mut r: ResolutionStageRunner, answer: StageAnsw
     r.candidate.uses_numeric_class_conversion = r.candidate.uses_numeric_class_conversion || answer.uses_numeric_class_conversion
     r.candidate.uses_coercion_to_unit_in_lambda = r.candidate.uses_coercion_to_unit_in_lambda || answer.uses_coercion_to_unit_in_lambda
     r.candidate.has_postponed_atom_with_adaptation = r.candidate.has_postponed_atom_with_adaptation || answer.has_postponed_atom_with_adaptation
+    r.candidate.used_outer_cs = r.candidate.used_outer_cs || answer.used_outer_cs
     let stage = r.resolution_sequence[r.passed_stages - 1]
     if stage == .CheckArguments {
         r.check_arguments(call, answer.argument_diagnostics)
@@ -998,13 +1024,24 @@ priv fn ResolutionStageRunner.reads_overridden_functions(r: ResolutionStageRunne
 }
 
 /// K2's `MapArguments`.
-/// shortcut: no stubs for the context arguments of an `invoke` on a function type, add them with the search for `invoke` (step 5 of #1374)
 priv fn ResolutionStageRunner.map_arguments(mut r: ResolutionStageRunner, call: Call) {
     if r.declaration.kind != .NamedFunction && r.declaration.kind != .Constructor {
         r.candidate.add_diagnostic(.HiddenCandidate)
         return
     }
-    let mapping = map_arguments(call.arguments, r.declaration, r.overridden_functions, call.function_call_origin == .Some(.Operator))
+    let callsite_is_operator_call = call.function_call_origin == .Some(.Operator)
+    let mapping = if r.expected_context_parameter_types_for_invoke(call) is .Some(expected_context_types) {
+        // K2 puts a stub for each context argument before the arguments of the call.
+        // `CheckContextArguments` finds their values.
+        let arguments: Vec<Argument> = [Argument {} for _ in 0..expected_context_types]
+        for argument in call.arguments {
+            arguments.push(argument.clone())
+        }
+        r.candidate.expected_context_parameter_count_for_invoke = .Some(expected_context_types)
+        map_arguments(arguments, r.declaration, r.overridden_functions, callsite_is_operator_call)
+    } else {
+        map_arguments(call.arguments, r.declaration, r.overridden_functions, callsite_is_operator_call)
+    }
     r.candidate.num_defaults = mapping.num_defaults()
     r.candidate.parameter_to_call_argument_map = std.mem.take(mut mapping.parameter_to_call_argument_map)
     r.candidate.argument_mapping_initialized = true
@@ -1012,4 +1049,32 @@ priv fn ResolutionStageRunner.map_arguments(mut r: ResolutionStageRunner, call: 
         r.candidate.add_diagnostic(diagnostic)
     }
     r.yield_if_need()
+}
+
+/// K2's `getExpectedContextParameterTypesForInvoke`: how many context arguments the
+/// `invoke` of a function type gets implicitly. None if it gets none. Kotlin 2.5.0 has
+/// ContextParameters on.
+priv fn ResolutionStageRunner.expected_context_parameter_types_for_invoke(mut r: ResolutionStageRunner, call: Call) -> Option<u64> {
+    if !call.is_implicit_invoke() || r.candidate.candidate.dispatch_receiver.is_none() {
+        return .None
+    }
+    let context_expected_types = r.declaration.dispatch_receiver_context_parameters
+    if context_expected_types == 0 {
+        return .None
+    }
+    // With too many arguments all of them are taken as written. A function type has no
+    // default and no vararg, so the counts say it.
+    if context_expected_types + call.arguments.len() > r.declaration.value_parameters.len() {
+        // Behind a receiver the context arguments are never written.
+        if call.implicit_invoke_mode == .ReceiverAsArgument {
+            r.candidate.add_diagnostic(.UnsupportedContextualDeclarationCall)
+        }
+        return .None
+    }
+    .Some(context_expected_types)
+}
+
+/// K2's `isInvokeFromExtensionFunctionType`.
+priv fn ResolutionStageRunner.is_invoke_from_extension_function_type(r: ResolutionStageRunner, call: Call) -> bool {
+    call.is_implicit_invoke() && r.candidate.candidate.dispatch_receiver.is_some() && r.declaration.dispatch_receiver_is_extension_function_type
 }

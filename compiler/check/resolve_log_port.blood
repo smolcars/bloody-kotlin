@@ -116,24 +116,25 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
     let call = resolve.Call { name: noted.name.to_str(), call_kind: .Function, arguments, explicit_receiver, function_call_origin: .Some(origin), type_arguments, explicit_receiver_can_be_null: has_receiver && !noted.is_safe && can_be_null(levels[0].t, 0) }
     // shortcut: a string with a template counts as a literal, which K2 has as a call. Only a call of `invoke` that finds nothing reads it.
     let site = resolve.CallSite { explicit_receiver_is_literal: written is .Some(r) && is_literal_receiver(r), explicit_receiver_type_is_unit: has_receiver && levels[0].t.kind == .Unit, explicit_receiver_type_is_integer_literal: is_integer_literal }
-    let resolver = resolve.FunctionCall.resolve_call_and_select_candidate(move place, move call, site, resolve.Features {})
+    // A class used for its companion was set aside as a qualifier above, also behind a smart cast.
+    let resolver = resolve.FunctionCall.resolve_call_and_select_candidate(move place, move call, site, .No, resolve.Features {})
     let reason = ""
     while reason.is_empty() && resolver.question() is .Some(question) {
         match question {
             .Search(asked) => match asked {
                 // A level has no class and no value of the name: a line that may have one is `unknown` before the entry runs.
-                .Scope { scope, what, extension_receiver } => {
+                .Scope { scope, what, extension_receiver, .. } => {
                     let given: Option<types.Type> = if extension_receiver is .Some(r) { type_of_receiver(levels, r) } else { .None }
                     resolver.answered(.Found(if what == .Functions { c.found_in_level(levels, scope.raw.to_u64(), false, given, mut symbols, mut driven) } else { [] }))
                 }
-                .Members { receiver, of, what } => {
+                .Members { receiver, of, what, .. } => {
                     // The members that stand for Java's getters are properties.
                     let i = if of == .Synthetic { levels.len() } else { level_of_receiver(levels, receiver) }
                     resolver.answered(.Found(if what == .Functions { c.found_in_level(levels, i, of == .WithoutSmartCast, .None, mut symbols, mut driven) } else { [] }))
                 }
                 .Declaration(candidate) => {
                     let f = symbols.functions[candidate.symbol.raw.to_u64()]
-                    if f.get().contexts.len() > 0 { reason = "contexts" } else { resolver.answered(.Declared(c.declaration_of(f, candidate, levels, mut ported))) }
+                    if f.get().contexts.len() > 0 { reason = "contexts" } else { resolver.answered(.Declared(c.declaration_of(f, candidate, levels, mut ported, mut symbols))) }
                 }
                 .OverriddenFunctions(_) => { reason = "overrides" }
                 .Visible { candidate, receiver, skip_check_for_containing_class_visibility, .. } => {
@@ -141,8 +142,11 @@ priv fn CheckerPtr.drive_port(c: CheckerPtr, x: syntax.CallPtr, noted: PlaceOfCa
                 }
                 .Stage { .. } => resolver.answered(.Checked(checked_stage()))
                 .ContextArgument { .. } | .ReceiverShadowedByContextParameter { .. } => { reason = "contexts" }
+                .InvokeReceiver { .. } => { reason = "value-of-name" }
+                .OuterTypeReceiver(_) | .DelegatingConstructors => { assert false }
             }
-            .ChoiceFacts(candidate) => resolver.answered(.ChoiceFacts(choice_facts(symbols.functions[candidate.symbol.raw.to_u64()], mut symbols)))
+            // Only the entry for a variable access asks for a qualifier.
+            .Qualifier(_) => { assert false }
             .Choice(asked) => {
                 let best = resolver.best_candidates()
                 match asked {
@@ -245,9 +249,11 @@ priv fn CheckerPtr.has_class_of_name(c: CheckerPtr, name: arena.Bytes, levels: [
     !c.find_classifier(name).is_none() || levels.any({ level => c.type_has_named(level.t, name, true) || c.type_has_named(level.type_before, name, true) })
 }
 
-/// Whether a level may have a variable or a property of the name, which K2 can call where the entry doesn't search yet: a local scope
+/// Whether a level may have a variable or a property of the name that K2 can call: a local scope
 /// has one, the old rules find a property for the name at the place, or the type of a receiver has one as a member or as an
 /// extension, or its class isn't known.
+/// shortcut: the search can call a value, but these lists only tell that there can be one. Keep `value-of-name` until the type of
+/// the access gives its members named `invoke` and tells whether the value has an extension function type for `x.f()`.
 /// shortcut: `non_local_var`, `has_prop` and `has_extension_property` are the old rules' own lookups. They can read the classes that a
 /// property of the name is looked up in, and the last two check a name that they make and take the errors of that away again. Ask the
 /// tables without them when the outputs with and without the log differ.
@@ -338,7 +344,7 @@ priv fn CheckerPtr.is_seen(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve
 ///   answer to a check of types gives, and none does yet.
 /// - `forbidden_named_arguments_target` is never `ExpectedClassMember`, and `is_companion_extension` is false: the old rules compile
 ///   one module for the JVM, and Kotlin 2.5.0 has no companion extensions.
-priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve.Candidate, levels: [LoggedLevel], mut ported: Ported) -> resolve.Declaration needs { arena.Memory } {
+priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: resolve.Candidate, levels: [LoggedLevel], mut ported: Ported, mut symbols: Symbols) -> resolve.Declaration needs { arena.Memory } {
     let d = f.get()
     let is_member = d.owner.is_some() && !d.static
     let is_java = d.owner is .Some(owner) && is_java_class(owner)
@@ -356,7 +362,7 @@ priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: 
         let has_default = parameter.default || d.defaults_of is .Some(other) && i < other.get().params.len() && other.get().params.at(i).get().default
         parameters.push(resolve.Parameter { name, is_vararg: parameter.vararg, declares_default_value: has_default })
     }
-    resolve.Declaration {
+    let declaration = resolve.Declaration {
         kind: .NamedFunction, name: d.name.to_str(), value_parameters: parameters, is_operator: d.operator, is_infix: d.infix,
         forbidden_named_arguments_target: forbidden, are_named_arguments_forbidden_ignoring_overridden: forbidden.is_some(),
         is_substitution_or_intersection_override: candidate.scope.is_none() && is_member && !is_own, is_java_or_enhancement: is_java,
@@ -364,6 +370,8 @@ priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: 
         has_dispatch_receiver_type: is_member, requires_companion_block_lf: d.companion_block, is_abstract: d.abstract,
         has_receiver_parameter: d.ext, context_parameters: d.contexts.len().to_u64()
     }
+    describe_for_choice(f, mut symbols, mut declaration)
+    declaration
 }
 
 /// What K2's choice reads of the symbol of a best candidate, from the function `f` of the old rules.
@@ -376,15 +384,16 @@ priv fn CheckerPtr.declaration_of(c: CheckerPtr, f: types.FunSymPtr, candidate: 
 /// equal functions in a friend and a library is compared.
 /// shortcut: no function is `expect`: the old rules compile one module for the JVM. Read the modifier when a program with `expect`
 /// declarations is compared.
-priv fn choice_facts(f: types.FunSymPtr, mut symbols: Symbols) -> resolve.ChoiceFacts needs { arena.Memory } {
+priv fn describe_for_choice(f: types.FunSymPtr, mut symbols: Symbols, mut declaration: resolve.Declaration) needs { arena.Memory } {
     let d = f.get()
-    let class: Option<resolve.SymbolId> = if d.owner is .Some(owner) { .Some(symbols.class(owner)) } else { .None }
-    let is_from_source = declared_at(f).line > 0
+    if d.owner is .Some(owner) { declaration.containing_class_lookup_tag = .Some(symbols.class(owner)) }
+    declaration.is_from_source = declared_at(f).line > 0
+    declaration.module_data = if declaration.is_from_source { 0 } else { 1 }
     let home = home_of(f).split("/")
-    let has_mark = if syntax.node(d.decl) is .FunDecl(declared) {
+    declaration.callable_id = "${std.text.join(home.slice(0, home.len() - 1), "/")}/${d.name.to_str()}"
+    declaration.has_overload_resolution_by_lambda_return_type = if syntax.node(d.decl) is .FunDecl(declared) {
         declared.modifiers().find(arena.Bytes {}, arena.text("OverloadResolutionByLambdaReturnType")).is_some() || declared.modifiers().find(arena.Bytes {}, arena.text("kotlin.OverloadResolutionByLambdaReturnType")).is_some()
     } else { d.annotations.any_match({ name => name.is("Lkotlin/OverloadResolutionByLambdaReturnType;") }) }
-    resolve.ChoiceFacts { containing_class_lookup_tag: class, is_from_source, module_data: if is_from_source { 0 } else { 1 }, callable_id: "${std.text.join(home.slice(0, home.len() - 1), "/")}/${d.name.to_str()}", has_overload_resolution_by_lambda_return_type: has_mark }
 }
 
 /// K2's comparison of two functions without a class in `areEquivalentTopLevelCallables`: each overrides the other by its signature
@@ -407,6 +416,11 @@ priv fn name_of_diagnostic(diagnostic: resolve.ConeDiagnostic) -> str {
         .ConeUnresolvedNameError(_) => "ConeUnresolvedNameError"
         .ConeFunctionExpectedError { .. } => "ConeFunctionExpectedError"
         .ConeNoConstructorError => "ConeNoConstructorError"
+        .UnresolvedSupertype => "UnresolvedSupertype"
+        .ConeIllegalAnnotationError => "ConeIllegalAnnotationError"
+        .ConeUnreportedDuplicateDiagnostic(_) => "ConeUnreportedDuplicateDiagnostic"
+        .ConeUnsupported(_) => "ConeUnsupported"
+        .ConeUnresolvedReferenceError => "ConeUnresolvedReferenceError"
         .ConeNoImplicitDefaultConstructorOnExpectClass => "ConeNoImplicitDefaultConstructorOnExpectClass"
         .ConeAmbiguityError { .. } => "ConeAmbiguityError"
         .ConeFunctionCallExpectedError { .. } => "ConeFunctionCallExpectedError"

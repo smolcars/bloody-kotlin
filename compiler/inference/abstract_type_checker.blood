@@ -1,0 +1,268 @@
+// Follows K2's AbstractTypeChecker.kt, AbstractStrictEqualityTypeChecker.kt,
+// TypeSystemContext.kt, TypeSystemContextContextual.kt and ConeTypeContext.kt.
+namespace inference
+
+pub fn ConstraintArena.is_subtype_of(mut a: ConstraintArena, sub: TypeId, sup: TypeId) -> bool fails { UnknownType } {
+    let state = TypeCheckerState { error_types_equal_to_anything: true }
+    state.is_subtype_of(mut a, sub, sup)?
+}
+
+pub fn ConstraintArena.equal_types(mut a: ConstraintArena, left: TypeId, right: TypeId) -> bool fails { UnknownType } {
+    let state = TypeCheckerState {}
+    state.equal_types(mut a, left, right)?
+}
+
+priv fn ConstraintArena.common_denotable(a: ConstraintArena, t: TypeId) -> bool {
+    let tag = a.constructor_tag(a.constructor_of(t))
+    (tag is .ClassLike(_) || tag is .TypeParameter(_)) && !a.node(t).dynamic &&
+        !(a.node(t).kind is .DefinitelyNotNull(_)) && a.constructor_of(t) == a.constructor_of(a.upper_bound(t))
+}
+
+priv fn ConstraintArena.flexible_nullability(a: ConstraintArena, t: TypeId) -> bool {
+    a.node(a.lower_bound(t)).nullable != a.node(a.upper_bound(t)).nullable
+}
+
+pub fn TypeCheckerState.equal_types(
+    state: TypeCheckerState, mut a: ConstraintArena, left: TypeId, right: TypeId,
+) -> bool fails { UnknownType } {
+    if left == right { return true }
+    if a.common_denotable(left) && a.common_denotable(right) {
+        let x = a.prepare_type(left)
+        let y = a.prepare_type(right)
+        if a.constructor_of(x) != a.constructor_of(y) { return false }
+        if a.arguments(x).is_empty() {
+            if a.flexible_nullability(x) || a.flexible_nullability(y) { return true }
+            return a.node(a.lower_bound(x)).nullable == a.node(a.lower_bound(y)).nullable
+        }
+    }
+    state.run_for_equality(mut a, left, right)?
+}
+
+priv fn TypeCheckerState.run_for_equality(
+    state: TypeCheckerState, mut a: ConstraintArena, left: TypeId, right: TypeId,
+) -> bool fails { UnknownType } {
+    state.is_subtype_of(mut a, left, right)? && state.is_subtype_of(mut a, right, left)?
+}
+
+pub fn TypeCheckerState.is_subtype_of(
+    state: TypeCheckerState, mut a: ConstraintArena, sub: TypeId, sup: TypeId,
+) -> bool fails { UnknownType } {
+    state.check_subtype(mut a, sub, sup, false)?
+}
+
+pub fn TypeCheckerState.check_subtype(
+    state: TypeCheckerState, mut a: ConstraintArena, sub: TypeId, sup: TypeId, from_nullability: bool,
+) -> bool fails { UnknownType } {
+    if sub == sup { return true }
+    state.complete_is_subtype_of(mut a, sub, sup, from_nullability)?
+}
+
+priv fn TypeCheckerState.complete_is_subtype_of(
+    state: TypeCheckerState, mut a: ConstraintArena, sub: TypeId, sup: TypeId, from_nullability: bool,
+) -> bool fails { UnknownType } {
+    let x = a.prepare_type(sub)
+    let y = a.prepare_type(sup)
+    let lower = a.lower_bound(x)
+    let upper = a.upper_bound(y)
+    if state.dnn_types_equal_to_flexible && x != lower && a.node(y).kind is .DefinitelyNotNull(original) {
+        return state.complete_is_subtype_of(mut a, lower, original, from_nullability)?
+    }
+    if state.check_special_cases(mut a, lower, upper)? is .Some(answer) {
+        let _ = state.add_subtype_constraint(x, y, from_nullability)
+        return answer
+    }
+    // The constraint system sees both flexible bounds, even for special cases.
+    if state.add_subtype_constraint(x, y, from_nullability) is .Some(answer) { return answer }
+    state.single_classifier_subtype(mut a, lower, upper)?
+}
+
+priv fn TypeCheckerState.check_special_cases(
+    state: TypeCheckerState, mut a: ConstraintArena, sub: TypeId, sup: TypeId,
+) -> Option<bool> fails { UnknownType } {
+    let sub_error = a.node(a.simple_lower(sub)).kind is .Error(_)
+    let sup_error = a.node(a.simple_lower(sup)).kind is .Error(_)
+    if sub_error || sup_error {
+        if state.error_types_equal_to_anything { return .Some(true) }
+        if a.node(sub).nullable && !a.node(sup).nullable { return .Some(false) }
+        let x = if sub_error { sub } else { a.with_nullability(sub, false) }
+        let y = if sup_error { sup } else { a.with_nullability(sup, false) }
+        return .Some(a.strict_equal_types(x, y))
+    }
+    // FIR has no builder-inference stub subclass.
+    if a.node(sub).kind is .Stub(_) || a.node(sup).kind is .Stub(_) {
+        return .Some(state.stub_types_equal_to_anything)
+    }
+    let unwrapped = a.simple_lower(sup)
+    if a.node(unwrapped).kind is .Captured(id) && a.capture(id).lower is .Some(lower) {
+        let bound = if a.node(sup).nullable { a.with_nullability(lower, true) }
+            else if sup != unwrapped { a.make_definitely_not_null_or_not_null(lower)? }
+            else { lower }
+        match state.lower_captured_type_policy(sub, unwrapped) {
+            .CheckOnlyLower => return .Some(state.is_subtype_of(mut a, sub, bound)?)
+            .CheckSubtypeAndLower => if state.is_subtype_of(mut a, sub, bound)? { return .Some(true) }
+            .SkipLower => {}
+        }
+    }
+    if a.node(sup).kind is .Intersection(parts, _) {
+        let components = parts.clone()
+        for t in components {
+            if !state.is_subtype_of(mut a, sub, t)? { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    // shortcut: no union nodes in the JVM input, add union branches when
+    // the declaration reader supplies rich errors (disabled in Kotlin 2.5).
+    if a.node(sub).kind is .Captured(_) || (a.node(sub).kind is .Intersection(parts, _) &&
+        parts.all({ t => a.node(t).kind is .Captured(_) })) {
+        if a.parameter_for_matching_argument(sup, sub)? is .Some(p) &&
+            a.has_recursive_bounds(p, .Some(a.constructor_of(sup)))? { return .Some(true) }
+    }
+    .None
+}
+
+priv fn ConstraintArena.parameter_for_matching_argument(
+    a: ConstraintArena, base: TypeId, target: TypeId,
+) -> Option<TypeParameterId> fails { UnknownType } {
+    let args = a.arguments(base)
+    for i in 0..args.len() {
+        let .Some(t) = args[i].typ() else { continue }
+        let captures = a.node(a.simple_lower(t)).kind is .Captured(_) && a.node(a.simple_lower(target)).kind is .Captured(_)
+        if a.same_type(t, target) || (captures && a.constructor_of(t) == a.constructor_of(target)) {
+            let parameters = a.parameters(base)?
+            if i >= parameters.len() { fail .InvalidArguments(base) }
+            return .Some(parameters[i].id)
+        }
+        if a.parameter_for_matching_argument(t, target)? is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn ConstraintArena.captured_literal(a: ConstraintArena, t: TypeId) -> bool {
+    a.node(t).kind is .Captured(id) && a.capture(id).projection.typ() is .Some(p) &&
+        a.node(a.upper_bound(p)).kind is .IntegerLiteral(_)
+}
+
+priv fn TypeCheckerState.check_integer_literal(
+    state: TypeCheckerState, mut a: ConstraintArena, sub: TypeId, sup: TypeId,
+) -> bool fails { UnknownType } {
+    let left = a.node(sub).kind is .IntegerLiteral(_)
+    let right = a.node(sup).kind is .IntegerLiteral(_)
+    if !left && !right { return false }
+    if (left || a.captured_literal(sub)) && (right || a.captured_literal(sup)) { return true }
+    if left && a.node(sub).kind is .IntegerLiteral(literal) {
+        return literal.possible_types.any({ t => a.constructor_of(t) == a.constructor_of(sup) })
+    }
+    if a.node(sub).kind is .Intersection(parts, _) && parts.any({ t => a.node(t).kind is .IntegerLiteral(_) }) {
+        return true
+    }
+    let .IntegerLiteral(literal) = a.node(sup).kind else { return false }
+    let possible = literal.possible_types.clone()
+    for t in possible {
+        if a.constructor_of(t) == a.constructor_of(sub) || state.is_subtype_of(mut a, sub, t)? { return true }
+    }
+    false
+}
+
+priv fn TypeCheckerState.single_classifier_subtype(
+    state: TypeCheckerState, mut a: ConstraintArena, sub: TypeId, sup: TypeId,
+) -> bool fails { UnknownType } {
+    if !state.is_possible_subtype(mut a, sub, sup)? { return false }
+    if state.check_integer_literal(mut a, sub, sup)? {
+        let _ = state.add_subtype_constraint(sub, sup, false)
+        return true
+    }
+    let target = a.constructor_of(sup)
+    if a.constructor_of(sub) == target && a.parameters(sup)?.is_empty() { return true }
+    if a.node(sup).kind == .ClassLike(.Any) { return true }
+    if a.node(sup).kind == .ClassLike(.NonError) { return a.any_supertype(sub, .NonError, .Lower)? }
+    let candidates = a.find_corresponding_supertypes(sub, target)?
+    let types = a.filter_equivalent_supertypes(candidates)
+    if types.is_empty() { return a.has_nothing_supertype(sub)? }
+    if types.len() == 1 { return state.compare_arguments_of(mut a, types[0], sup)? }
+    if state.try_intersected_arguments(mut a, types, sup)? { return true }
+    state.run_forking_point(mut a, types, sup)?
+}
+
+priv fn TypeCheckerState.try_intersected_arguments(
+    state: TypeCheckerState, mut a: ConstraintArena, types: Vec<TypeId>, sup: TypeId,
+) -> bool fails { UnknownType } {
+    let parameters = a.parameters(sup)?
+    let arguments: Vec<ConeProjection> = []
+    for i in 0..parameters.len() {
+        if parameters[i].variance != .Out { return false }
+        let projections: Vec<TypeId> = []
+        for t in types {
+            if i >= a.arguments(t).len() { fail .InvalidArguments(t) }
+            let p = a.arguments(t)[i]
+            if !p.invariant() { fail .InvalidArguments(t) }
+            let .Some(value) = p.typ() else { fail .InvalidArguments(t) }
+            projections.push(value)
+        }
+        arguments.push(.Invariant(a.intersect_types(projections, .None)?))
+    }
+    state.is_subtype_for_same_constructor(mut a, arguments, sup)?
+}
+
+priv fn TypeCheckerState.run_forking_point(
+    state: TypeCheckerState, mut a: ConstraintArena, types: Vec<TypeId>, sup: TypeId,
+) -> bool fails { UnknownType } {
+    for t in types {
+        if state.compare_arguments_of(mut a, t, sup)? { return true }
+    }
+    false
+}
+
+priv fn TypeCheckerState.compare_arguments_of(
+    state: TypeCheckerState, mut a: ConstraintArena, t: TypeId, sup: TypeId,
+) -> bool fails { UnknownType } {
+    let arguments = a.node(t).arguments.clone()
+    state.is_subtype_for_same_constructor(mut a, arguments, sup)?
+}
+
+pub fn effective_variance(declared: TypeVariance, use_site: TypeVariance) -> Option<TypeVariance> {
+    if declared == .Invariant { return .Some(use_site) }
+    if use_site == .Invariant || use_site == declared { return .Some(declared) }
+    .None
+}
+
+priv fn ConstraintArena.variable_against_star(
+    a: ConstraintArena, capture: TypeId, variable: TypeId, constructor: TypeConstructorId,
+) -> bool fails { UnknownType } {
+    let .Captured(id) = a.node(capture).kind else { return false }
+    let c = a.capture(id)
+    if c.projection != .Star || c.status != .ForSubtyping { return false }
+    let .Variable(v) = a.constructor_tag(a.constructor_of(variable)) else { return false }
+    let .Parameter(p) = a.variable_origin(v) else { return false }
+    a.has_recursive_bounds(p, .Some(constructor))?
+}
+
+pub fn TypeCheckerState.is_subtype_for_same_constructor(
+    state: TypeCheckerState, mut a: ConstraintArena, arguments: Vec<ConeProjection>, sup: TypeId,
+) -> bool fails { UnknownType } {
+    let constructor = a.constructor_of(sup)
+    let parameters = a.parameters(sup)?
+    if arguments.len() != parameters.len() || arguments.len() != a.arguments(sup).len() { return false }
+    for i in 0..parameters.len() {
+        let projection = a.arguments(sup)[i]
+        let .Some(y) = projection.typ() else { continue }
+        let .Some(x) = arguments[i].typ() else { fail .InvalidArguments(sup) }
+        let use_site: TypeVariance = match projection {
+            .In(_) => .In
+            .Out(_) => .Out
+            _ => .Invariant
+        }
+        let .Some(variance) = effective_variance(parameters[i].variance, use_site) else {
+            return state.error_types_equal_to_anything
+        }
+        if variance == .Invariant && (a.variable_against_star(x, y, constructor)? ||
+            a.variable_against_star(y, x, constructor)?) { continue }
+        let nested = state.with_arguments(x)?
+        let correct = match variance {
+            .Invariant => nested.equal_types(mut a, x, y)?
+            .Out => nested.is_subtype_of(mut a, x, y)?
+            .In => nested.is_subtype_of(mut a, y, x)?
+        }
+        if !correct { return false }
+    }
+    true
+}

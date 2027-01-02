@@ -365,8 +365,15 @@ that is read as a function. The entries for those searches hand on what the call
   expression of the value from it and answers with `Described`.
 - `forwarded_diagnostics` of the result are the diagnostics of the call that belong to no
   candidate. K2 has one: `ImplicitPropertyTypeMakesBehaviorOrderDependant`. The caller of
-  a function call reports them only if `implicit_invoke_call` is none.
-  `ResolvedFunctionCall.forwarded_diagnostics_to_report()` gives that list.
+  a function call reports them only if the function search kept at least one
+  candidate and `implicit_invoke_call` is none. Use
+  `ResolvedFunctionCall.forwarded_diagnostics_to_report()`. K2 reads these
+  diagnostics nowhere else. In particular, a name that is read can have them
+  in its result after a search for a function, but reports none. The raw list is a
+  snapshot. K2's second search for the name as a value clears the shared list.
+  Collection literals skip that search and never forward a warning.
+  Nested calls in `@OverloadResolutionByLambdaReturnType` analysis can also clear
+  or refill the list. The answer to `AnalyzeLambda` cannot yet describe that change.
 - If several `invoke` on several values fit, the choice compares the values first, and
   keeps the `invoke` on the best one. A `ChoiceQuestion` then names a value by a number
   that follows the best candidates: the number of `best_candidates()` plus the number

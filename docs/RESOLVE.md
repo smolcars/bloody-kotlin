@@ -363,7 +363,8 @@ never looks for a value, hands on what the caller needs for it:
   expression of the value from it and answers with `Described`.
 - `forwarded_diagnostics` of the result are the diagnostics of the call that belong to no
   candidate. K2 has one: `ImplicitPropertyTypeMakesBehaviorOrderDependant`. The caller of
-  a function call reports them on the call. K2 reads them nowhere else.
+  a function call reports them only if `implicit_invoke_call` is none.
+  `ResolvedFunctionCall.forwarded_diagnostics_to_report()` gives that list.
 - If several `invoke` on several values fit, the choice compares the values first, and
   keeps the `invoke` on the best one. A `ChoiceQuestion` then names a value by a number
   that follows the best candidates: the number of `best_candidates()` plus the number
@@ -387,6 +388,7 @@ of that candidate as `implicit_invoke_call`, and the caller builds the copy from
 | Arguments | Those of that call. With the `implicit_invoke_mode` `ReceiverAsArgument` the first one is the receiver of the caller's call, or the implicit receiver that it names |
 | Dispatch receiver, extension receiver, context arguments | Those of the candidate |
 | Callee, type arguments | Those of the caller's call: the reference with the name that is written |
+| Forwarded diagnostics | None. K2 attaches them to the original call before copying it. `copyAsImplicitInvokeCall` leaves out `nonFatalDiagnostics` |
 
 A reference with an error has its candidate too, as for `f("s")` on a `val f: (Int) ->
 Int`, and the call is copied. An ambiguity, an unresolved name and a hidden candidate

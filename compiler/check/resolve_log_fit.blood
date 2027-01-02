@@ -5,7 +5,8 @@
 /// `compiler/resolve` has K2's `FirArgumentsToParametersMapper.kt`. The argument forms follow `createRawAtom` in
 /// `ConeResolutionAtoms.kt` and the synthetic calls of `FirSyntheticCallGenerator.kt` and `FirSamResolver.kt`.
 /// The lambdas that can see open variables follow `ConstraintSystemCompleter.kt`, `PostponedArgumentsAnalyzer.kt` and
-/// `FirPCLAInferenceSession.kt`. Evidence for fixing an input follows `AbstractTypeChecker.kt` and `VariableFixationFinder.kt`.
+/// `FirPCLAInferenceSession.kt`. Evidence for fixing an input follows `ArgumentUtils.kt`, `CheckArguments.kt`,
+/// `AbstractTypeChecker.kt` and `VariableFixationFinder.kt`.
 namespace check
 
 /// Whether a function fits a call by its types.
@@ -302,13 +303,13 @@ priv fn CheckerPtr.is_passed_open(c: CheckerPtr, value: syntax.Node) -> bool nee
 
 /// Whether `x` is in a lambda that K2 might analyze with a type variable of the enclosing call still open
 /// (`tryToCompleteWithPCLA` in `ConstraintSystemCompleter.kt`). Look for the call itself, also in local classes and nested lambdas.
-// shortcut: `FirPCLAInferenceSession.kt` can share constraints even through a local variable. The checked tree has lost which
-// calls shared them. The old solver can record only the first of several lambdas, so check the signature too. Mark the
-// whole body, even if an expected type fixed the variable. For `both(b, { ... }, { ... })` with `b: Box<*>` for
-// `Box<T>`, the record alone may mark the first body. The signature sees a captured type for both inputs.
-// This marks too much for a bare parameter (`"key" to { ... }`),
-// a SAM with the variable only in its result (`Optional.map`, `Callable`, `supplyAsync`) or a variable fixed through a
-// bound (`onEach`, `reduce`). Narrow it when the hook sees what K2 had fixed or can follow all the enclosing calls
+// shortcut: K2 uses constraints, which `FirPCLAInferenceSession.kt` can share even through a local variable. Here we have
+// the old types and conversions. An unrecognized way of leaving an input open can still give a wrong unmarked answer.
+// The old solver can record only the first of several lambdas. The signature must catch later ones on its own.
+// With `b: Box<*>` for `Box<T>` in `both(b, { ... }, { ... })`, the capture can fix T but the record can add a mark.
+// Marking the whole body can overcount when an expected type fixes T or the parameter is bare (`"key" to { ... }`).
+// It can also overcount a SAM with T only in its result (`Optional.map`, `Callable`, `supplyAsync`) or a variable fixed
+// through a bound (`onEach`, `reduce`). Use K2's actual constraints when the hook can see them
 priv fn CheckerPtr.in_open_lambda(c: CheckerPtr, x: syntax.CallPtr) -> bool needs { arena.Memory } {
     let found = false
     walk_code(c.get().file.get().decls, { node =>
@@ -363,28 +364,53 @@ priv fn may_hide_no_infer(written: Option<syntax.TypeRefPtr>) -> bool needs { ar
     d.params.any_match({ p => annotated_input(p) }) || d.contexts.any_match({ p => annotated_input(p) })
 }
 
-/// The type declared for argument `i`, and whether its annotations can prevent inference. A failed call can lack a mapping.
-priv fn fit_parameter(x: syntax.CallPtr, f: types.FunSymPtr, i: i64) -> (types.Type, bool) needs { arena.Memory } {
-    let .Some(place) = x.known_place(i) else { return (types.INVALID_TYPE, false) }
-    if place < 0 || place >= f.get().params.len() { return (types.INVALID_TYPE, false) }
+/// The type declared for argument `i` (the element for a vararg), whether annotations can prevent inference, and
+/// whether the caller supplies an array for that vararg. A failed call can lack a mapping.
+priv fn fit_parameter(x: syntax.CallPtr, f: types.FunSymPtr, i: i64) -> (types.Type, bool, bool) needs { arena.Memory } {
+    let .Some(place) = x.known_place(i) else { return (types.INVALID_TYPE, false, false) }
+    if place < 0 || place >= f.get().params.len() { return (types.INVALID_TYPE, false, false) }
     let p = f.get().params.at(place).get()
     let written = match syntax.node(p.decl) {
         .Param(d) => d.get().type
         .CtorParam(d) => d.get().param.type
         _ => Option<syntax.TypeRefPtr>.None
     }
-    (if p.vararg { types.vararg_elem(p.type) } else { p.type }, p.no_infer || may_hide_no_infer(written))
+    // As in `getExpectedType` in `ArgumentUtils.kt`, a spread and a named vararg both pass an array.
+    let array = p.vararg && (check.is_spread(x.get().args.at(i)) || !x.name(i).is_empty())
+    (if p.vararg { types.vararg_elem(p.type) } else { p.type }, p.no_infer || may_hide_no_infer(written), array)
+}
+
+/// `hasNothingSupertype` in `AbstractTypeChecker.kt`. Only a bound that is itself a parameter can lead further to Nothing.
+priv fn has_nothing_supertype(t: types.Type) -> bool needs { arena.Memory } {
+    if !t.is_param() { return t.kind == .Nothing || t.kind == .Null }
+    let pending: Vec<types.TypeParamSymPtr> = [t.param()]
+    let seen = Set.new<types.TypeParamSymPtr>()
+    while (try pending.pop()) is .Ok(p) {
+        if !seen.insert(p) { continue }
+        for bound in p.get().bounds.view() {
+            if bound.kind == .Nothing || bound.kind == .Null { return true }
+            if bound.is_param() { pending.push(bound.param()) }
+        }
+    }
+    false
 }
 
 /// Evidence of a proper argument constraint (`VariableFixationFinder.kt`). A receiver or argument of type `Nothing`
 /// can satisfy the whole `List<T>` without constraining `T` (`AbstractTypeChecker.kt`, `hasNothingSupertype`).
-// shortcut: a supertype can hide `Nothing` one level down. Count only direct occurrences, even when a deeper one would
-// fix the variable. Also disregard aliases and annotations that can hide `@NoInfer`, and even `null` for `T?`. Use K2's constraints
-// when the hook has them
+// shortcut: a supertype can hide `Nothing` one level down. A deeper occurrence can fix T but still gets a mark here.
+// So can `null` for `T?`, an alias, a type annotation or an outer class argument that could hide `@NoInfer`.
+// Use the constraints when the hook has them
 priv fn can_fix_input(given: types.Type, declared: types.Type, p: types.TypeParamSymPtr) -> bool needs { arena.Memory } {
-    if given.kind == .Invalid || check.nothing_like(given) { return false }
+    if given.kind == .Invalid || has_nothing_supertype(given) { return false }
     if declared.is_param() { return declared.param() == p }
-    declared.kind == .Class && declared.args.list().any_match({ a => a.variance != .Star && a.t.is_param() && a.t.param() == p })
+    if declared.kind != .Class { return false }
+    // The arguments of outer classes come last. Both source and library symbols can lose their `@NoInfer`.
+    let own = declared.args.len() - declared.class_symbol().get().outer_params
+    for i in 0..own {
+        let a = declared.args.at(i)
+        if a.variance != .Star && a.t.is_param() && a.t.param() == p { return true }
+    }
+    false
 }
 
 /// A lambda's inputs include its receiver. A lambda returned by it can have open inputs too.
@@ -400,7 +426,7 @@ priv fn input_mentions(t: types.Type, parameter: types.TypeParamSymPtr) -> bool 
 /// A type parameter in a lambda's inputs that isn't written, given by the extension receiver, or given by another finished
 /// argument can still be open when K2 checks the lambda (`PostponedArgumentsAnalyzer.kt`).
 priv fn CheckerPtr.has_open_input(c: CheckerPtr, x: syntax.CallPtr, f: types.FunSymPtr, i: i64, parameters: arena.Row<types.TypeParamSymPtr>) -> bool needs { arena.Memory } {
-    let (declared, _) = fit_parameter(x, f, i)
+    let (declared, _, _) = fit_parameter(x, f, i)
     let written = x.type_arguments()
     for k in 0..parameters.len() {
         if k < written.len() && !written.at(k).get().underscore { continue }
@@ -412,10 +438,16 @@ priv fn CheckerPtr.has_open_input(c: CheckerPtr, x: syntax.CallPtr, f: types.Fun
         }
         let fixed = for j in 0..x.get().args.len() {
             if j == i { continue }
-            let (expected, no_infer) = fit_parameter(x, f, j)
+            let (expected, no_infer, array) = fit_parameter(x, f, j)
             if no_infer { continue }
-            let other = written_value(x.get().args.at(j))
-            if !can_fix_input(syntax.node(other).type(), expected, p) { continue }
+            let arg = x.get().args.at(j)
+            // shortcut: `getExpectedTypeWithSAMConversion` uses the method type. T of Sink<T> may occur only in
+            // List<T> there. Until we have that constraint, disregard converted values even for put(T). An existing
+            // Sink or subtype has no conversion and can supply T. A missing conversion could leave a wrong answer unmarked.
+            if syntax.node(arg) is .Checked(converted) && converted.get().sam.is_some() { continue }
+            let other = written_value(arg)
+            let given = syntax.node(other).type()
+            if !can_fix_input(if array { types.vararg_elem(given) } else { given }, expected, p) { continue }
             if syntax.node(other) is .Lambda(_) || c.is_passed_open(other) { continue }
             break true
         } else {

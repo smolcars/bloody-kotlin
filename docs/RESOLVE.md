@@ -214,7 +214,8 @@ The caller gives a `ConstructedType`: whether the constructed type has an outer 
 which an inner class has, and whether it has a regular class.
 
 1. `Question.DelegatingConstructors` asks for the declared constructors of the
-   constructed type. Each one is a candidate in the group of a member.
+   constructed type. Each one is a candidate in the group of a member. An interface has
+   none, so `class A : I()` has no candidate.
 2. For a type with an outer type, `Question.OuterTypeReceiver` asks whether the type of
    an implicit receiver is a subtype of that outer type. It is asked for the receivers of
    the place from the innermost, without the innermost, which is the class that is

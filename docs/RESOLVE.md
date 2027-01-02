@@ -214,10 +214,15 @@ The caller gives a `ConstructedType`: whether the constructed type has an outer 
 which an inner class has, and whether it has a regular class.
 
 1. `Question.DelegatingConstructors` asks for the declared constructors of the
-   constructed type. Each one is a candidate in the group of a member.
+   constructed type. Each one is a candidate in the group of a member. An interface has
+   none, so `class A : I()` has no candidate. A superclass that is written with a type
+   alias is asked as the alias: its constructors say `is_type_alias_constructor`, and
+   `has_receiver_parameter` for an alias of an inner class. The two facts of the
+   `ConstructedType` are those of the class behind the alias.
 2. For a type with an outer type, `Question.OuterTypeReceiver` asks whether the type of
    an implicit receiver is a subtype of that outer type. It is asked for the receivers of
-   the place from the innermost, without the innermost, which is the class that is
+   the place from the innermost, without the innermost, which is the class whose
+   constructor makes the call. For a `super(..)` that isn't the class that is
    constructed. The first one that is becomes the dispatch receiver of every candidate.
    It may be one that can't be used there: the check of the receiver says so. Without
    one, each candidate gets `MissingInnerClassConstructorReceiver`, or

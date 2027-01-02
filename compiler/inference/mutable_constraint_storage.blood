@@ -1,0 +1,295 @@
+// Follows K2's MutableConstraintStorage.kt, NewConstraintSystem.kt, ConstraintIncorporator.kt
+// (forEachConstraint), ConeConstraintSystemUtilContext.kt (unCapture) and
+// NewConstraintSystemImpl.kt (recordTypeVariableReferenceInConstraint).
+namespace inference
+
+pub struct MutableVariableWithConstraints {
+    pub type_variable: TypeVariableId
+    mutable_constraints: Vec<ConstraintId> = []
+    // Initially both views are the same list. Once simplified, even an
+    // identical sequence is a separate list and removals invalidate it.
+    uses_raw_list: bool = true
+    simplified_constraints: Vec<ConstraintId> = []
+    constraints_grouped_by_type_hash_code: Map<i32, Vec<ConstraintId>> = Map.new()
+    iterations: Vec<ConstraintIteration> = []
+}
+
+pub fn MutableVariableWithConstraints.raw_constraints_count(v: MutableVariableWithConstraints) -> u64 {
+    v.mutable_constraints.len()
+}
+
+pub fn MutableVariableWithConstraints.raw_constraints(v: MutableVariableWithConstraints) -> [ConstraintId] from { v } {
+    v.mutable_constraints.view_of()
+}
+
+pub fn MutableVariableWithConstraints.constraints(v: MutableVariableWithConstraints) -> [ConstraintId] from { v } {
+    if v.uses_raw_list { v.raw_constraints() } else { v.simplified_constraints.view_of() }
+}
+
+/// The single-source constructor in K2. The other list has already been
+/// simplified. Its constraints keep their identities and are never replayed.
+pub fn MutableVariableWithConstraints.copy_from_simplified(v: MutableVariableWithConstraints) -> MutableVariableWithConstraints {
+    MutableVariableWithConstraints {
+        type_variable: v.type_variable,
+        mutable_constraints: v.constraints().to_vec(),
+        constraints_grouped_by_type_hash_code: v.constraints_grouped_by_type_hash_code.clone(),
+    }
+}
+
+/// K2 iterates one list by index while incorporation can append to it.
+/// Keep a detached list only while an active iteration still reads it.
+struct ConstraintIteration {
+    raw: bool
+    index: u64 = 0
+    saved: Option<Vec<ConstraintId>> = .None
+}
+
+/// Drain with next_constraint through None. Nested iterations finish first.
+pub fn MutableVariableWithConstraints.start_iteration(mut v: MutableVariableWithConstraints) {
+    v.iterations.push(ConstraintIteration { raw: v.uses_raw_list })
+}
+
+pub fn MutableVariableWithConstraints.next_constraint(mut v: MutableVariableWithConstraints) -> Option<ConstraintId> {
+    let last = v.iterations.len() - 1
+    let i = v.iterations[last].index
+    let next = if v.iterations[last].raw {
+        v.mutable_constraints.get_cloned(i)
+    } else if v.iterations[last].saved is .Some(list) {
+        list.get_cloned(i)
+    } else {
+        v.simplified_constraints.get_cloned(i)
+    }
+    if next.is_none() {
+        v.iterations.truncate(last)
+    } else {
+        v.iterations[last].index += 1
+    }
+    next
+}
+
+/// Scan the current simplified list in order instead of caching a group per
+/// constructor. A type mentioning the same variable twice contributes once.
+pub fn MutableVariableWithConstraints.get_constraints_contained_specified_type_variable(
+    v: MutableVariableWithConstraints, a: ConstraintArena, constructor: TypeConstructorId,
+) -> Vec<ConstraintId> {
+    [id for id in v.constraints() if a.type_facts(a.constraint(id).typ).containing_type_variables.contains(constructor)]
+}
+
+pub fn MutableVariableWithConstraints.get_projected_input_call_types(
+    v: MutableVariableWithConstraints, a: ConstraintArena,
+) -> Vec<(TypeId, ConstraintKind)> {
+    let inputs: Vec<(TypeId, ConstraintKind)> = []
+    for id in v.mutable_constraints {
+        let c = a.constraint(id)
+        if a.from_position(c.position).is_only_input_type() || c.input_type_position_before_incorporation.is_some() {
+            // FIR's unCapture deliberately leaves even a captured type unchanged.
+            inputs.push((c.typ, c.kind))
+        }
+    }
+    inputs
+}
+
+/// Returns the constraint to use for incorporation and whether it was added.
+pub fn MutableVariableWithConstraints.add_constraint(
+    mut v: MutableVariableWithConstraints, mut a: ConstraintArena, id: ConstraintId,
+) -> (ConstraintId, bool) {
+    let hash = a.type_hash_code(id)
+    let weak_lower = a.is_lower_and_flexible_type_with_def_not_null_lower_bound(id)
+    if v.constraints_grouped_by_type_hash_code.get_view(hash) is .Some(group) {
+        for previous in group {
+            let old = a.constraint(previous)
+            let new = a.constraint(id)
+            if a.same_type(old.typ, new.typ) &&
+                old.is_nullability_constraint == new.is_nullability_constraint &&
+                old.is_no_infer == new.is_no_infer {
+                if a.new_constraint_is_useless(old, new) { return (previous, false) }
+                if old.kind.is_equal() || old.kind.opposite() == new.kind {
+                    let actual = if new.kind.is_equal() { id } else { a.make_equality(previous, id) }
+                    v.mutable_constraints.push(actual)
+                    v.invalidate_simplified(a)
+                    return (actual, true)
+                }
+            }
+            if weak_lower && a.is_stronger_than_lower_and_flexible_type_with_def_not_null_lower_bound(previous, id) {
+                return (previous, false)
+            }
+        }
+    }
+    v.mutable_constraints.push(id)
+    if !v.uses_raw_list { v.simplified_constraints.push(id) }
+    // K2 drops the hash cache for a weak lower. The list itself stays
+    // intact, so appending here gives the same bucket as regrouping.
+    v.constraints_grouped_by_type_hash_code.push_entry(hash, id)
+    (id, true)
+}
+
+priv fn ConstraintArena.make_equality(mut a: ConstraintArena, previous: ConstraintId, id: ConstraintId) -> ConstraintId {
+    let c = a.constraint(id)
+    let position = if a.from_position(c.position) is .DeclaredUpperBound(_) {
+        a.constraint(previous).position
+    } else {
+        c.position
+    }
+    let equality = Constraint {
+        kind: .Equality, typ: c.typ, position,
+        derived_from: c.derived_from.clone(), is_no_infer: c.is_no_infer,
+    }
+    a.new_constraint(equality)
+}
+
+pub fn MutableVariableWithConstraints.remove_last_constraints(
+    mut v: MutableVariableWithConstraints, a: ConstraintArena, since_index: u64,
+) {
+    v.mutable_constraints.truncate(since_index)
+    v.after_removal(a)
+}
+
+/// The caller selects IDs from the raw list in place of K2's predicate.
+/// Distinct objects that compare equal can be removed independently.
+pub fn MutableVariableWithConstraints.remove_constraints(
+    mut v: MutableVariableWithConstraints, a: ConstraintArena, remove: Vec<ConstraintId>,
+) {
+    let selected: Set<ConstraintId> = Set.new()
+    for id in remove { selected.insert(id) }
+    v.mutable_constraints = [id for id in v.mutable_constraints if !selected.contains(id)]
+    v.after_removal(a)
+}
+
+priv fn MutableVariableWithConstraints.after_removal(mut v: MutableVariableWithConstraints, a: ConstraintArena) {
+    if v.uses_raw_list {
+        v.group_by_type_hash_code(a)
+    } else {
+        v.invalidate_simplified(a)
+    }
+}
+
+priv fn ConstraintArena.new_constraint_is_useless(a: ConstraintArena, old: Constraint, new: Constraint) -> bool {
+    let before = a.from_position(old.position)
+    let after = a.from_position(new.position)
+    if before is .DeclaredUpperBound(_) && !(after is .DeclaredUpperBound(_)) { return false }
+    if before == .ExpectedType && after != .ExpectedType && old.kind.is_upper() && new.kind.is_upper() {
+        return false
+    }
+    if old.is_no_infer && !new.is_no_infer { return false }
+    old.kind.is_equal() || old.kind == new.kind
+}
+
+/// K2 discards its simplified list and rebuilds it on the next read. The
+/// next add also starts with that read. With immutable facts we can rebuild
+/// at invalidation, never on an ordinary append.
+priv fn MutableVariableWithConstraints.invalidate_simplified(mut v: MutableVariableWithConstraints, a: ConstraintArena) {
+    for iteration in mut v.iterations {
+        if !iteration.raw && iteration.saved.is_none() {
+            iteration.saved = .Some(v.simplified_constraints.clone())
+        }
+    }
+    v.uses_raw_list = false
+    v.simplified_constraints = [id for id in v.mutable_constraints if !v.has_stronger_lower(a, id)]
+    v.simplify_equality_constraints(a)
+    v.group_by_type_hash_code(a)
+}
+
+priv fn MutableVariableWithConstraints.group_by_type_hash_code(mut v: MutableVariableWithConstraints, a: ConstraintArena) {
+    v.constraints_grouped_by_type_hash_code.clear()
+    for i in 0..v.constraints().len() {
+        let id = v.constraints()[i]
+        v.constraints_grouped_by_type_hash_code.push_entry(a.type_hash_code(id), id)
+    }
+}
+
+priv fn MutableVariableWithConstraints.has_stronger_lower(
+    v: MutableVariableWithConstraints, a: ConstraintArena, id: ConstraintId,
+) -> bool {
+    if !a.is_lower_and_flexible_type_with_def_not_null_lower_bound(id) { return false }
+    for other in v.mutable_constraints {
+        if a.is_stronger_than_lower_and_flexible_type_with_def_not_null_lower_bound(other, id) { return true }
+    }
+    false
+}
+
+priv fn ConstraintArena.is_lower_and_flexible_type_with_def_not_null_lower_bound(a: ConstraintArena, id: ConstraintId) -> bool {
+    let c = a.constraint(id)
+    if !c.kind.is_lower() { return false }
+    let .Some(bounds) = a.type_facts(c.typ).flexible else { return false }
+    a.type_facts(bounds.lower).definitely_not_null_original.is_some()
+}
+
+priv fn ConstraintArena.is_stronger_than_lower_and_flexible_type_with_def_not_null_lower_bound(
+    a: ConstraintArena, id: ConstraintId, other: ConstraintId,
+) -> bool {
+    if id == other { return false }
+    if a.type_hash_code(id) != a.type_hash_code(other) || a.constraint(id).kind.is_upper() { return false }
+    let .Some(first) = a.type_facts(a.constraint(id).typ).flexible else { return false }
+    let .Some(second) = a.type_facts(a.constraint(other).typ).flexible else { return false }
+    let .Some(original) = a.type_facts(second.lower).definitely_not_null_original else { return false }
+    a.same_type(first.lower, original) && a.same_type(first.upper, second.upper)
+}
+
+priv fn MutableVariableWithConstraints.simplify_equality_constraints(mut v: MutableVariableWithConstraints, a: ConstraintArena) {
+    // A set of (hash, type) implements K2's group by hash then compare types.
+    let equalities: Set<(i32, TypeKey)> = Set.new()
+    for id in v.simplified_constraints {
+        let c = a.constraint(id)
+        if c.kind.is_equal() { equalities.insert((a.type_hash_code(id), a.type_facts(c.typ).key)) }
+    }
+    if equalities.is_empty() { return }
+    let useful: Vec<ConstraintId> = []
+    for id in v.simplified_constraints {
+        let c = a.constraint(id)
+        if c.kind.is_equal() || !equalities.contains((a.type_hash_code(id), a.type_facts(c.typ).key)) {
+            useful.push(id)
+        }
+    }
+    v.simplified_constraints = useful
+}
+
+/// NewConstraintSystem.kt, ForkPointData. ConstraintInjector supplies each
+/// branch in insertion order, distinct by variable and Constraint.equals.
+pub struct ForkPointData {
+    pub branches: Vec<Vec<(TypeVariableId, ConstraintId)>>
+}
+
+/// A variable and the path from it to a postponed argument's expected type.
+@derive(Eq, Hash)
+pub struct ExpectedTypePath {
+    pub top_level_variable: TypeConstructorId
+    pub path_to_expected_type: Vec<(TypeConstructorId, i32)>
+}
+
+/// ConstraintStorage.Empty is the default value. Read-only clients borrow
+/// this storage. Fork resolution belongs to the containing system.
+// shortcut: omit the approximator caches and assertion-only outer system,
+// add them with type approximation and the outer system checks respectively.
+pub struct MutableConstraintStorage {
+    pub all_type_variables: std.OrderedMap<TypeConstructorId, TypeVariableId> = std.OrderedMap.new()
+    pub not_fixed_type_variables: std.OrderedMap<TypeConstructorId, MutableVariableWithConstraints> = std.OrderedMap.new()
+    pub type_variable_dependencies: std.OrderedMap<TypeConstructorId, Set<TypeConstructorId>> = std.OrderedMap.new()
+    pub initial_constraints: Vec<InitialConstraintId> = []
+    pub max_type_depth_from_initial_constraints: i32 = 1
+    pub errors: Vec<ConstraintSystemError> = []
+    pub fixed_type_variables: std.OrderedMap<TypeConstructorId, TypeId> = std.OrderedMap.new()
+    pub postponed_type_variables: Vec<TypeVariableId> = []
+    pub built_functional_types_for_postponed_arguments_by_top_level_type_variables: std.OrderedMap<ExpectedTypePath, TypeId> = std.OrderedMap.new()
+    pub built_functional_types_for_postponed_arguments_by_expected_type_variables: std.OrderedMap<TypeConstructorId, TypeId> = std.OrderedMap.new()
+    pub constraints_from_all_fork_points: Vec<(IncorporationConstraintPosition, ForkPointData)> = []
+    pub outer_system_variables_prefix_size: u64 = 0
+    pub uses_outer_cs: bool = false
+}
+
+pub fn MutableConstraintStorage.has_contradiction(s: MutableConstraintStorage, a: ConstraintArena) -> bool {
+    for error in s.errors {
+        if !error.applicability(a).is_success() { return true }
+    }
+    false
+}
+
+/// An overestimate, as in NewConstraintSystemImpl. Rolling back a suffix
+/// of constraints does not remove the references it recorded.
+pub fn MutableConstraintStorage.record_type_variable_reference_in_constraint(
+    mut s: MutableConstraintStorage, owner: TypeConstructorId, referenced: TypeConstructorId,
+) {
+    let owners = s.type_variable_dependencies.get(referenced) ?? Set.new()
+    if owners.insert(owner) {
+        s.type_variable_dependencies.insert(referenced, owners)
+    }
+}

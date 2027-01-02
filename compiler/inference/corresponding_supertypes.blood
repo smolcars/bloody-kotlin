@@ -1,0 +1,251 @@
+// Follows K2's AbstractTypeChecker.kt, FirCorrespondingSupertypesCache.kt,
+// ConeTypeContext.kt (substitutionSupertypePolicy) and ConeTypePreparator.kt.
+namespace inference
+
+fn ConstraintArena.constructor_tag(a: ConstraintArena, id: TypeConstructorId) -> ConeConstructor {
+    a.cones.constructor_tags[id.raw.to_u64()]
+}
+
+priv fn ConeConstructor.class_or_literal(c: ConeConstructor, a: ConstraintArena) -> bool {
+    match c {
+        .ClassLike(_) | .Error(_) | .Stub(_) => true
+        .SelfType(key) => a.node(TypeId { index: key.raw }).kind is .IntegerLiteral(_)
+        _ => false
+    }
+}
+
+pub fn ConstraintArena.find_corresponding_supertypes(
+    mut a: ConstraintArena, sub: TypeId, target: TypeConstructorId,
+) -> Vec<TypeId> fails { UnknownType } {
+    if a.type_facts(sub).flexible.is_some() { fail .ExpectedRigid(sub) }
+    if a.is_class_type(sub) { return a.collect_and_filter(sub, target)? }
+    if !a.constructor_tag(target).class_or_literal(a) { return a.collect_all(sub, target)? }
+
+    let classes: Vec<TypeId> = []
+    let walk = SupertypeTraversal { queue: [sub] }
+    while walk.next(a) is .Some(current) {
+        if a.is_class_type(current) {
+            classes.push(current)
+            continue
+        }
+        for t in a.supertypes(current)? { walk.queue.push(a.lower_bound(t)) }
+    }
+    let result: Vec<TypeId> = []
+    for t in classes {
+        for candidate in a.collect_and_filter(t, target)? { result.push(candidate) }
+    }
+    result
+}
+
+priv fn ConstraintArena.collect_and_filter(
+    mut a: ConstraintArena, start: TypeId, target: TypeConstructorId,
+) -> Vec<TypeId> fails { UnknownType } {
+    let types = a.collect_all(start, target)?
+    if types.len() < 2 { return types }
+    let pure: Vec<TypeId> = []
+    for t in types {
+        let flexible = a.arguments(t).any({ p => p.typ() is .Some(x) && a.type_facts(x).flexible.is_some() })
+        if !flexible { pure.push(t) }
+    }
+    if pure.is_empty() { types } else { pure }
+}
+
+priv fn ConstraintArena.is_common_final(a: ConstraintArena, c: ConeConstructor) -> bool fails { UnknownType } {
+    let .ClassLike(id) = c else { return false }
+    if id == .Any { return false }
+    if id == .Nothing { return true }
+    let .Some(decl) = a.cones.classes.get_view(id) else { fail .MissingClass(id) }
+    decl.kind == .AnonymousObject || (decl.is_final && decl.kind != .EnumEntry && decl.kind != .Annotation)
+}
+
+priv fn ConstraintArena.collect_all(
+    mut a: ConstraintArena, start: TypeId, target: TypeConstructorId,
+) -> Vec<TypeId> fails { UnknownType } {
+    let tag = a.constructor_tag(target)
+    if tag is .ClassLike(id) && a.node(start).kind is .ClassLike(source) {
+        if source == id { return [a.capture_from_arguments(start, .ForSubtyping)? ?? start] }
+        if a.fast_corresponding_supertypes(start, source, id)? is .Some(types) { return types }
+    }
+    if a.is_class_type(start) && !(tag is .ClassLike(_) || tag is .Stub(_) || tag is .Error(_)) { return [] }
+    if a.is_common_final(tag)? {
+        if a.constructor_of(start) != target { return [] }
+        return [a.capture_from_arguments(start, .ForSubtyping)? ?? start]
+    }
+    let result: Vec<TypeId> = []
+    let walk = SupertypeTraversal { queue: [start] }
+    let parents: Vec<u64> = [0]
+    while walk.next(a) is .Some(t) {
+        let current = a.capture_from_arguments(t, .ForSubtyping)? ?? t
+        if a.constructor_of(current) == target {
+            result.push(current)
+            continue
+        }
+        a.enqueue_supertypes(current, mut walk, mut parents)?
+    }
+    result
+}
+
+priv fn ConstraintArena.fast_corresponding_supertypes(
+    mut a: ConstraintArena, start: TypeId, source: ClassId, target: ClassId,
+) -> Option<Vec<TypeId>> fails { UnknownType } {
+    if !a.cones.corresponding.contains(source) {
+        let .Some(entries) = a.compute_supertypes_map(start)? else { return .None }
+        a.cones.corresponding.insert(source, entries)
+    }
+    let .Some(entries) = a.cones.corresponding.get_view(source) else { assert false; return .None }
+    let types = entries.lookup(target) ?? []
+    if a.arguments(start).is_empty() { return .Some(types) }
+    let captured = a.capture_from_arguments(start, .ForSubtyping)? ?? start
+    let policy = a.substitution_supertype_policy(captured)?
+    let result: Vec<TypeId> = []
+    for t in types { result.push(policy.transform_supertype(mut a, t)?) }
+    .Some(result)
+}
+
+priv fn ConstraintArena.compute_supertypes_map(
+    mut a: ConstraintArena, start: TypeId,
+) -> Option<Map<ClassId, Vec<TypeId>>> fails { UnknownType } {
+    let .ClassLike(source) = a.node(start).kind else { return .None }
+    let arguments: Vec<ConeProjection> = []
+    for p in a.parameters(start)? {
+        arguments.push(.Invariant(a.type_parameter(p.id, false, ConeAttributes {})))
+    }
+    let root = a.class_like(source, arguments, false, ConeAttributes {})
+    let entries: Map<ClassId, Vec<TypeId>> = Map.new()
+    let walk = SupertypeTraversal { queue: [root] }
+    let parents: Vec<u64> = [0]
+    while walk.next(a) is .Some(t) {
+        let .ClassLike(id) = a.node(t).kind else { return .None }
+        if id != .Any && id != .Nothing && !a.cones.classes.contains(id) { return .None }
+        let current = a.capture_from_arguments(t, .ForSubtyping)? ?? t
+        if id != source { entries.push_entry(id, current) }
+        a.enqueue_supertypes(current, mut walk, mut parents)?
+    }
+    .Some(entries)
+}
+
+priv fn ConstraintArena.enqueue_supertypes(
+    mut a: ConstraintArena, t: TypeId, mut walk: SupertypeTraversal, mut parents: Vec<u64>,
+) fails { UnknownType } {
+    // Equal occurrences were already skipped by next. Different instantiations
+    // may still converge. K2 assumes inheritance cycles have been diagnosed.
+    // shortcut: bound re-entry on one path by K2's argument depth limit,
+    // remove when declaration input excludes expanding inheritance cycles.
+    let index = walk.index - 1
+    let ancestor = index
+    let repeats: u32 = 0
+    while ancestor > 0 {
+        ancestor = parents[ancestor]
+        if a.constructor_of(t) == a.constructor_of(walk.queue[ancestor]) {
+            repeats += 1
+            if repeats > MAX_ARGUMENT_DEPTH { fail .RecursiveSupertype(a.constructor_of(t)) }
+        }
+    }
+    let policy = a.substitution_supertype_policy(t)?
+    for parent in a.supertypes(t)? {
+        walk.queue.push(policy.transform_supertype(mut a, parent)?)
+        parents.push(index)
+    }
+}
+
+fn ConstraintArena.substitution_supertype_policy(
+    mut a: ConstraintArena, t: TypeId,
+) -> ConeSubstitutor fails { UnknownType } {
+    if a.arguments(t).is_empty() { return ConeSubstitutor {} }
+    let parameters = a.parameters(t)?
+    let map: Map<TypeParameterId, TypeId> = Map.new()
+    for i in 0..std.num.min(parameters.len(), a.arguments(t).len()) {
+        let argument = a.arguments(t)[i]
+        let value = if argument.typ() is .Some(x) { x } else { a.class_like(.Any, [], true, ConeAttributes {}) }
+        map.insert(parameters[i].id, value)
+    }
+    a.substitutor_by_map(map)
+}
+
+priv fn ConeSubstitutor.transform_supertype(
+    s: ConeSubstitutor, mut a: ConstraintArena, t: TypeId,
+) -> TypeId fails { UnknownType } {
+    let lower = a.lower_bound(t)
+    let mapped = s.substitute_or_self(mut a, lower)?
+    if a.type_facts(mapped).flexible.is_some() { fail .ExpectedRigid(mapped) }
+    mapped
+}
+
+// Expanded classifiers and the default refiner leave only DNN reconstruction.
+fn ConstraintArena.prepare_type(mut a: ConstraintArena, t: TypeId) -> TypeId {
+    if a.node(t).kind is .DefinitelyNotNull(original) { return a.definitely_not_null(original) }
+    if a.node(t).kind is .Flexible(b, trivial) {
+        let lower = a.prepare_type(b.lower)
+        if trivial {
+            if lower == b.lower { return t }
+            return a.mapped_trivial_lower(lower) ?? t
+        }
+        let upper = a.prepare_type(b.upper)
+        if lower != b.lower || upper != b.upper { return a.flexible_or_simple(lower, upper) }
+    }
+    t
+}
+
+fn ConstraintArena.filter_equivalent_supertypes(
+    mut a: ConstraintArena, types: Vec<TypeId>,
+) -> Vec<TypeId> {
+    let seen: Set<TypeKey> = Set.new()
+    let prepared: Vec<TypeId> = []
+    for t in types {
+        let current = a.prepare_type(t)
+        if seen.insert(a.type_facts(current).key) { prepared.push(current) }
+    }
+    if prepared.len() < 2 { return prepared }
+    let cleaned: Set<TypeKey> = Set.new()
+    let result: Vec<TypeId> = []
+    for t in prepared {
+        let key_type = a.drop_enhanced_rigid(t)
+        if cleaned.insert(a.type_facts(key_type).key) { result.push(t) }
+    }
+    result
+}
+
+priv fn ConstraintArena.drop_enhanced_rigid(mut a: ConstraintArena, t: TypeId) -> TypeId {
+    let attrs = a.node(t).attributes.clone()
+    let current = t
+    if attrs.enhanced_nullability {
+        attrs.enhanced_nullability = false
+        current = a.with_attributes(t, attrs)
+    }
+    if a.arguments(current).is_empty() { return current }
+    let node = a.node(current).to_owned()
+    for projection in mut node.arguments {
+        if projection.typ() is .Some(child) { projection = projection.wrap(a.drop_enhanced(child)) }
+    }
+    a.store_with_arguments(node)
+}
+
+priv fn ConstraintArena.drop_enhanced(mut a: ConstraintArena, t: TypeId) -> TypeId {
+    let node = a.node(t).to_owned()
+    match node.kind {
+        .Flexible(b, trivial) => {
+            let lower = a.drop_enhanced_rigid(b.lower)
+            let upper = a.drop_enhanced_rigid(b.upper)
+            if lower == b.lower && upper == b.upper { return t }
+            if node.raw_flexible { return a.raw_class_bounds(lower, upper) }
+            a.flexible_type(lower, upper, trivial)
+        }
+        .Intersection(parts, upper) => {
+            let mapped: Vec<TypeId> = []
+            for part in parts { mapped.push(a.drop_enhanced(part)) }
+            if mapped == parts { return t }
+            let bound: Option<TypeId> = if upper is .Some(u) { .Some(a.drop_enhanced(u)) } else { .None }
+            a.intersection(mapped, bound)
+        }
+        .Captured(id) => {
+            let c = a.capture(id).to_owned()
+            let lower: Option<TypeId> = if c.lower is .Some(x) { .Some(a.drop_enhanced(x)) } else { .None }
+            let projection = if c.projection.typ() is .Some(x) { c.projection.wrap(a.drop_enhanced(x)) } else { ConeProjection.Star }
+            if lower == c.lower && projection == c.projection { return a.drop_enhanced_rigid(t) }
+            node.kind = .Captured(a.cones.new_capture(CapturedConstructor { projection, lower, status: c.status }))
+            let changed = a.store_cone(node)
+            a.drop_enhanced_rigid(changed)
+        }
+        _ => a.drop_enhanced_rigid(t)
+    }
+}

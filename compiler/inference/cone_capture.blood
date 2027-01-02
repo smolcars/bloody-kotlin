@@ -1,0 +1,264 @@
+// Follows K2's TypeUtils.kt (captureArguments, captureFromArgumentsInternal
+// and captureFromExpressionInternal), ConeTypes.kt, ConeTypeProjection.kt,
+// ConeFlexibleTypeBoundsChecker.kt, StandardClassIds.kt and ConeSubstitutorByMap.kt.
+namespace inference
+
+fn ConeProjection.invariant(p: ConeProjection) -> bool {
+    p is .Invariant(_) || p is .Conflicting(_)
+}
+
+pub fn ConstraintArena.capture_from_arguments(
+    mut a: ConstraintArena, t: TypeId, status: CaptureStatus,
+) -> Option<TypeId> fails { UnknownType } {
+    if a.type_facts(t).flexible.is_some() { fail .ExpectedRigid(t) }
+    let .Some(arguments) = a.capture_arguments(t, status)? else { return .None }
+    let node = a.node(t).to_owned()
+    node.arguments = arguments
+    .Some(a.store_with_arguments(node))
+}
+
+priv fn ConstraintArena.capture_arguments(
+    mut a: ConstraintArena, t: TypeId, status: CaptureStatus,
+) -> Option<Vec<ConeProjection>> fails { UnknownType } {
+    let old = a.node(a.lower_bound(t)).arguments.clone()
+    if old.is_empty() { return .None }
+    let parameters = a.parameters(t)?
+    if old.len() != parameters.len() || old.all({ p => p.invariant() }) { return .None }
+
+    // Allocate all constructor identities first. Substituting a bound can
+    // mention this capture, or another one whose bounds aren't known yet.
+    let arguments: Vec<ConeProjection> = []
+    let bindings: Map<TypeParameterId, TypeId> = Map.new()
+    for i in 0..old.len() {
+        let parameter = parameters[i].id
+        let value = match old[i] {
+            .Invariant(x) | .Conflicting(x) => x
+            projection => a.captured_type(CapturedConstructor {
+                projection, status, parameter: .Some(parameter),
+                lower: if projection is .In(x) { .Some(x) } else { .None },
+            })
+        }
+        arguments.push(.Invariant(value))
+        bindings.insert(parameter, value)
+    }
+    let substitutor = a.substitutor_by_map(bindings)
+    for i in 0..old.len() {
+        if old[i].invariant() { continue }
+        let .Invariant(value) = arguments[i] else { assert false; return .None }
+        let .Captured(id) = a.node(value).kind else { assert false; return .None }
+        let bounds: Vec<TypeId> = []
+        let seen: Set<TypeKey> = Set.new()
+        for bound in a.parameter_bounds(parameters[i].id)? {
+            let mapped = substitutor.substitute_or_self(mut a, bound)?
+            if seen.insert(a.type_facts(mapped).key) { bounds.push(mapped) }
+        }
+        if old[i] is .Out(x) && seen.insert(a.type_facts(x).key) { bounds.push(x) }
+        if status == .FromExpression {
+            let intersection = a.intersect_types(bounds, .None)?
+            bounds = if a.node(intersection).kind is .Intersection(parts, _) { parts.clone() } else { [intersection] }
+        }
+        a.cones.captures[id.index.to_u64()].supertypes = .Some(bounds)
+    }
+    .Some(arguments)
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CollectionKind {
+    Iterable
+    Iterator
+    ListIterator
+    List
+    Collection
+    Set
+    Map
+    MapEntry
+}
+
+priv fn ClassId.base_collection(id: ClassId) -> Option<CollectionKind> {
+    match id {
+        .Collection(kind) | .MutableCollection(kind) => .Some(kind)
+        _ => .None
+    }
+}
+
+struct CapturedArguments {
+    original: TypeId
+    arguments: Vec<ConeProjection>
+}
+
+priv fn CapturedArguments.suitable(group: CapturedArguments, a: ConstraintArena, t: TypeId) -> bool {
+    let old = a.arguments(group.original)
+    let args = a.arguments(t)
+    if args.len() > old.len() { return false }
+    for i in 0..args.len() {
+        if !a.same_projection(args[i], old[i]) { return false }
+    }
+    if a.constructor_of(t) == a.constructor_of(group.original) { return true }
+    let .ClassLike(x) = a.node(a.lower_bound(t)).kind else { return false }
+    let .ClassLike(y) = a.node(a.lower_bound(group.original)).kind else { return false }
+    x.base_collection().is_some() && x.base_collection() == y.base_collection()
+}
+
+pub fn ConstraintArena.capture_from_expression(mut a: ConstraintArena, t: TypeId) -> Option<TypeId> fails { UnknownType } {
+    let path: Vec<CaptureId> = []
+    a.capture_expression(t, mut path)?
+}
+
+priv fn ConstraintArena.capture_expression(
+    mut a: ConstraintArena, t: TypeId, mut path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    match a.node(t).kind {
+        .Captured(id) => {
+            // shortcut: reject bare cycles in capture bounds, remove when
+            // declaration input excludes them. F<Captured(*)> is still fine.
+            if path.any({ old => old == id }) { fail .RecursiveCapture(id) }
+            path.push(id)
+            let result = a.capture_captured_type(t, id, mut path)?
+            let _ = path.pop() ?? id
+            result
+        }
+        .DefinitelyNotNull(original) => {
+            let .Some(mapped) = a.capture_expression(original, mut path)? else { return .None }
+            .Some(a.make_definitely_not_null_or_not_null(mapped)?)
+        }
+        .Flexible(b, trivial) => {
+            let raw = a.node(t).raw_flexible
+            let groups: Vec<CapturedArguments> = []
+            let capture_bounds = a.node(a.simple_lower(t)).kind is .Captured(_)
+            let lower: Option<TypeId> = if capture_bounds {
+                a.capture_expression(b.lower, mut path)?
+            } else {
+                match a.node(a.simple_lower(t)).kind {
+                    .ClassLike(_) | .TypeParameter(_) | .Error(_) | .Intersection(_, _) => {}
+                    _ => return .None
+                }
+                groups = a.capture_by_components(t)?
+                if groups.is_empty() { return .None }
+                let .Some(l) = a.replace_by_components(b.lower, groups)? else { return .None }
+                .Some(l)
+            }
+            if trivial {
+                let .Some(mapped) = lower else { return .None }
+                if a.mapped_trivial_lower(mapped) is .Some(result) { return .Some(result) }
+            }
+            let upper: Option<TypeId> = if capture_bounds {
+                a.capture_expression(b.upper, mut path)?
+            } else {
+                let .Some(u) = a.replace_by_components(b.upper, groups)? else { return .None }
+                .Some(u)
+            }
+            a.mapped_bounds(b, raw, lower, upper)?
+        }
+        .Intersection(_, _) => {
+            let groups = a.capture_by_components(t)?
+            if groups.is_empty() { return .None }
+            a.replace_by_components(t, groups)?
+        }
+        _ => a.capture_from_arguments(t, .FromExpression)?
+    }
+}
+
+priv fn ConstraintArena.capture_captured_type(
+    mut a: ConstraintArena, t: TypeId, id: CaptureId, mut path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    // Unlike substitution, an unchanged projection does not end the walk.
+    let c = a.capture(id).to_owned()
+    let changed = false
+    if c.projection.typ() is .Some(x) && a.capture_expression(x, mut path)? is .Some(mapped) {
+        c.projection = c.projection.wrap(mapped)
+        changed = true
+    }
+    if c.supertypes is .Some(bounds) {
+        let mapped: Vec<TypeId> = []
+        for bound in bounds {
+            let next = a.capture_expression(bound, mut path)? ?? bound
+            changed = changed || !a.same_type(next, bound)
+            mapped.push(next)
+        }
+        c.supertypes = .Some(mapped)
+    }
+    if c.lower is .Some(x) && a.capture_expression(x, mut path)? is .Some(mapped) {
+        c.lower = .Some(mapped)
+        changed = true
+    }
+    if !changed { return .None }
+    let node = a.node(t).to_owned()
+    node.kind = .Captured(a.cones.new_capture(c))
+    .Some(a.store_cone(node))
+}
+
+priv fn ConstraintArena.capture_by_components(
+    mut a: ConstraintArena, t: TypeId,
+) -> Vec<CapturedArguments> fails { UnknownType } {
+    let components: Vec<TypeId> = []
+    if a.node(t).kind is .Flexible(b, _) {
+        // shortcut: each input argument array belongs to one classifier,
+        // add shared origins across classifiers when Java types are imported.
+        // Distinct arrays still participate in the structural suitability check.
+        let seen: Set<TypeId> = Set.new()
+        for bound in [b.lower, b.upper] {
+            if a.node(bound).kind is .Intersection(parts, _) {
+                for part in parts {
+                    if seen.insert(a.entry(a.lower_bound(part)).argument_origin) { components.push(part) }
+                }
+            } else if seen.insert(a.entry(bound).argument_origin) { components.push(bound) }
+        }
+    } else if a.node(t).kind is .Intersection(parts, upper) {
+        components = parts.clone()
+        if upper is .Some(u) { components.push(u) }
+    }
+    let groups: Vec<CapturedArguments> = []
+    for original in components {
+        if a.capture_arguments(original, .FromExpression)? is .Some(arguments) {
+            groups.push(CapturedArguments { original, arguments })
+        }
+    }
+    groups
+}
+
+priv fn ConstraintArena.replace_by_components(
+    mut a: ConstraintArena, t: TypeId, groups: Vec<CapturedArguments>,
+) -> Option<TypeId> fails { UnknownType } {
+    let .Intersection(parts, upper) = a.node(t).kind else { return a.replace_captured_arguments(t, groups)? }
+    let components = parts.clone()
+    let changed = false
+    let result: Vec<TypeId> = []
+    for part in components {
+        let mapped = a.replace_captured_arguments(part, groups)?
+        changed = changed || mapped.is_some()
+        result.push(mapped ?? part)
+    }
+    let bound: Option<TypeId> = if upper is .Some(u) { a.replace_captured_arguments(u, groups)? } else { .None }
+    if !changed && bound.is_none() { return .None }
+    let intersection = a.intersect_types(result, if bound.is_some() { bound } else { upper })?
+    let nullable = a.can_be_null(t, true)?
+    .Some(a.with_nullability(intersection, nullable))
+}
+
+priv fn ConstraintArena.replace_captured_arguments(
+    mut a: ConstraintArena, t: TypeId, groups: Vec<CapturedArguments>,
+) -> Option<TypeId> fails { UnknownType } {
+    for group in groups {
+        if group.suitable(a, t) { return .Some(a.with_captured_arguments(t, group.arguments)?) }
+    }
+    .None
+}
+
+priv fn ConstraintArena.with_captured_arguments(
+    mut a: ConstraintArena, t: TypeId, arguments: Vec<ConeProjection>,
+) -> TypeId fails { UnknownType } {
+    let node = a.node(t).to_owned()
+    if node.kind is .Flexible(b, trivial) {
+        let lower = a.with_captured_arguments(b.lower, arguments)?
+        let upper = a.with_captured_arguments(b.upper, arguments)?
+        if node.raw_flexible { return a.raw_type(lower, upper)? }
+        return a.flexible_type(lower, upper, trivial)
+    }
+    if node.kind is .DefinitelyNotNull(original) {
+        let mapped = a.with_captured_arguments(original, arguments)?
+        return a.definitely_not_null(mapped)
+    }
+    if !(node.kind is .ClassLike(_) || node.kind is .Error(_)) { fail .InvalidArguments(t) }
+    node.arguments = arguments.clone()
+    a.store_with_arguments(node)
+}

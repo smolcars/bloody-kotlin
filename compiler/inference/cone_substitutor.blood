@@ -1,0 +1,232 @@
+// Follows K2's ConeSubstitutor.kt, AbstractConeSubstitutor.kt,
+// ConeTypeSubstitutorByTypeConstructor.kt, ConeSubstitutorByMap.kt,
+// SubstitutionUtilities.kt, ChainedSubstitutor.kt, LookupTagUtils.kt,
+// TypeUtils.kt and ConeInferenceContext.kt.
+namespace inference
+
+enum Substitution {
+    ByConstructor(Map<TypeConstructorId, TypeId>)
+    ByMap(Map<TypeParameterId, TypeId>)
+    FromSubtypingStubs
+}
+
+/// An empty sequence is ConeSubstitutor.Empty. Each step sees the result
+/// of its predecessor, but never reapplies its own map to a replacement.
+pub struct ConeSubstitutor {
+    steps: Vec<Substitution> = []
+}
+
+/// ConeInferenceContext.typeSubstitutorByTypeConstructor, used by
+/// InferenceUtils and fixation, always disables integer approximation.
+pub fn ConeSubstitutor.by_constructor(move bindings: Map<TypeConstructorId, TypeId>) -> ConeSubstitutor {
+    if bindings.is_empty() { return ConeSubstitutor {} }
+    ConeSubstitutor { steps: [.ByConstructor(bindings)] }
+}
+
+/// Declaration symbols only. CreateFreshTypeVariableSubstitutorStage uses
+/// the default allowIdenticalSubstitution = false here.
+pub fn ConstraintArena.substitutor_by_map(a: ConstraintArena, move bindings: Map<TypeParameterId, TypeId>) -> ConeSubstitutor {
+    let identical = for p in bindings.keys_view() {
+        let .Some(t) = bindings.lookup(p) else { continue }
+        if a.node(t).nullable || a.node(t).kind != .TypeParameter(p) {
+            break false
+        }
+    } else { true }
+    if identical { return ConeSubstitutor {} }
+    ConeSubstitutor { steps: [.ByMap(bindings)] }
+}
+
+pub fn ConeSubstitutor.from_subtyping_stubs() -> ConeSubstitutor {
+    ConeSubstitutor { steps: [.FromSubtypingStubs] }
+}
+
+pub fn ConeSubstitutor.chain(move first: ConeSubstitutor, second: ConeSubstitutor) -> ConeSubstitutor {
+    for step in second.steps { first.steps.push(step.clone()) }
+    first
+}
+
+pub fn ConeSubstitutor.substitute_or_null(
+    s: ConeSubstitutor, mut a: ConstraintArena, t: TypeId,
+) -> Option<TypeId> fails { UnknownType } {
+    let result: Option<TypeId> = .None
+    for step in s.steps {
+        if step.apply(mut a, result ?? t, [])? is .Some(changed) { result = .Some(changed) }
+    }
+    result
+}
+
+pub fn ConeSubstitutor.substitute_or_self(
+    s: ConeSubstitutor, mut a: ConstraintArena, t: TypeId,
+) -> TypeId fails { UnknownType } {
+    s.substitute_or_null(mut a, t)? ?? t
+}
+
+priv fn Substitution.substitute_type(s: Substitution, mut a: ConstraintArena, t: TypeId) -> Option<TypeId> {
+    let node = a.node(t)
+    let mapped: Option<TypeId> = match s {
+        .ByConstructor(map) => match node.kind {
+            .ClassLike(_) | .TypeParameter(_) | .Error(_) | .Variable(_) | .Stub(_) => map.lookup(a.constructor_of(t))
+            _ => .None
+        }
+        .ByMap(map) => if node.kind is .TypeParameter(p) { map.lookup(p) } else { .None }
+        .FromSubtypingStubs => {
+            let .Stub(stub) = node.kind else { return .None }
+            // FIR has only ConeStubTypeForTypeVariableInSubtyping. The
+            // constructor flags affect unwrapping, not this class test.
+            .Some(a.default_type(stub.variable))
+        }
+    }
+    let .Some(replacement) = mapped else { return .None }
+    let attrs = node.attributes.clone()
+    let updated = if node.nullable { a.with_nullability(replacement, true) } else { replacement }
+    if attrs == (ConeAttributes {}) { return .Some(updated) }
+    let combined = a.node(updated).attributes.add(attrs)
+    .Some(a.with_attributes(updated, combined))
+}
+
+priv fn Substitution.apply(
+    s: Substitution, mut a: ConstraintArena, t: TypeId, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let result = s.substitute_type(mut a, t)
+    if result.is_none() { result = s.substitute_recursive(mut a, t, path)? }
+    // Flexible attributes belong to the bounds. Otherwise transform
+    // attributes of the *input*, even when the direct lookup succeeded.
+    if a.type_facts(t).flexible.is_some() { return result }
+    let attrs = a.node(t).attributes.clone()
+    let transformed = false
+    let different = false
+    for key in [EmbeddedType.Abbreviated, .Refined, .Warning, .Explicit] {
+        if attrs.embedded(key) is .Some(before) && s.apply(mut a, before, path)? is .Some(after) {
+            transformed = true
+            if attrs.replace_embedded(a, key, before, after) { different = true }
+        }
+    }
+    if !transformed { return result }
+    if !different {
+        if result.is_none() { return .Some(t) }
+        attrs = a.node(t).attributes.clone()
+    }
+    if result is .Some(changed) {
+        attrs = a.node(changed).attributes.add(attrs)
+    }
+    .Some(a.with_attributes(result ?? t, attrs))
+}
+
+priv fn Substitution.substitute_recursive(
+    s: Substitution, mut a: ConstraintArena, t: TypeId, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let node = a.node(t).to_owned()
+    match node.kind {
+        .ClassLike(_) | .Error(_) => s.substitute_arguments(mut a, node, path)?
+        .Flexible(b, trivial) => s.map_bounds(mut a, b, trivial, node.raw_flexible, path)?
+        .Captured(index) => s.substitute_capture(mut a, node, index, path)?
+        .DefinitelyNotNull(original) => s.substitute_original(mut a, original, path)?
+        .Intersection(parts, upper) => s.substitute_intersection(mut a, parts, upper, path)?
+        .TypeParameter(_) | .Variable(_) | .Stub(_) | .IntegerLiteral(_) => .None
+    }
+}
+
+priv fn Substitution.substitute_arguments(
+    s: Substitution, mut a: ConstraintArena, move node: ConeType, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let changed = false
+    for p in mut node.arguments {
+        let .Some(old) = p.typ() else { continue }
+        if s.apply(mut a, old, path)? is .Some(t) {
+            p = p.wrap(t)
+            changed = true
+        }
+    }
+    if !changed { return .None }
+    if node.kind is .Error(e) {
+        // substituteArguments constructs a fresh error, unlike withAttributes.
+        node.kind = .Error(ConeError {
+            lookup: a.cones.nodes.len().to_u32(), diagnostic: e.diagnostic,
+            uninferred: e.uninferred, delegated: .None,
+        })
+        node.nullable = false
+    }
+    .Some(a.store_cone(node))
+}
+
+priv fn Substitution.map_bounds(
+    s: Substitution, mut a: ConstraintArena, b: FlexibleBounds, trivial: bool, raw: bool, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let lower = s.apply(mut a, b.lower, path)?
+    if trivial {
+        let .Some(mapped) = lower else { return .None }
+        if a.mapped_trivial_lower(mapped) is .Some(result) { return .Some(result) }
+    }
+    let upper = s.apply(mut a, b.upper, path)?
+    a.mapped_bounds(b, raw, lower, upper)?
+}
+
+priv fn Substitution.substitute_original(
+    s: Substitution, mut a: ConstraintArena, original: TypeId, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let .Some(mapped) = s.apply(mut a, original, path)? else { return .None }
+    let attrs = a.node(mapped).attributes.add(a.node(original).attributes)
+    let substituted = a.mark(mapped, false, .Combined(attrs))
+    let lower = a.lower_bound(substituted)
+    // ConeDefinitelyNotNullType.create with avoidComprehensiveCheck = true.
+    match a.node(lower).kind {
+        .DefinitelyNotNull(_) => .Some(lower)
+        .TypeParameter(_) | .Variable(_) | .Captured(_) => .Some(a.definitely_not_null(lower))
+        _ => .Some(substituted)
+    }
+}
+
+priv fn Substitution.substitute_capture(
+    s: Substitution, mut a: ConstraintArena, move node: ConeType, index: CaptureId, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let c = a.capture(index).to_owned()
+    let inner = if c.lower.is_some() { c.lower } else { c.projection.typ() }
+    let .Some(old) = inner else { return .None }
+    // KT-64024. If the inner type stays, K2 ignores changes to supertypes.
+    let .Some(t) = s.apply(mut a, old, path)? else { return .None }
+    if a.node(t).kind is .Captured(_) { return .Some(t) }
+    if c.supertypes is .Some(supers) {
+        // shortcut: report unbounded re-entry through a changed capture,
+        // revisit when K2 defines a result for this recursive substitution.
+        // Keep siblings independent (KT-64027).
+        if path.any({ active => active == index }) { fail .RecursiveCapture(index) }
+        let nested = path.clone()
+        nested.push(index)
+        let mapped: Vec<TypeId> = []
+        for bound in supers { mapped.push(s.apply(mut a, bound, nested)? ?? bound) }
+        c.supertypes = .Some(mapped)
+    }
+    c.projection = c.projection.wrap(t)
+    if c.lower.is_some() { c.lower = .Some(t) }
+    node.kind = .Captured(a.cones.new_capture(c))
+    .Some(a.store_cone(node))
+}
+
+priv fn Substitution.substitute_intersection(
+    s: Substitution, mut a: ConstraintArena, parts: Vec<TypeId>, upper: Option<TypeId>, path: Vec<CaptureId>,
+) -> Option<TypeId> fails { UnknownType } {
+    let mapped: Vec<TypeId> = []
+    let changed = false
+    for part in parts {
+        let next = s.apply(mut a, part, path)?
+        changed = changed || next.is_some()
+        mapped.push(next ?? part)
+    }
+    let bound: Option<TypeId> = if upper is .Some(u) { s.apply(mut a, u, path)? } else { .None }
+    if !changed && bound.is_none() { return .None }
+    let approximation = if bound.is_some() { bound } else { upper }
+    // Stay inside the normal recursive walk so surrounding projections
+    // and the rest of the chain see the complete substituted type.
+    match try a.intersect_types(mapped, approximation) {
+        .Ok(result) => .Some(result)
+        .Err(reason) => {
+            // Preserve the context-free storage API only when no declarations
+            // were supplied. Partial graphs report the missing declaration.
+            if a.cones.classes.is_empty() && a.cones.bounds.is_empty() &&
+                (reason is .MissingClass(_) || reason is .MissingBounds(_)) {
+                fail .NeedsIntersector(mapped, approximation)
+            }
+            fail reason
+        }
+    }
+}

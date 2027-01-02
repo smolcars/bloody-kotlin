@@ -356,7 +356,8 @@ never looks for a value, hands on what the caller needs for it:
 - A question of a level and a candidate name their call by a number. `call_info(index)` is
   that call: 0 is the call of the caller, and another one is the name read as a value or
   the call of `invoke` on a value. The caller answers for the name and the arguments of
-  that call, and not for those of its own.
+  that call, and not for those of its own. The receiver `Explicit` of a candidate is the
+  explicit receiver of that call too: for an `invoke` it is the value.
 - `Question.InvokeReceiver` and a call of `invoke` name a value by its number.
   `invoke_receiver(value)` is the candidate of that value. The caller builds the
   expression of the value from it and answers with `Described`.
@@ -368,10 +369,38 @@ never looks for a value, hands on what the caller needs for it:
   that follows the best candidates: the number of `best_candidates()` plus the number
   that `invoke_receiver` takes. `ChoiceFacts` is asked for those values too, after the
   best candidates, with the candidate of the value.
+- The outcome reads the smart cast of an explicit dispatch receiver from the call of the
+  candidate. For an `invoke` that is the value, and not the receiver of the caller's call.
 
 A `FunctionCall` and a `VariableAccess` answer both for the search that runs, and then for
 the last one that ran. The candidates of their result are of that search, unless it found
 nothing.
+
+The result keeps the call of the caller as its `info`, and the reference keeps its name.
+If the reference of a function call has a candidate that is an `invoke` on a value, K2
+returns a copy of the call as an implicit `invoke` call. `resolved()` then has the call
+of that candidate as `implicit_invoke_call`, and the caller builds the copy from it:
+
+| Part of the copy | Where it is from |
+| --- | --- |
+| Explicit receiver | The expression that the caller described for the value `invoke_receiver` of that call |
+| Arguments | Those of that call. With the `implicit_invoke_mode` `ReceiverAsArgument` the first one is the receiver of the caller's call, or the implicit receiver that it names |
+| Dispatch receiver, extension receiver, context arguments | Those of the candidate |
+| Callee, type arguments | Those of the caller's call: the reference with the name that is written |
+
+A reference with an error has its candidate too, as for `f("s")` on a `val f: (Int) ->
+Int`, and the call is copied. An ambiguity, an unresolved name and a hidden candidate
+have none of the result, and K2 returns the call itself.
+
+K2's condition for `ConeResolvedToCompanionObjectWasRecentlyFixed` is then about the
+receiver of the copy. That is a qualifier only for a class or an object that is called,
+as `I()` for an interface with a companion: the caller appends the diagnostic to the
+qualifier that it built for that value. For every other value the condition is false.
+The receiver of the caller's own call gets nothing, as the `X` of `X.f()`. K2's marks of
+use are still the caller's, and are about the same receiver: the class or the object that
+is called, and as its parent the qualifier of the caller's call.
+
+A name that is read and found as a function is an error, and K2 copies nothing there.
 
 ### A function call
 
@@ -380,7 +409,8 @@ nothing.
 it again for the name as a value: the same call with the kind `VariableAccess`, for which
 `call_kind()` says so. What that finds are K2's expected candidates. Then the outcome
 follows. The caller reads `resolved()`: the `ResolutionResult` of the first search, the
-reference, the expected candidates, and K2's condition for
+reference, the expected candidates, the call that K2 copies the call as for
+[a value that is called](#a-value-that-is-called), and K2's condition for
 `ConeResolvedToCompanionObjectWasRecentlyFixed`: the reference has a candidate that isn't
 from the type of the companion of the qualifier that is the receiver. An error reference
 without the candidate of the result counts as one. The caller appends that diagnostic to
@@ -534,7 +564,8 @@ an error with the applicability of the call, which is still a success.
 
 A diagnostic names candidates and symbols. The name of the call, the types and the text of
 a message are the caller's. So is K2's `operatorToken`: it is the token of the name of a
-call whose origin is an operator.
+call whose origin is an operator. For `ConeInapplicableWrongReceiver` K2 reads it of the
+call of the candidate, so an `invoke` on a value that is called has none.
 
 What K2 reads of the call site goes in as a `CallSite`: the receiver is a literal, its type
 is `Unit` or the type of an integer literal, and the reference is a `super` reference to an
@@ -553,8 +584,6 @@ These limits are marked `shortcut:` in the code:
 - `ChoiceFacts` is a question of the entry for every best candidate, and for the values
   that are called which they name. It goes when the entry reads those facts of
   `Declaration`, which has them now.
-- A function call is never copied as an implicit `invoke` call. That comes with the search
-  for `invoke`.
 - K2's marks that a qualifier isn't used as an expression are the caller's: on the
   receiver of a function call and on its parent, and on the receiver of a name that is
   read, whichever expression K2 returns for it after its two steps for a qualifier.

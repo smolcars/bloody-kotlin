@@ -593,8 +593,11 @@ These limits are marked `shortcut:` in the code:
   every candidate, as in `X as I; X<Int>.foo()`, and the caller says so with
   `CompanionBehindSmartCast`.
 - K2's alternatives of a context-sensitive resolution run in its IDE mode only.
-- A single candidate of a search with success that isn't successful keeps the checks that
-  it has. K2 runs them to their end for the error reference.
+
+When an error reference keeps its candidate, the entry runs that candidate's remaining
+checks with `stops_on_first_error()` false. Answer for the index among the best candidates
+before the choice. The result has the updated candidate. The diagnostic and the call's
+applicability stay as they were before those checks.
 
 An access to an explicit backing field reads `Declaration.has_explicit_backing_field`,
 which looks behind the substitution overrides, where K2 reads the symbol itself. That is

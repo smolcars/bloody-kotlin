@@ -94,6 +94,8 @@ pub struct CallResolver {
     /// K2's `reduceCandidates` has begun: the search is over.
     is_reducing: bool = false
     choice: Option<Choice> = .None
+    /// Index before reduction, once an error reference uses an existing candidate.
+    finishing: Option<u64> = .None
     open: Option<CallQuestion> = .None
 }
 
@@ -202,6 +204,12 @@ pub fn CallResolver.result(r: CallResolver) -> ResolutionResult {
 
 /// Goes on up to the next question or the end of the call.
 priv fn CallResolver.run(mut r: CallResolver) {
+    if r.finishing.is_some() {
+        if r.resolver.question() is .Some(question) {
+            r.open = .Some(.Search(question))
+        }
+        return
+    }
     if r.choice.is_none() {
         if r.resolver.question().is_none() && !r.is_reducing {
             // K2's `reduceCandidates` begins. It runs `fullyProcessCandidate` for a best
@@ -220,6 +228,31 @@ priv fn CallResolver.run(mut r: CallResolver) {
     }
     if r.choice is .Some(choice) && choice.question() is .Some(question) {
         r.open = .Some(.Choice(question))
+    }
+}
+
+/// K2's createErrorReferenceWithExistingCandidate (candidate/errorCandidateUtils.kt:29-38).
+/// The outcome has already chosen the diagnostic. Only the candidate changes now.
+priv fn CallResolver.finish_error(mut r: CallResolver, reference: NamedReference) {
+    if r.finishing.is_none() && reference is .ErrorReferenceWithCandidate { candidate, .. } && candidate.is_some() {
+        let index = if r.choice is .Some(choice) { choice.result().candidates[0] } else { 0 }
+        r.finishing = .Some(index)
+        r.resolver.fully_process_candidate(index)
+        r.run()
+    }
+}
+
+/// K2 shares one candidate. Here the choice keeps a copy with the lambda's diagnostics.
+priv fn CallResolver.refresh(r: CallResolver, mut result: ResolutionResult) {
+    if r.finishing is .Some(index) {
+        let kept = r.resolver.best_candidate(index)
+        if r.choice is .Some(choice) {
+            kept = choice.with_analysis(index, kept)
+            if choice.result().chosen_using_overload_resolution_by_lambda_annotation {
+                kept.add_diagnostic(.CandidateChosenUsingOverloadResolutionByLambdaAnnotation)
+            }
+        }
+        result.candidates[0] = kept
     }
 }
 
@@ -370,8 +403,8 @@ pub fn FunctionCall.resolve_call_and_select_candidate(move place: Place, move ca
 
 /// What the call asks now, or none if it is over.
 pub fn FunctionCall.question(r: FunctionCall) -> Option<CallQuestion> {
-    if r.outcome is .Some(outcome) {
-        return if outcome.question() is .Some(question) { .Some(.Outcome(question)) } else { .None }
+    if r.outcome is .Some(outcome) && outcome.question() is .Some(question) {
+        return .Some(.Outcome(question))
     }
     r.collecting.question()
 }
@@ -436,7 +469,7 @@ pub fn FunctionCall.invoke_receiver(r: FunctionCall, value: u64) -> Kept {
 
 /// What K2's function knows at its end. None while a question is open.
 pub fn FunctionCall.resolved(r: FunctionCall) -> Option<ResolvedFunctionCall> {
-    if r.outcome is .Some(outcome) && outcome.reference() is .Some(name_reference) && r.result is .Some(result) {
+    if r.collecting.question().is_none() && r.outcome is .Some(outcome) && outcome.reference() is .Some(name_reference) && r.result is .Some(result) {
         // K2's "We need desugaring". A candidate of the reference is one of the search
         // for a function, which then was the last one.
         let candidate = candidate_of_reference(name_reference, result)
@@ -449,6 +482,7 @@ pub fn FunctionCall.resolved(r: FunctionCall) -> Option<ResolvedFunctionCall> {
             candidate_is_not_from_companion_object_type_scope(name_reference, result, r.companion_behind_smart_cast)
         }
         let resolved = ResolvedFunctionCall { result: result.clone(), name_reference, expected_candidates: r.expected_candidates.clone(), resolved_to_companion_object_was_recently_fixed, implicit_invoke_call }
+        r.collecting.refresh(mut resolved.result)
         // K2 does so for an expected candidate too, which nothing reads afterwards.
         note_lost_smart_casts(outcome, mut resolved.result)
         return .Some(resolved)
@@ -490,7 +524,13 @@ priv fn note_lost_smart_casts(outcome: Outcome, mut result: ResolutionResult) {
 
 /// Goes on up to the next question or the end of the call.
 priv fn FunctionCall.run(mut r: FunctionCall) {
-    if r.outcome.is_some() || r.collecting.question().is_some() {
+    if r.outcome is .Some(outcome) {
+        if outcome.reference() is .Some(reference) {
+            r.collecting.finish_error(reference)
+        }
+        return
+    }
+    if r.collecting.question().is_some() {
         return
     }
     if r.is_variable_access {
@@ -515,6 +555,7 @@ priv fn FunctionCall.run(mut r: FunctionCall) {
     let expected_candidates: Vec<OutcomeCandidate> = if r.expected_candidates.is_empty() { [] } else { r.collecting.outcome_candidates() }
     let expected_call_kind: Option<CallKind> = if expected_candidates.is_empty() { .None } else { .Some(.VariableAccess) }
     r.outcome = .Some(Outcome.create_resolved_named_reference(OutcomeOf { info: result.info.clone(), place: r.place.clone(), candidates: std.mem.take(mut r.candidates), applicability: result.applicability, explicit_receiver: result.info.explicit_receiver, site: r.site, expected_call_kind, expected_candidates }))
+    r.run()
 }
 
 /// What K2's `resolveVariableAccessAndSelectCandidate` reads of the access that its
@@ -645,8 +686,8 @@ pub fn VariableAccess.resolve_variable_access_and_select_candidate(move place: P
 
 /// What the access asks now, or none if it is over.
 pub fn VariableAccess.question(r: VariableAccess) -> Option<CallQuestion> {
-    if r.outcome is .Some(outcome) {
-        return if outcome.question() is .Some(question) { .Some(.Outcome(question)) } else { .None }
+    if r.outcome is .Some(outcome) && outcome.question() is .Some(question) {
+        return .Some(.Outcome(question))
     }
     if r.step is .Some(step) {
         return .Some(.Qualifier(step))
@@ -771,6 +812,17 @@ priv fn VariableAccess.select(mut r: VariableAccess) -> ResolvedVariableAccess f
     }
     let .Some(name_reference) = outcome.reference() else {
         fail AccessAsks {}
+    }
+    if std.mem.take(mut r.collecting) is .Some(collecting) {
+        collecting.finish_error(name_reference)
+        let waiting = collecting.question().is_some()
+        if !waiting {
+            collecting.refresh(mut result.result)
+        }
+        r.collecting = .Some(collecting)
+        if waiting {
+            fail AccessAsks {}
+        }
     }
     let expression = access_expression(name_reference, result.candidates)
     note_lost_smart_casts(outcome, mut result.result)
